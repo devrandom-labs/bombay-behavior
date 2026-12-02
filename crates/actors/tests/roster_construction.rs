@@ -1,9 +1,11 @@
 use behavior::InterpretationProgress;
 mod installed_control;
 
+use core::marker::PhantomData;
 use core::time::Duration;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use behavior::{
     ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome, ChildInputReason,
@@ -19,8 +21,8 @@ use behavior_actors::proxy::{
 use behavior_actors::supervisor::roster;
 use behavior_actors::supervisor::roster::{FailureReaction, Recovery, RecoveryPolicy, Strategy};
 use behavior_actors::worker::{
-    OrderedRoles, RestartLimit, RestartRelease, StartupLimit, StartupPlan, WorkerSource,
-    WorkerSubmission,
+    InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease, StartupLimit,
+    StartupPlan, WorkerSource, WorkerSubmission, role_factory,
 };
 use behavior_actors::{Activate, Active};
 
@@ -433,4 +435,90 @@ fn preparation_rejection_returns_every_owned_input() {
             SearchStartup(SearchWorker::Spellcheck)
         ))
     );
+}
+
+#[derive(Debug)]
+struct NonEqSingleRole(
+    #[expect(dead_code, reason = "proves OrderedRoles::single needs no Eq")] f64,
+);
+
+struct ClonedFixedSource<Role, Factory, Preparation> {
+    #[expect(dead_code, reason = "test source mirrors Bombay WorkerFactory storage")]
+    factory: Factory,
+    role: PhantomData<fn(&Role) -> Preparation>,
+}
+
+impl<Role, Factory, Preparation> ClonedFixedSource<Role, Factory, Preparation> {
+    const fn new(factory: Factory) -> Self {
+        Self {
+            factory,
+            role: PhantomData,
+        }
+    }
+}
+
+impl<Role, Factory, Preparation> WorkerSource<Role, SearchWorker, SearchStartup>
+    for ClonedFixedSource<Role, Factory, Preparation>
+where
+    Factory: FnMut(&Role) -> Preparation + Send,
+    Preparation: InitialWorkerPreparation<Worker = SearchWorker, Plan = SearchStartup>,
+    Preparation::Rejection: Send,
+{
+    type WorkerRejection = Preparation::Rejection;
+    type SourceRejection = Never;
+}
+
+#[test]
+fn single_role_and_cloned_role_factory_construct_fixed_roster_without_eq_or_duplicate_closure() {
+    let shared = Arc::new(42_u8);
+    let factory = role_factory(move |role: &NonEqSingleRole| {
+        let _ = (role, *shared);
+        WorkerSubmission::with_startup(SearchWorker::Search, SearchStartup(SearchWorker::Search))
+    });
+    let second_shared = Arc::new(99_u8);
+    let unannotated = role_factory(move |role| {
+        let _ = *second_shared;
+        submission_for(role)
+    });
+    let _single_non_eq = roster::new(
+        factory.clone(),
+        OrderedRoles::single(NonEqSingleRole(1.0)),
+        roster::Config {
+            startup: StartupLimit::new(1).expect("startup capacity is positive"),
+            recovery: Recovery::permanent(
+                ClonedFixedSource::new(factory),
+                RecoveryPolicy {
+                    strategy: Strategy::OneForOne,
+                    limit: restart_limit(),
+                    delay: RestartRelease::immediate(),
+                },
+            ),
+            failure: FailureReaction::StopSupervisor,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::terminate(),
+        },
+    )
+    .build()
+    .unwrap_or_else(|_| panic!("single non-Eq role prepares"));
+
+    let _unannotated_roster = roster::new(
+        unannotated.clone(),
+        OrderedRoles::single(SearchRole::Search),
+        roster::Config {
+            startup: StartupLimit::new(1).expect("startup capacity is positive"),
+            recovery: Recovery::transient(
+                ClonedFixedSource::new(unannotated),
+                RecoveryPolicy {
+                    strategy: Strategy::OneForOne,
+                    limit: restart_limit(),
+                    delay: RestartRelease::immediate(),
+                },
+            ),
+            failure: FailureReaction::StopSupervisor,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::terminate(),
+        },
+    )
+    .build()
+    .unwrap_or_else(|_| panic!("unannotated borrowed-role closure clones and builds"));
 }

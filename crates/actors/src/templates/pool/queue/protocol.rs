@@ -42,6 +42,8 @@ pub enum QueuedReturnReason {
     NoRecoverableWorkers,
     /// Assignment correlation could not be issued while a worker was ready.
     AssignmentCorrelationUnavailable,
+    /// Single-job queued cancellation removed the waiting job before worker assignment.
+    Cancelled,
     /// Pool shutdown extracted the waiting job.
     PoolShutdown,
 }
@@ -281,6 +283,47 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
     }
 }
 
+/// Immediate reply to one [`FifoCommand::Cancel`] request.
+///
+/// Queued cancellation removes only unexecuted waiting work that has never been
+/// dispatched to a worker. Once worker assignment has been issued—whether the
+/// worker is currently executing or the job was requeued after rejected delivery
+/// or worker interruption—Bombay's queued-cancellation policy refuses to cancel
+/// the job and leaves its customer custody and position untouched.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FifoCancelReply {
+    /// Waiting work was removed before any worker assignment; its payload
+    /// returned to its customer via [`FifoOutcome::into_returned_queued`] with
+    /// [`QueuedReturnReason::Cancelled`].
+    Removed {
+        /// Pool-issued accepted-job correlation.
+        job: JobId,
+    },
+    /// Worker assignment already won (currently executing, or requeued in the
+    /// backlog after rejected delivery or worker interruption).
+    AlreadyAssigned {
+        /// Pool-issued accepted-job correlation.
+        job: JobId,
+    },
+    /// The job was issued by this pool and has already terminally settled
+    /// (including repeated cancellation).
+    Stale {
+        /// Pool-issued accepted-job correlation.
+        job: JobId,
+    },
+    /// The job correlation belongs to a different pool instance.
+    Unknown {
+        /// Foreign job correlation.
+        job: JobId,
+    },
+    /// Global pool shutdown has already closed management and extracted queued
+    /// work.
+    ShuttingDown {
+        /// Submitted job correlation.
+        job: JobId,
+    },
+}
+
 /// Application commands accepted by one FIFO pool.
 pub enum FifoCommand<A, Role, Job, WorkerResult, Replies: ReplyRoutes>
 where
@@ -294,6 +337,14 @@ where
         payload: Job,
         /// Temporary typed customer capability.
         customer: Replies::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
+    },
+    /// Cancel one waiting accepted job before worker assignment while keeping
+    /// pool admission open.
+    Cancel {
+        /// Pool-issued correlation returned when the submission was accepted.
+        job: JobId,
+        /// Temporary typed reply capability for the immediate cancellation verdict.
+        reply_to: Replies::Route<MessageProtocol<A, FifoCancelReply>>,
     },
     /// Close admission and retire the complete owned actor graph.
     Shutdown,
@@ -314,6 +365,18 @@ where
             submission,
             payload,
             customer: customer.into(),
+        }
+    }
+
+    /// Construct one single-job queued cancellation command.
+    #[must_use]
+    pub fn cancel<Route>(job: JobId, reply_to: Route) -> Self
+    where
+        Route: Into<Replies::Route<MessageProtocol<A, FifoCancelReply>>>,
+    {
+        Self::Cancel {
+            job,
+            reply_to: reply_to.into(),
         }
     }
 
@@ -645,6 +708,7 @@ mod live_startup_correlation {
                     worker_initializations,
                     worker_startups,
                     customer_outcomes,
+                    cancel_replies,
                     worker_assignments,
                     worker_preparations,
                     restart_schedules,
@@ -655,6 +719,7 @@ mod live_startup_correlation {
                 assert!(worker_initializations.is_empty());
                 assert!(worker_startups.is_empty());
                 assert!(customer_outcomes.as_slice().is_empty());
+                assert!(cancel_replies.as_slice().is_empty());
                 assert!(worker_assignments.is_empty());
                 assert!(worker_preparations.is_empty());
                 assert!(restart_schedules.is_empty());
@@ -795,6 +860,7 @@ mod live_startup_correlation {
                     worker_initializations,
                     worker_startups,
                     customer_outcomes,
+                    cancel_replies,
                     worker_assignments,
                     worker_preparations,
                     restart_schedules,
@@ -805,6 +871,7 @@ mod live_startup_correlation {
                 assert!(worker_initializations.is_empty());
                 assert!(worker_startups.is_empty());
                 assert!(customer_outcomes.as_slice().is_empty());
+                assert!(cancel_replies.as_slice().is_empty());
                 assert!(worker_assignments.is_empty());
                 assert!(worker_preparations.is_empty());
                 assert!(restart_schedules.is_empty());
@@ -949,6 +1016,7 @@ mod live_startup_correlation {
                     worker_initializations,
                     worker_startups,
                     customer_outcomes,
+                    cancel_replies,
                     worker_assignments,
                     worker_preparations,
                     restart_schedules,
@@ -959,6 +1027,7 @@ mod live_startup_correlation {
                 assert!(worker_initializations.is_empty());
                 assert!(worker_startups.is_empty());
                 assert!(customer_outcomes.as_slice().is_empty());
+                assert!(cancel_replies.as_slice().is_empty());
                 assert!(worker_assignments.is_empty());
                 assert!(worker_preparations.is_empty());
                 assert!(restart_schedules.is_empty());
@@ -1099,6 +1168,7 @@ mod live_startup_correlation {
                     worker_initializations,
                     worker_startups,
                     customer_outcomes,
+                    cancel_replies,
                     worker_assignments,
                     worker_preparations,
                     restart_schedules,
@@ -1109,6 +1179,7 @@ mod live_startup_correlation {
                 assert!(worker_initializations.is_empty());
                 assert!(worker_startups.is_empty());
                 assert!(customer_outcomes.as_slice().is_empty());
+                assert!(cancel_replies.as_slice().is_empty());
                 assert!(worker_assignments.is_empty());
                 assert!(worker_preparations.is_empty());
                 assert!(restart_schedules.is_empty());
@@ -1250,6 +1321,7 @@ mod live_startup_correlation {
                 worker_initializations,
                 worker_startups,
                 customer_outcomes,
+                cancel_replies,
                 worker_assignments,
                 worker_preparations,
                 restart_schedules,
@@ -1260,6 +1332,7 @@ mod live_startup_correlation {
             assert!(worker_initializations.is_empty());
             assert!(worker_startups.is_empty());
             assert!(customer_outcomes.as_slice().is_empty());
+            assert!(cancel_replies.as_slice().is_empty());
             assert!(worker_assignments.is_empty());
             assert!(worker_preparations.is_empty());
             assert!(restart_schedules.is_empty());

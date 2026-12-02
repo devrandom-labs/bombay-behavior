@@ -494,6 +494,7 @@ worker.
 ```text
 FifoPoolInput =
     Submit { request: RequestCorrelation, payload, customer: CustomerRoute }
+  | Cancel { job: JobId, reply_to: CancelReplyRoute }
   | Shutdown
 
   | WorkerBirthResolved(WorkerBirthResolution)
@@ -846,6 +847,27 @@ uncommitted attempt is retired and never reused.
 The `Accepted` delivery attempt does not gate assignment or queue ownership.
 Its rejection transfers the complete admission outcome to the lifecycle host;
 it cannot roll the job back or become its terminal outcome.
+
+## Single-job queued cancellation
+
+`Cancel { job, reply_to }` removes at most one waiting, never-assigned job while
+keeping global pool admission open:
+
+1. in `Draining`, reply `ShuttingDown { job }` without emitting a second
+   customer outcome (waiting work was already extracted by `PoolShutdown`);
+2. in `Operating`, if `job`'s pool provenance does not match this pool
+   instance, reply `Unknown { job }`;
+3. if `backlog` contains `job`'s `AdmissionOrdinal` with `assigned_role: None`,
+   remove that entry, immediately freeing its new-admission slot while
+   preserving the relative FIFO order of remaining waiting jobs, emit
+   `ReturnedQueued { job, payload, Cancelled }` on `customer_outcomes`, and
+   reply `Removed { job }`;
+4. if `backlog` contains `job` with `assigned_role: Some(_)` (requeued after
+   rejected delivery or worker interruption) or an active `Busy` worker owns
+   `job`, leave customer custody untouched and reply `AlreadyAssigned { job }`;
+   and
+5. otherwise `job` was issued by this pool and has already terminally settled
+   (including an earlier cancellation), so reply `Stale { job }`.
 
 ## FIFO fill and correlation failure
 

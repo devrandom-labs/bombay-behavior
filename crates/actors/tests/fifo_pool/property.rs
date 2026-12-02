@@ -7,10 +7,11 @@ use behavior::{
 };
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::pool::queue::{
-    AdmissionRejection, FifoCommand, FifoEvent, FifoOutcomeKind, FifoPool,
+    AdmissionRejection, FifoCancelReply, FifoCommand, FifoEvent, FifoOutcomeKind, FifoPool,
+    QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Interruption,
+    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Interruption, JobId,
     PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::ImmediateStartup;
@@ -29,12 +30,15 @@ use super::{ReadySearchPool, Role, RuntimeAddr, SearchWorker, ready_search_pool}
 
 const BACKLOG_MAXIMUM: usize = 3;
 const CUSTOMER_ADDRESS: u64 = 88;
+const CANCEL_REPLY_ADDRESS: u64 = 89;
 
 #[derive(Clone, Copy, Debug)]
 enum DeskInstruction {
     Submit(u8),
     AcceptDelivery,
     Complete,
+    CancelIssued(usize),
+    CancelForeign,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,11 +80,25 @@ enum QueueNotice {
         job: u64,
         worker_result: u16,
     },
+    ReturnedCancelled {
+        customer: u64,
+        job: u64,
+        payload: u8,
+    },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum DeskCancelVerdict {
+    Removed(u64),
+    AlreadyAssigned(u64),
+    Stale(u64),
+    Unknown(u64),
 }
 
 #[derive(Debug, Eq, PartialEq)]
 struct QueueTrace {
     notice: Option<QueueNotice>,
+    cancel_verdict: Option<DeskCancelVerdict>,
     assigned_payload: Option<u8>,
 }
 
@@ -88,6 +106,7 @@ impl QueueTrace {
     const fn quiet() -> Self {
         Self {
             notice: None,
+            cancel_verdict: None,
             assigned_payload: None,
         }
     }
@@ -95,6 +114,7 @@ impl QueueTrace {
     const fn notice(notice: QueueNotice) -> Self {
         Self {
             notice: Some(notice),
+            cancel_verdict: None,
             assigned_payload: None,
         }
     }
@@ -102,6 +122,7 @@ impl QueueTrace {
     const fn assigned(notice: QueueNotice, payload: u8) -> Self {
         Self {
             notice: Some(notice),
+            cancel_verdict: None,
             assigned_payload: Some(payload),
         }
     }
@@ -202,6 +223,79 @@ impl QueueDesk {
             (DeskWorker::Delivered(job), DeskInstruction::Complete) => {
                 Self::complete(job, waiting, next_job)
             }
+            (worker, DeskInstruction::CancelIssued(selector)) => {
+                let issued_count = usize::try_from(next_job - 1)
+                    .unwrap_or_else(|_| panic!("test job count fits in usize"));
+                if issued_count == 0 {
+                    return (
+                        Self {
+                            worker,
+                            waiting,
+                            next_job,
+                        },
+                        None,
+                    );
+                }
+                let target_id = u64::try_from(selector % issued_count)
+                    .unwrap_or_else(|_| panic!("selected index fits in u64"))
+                    + 1;
+                if let Some(position) = waiting.iter().position(|queued| queued.id == target_id) {
+                    let removed = waiting
+                        .remove(position)
+                        .unwrap_or_else(|| panic!("matched waiting position exists"));
+                    return (
+                        Self {
+                            worker,
+                            waiting,
+                            next_job,
+                        },
+                        Some(QueueTrace {
+                            notice: Some(QueueNotice::ReturnedCancelled {
+                                customer: CUSTOMER_ADDRESS,
+                                job: target_id,
+                                payload: removed.payload,
+                            }),
+                            cancel_verdict: Some(DeskCancelVerdict::Removed(target_id)),
+                            assigned_payload: None,
+                        }),
+                    );
+                }
+                let active_id = match &worker {
+                    DeskWorker::Available => None,
+                    DeskWorker::AwaitingDelivery(job)
+                    | DeskWorker::Delivered(job)
+                    | DeskWorker::CompletionBeforeDelivery(job) => Some(job.id),
+                };
+                let verdict = if active_id == Some(target_id) {
+                    DeskCancelVerdict::AlreadyAssigned(target_id)
+                } else {
+                    DeskCancelVerdict::Stale(target_id)
+                };
+                (
+                    Self {
+                        worker,
+                        waiting,
+                        next_job,
+                    },
+                    Some(QueueTrace {
+                        notice: None,
+                        cancel_verdict: Some(verdict),
+                        assigned_payload: None,
+                    }),
+                )
+            }
+            (worker, DeskInstruction::CancelForeign) => (
+                Self {
+                    worker,
+                    waiting,
+                    next_job,
+                },
+                Some(QueueTrace {
+                    notice: None,
+                    cancel_verdict: Some(DeskCancelVerdict::Unknown(1)),
+                    assigned_payload: None,
+                }),
+            ),
             (worker, _) => (
                 Self {
                     worker,
@@ -236,6 +330,7 @@ impl QueueDesk {
                     job: job.id,
                     worker_result: u16::from(job.payload) + 100,
                 }),
+                cancel_verdict: None,
                 assigned_payload,
             }),
         )
@@ -258,14 +353,18 @@ struct PoolWitness {
     >,
     worker: CreationId,
     delivery: DeliveryCustody,
+    issued_jobs: Vec<JobId>,
+    foreign_job: JobId,
 }
 
 impl PoolWitness {
-    fn new(ready: ReadySearchPool<Never>) -> Self {
+    fn new(ready: ReadySearchPool<Never>, foreign_job: JobId) -> Self {
         Self {
             pool: ready.pool,
             worker: ready.workers[0],
             delivery: DeliveryCustody::Available,
+            issued_jobs: Vec::new(),
+            foreign_job,
         }
     }
 
@@ -278,6 +377,8 @@ impl PoolWitness {
             mut pool,
             worker,
             delivery,
+            mut issued_jobs,
+            foreign_job,
         } = self;
         let (delivery, acted) = match (delivery, instruction) {
             (delivery, DeskInstruction::Submit(payload)) => {
@@ -349,12 +450,52 @@ impl PoolWitness {
                     .map_err(|error| TestCaseError::fail(format!("completion failed: {error}")))?;
                 (DeliveryCustody::Available, acted)
             }
+            (delivery, DeskInstruction::CancelIssued(selector)) => {
+                if issued_jobs.is_empty() {
+                    return Ok((
+                        Self {
+                            pool,
+                            worker,
+                            delivery,
+                            issued_jobs,
+                            foreign_job,
+                        },
+                        None,
+                    ));
+                }
+                let target = issued_jobs[selector % issued_jobs.len()].clone();
+                let reply_to = Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(
+                    RuntimeAddr(CANCEL_REPLY_ADDRESS),
+                );
+                let acted = pool
+                    .receive(RuntimeAddr(7), FifoCommand::cancel(target, reply_to))
+                    .map_err(|error| {
+                        TestCaseError::fail(format!("queued cancellation failed: {error}"))
+                    })?;
+                (delivery, acted)
+            }
+            (delivery, DeskInstruction::CancelForeign) => {
+                let reply_to = Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(
+                    RuntimeAddr(CANCEL_REPLY_ADDRESS),
+                );
+                let acted = pool
+                    .receive(
+                        RuntimeAddr(7),
+                        FifoCommand::cancel(foreign_job.clone(), reply_to),
+                    )
+                    .map_err(|error| {
+                        TestCaseError::fail(format!("foreign cancellation failed: {error}"))
+                    })?;
+                (delivery, acted)
+            }
             (delivery, _) => {
                 return Ok((
                     Self {
                         pool,
                         worker,
                         delivery,
+                        issued_jobs,
+                        foreign_job,
                     },
                     None,
                 ));
@@ -391,10 +532,12 @@ impl PoolWitness {
                         let (submission, job) = outcome.into_accepted().map_err(|_| {
                             TestCaseError::fail("accepted notice lost its identifiers")
                         })?;
+                        let ordinal = job.get();
+                        issued_jobs.push(job);
                         QueueNotice::Accepted {
                             customer,
                             submission: submission.get(),
-                            job: job.get(),
+                            job: ordinal,
                         }
                     }
                     FifoOutcomeKind::Rejected => {
@@ -419,9 +562,21 @@ impl PoolWitness {
                             worker_result,
                         }
                     }
-                    FifoOutcomeKind::ReturnedQueued | FifoOutcomeKind::ReturnedAssigned => {
+                    FifoOutcomeKind::ReturnedQueued => {
+                        let (job, payload, reason) =
+                            outcome.into_returned_queued().map_err(|_| {
+                                TestCaseError::fail("returned queued notice lost its payload")
+                            })?;
+                        prop_assert_eq!(reason, QueuedReturnReason::Cancelled);
+                        QueueNotice::ReturnedCancelled {
+                            customer,
+                            job: job.get(),
+                            payload,
+                        }
+                    }
+                    FifoOutcomeKind::ReturnedAssigned => {
                         return Err(TestCaseError::fail(
-                            "operating queue sequence returned accepted work",
+                            "operating queue sequence returned assigned work",
                         ));
                     }
                 };
@@ -430,6 +585,42 @@ impl PoolWitness {
             _ => {
                 return Err(TestCaseError::fail(
                     "one input emitted multiple customer outcomes",
+                ));
+            }
+        };
+
+        let mut cancel_replies = acted.sends.cancel_replies.into_deliveries();
+        let cancel_verdict = match cancel_replies.len() {
+            0 => None,
+            1 => {
+                let reply = cancel_replies
+                    .pop()
+                    .ok_or_else(|| TestCaseError::fail("one cancel reply disappeared"))?;
+                let delivery = match reply {
+                    ReplyDelivery::Logical(delivery) => delivery,
+                    ReplyDelivery::Established(_) => {
+                        return Err(TestCaseError::fail("cancel route became established"));
+                    }
+                };
+                prop_assert_eq!(delivery.to.address().0, CANCEL_REPLY_ADDRESS);
+                let verdict = match delivery.message {
+                    FifoCancelReply::Removed { job } => DeskCancelVerdict::Removed(job.get()),
+                    FifoCancelReply::AlreadyAssigned { job } => {
+                        DeskCancelVerdict::AlreadyAssigned(job.get())
+                    }
+                    FifoCancelReply::Stale { job } => DeskCancelVerdict::Stale(job.get()),
+                    FifoCancelReply::Unknown { job } => DeskCancelVerdict::Unknown(job.get()),
+                    FifoCancelReply::ShuttingDown { .. } => {
+                        return Err(TestCaseError::fail(
+                            "operating pool reported ShuttingDown on cancel",
+                        ));
+                    }
+                };
+                Some(verdict)
+            }
+            _ => {
+                return Err(TestCaseError::fail(
+                    "one input emitted multiple cancel replies",
                 ));
             }
         };
@@ -469,9 +660,12 @@ impl PoolWitness {
                 pool,
                 worker,
                 delivery,
+                issued_jobs,
+                foreign_job,
             },
             Some(QueueTrace {
                 notice,
+                cancel_verdict,
                 assigned_payload,
             }),
         ))
@@ -492,6 +686,8 @@ proptest! {
                 4 => any::<u8>().prop_map(DeskInstruction::Submit),
                 2 => Just(DeskInstruction::AcceptDelivery),
                 2 => Just(DeskInstruction::Complete),
+                2 => any::<usize>().prop_map(DeskInstruction::CancelIssued),
+                1 => Just(DeskInstruction::CancelForeign),
             ],
             0..129,
         )
@@ -499,15 +695,41 @@ proptest! {
         let runtime = Builder::new_current_thread()
             .build()
             .unwrap_or_else(|error| panic!("test runtime construction failed: {error}"));
-        let roles = super::OrderedRoles::new(Role::Search, [])
-            .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
         let ready = runtime.block_on(ready_search_pool(
-            roles,
+            super::OrderedRoles::single(Role::Search),
             BacklogCapacity::new(BACKLOG_MAXIMUM),
             Interruption::Fail,
             PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         ));
-        let mut witness = PoolWitness::new(ready);
+        let mut foreign_ready = runtime.block_on(ready_search_pool(
+            super::OrderedRoles::single(Role::Search),
+            BacklogCapacity::new(1),
+            Interruption::Fail,
+            PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
+        ));
+        let foreign_customer = Recipient::<
+            MessageProtocol<RuntimeAddr, super::FifoOutcome<Role, u8, u16>>,
+        >::global(RuntimeAddr(CUSTOMER_ADDRESS));
+        let foreign_submitted = foreign_ready
+            .pool
+            .receive(
+                RuntimeAddr(7),
+                FifoCommand::submit(SubmissionId::new(1), 99, foreign_customer),
+            )
+            .unwrap_or_else(|error| panic!("foreign pool submission failed: {error}"));
+        let mut foreign_outcomes = foreign_submitted.sends.customer_outcomes.into_deliveries();
+        let foreign_outcome = match foreign_outcomes
+            .pop()
+            .unwrap_or_else(|| panic!("foreign submission emits Accepted"))
+        {
+            ReplyDelivery::Logical(delivery) => delivery.message,
+            ReplyDelivery::Established(_) => panic!("logical customer route"),
+        };
+        let (_, foreign_job) = foreign_outcome
+            .into_accepted()
+            .unwrap_or_else(|_| panic!("foreign submission is accepted"));
+
+        let mut witness = PoolWitness::new(ready, foreign_job);
         let mut desk = QueueDesk::new();
         let mut submission = 0_u64;
 
@@ -519,7 +741,10 @@ proptest! {
             witness = next_witness;
             match instruction {
                 DeskInstruction::Submit(_) => submission += 1,
-                DeskInstruction::AcceptDelivery | DeskInstruction::Complete => {}
+                DeskInstruction::AcceptDelivery
+                | DeskInstruction::Complete
+                | DeskInstruction::CancelIssued(_)
+                | DeskInstruction::CancelForeign => {}
             }
         }
     }

@@ -1678,6 +1678,14 @@ pub fn pool_worker(args: TokenStream, item: TokenStream) -> TokenStream {
             Ok(assignment) => assignment,
             Err(error) => return error.to_compile_error().into(),
         };
+        transition.attrs.push(parse_quote! {
+            #[allow(
+                clippy::needless_pass_by_value,
+                clippy::unnecessary_wraps,
+                clippy::unused_self,
+                reason = "pool worker transitions implement the uniform Behavior signature"
+            )]
+        });
         transition.sig.output = parse_quote!(-> #behavior::BehaviorActed<Self>);
         assignment
     };
