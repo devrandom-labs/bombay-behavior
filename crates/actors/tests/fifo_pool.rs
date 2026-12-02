@@ -32,13 +32,13 @@ use behavior::{
     InterpreterRequests, ItemSettlement, LogicalHostRequirements, MessageProtocol, Never,
     NoBirthProtocols, NoBirths, Protocol, Recipient, ReportToParent, SettledItem, Step, User,
 };
-use behavior_actors::composition::replies::MixedReplies;
+use behavior_actors::composition::replies::{ExactReplies, MixedReplies};
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{
-    AdmissionRejection, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind,
-    FifoPool, QueuedReturnReason,
+    AdmissionRejection, AssignedReturnReason, FifoCancelReply, FifoCommand, FifoEvent, FifoOutcome,
+    FifoOutcomeKind, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
     AssignWorker, Assignment, BacklogCapacity, Completion, Interruption, JobId,
@@ -77,16 +77,20 @@ mod retirement;
 
 #[test]
 fn fifo_pool_projects_its_customer_host_from_real_behavior_sends() {
-    type Pool =
+    type ExactPool =
+        FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, ExactReplies>;
+    type MixedPool =
         FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, MixedReplies>;
     type Customer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>;
-    type Expected = BirthProtocol<Customer, NoBirthProtocols>;
+    type Cancel = MessageProtocol<RuntimeAddr, FifoCancelReply>;
+    type ExpectedMixed = BirthProtocol<Customer, BirthProtocol<Cancel, NoBirthProtocols>>;
 
     trait Same<T> {}
     impl<T> Same<T> for T {}
-    fn exact<T: Same<Expected>>() {}
+    fn exact<Actual: Same<Expected>, Expected>() {}
 
-    exact::<<Pool as LogicalHostRequirements>::LogicalHosts>();
+    exact::<<ExactPool as LogicalHostRequirements>::LogicalHosts, NoBirthProtocols>();
+    exact::<<MixedPool as LogicalHostRequirements>::LogicalHosts, ExpectedMixed>();
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4882,4 +4886,508 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
     assert_eq!(duplicate.sends.diagnostics.len(), 1);
     assert!(duplicate.sends.customer_outcomes.as_slice().is_empty());
     drop(assignment);
+}
+
+#[tokio::test]
+async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_stays_busy() {
+    let roles = OrderedRoles::single(Role::Search);
+    let ReadySearchPool { mut pool, workers } = ready_search_pool(
+        roles,
+        BacklogCapacity::new(1),
+        Interruption::Fail,
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
+    )
+    .await;
+    let worker = workers[0];
+    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
+        RuntimeAddr(88),
+    );
+    let cancel_recipient =
+        Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(RuntimeAddr(89));
+
+    let first_submitted = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(10), 41, customer),
+        )
+        .unwrap_or_else(|error| panic!("first submission failed: {error}"));
+    let mut first_outcomes = first_submitted.sends.customer_outcomes.into_deliveries();
+    let first_outcome = match first_outcomes
+        .pop()
+        .unwrap_or_else(|| panic!("first submission emits Accepted"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical customer route"),
+    };
+    let (_, first_job) = first_outcome
+        .into_accepted()
+        .unwrap_or_else(|_| panic!("first submission is accepted"));
+    let mut first_assignments = first_submitted.sends.worker_assignments.into_items();
+    let first_action = first_assignments
+        .pop()
+        .unwrap_or_else(|| panic!("idle worker receives first job"));
+    let (first_receipt, first_delivered) = accepted_assignment(first_action);
+    let first_assignment = first_delivered.message;
+
+    let second_submitted = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(11), 42, customer),
+        )
+        .unwrap_or_else(|error| panic!("second submission failed: {error}"));
+    let mut second_outcomes = second_submitted.sends.customer_outcomes.into_deliveries();
+    let second_outcome = match second_outcomes
+        .pop()
+        .unwrap_or_else(|| panic!("second submission emits Accepted"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical customer route"),
+    };
+    let (_, waiting_job) = second_outcome
+        .into_accepted()
+        .unwrap_or_else(|_| panic!("second submission queues in backlog"));
+    assert!(second_submitted.sends.worker_assignments.is_empty());
+
+    let full_rejected = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(12), 43, customer),
+        )
+        .unwrap_or_else(|error| panic!("third submission failed: {error}"));
+    let mut full_outcomes = full_rejected.sends.customer_outcomes.into_deliveries();
+    let full_outcome = match full_outcomes
+        .pop()
+        .unwrap_or_else(|| panic!("full backlog emits Rejected"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical customer route"),
+    };
+    let (rejected_submission, rejected_payload, rejected_reason) = full_outcome
+        .into_rejected()
+        .unwrap_or_else(|_| panic!("third submission rejects while backlog is full"));
+    assert_eq!(rejected_submission, SubmissionId::new(12));
+    assert_eq!(rejected_payload, 43);
+    assert_eq!(rejected_reason, AdmissionRejection::BacklogFull);
+
+    let cancelled = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(waiting_job.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("queued cancellation failed: {error}"));
+    assert!(matches!(cancelled.become_, Step::Continue));
+    assert!(cancelled.sends.worker_assignments.is_empty());
+    assert!(cancelled.sends.diagnostics.is_empty());
+    let mut cancel_outcomes = cancelled.sends.customer_outcomes.into_deliveries();
+    assert_eq!(cancel_outcomes.len(), 1);
+    let returned_outcome = match cancel_outcomes
+        .pop()
+        .unwrap_or_else(|| panic!("cancelled waiting job returns to customer"))
+    {
+        ReplyDelivery::Logical(delivery) => {
+            assert_eq!(delivery.to.address(), RuntimeAddr(88));
+            delivery.message
+        }
+        ReplyDelivery::Established(_) => panic!("logical customer route"),
+    };
+    let (returned_job, returned_payload, returned_reason) = returned_outcome
+        .into_returned_queued()
+        .unwrap_or_else(|_| panic!("cancelled job returns queued custody"));
+    assert_eq!(returned_job, waiting_job);
+    assert_eq!(returned_payload, 42);
+    assert_eq!(returned_reason, QueuedReturnReason::Cancelled);
+    let mut cancel_replies = cancelled.sends.cancel_replies.into_deliveries();
+    assert_eq!(cancel_replies.len(), 1);
+    let cancel_reply = match cancel_replies
+        .pop()
+        .unwrap_or_else(|| panic!("cancellation emits one immediate reply"))
+    {
+        ReplyDelivery::Logical(delivery) => {
+            assert_eq!(delivery.to.address(), RuntimeAddr(89));
+            delivery.message
+        }
+        ReplyDelivery::Established(_) => panic!("logical cancel route"),
+    };
+    assert_eq!(
+        cancel_reply,
+        FifoCancelReply::Removed {
+            job: waiting_job.clone()
+        }
+    );
+
+    let readmitted = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(13), 44, customer),
+        )
+        .unwrap_or_else(|error| panic!("re-admission into freed slot failed: {error}"));
+    assert!(readmitted.sends.worker_assignments.is_empty());
+    let mut readmitted_outcomes = readmitted.sends.customer_outcomes.into_deliveries();
+    let readmitted_outcome = match readmitted_outcomes
+        .pop()
+        .unwrap_or_else(|| panic!("re-admitted submission emits Accepted"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical customer route"),
+    };
+    let (readmitted_sub, replacement_job) = readmitted_outcome
+        .into_accepted()
+        .unwrap_or_else(|_| panic!("freed backlog slot accepts new work immediately"));
+    assert_eq!(readmitted_sub, SubmissionId::new(13));
+    assert_eq!(replacement_job.get(), 3);
+
+    let repeated = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(waiting_job.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("repeated cancellation failed: {error}"));
+    assert!(repeated.sends.customer_outcomes.as_slice().is_empty());
+    let mut repeated_replies = repeated.sends.cancel_replies.into_deliveries();
+    assert_eq!(repeated_replies.len(), 1);
+    let repeated_reply = match repeated_replies
+        .pop()
+        .unwrap_or_else(|| panic!("repeated cancellation emits Stale"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical cancel route"),
+    };
+    assert_eq!(repeated_reply, FifoCancelReply::Stale { job: waiting_job });
+
+    let accepted_first: ActionItemResult<AssignWorker<SearchWorker, u8>> =
+        SettledItem::Attempted(ItemSettlement::Accepted(first_receipt));
+    let settled_first = pool
+        .transition(FifoEvent::AssignmentSettled(accepted_first))
+        .unwrap_or_else(|error| panic!("first delivery acceptance failed: {error}"));
+    assert!(settled_first.sends.customer_outcomes.as_slice().is_empty());
+    let completed_first = pool
+        .on(ChildReport::new(
+            worker,
+            first_assignment.complete(141).into_inner(),
+        ))
+        .unwrap_or_else(|error| panic!("first completion failed: {error}"));
+    let mut completed_outcomes = completed_first.sends.customer_outcomes.into_deliveries();
+    let completed_outcome = match completed_outcomes
+        .pop()
+        .unwrap_or_else(|| panic!("first completion emits Completed"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical customer route"),
+    };
+    let (completed_id, completed_val) = completed_outcome
+        .into_completed()
+        .unwrap_or_else(|_| panic!("first job completed"));
+    assert_eq!(completed_id, first_job);
+    assert_eq!(completed_val, 141);
+    let mut next_assignments = completed_first.sends.worker_assignments.into_items();
+    let next_action = next_assignments
+        .pop()
+        .unwrap_or_else(|| panic!("replacement queued job dispatches next"));
+    let (_, next_delivered) = accepted_assignment(next_action);
+    assert_eq!(*next_delivered.message.payload(), 44);
+}
+
+#[tokio::test]
+async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors() {
+    let roles = OrderedRoles::single(Role::Search);
+    let ReadySearchPool { mut pool, workers } = ready_search_pool(
+        roles,
+        BacklogCapacity::new(3),
+        Interruption::Fail,
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
+    )
+    .await;
+    let worker = workers[0];
+    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
+        RuntimeAddr(88),
+    );
+    let cancel_recipient =
+        Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(RuntimeAddr(89));
+
+    let active_submitted = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(1), 10, customer),
+        )
+        .unwrap_or_else(|error| panic!("active submission failed: {error}"));
+    let mut active_items = active_submitted.sends.worker_assignments.into_items();
+    let active_action = active_items
+        .pop()
+        .unwrap_or_else(|| panic!("worker receives active job"));
+    let (active_receipt, active_delivered) = accepted_assignment(active_action);
+    let active_assignment = active_delivered.message;
+
+    let mut queued_jobs = Vec::new();
+    for (sub, payload) in [(2_u64, 21_u8), (3, 22), (4, 23)] {
+        let submitted = pool
+            .receive(
+                RuntimeAddr(7),
+                FifoCommand::submit(SubmissionId::new(sub), payload, customer),
+            )
+            .unwrap_or_else(|error| panic!("queued submission {sub} failed: {error}"));
+        let mut outcomes = submitted.sends.customer_outcomes.into_deliveries();
+        let outcome = match outcomes
+            .pop()
+            .unwrap_or_else(|| panic!("queued submission emits Accepted"))
+        {
+            ReplyDelivery::Logical(delivery) => delivery.message,
+            ReplyDelivery::Established(_) => panic!("logical customer route"),
+        };
+        let (_, job) = outcome
+            .into_accepted()
+            .unwrap_or_else(|_| panic!("queued submission is accepted"));
+        queued_jobs.push(job);
+    }
+    let middle_job = queued_jobs[1].clone();
+
+    let cancelled = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(middle_job.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("middle cancellation failed: {error}"));
+    let mut cancel_replies = cancelled.sends.cancel_replies.into_deliveries();
+    let reply = match cancel_replies
+        .pop()
+        .unwrap_or_else(|| panic!("middle cancellation emits Removed"))
+    {
+        ReplyDelivery::Logical(delivery) => delivery.message,
+        ReplyDelivery::Established(_) => panic!("logical cancel route"),
+    };
+    assert_eq!(reply, FifoCancelReply::Removed { job: middle_job });
+
+    let accepted_active: ActionItemResult<AssignWorker<SearchWorker, u8>> =
+        SettledItem::Attempted(ItemSettlement::Accepted(active_receipt));
+    let _settled = pool
+        .transition(FifoEvent::AssignmentSettled(accepted_active))
+        .unwrap_or_else(|error| panic!("active settlement failed: {error}"));
+    let after_active = pool
+        .on(ChildReport::new(
+            worker,
+            active_assignment.complete(110).into_inner(),
+        ))
+        .unwrap_or_else(|error| panic!("active completion failed: {error}"));
+    let mut first_survivor_items = after_active.sends.worker_assignments.into_items();
+    let first_survivor_action = first_survivor_items
+        .pop()
+        .unwrap_or_else(|| panic!("first survivor A dispatches"));
+    let (first_survivor_receipt, first_survivor_delivered) =
+        accepted_assignment(first_survivor_action);
+    let first_survivor_assignment = first_survivor_delivered.message;
+    assert_eq!(*first_survivor_assignment.payload(), 21);
+
+    let accepted_first: ActionItemResult<AssignWorker<SearchWorker, u8>> =
+        SettledItem::Attempted(ItemSettlement::Accepted(first_survivor_receipt));
+    let _settled = pool
+        .transition(FifoEvent::AssignmentSettled(accepted_first))
+        .unwrap_or_else(|error| panic!("first survivor settlement failed: {error}"));
+    let after_first = pool
+        .on(ChildReport::new(
+            worker,
+            first_survivor_assignment.complete(121).into_inner(),
+        ))
+        .unwrap_or_else(|error| panic!("first survivor completion failed: {error}"));
+    let mut second_survivor_items = after_first.sends.worker_assignments.into_items();
+    let second_survivor_action = second_survivor_items
+        .pop()
+        .unwrap_or_else(|| panic!("second survivor C dispatches in FIFO order"));
+    let (_, second_survivor_delivered) = accepted_assignment(second_survivor_action);
+    assert_eq!(*second_survivor_delivered.message.payload(), 23);
+}
+
+#[tokio::test]
+async fn assigned_and_requeued_jobs_report_already_assigned_while_foreign_and_draining_report_exact_verdicts()
+ {
+    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
+        RuntimeAddr(88),
+    );
+    let cancel_recipient =
+        Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(RuntimeAddr(89));
+
+    // 1. Busy worker + foreign pool JobId with equal ordinal 1 + Draining ShuttingDown.
+    let ReadySearchPool {
+        pool: mut pool_a,
+        workers: workers_a,
+    } = ready_search_pool(
+        OrderedRoles::single(Role::Search),
+        BacklogCapacity::new(1),
+        Interruption::Retry,
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
+    )
+    .await;
+    let ReadySearchPool {
+        pool: mut pool_b, ..
+    } = ready_search_pool(
+        OrderedRoles::single(Role::Search),
+        BacklogCapacity::new(1),
+        Interruption::Fail,
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
+    )
+    .await;
+
+    let sub_a1 = pool_a
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(1), 51, customer),
+        )
+        .unwrap_or_else(|error| panic!("pool A first submit failed: {error}"));
+    let mut out_a1 = sub_a1.sends.customer_outcomes.into_deliveries();
+    let job_a1 = match out_a1.pop().unwrap_or_else(|| panic!("pool A Accepted")) {
+        ReplyDelivery::Logical(d) => {
+            d.message
+                .into_accepted()
+                .unwrap_or_else(|_| panic!("pool A Accepted"))
+                .1
+        }
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+    let mut assign_a1 = sub_a1.sends.worker_assignments.into_items();
+    let action_a1 = assign_a1
+        .pop()
+        .unwrap_or_else(|| panic!("pool A worker assigned"));
+
+    let sub_a2 = pool_a
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(2), 52, customer),
+        )
+        .unwrap_or_else(|error| panic!("pool A second submit failed: {error}"));
+    let mut out_a2 = sub_a2.sends.customer_outcomes.into_deliveries();
+    let job_a2 = match out_a2.pop().unwrap_or_else(|| panic!("pool A Accepted 2")) {
+        ReplyDelivery::Logical(d) => {
+            d.message
+                .into_accepted()
+                .unwrap_or_else(|_| panic!("pool A Accepted 2"))
+                .1
+        }
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+
+    let _sub_b1 = pool_b
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(1), 61, customer),
+        )
+        .unwrap_or_else(|error| panic!("pool B first submit failed: {error}"));
+    let sub_b2 = pool_b
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(2), 62, customer),
+        )
+        .unwrap_or_else(|error| panic!("pool B second submit failed: {error}"));
+    let mut out_b2 = sub_b2.sends.customer_outcomes.into_deliveries();
+    let job_b2 = match out_b2.pop().unwrap_or_else(|| panic!("pool B Accepted 2")) {
+        ReplyDelivery::Logical(d) => {
+            d.message
+                .into_accepted()
+                .unwrap_or_else(|_| panic!("pool B Accepted 2"))
+                .1
+        }
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+    assert_eq!(job_a2.get(), job_b2.get());
+    assert_ne!(job_a2, job_b2);
+
+    // Cross-pool Unknown: cancelling pool B's ordinal-2 JobId on pool A must not touch pool A's ordinal-2 queued job.
+    let foreign_cancel = pool_a
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(job_b2.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("foreign cancel failed: {error}"));
+    assert!(foreign_cancel.sends.customer_outcomes.as_slice().is_empty());
+    let mut foreign_replies = foreign_cancel.sends.cancel_replies.into_deliveries();
+    let foreign_reply = match foreign_replies.pop().unwrap() {
+        ReplyDelivery::Logical(d) => d.message,
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+    assert_eq!(foreign_reply, FifoCancelReply::Unknown { job: job_b2 });
+
+    // Busy worker AlreadyAssigned.
+    let busy_cancel = pool_a
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(job_a1.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("busy cancel failed: {error}"));
+    assert!(busy_cancel.sends.customer_outcomes.as_slice().is_empty());
+    let mut busy_replies = busy_cancel.sends.cancel_replies.into_deliveries();
+    let busy_reply = match busy_replies.pop().unwrap() {
+        ReplyDelivery::Logical(d) => d.message,
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+    assert_eq!(
+        busy_reply,
+        FifoCancelReply::AlreadyAssigned {
+            job: job_a1.clone()
+        }
+    );
+
+    // Reject delivery of action_a1 -> job_a1 returns to backlog with assigned_role: Some(Role::Search) while worker_a quarantines.
+    let mut reject_host = AssignmentDeliveryHost::rejecting();
+    let mut progress = Some(InterpretationProgress::Original(action_a1));
+    AssignWorker::<SearchWorker, u8>::settle::<_, (), Here>(&mut progress, &mut reject_host).await;
+    let Some(InterpretationProgress::Completed(rejected_settlement)) = progress else {
+        panic!("rejected assignment completes settlement");
+    };
+    let quarantined = pool_a
+        .transition(FifoEvent::AssignmentSettled(SettledItem::Attempted(
+            rejected_settlement.into_settlement(),
+        )))
+        .unwrap_or_else(|error| panic!("rejected assignment transition failed: {error}"));
+    assert_eq!(quarantined.sends.worker_shutdowns.len(), 1);
+
+    // Cancelling requeued job_a1 must still report AlreadyAssigned, whereas still-unassigned job_a2 remains cancellable!
+    let requeued_cancel = pool_a
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(job_a1.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("requeued cancel failed: {error}"));
+    assert!(
+        requeued_cancel
+            .sends
+            .customer_outcomes
+            .as_slice()
+            .is_empty()
+    );
+    let mut requeued_replies = requeued_cancel.sends.cancel_replies.into_deliveries();
+    let requeued_reply = match requeued_replies.pop().unwrap() {
+        ReplyDelivery::Logical(d) => d.message,
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+    assert_eq!(
+        requeued_reply,
+        FifoCancelReply::AlreadyAssigned {
+            job: job_a1.clone()
+        }
+    );
+
+    // Shutting down pool_a extracts backlog and enters Draining (waiting for workers_a[0] exit + shutdown).
+    let draining = pool_a
+        .receive(RuntimeAddr(7), FifoCommand::shutdown())
+        .unwrap_or_else(|error| panic!("pool A shutdown failed: {error}"));
+    assert!(matches!(draining.become_, Step::Continue));
+    assert_eq!(draining.sends.customer_outcomes.as_slice().len(), 2);
+
+    let drain_cancel = pool_a
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(job_a2.clone(), cancel_recipient),
+        )
+        .unwrap_or_else(|error| panic!("drain cancel failed: {error}"));
+    assert!(drain_cancel.sends.customer_outcomes.as_slice().is_empty());
+    assert!(drain_cancel.sends.diagnostics.is_empty());
+    let mut drain_replies = drain_cancel.sends.cancel_replies.into_deliveries();
+    let drain_reply = match drain_replies.pop().unwrap() {
+        ReplyDelivery::Logical(d) => d.message,
+        ReplyDelivery::Established(_) => panic!("logical route"),
+    };
+    assert_eq!(
+        drain_reply,
+        FifoCancelReply::ShuttingDown {
+            job: job_a2.clone()
+        }
+    );
+    let _ = workers_a;
 }

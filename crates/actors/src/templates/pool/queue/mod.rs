@@ -3,7 +3,7 @@
 use crate::composition::replies::ReplyRoutes;
 
 use core::{num::NonZeroUsize, ops::ControlFlow};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::mem;
 
 use behavior::{
@@ -39,8 +39,8 @@ mod requests;
 pub use config::{Config, FifoBuilder, FifoConstructionRejected, new};
 pub use event::FifoEvent;
 pub use protocol::{
-    AdmissionRejection, AssignedReturnReason, FifoCommand, FifoDiagnostic, FifoOutcome,
-    FifoOutcomeKind, QueuedReturnReason,
+    AdmissionRejection, AssignedReturnReason, FifoCancelReply, FifoCommand, FifoDiagnostic,
+    FifoOutcome, FifoOutcomeKind, QueuedReturnReason,
 };
 pub use requests::FifoRequests;
 
@@ -57,7 +57,7 @@ use crate::templates::pool::worker::{
     WorkerRecoveryPreparation, WorkerReplacementError, WorkerReplacementRelease, creation_identity,
 };
 use crate::templates::pool::{
-    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, Interruption,
+    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, Interruption, JobId,
     PoolFailureReaction, ShutdownSequence, SubmissionId,
 };
 use crate::templates::pool::{PoolRecoveryState, WorkerRecoveryDecision};
@@ -75,6 +75,7 @@ type FifoActions<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Replies
         InterpreterRequests<InitializeWorker<W, P>>,
         InterpreterRequests<StartWorker<W, P>>,
         <CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult, Replies> as DeliveryRoute>::Sends,
+        <CancelRoute<BehaviorAddr<W>, Replies> as DeliveryRoute>::Sends,
         SourceActions<AssignWorker<<W as Behavior>::Protocol, Job>>,
         SourceActions<PrepareWorkers<Source, Role, W, P>>,
         SourceActions<ScheduleAfter>,
@@ -91,6 +92,9 @@ type FifoActions<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Replies
 
 type CustomerRoute<A, Role, Job, WorkerResult, Replies> =
     <Replies as ReplyRoutes>::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>;
+
+type CancelRoute<A, Replies> =
+    <Replies as ReplyRoutes>::Route<MessageProtocol<A, FifoCancelReply>>;
 
 struct FifoOperating<Role, W, P, Job, WorkerResult, Replies: ReplyRoutes>
 where
@@ -413,7 +417,7 @@ where
             },
         };
 
-        let Some((job, admitted)) = self.jobs.issue() else {
+        let Some((job, admitted)) = self.jobs.peek() else {
             actions.sends.customer_outcomes = customer.deliver(FifoOutcome::rejected(
                 submission,
                 payload,
@@ -424,7 +428,7 @@ where
         let admission_customer = customer.clone();
         let queued = QueuedJob {
             customer: CustomerJob {
-                id: job,
+                id: job.clone(),
                 admitted,
                 payload,
                 customer,
@@ -434,12 +438,14 @@ where
 
         match ready {
             None => {
+                self.jobs.commit();
                 actions.sends.customer_outcomes =
                     admission_customer.deliver(FifoOutcome::accepted(submission, job));
                 operating.backlog.insert(admitted, queued);
             }
             Some(_) => match operating.dispatch(&mut self.assignments, queued) {
                 FifoDispatch::Assigned(assignment) => {
+                    self.jobs.commit();
                     actions.sends.customer_outcomes =
                         admission_customer.deliver(FifoOutcome::accepted(submission, job));
                     actions.sends.worker_assignments.send(assignment);
@@ -447,6 +453,7 @@ where
                 FifoDispatch::WorkerUnavailable(queued) => {
                     match operating.backlog.len().cmp(&self.backlog.maximum()) {
                         core::cmp::Ordering::Less => {
+                            self.jobs.commit();
                             actions.sends.customer_outcomes =
                                 admission_customer.deliver(FifoOutcome::accepted(submission, job));
                             operating.backlog.insert(admitted, queued);
@@ -471,6 +478,70 @@ where
                 }
             },
         }
+        (operating, actions)
+    }
+
+    fn accept_cancellation(
+        &self,
+        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Replies>,
+        job: JobId,
+        reply_to: CancelRoute<BehaviorAddr<W>, Replies>,
+    ) -> (
+        FifoOperating<Role, W, P, Job, WorkerResult, Replies>,
+        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Replies>,
+    ) {
+        let mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Replies> =
+            Actions::cont();
+        match self.jobs.compare(&job) {
+            CorrelationMatch::Foreign => {
+                actions.sends.cancel_replies = reply_to.deliver(FifoCancelReply::Unknown { job });
+                return (operating, actions);
+            }
+            CorrelationMatch::Exact => {}
+        }
+        let ordinal = AdmissionOrdinal::from_job(&job);
+        match operating.backlog.entry(ordinal) {
+            Entry::Occupied(entry) => match entry.get().assigned_role {
+                None => {
+                    let queued = entry.remove();
+                    let CustomerJob {
+                        id,
+                        admitted: _,
+                        payload,
+                        customer,
+                    } = queued.customer;
+                    actions.sends.customer_outcomes =
+                        customer.deliver(FifoOutcome::returned_queued(
+                            id,
+                            payload,
+                            QueuedReturnReason::Cancelled,
+                        ));
+                    actions.sends.cancel_replies =
+                        reply_to.deliver(FifoCancelReply::Removed { job });
+                    return (operating, actions);
+                }
+                Some(_) => {
+                    actions.sends.cancel_replies =
+                        reply_to.deliver(FifoCancelReply::AlreadyAssigned { job });
+                    return (operating, actions);
+                }
+            },
+            Entry::Vacant(_) => {}
+        }
+        let active_worker = operating.members.iter().find(|member| {
+            matches!(
+                &member.state,
+                MemberState::Worker(Worker {
+                    phase: WorkerPhase::Busy(assigned),
+                    ..
+                }) if assigned.customer.id == job
+            )
+        });
+        let reply = match active_worker {
+            Some(_) => FifoCancelReply::AlreadyAssigned { job },
+            None => FifoCancelReply::Stale { job },
+        };
+        actions.sends.cancel_replies = reply_to.deliver(reply);
         (operating, actions)
     }
 
@@ -3967,6 +4038,18 @@ where
                     Replies,
                 >,
             >,
+    <CancelRoute<BehaviorAddr<W>, Replies> as DeliveryRoute>::Sends: behavior::SendsFor<
+            FifoEvent<
+                Role,
+                W,
+                P,
+                Job,
+                WorkerResult,
+                behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+                WorkerPreparation<Source, Role, W, P>,
+                Replies,
+            >,
+        >,
 {
     type Protocol = MessageProtocol<
         BehaviorAddr<W>,
@@ -3987,6 +4070,7 @@ where
         InterpreterRequests<InitializeWorker<W, P>>,
         InterpreterRequests<StartWorker<W, P>>,
         <CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult, Replies> as DeliveryRoute>::Sends,
+        <CancelRoute<BehaviorAddr<W>, Replies> as DeliveryRoute>::Sends,
         SourceActions<AssignWorker<W::Protocol, Job>>,
         SourceActions<PrepareWorkers<Source, Role, W, P>>,
         SourceActions<ScheduleAfter>,
@@ -4035,6 +4119,16 @@ where
             ) => {
                 let (operating, actions) =
                     self.accept_submission(operating, submission, payload, customer);
+                (PoolState::Operating(operating), actions)
+            }
+            (
+                PoolState::Operating(operating),
+                FifoEvent::Command(User {
+                    message: FifoCommand::Cancel { job, reply_to },
+                    ..
+                }),
+            ) => {
+                let (operating, actions) = self.accept_cancellation(operating, job, reply_to);
                 (PoolState::Operating(operating), actions)
             }
             (
@@ -4184,6 +4278,27 @@ where
                     payload,
                     AdmissionRejection::ShuttingDown,
                 ));
+                (PoolState::Draining { members, deadline }, actions)
+            }
+            (
+                PoolState::Draining { members, deadline },
+                FifoEvent::Command(User {
+                    message: FifoCommand::Cancel { job, reply_to },
+                    ..
+                }),
+            ) => {
+                let mut actions: FifoActions<
+                    Role,
+                    W,
+                    P,
+                    Source,
+                    Diagnostics,
+                    Job,
+                    WorkerResult,
+                    Replies,
+                > = Actions::cont();
+                actions.sends.cancel_replies =
+                    reply_to.deliver(FifoCancelReply::ShuttingDown { job });
                 (PoolState::Draining { members, deadline }, actions)
             }
             (

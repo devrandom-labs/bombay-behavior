@@ -1922,7 +1922,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
             ),
             (
                 SearchAddress(91),
-                replica_job,
+                replica_job.clone(),
                 &replica_binding,
                 replica_allocation,
                 &[73, 79][..],

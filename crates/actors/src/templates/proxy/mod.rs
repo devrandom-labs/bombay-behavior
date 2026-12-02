@@ -30,8 +30,11 @@ use super::worker::{
     WorkerInitializationReport,
 };
 pub use effects::ProxyEffects;
-pub(crate) use operation::ProxyOperationId;
-pub(crate) use operation::ProxyOperationWitness;
+pub(crate) use operation::{
+    BufferedInitialReports, BufferedReplacementReports, InitialInputResolution,
+    PendingInitialInput, PendingReplacementInput, ProxyOperationId, ProxyOperationWitness,
+    ReplacementInputResolution, ReplacementReportMode,
+};
 pub use operation::{ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation};
 pub use protocol::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyDrain, ProxyOutcome, ProxyPhase,
@@ -721,7 +724,7 @@ where
 
     fn await_initialization(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
@@ -754,7 +757,7 @@ where
 
     fn worker_creation_rejected(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         result: WorkerStartResult<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
@@ -784,20 +787,25 @@ where
 
     fn worker_start_ready(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
-        result: WorkerStartResult<W, P>,
+        readiness: P::Ready,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
-            WorkerStartKind::Initial => (
-                StableProxy {
-                    state: ProxyState::Ready { worker },
-                    creations,
-                },
-                Self::report(ProxyOutcome::Initial {
-                    outcome: InitialWorkerOutcome::Resolved { result },
-                }),
-            ),
+            WorkerStartKind::Initial => {
+                let attempt = worker.attempt.clone();
+                (
+                    StableProxy {
+                        state: ProxyState::Ready { worker },
+                        creations,
+                    },
+                    Self::report(ProxyOutcome::Initial {
+                        outcome: InitialWorkerOutcome::Resolved {
+                            result: WorkerStartResult::Ready { attempt, readiness },
+                        },
+                    }),
+                )
+            }
             WorkerStartKind::Replacement {
                 replaces,
                 predecessor_shutdown,
@@ -805,14 +813,14 @@ where
                 creations,
                 replaces,
                 predecessor_shutdown,
-                ReplacementCompletion::Ready { worker, result },
+                ReplacementCompletion::Ready { worker, readiness },
             ),
         }
     }
 
     fn worker_start_empty(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         previous: WorkerAttempt,
         result: WorkerStartResult<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
@@ -1015,7 +1023,7 @@ where
                                 state: ProxyState::Starting(WorkerStart {
                                     kind: WorkerStartKind::Replacement {
                                         replaces: previous,
-                                        predecessor_shutdown: PredecessorShutdown::Settled,
+                                        predecessor_shutdown: PredecessorShutdown::Settled(None),
                                     },
                                     phase: WorkerStartPhase::Creating {
                                         worker: pending_worker,
@@ -1101,12 +1109,12 @@ where
                 }
                 Ok(ControlFlow::Break(StoppedWorker {
                     worker,
-                    shutdown: _,
+                    shutdown,
                     stopped,
                 })) => Self::start_successor_after_stop(
                     creations,
                     worker.attempt,
-                    PredecessorShutdown::Settled,
+                    PredecessorShutdown::Settled(Some(shutdown)),
                     successor,
                     creation,
                     stopped,
@@ -1124,7 +1132,7 @@ where
             ProxyReplacement::SuccessorResultAwaitingShutdown {
                 replaces,
                 shutdown,
-                completion: ReplacementCompletion::Ready { worker, result },
+                completion: ReplacementCompletion::Ready { worker, readiness },
             } => match worker.admit_stop(stopped) {
                 Ok(stopped) => (
                     StableProxy {
@@ -1134,7 +1142,7 @@ where
                                 shutdown,
                                 completion: ReplacementCompletion::ReadyAfterStop {
                                     worker: worker.attempt,
-                                    result,
+                                    readiness,
                                     stopped,
                                 },
                             },
@@ -1148,7 +1156,7 @@ where
                     ProxyState::Replacing(ProxyReplacement::SuccessorResultAwaitingShutdown {
                         replaces,
                         shutdown,
-                        completion: ReplacementCompletion::Ready { worker, result },
+                        completion: ReplacementCompletion::Ready { worker, readiness },
                     }),
                     stopped,
                 ),
@@ -1183,12 +1191,12 @@ where
                 ),
                 Ok(ControlFlow::Break(StoppedWorker {
                     worker,
-                    shutdown: _,
+                    shutdown,
                     stopped,
                 })) => Self::start_successor_after_stop(
                     creations,
                     worker.attempt,
-                    PredecessorShutdown::Settled,
+                    PredecessorShutdown::Settled(Some(shutdown)),
                     successor,
                     creation,
                     stopped,
@@ -1225,7 +1233,7 @@ where
     fn finish_replacement(
         creations: CreationSequence,
         replaces: WorkerAttempt,
-        predecessor_shutdown: PredecessorShutdown,
+        predecessor_shutdown: PredecessorShutdown<W::Protocol>,
         completion: ReplacementCompletion<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match predecessor_shutdown {
@@ -1242,7 +1250,7 @@ where
                 },
                 Actions::cont(),
             ),
-            PredecessorShutdown::Settled => {
+            PredecessorShutdown::Settled(_) => {
                 Self::publish_replacement(creations, replaces, completion)
             }
         }
@@ -1254,15 +1262,21 @@ where
         completion: ReplacementCompletion<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match completion {
-            ReplacementCompletion::Ready { worker, result } => (
-                StableProxy {
-                    state: ProxyState::Ready { worker },
-                    creations,
-                },
-                Self::report(ProxyOutcome::Replacement {
-                    outcome: ReplacementOutcome::Resolved { replaces, result },
-                }),
-            ),
+            ReplacementCompletion::Ready { worker, readiness } => {
+                let attempt = worker.attempt.clone();
+                (
+                    StableProxy {
+                        state: ProxyState::Ready { worker },
+                        creations,
+                    },
+                    Self::report(ProxyOutcome::Replacement {
+                        outcome: ReplacementOutcome::Resolved {
+                            replaces,
+                            result: WorkerStartResult::Ready { attempt, readiness },
+                        },
+                    }),
+                )
+            }
             ReplacementCompletion::Empty { worker, result } => (
                 StableProxy {
                     state: ProxyState::EmptyAfter {
@@ -1276,7 +1290,7 @@ where
             ),
             ReplacementCompletion::ReadyAfterStop {
                 worker,
-                result,
+                readiness,
                 stopped,
             } => (
                 StableProxy {
@@ -1287,7 +1301,13 @@ where
                 },
                 Self::report_pair(
                     ProxyOutcome::Replacement {
-                        outcome: ReplacementOutcome::Resolved { replaces, result },
+                        outcome: ReplacementOutcome::Resolved {
+                            replaces,
+                            result: WorkerStartResult::Ready {
+                                attempt: worker.clone(),
+                                readiness,
+                            },
+                        },
                     },
                     ProxyOutcome::WorkerStopped { worker, stopped },
                 ),
@@ -1298,7 +1318,7 @@ where
     fn start_successor_after_stop(
         creations: CreationSequence,
         replaces: WorkerAttempt,
-        predecessor_shutdown: PredecessorShutdown,
+        predecessor_shutdown: PredecessorShutdown<W::Protocol>,
         successor: PendingWorker<P>,
         creation: CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
@@ -1542,7 +1562,7 @@ where
             ProxyReplacement::SuccessorResultAwaitingShutdown {
                 replaces,
                 shutdown,
-                completion: ReplacementCompletion::Ready { worker, result },
+                completion: ReplacementCompletion::Ready { worker, readiness },
             } => {
                 let (departure, successor_shutdown) = WorkerStopping::begin(worker);
                 (
@@ -1551,7 +1571,7 @@ where
                             replaces,
                             predecessor: PredecessorReturn::Awaiting { shutdown },
                             departure,
-                            result,
+                            readiness,
                         }),
                         creations,
                     },
@@ -1561,13 +1581,42 @@ where
             ProxyReplacement::SuccessorResultAwaitingShutdown {
                 replaces,
                 shutdown,
-                completion,
+                completion:
+                    ReplacementCompletion::ReadyAfterStop {
+                        worker,
+                        readiness,
+                        stopped,
+                    },
             } => (
                 StableProxy {
                     state: ProxyState::ShuttingDown(ProxyShutdown::WaitingForPredecessor {
                         replaces,
                         shutdown,
-                        retirement: WorkerStartRetirement::ReplacementCompletion(completion),
+                        worker: None,
+                        result: WorkerStartResult::Unavailable {
+                            attempt: worker,
+                            drain: ProxyDrain::StartupCompleted {
+                                readiness,
+                                shutdown: None,
+                                stopped,
+                            },
+                        },
+                    }),
+                    creations,
+                },
+                Actions::cont(),
+            ),
+            ProxyReplacement::SuccessorResultAwaitingShutdown {
+                replaces,
+                shutdown,
+                completion: ReplacementCompletion::Empty { worker: _, result },
+            } => (
+                StableProxy {
+                    state: ProxyState::ShuttingDown(ProxyShutdown::WaitingForPredecessor {
+                        replaces,
+                        shutdown,
+                        worker: None,
+                        result,
                     }),
                     creations,
                 },
@@ -1598,11 +1647,14 @@ where
                 } => Self::finish_start_retirement(
                     creations,
                     kind,
-                    WorkerStartRetirement::Result(WorkerStartResult::CreationRejected {
-                        rejection,
-                        startup,
-                        stopped,
-                    }),
+                    WorkerStartRetirement::Result {
+                        worker: None,
+                        result: WorkerStartResult::CreationRejected {
+                            rejection,
+                            startup,
+                            stopped,
+                        },
+                    },
                 ),
                 WorkerCreation::Unexpected {
                     worker,
@@ -1623,7 +1675,7 @@ where
 
     fn begin_shutdown_initialization(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
@@ -1714,7 +1766,7 @@ where
 
     fn continue_initialization_shutdown<I>(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         changed: Result<
             ControlFlow<WorkerStartRetirement<W, P>, WorkerInitializationShutdown<W, P>>,
             (WorkerInitializationShutdown<W, P>, I),
@@ -2074,7 +2126,7 @@ where
 
     fn continue_startup_shutdown<I>(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         changed: Result<
             ControlFlow<WorkerStartRetirement<W, P>, WorkerStartupShutdown<W, P>>,
             (WorkerStartupShutdown<W, P>, I),
@@ -2319,12 +2371,55 @@ where
         )
     }
 
+    fn admit_predecessor_shutdown(
+        kind: WorkerStartKind<W>,
+        resolution: EstablishedShutdownResolved<W::Protocol>,
+    ) -> Result<
+        WorkerStartKind<W>,
+        (
+            WorkerStartKind<W>,
+            EstablishedShutdownResolved<W::Protocol>,
+        ),
+    > {
+        match kind {
+            WorkerStartKind::Replacement {
+                replaces,
+                predecessor_shutdown: PredecessorShutdown::Awaiting { id },
+            } if resolution.id() == id => Ok(WorkerStartKind::Replacement {
+                replaces,
+                predecessor_shutdown: PredecessorShutdown::Settled(Some(resolution)),
+            }),
+            kind => Err((kind, resolution)),
+        }
+    }
+
     fn shutdown_resolved(
         creations: CreationSequence,
         shutdown: ProxyShutdown<W, P>,
         resolution: EstablishedShutdownResolved<W::Protocol>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match shutdown {
+            ProxyShutdown::WaitingForCreation(WorkerStart { kind, phase }) => {
+                match Self::admit_predecessor_shutdown(kind, resolution) {
+                    Ok(kind) => (
+                        StableProxy {
+                            state: ProxyState::ShuttingDown(ProxyShutdown::WaitingForCreation(
+                                WorkerStart { kind, phase },
+                            )),
+                            creations,
+                        },
+                        Actions::cont(),
+                    ),
+                    Err((kind, resolution)) => Self::unexpected_shutdown(
+                        creations,
+                        ProxyState::ShuttingDown(ProxyShutdown::WaitingForCreation(WorkerStart {
+                            kind,
+                            phase,
+                        })),
+                        resolution,
+                    ),
+                }
+            }
             ProxyShutdown::ReturningWorker(departure) => {
                 match departure.shutdown_resolved(resolution) {
                     Ok(ControlFlow::Continue(departure)) => (
@@ -2352,40 +2447,68 @@ where
                 kind,
                 departure,
                 failure,
-            } => match departure.shutdown_resolved(resolution) {
-                Ok(ControlFlow::Continue(departure)) => (
-                    StableProxy {
-                        state: ProxyState::ShuttingDown(ProxyShutdown::ReturningWorkerStart {
+            } => {
+                let (kind, resolution) = match Self::admit_predecessor_shutdown(kind, resolution) {
+                    Ok(kind) => {
+                        return (
+                            StableProxy {
+                                state: ProxyState::ShuttingDown(
+                                    ProxyShutdown::ReturningWorkerStart {
+                                        kind,
+                                        departure,
+                                        failure,
+                                    },
+                                ),
+                                creations,
+                            },
+                            Actions::cont(),
+                        );
+                    }
+                    Err(returned) => returned,
+                };
+                match departure.shutdown_resolved(resolution) {
+                    Ok(ControlFlow::Continue(departure)) => (
+                        StableProxy {
+                            state: ProxyState::ShuttingDown(ProxyShutdown::ReturningWorkerStart {
+                                kind,
+                                departure,
+                                failure,
+                            }),
+                            creations,
+                        },
+                        Actions::cont(),
+                    ),
+                    Ok(ControlFlow::Break(StoppedWorker {
+                        worker,
+                        shutdown,
+                        stopped,
+                    })) => {
+                        let result = Self::worker_return_result(
+                            worker.attempt.clone(),
+                            failure,
+                            shutdown,
+                            stopped,
+                        );
+                        Self::finish_start_retirement(
+                            creations,
+                            kind,
+                            WorkerStartRetirement::Result {
+                                worker: Some(worker),
+                                result,
+                            },
+                        )
+                    }
+                    Err((departure, input)) => Self::unexpected_shutdown(
+                        creations,
+                        ProxyState::ShuttingDown(ProxyShutdown::ReturningWorkerStart {
                             kind,
                             departure,
                             failure,
                         }),
-                        creations,
-                    },
-                    Actions::cont(),
-                ),
-                Ok(ControlFlow::Break(StoppedWorker {
-                    worker,
-                    shutdown,
-                    stopped,
-                })) => {
-                    let result = Self::worker_return_result(worker, failure, shutdown, stopped);
-                    Self::finish_start_retirement(
-                        creations,
-                        kind,
-                        WorkerStartRetirement::Result(result),
-                    )
+                        input,
+                    ),
                 }
-                Err((departure, input)) => Self::unexpected_shutdown(
-                    creations,
-                    ProxyState::ShuttingDown(ProxyShutdown::ReturningWorkerStart {
-                        kind,
-                        departure,
-                        failure,
-                    }),
-                    input,
-                ),
-            },
+            }
             ProxyShutdown::ReturningPredecessor {
                 departure,
                 replaces,
@@ -2423,7 +2546,7 @@ where
                 replaces,
                 predecessor: PredecessorReturn::Awaiting { shutdown: expected },
                 departure,
-                result,
+                readiness,
             } => match resolution.id() {
                 id if id == expected => (
                     StableProxy {
@@ -2431,7 +2554,7 @@ where
                             replaces,
                             predecessor: PredecessorReturn::Returned { resolution },
                             departure,
-                            result,
+                            readiness,
                         }),
                         creations,
                     },
@@ -2442,7 +2565,7 @@ where
                     replaces,
                     PredecessorReturn::Awaiting { shutdown: expected },
                     departure,
-                    result,
+                    readiness,
                     resolution,
                 ),
             },
@@ -2450,47 +2573,79 @@ where
                 replaces,
                 predecessor,
                 departure,
-                result,
+                readiness,
             } => Self::successor_shutdown_resolved(
                 creations,
                 replaces,
                 predecessor,
                 departure,
-                result,
+                readiness,
                 resolution,
             ),
             ProxyShutdown::Initializing {
                 kind,
                 initialization,
-            } => match initialization {
-                WorkerInitializationShutdown::Departing {
-                    initialization,
-                    departure,
-                } => match Self::continue_initialization_shutdown(
-                    creations,
-                    kind,
-                    Self::rejoin_initialization_departure(
+            } => {
+                let (kind, resolution) = match Self::admit_predecessor_shutdown(kind, resolution) {
+                    Ok(kind) => {
+                        return (
+                            StableProxy {
+                                state: ProxyState::ShuttingDown(ProxyShutdown::Initializing {
+                                    kind,
+                                    initialization,
+                                }),
+                                creations,
+                            },
+                            Actions::cont(),
+                        );
+                    }
+                    Err(returned) => returned,
+                };
+                match initialization {
+                    WorkerInitializationShutdown::Departing {
                         initialization,
-                        departure.shutdown_resolved(resolution),
-                    ),
-                ) {
-                    Ok(changed) => changed,
-                    Err((creations, shutdown, input)) => Self::unexpected_shutdown(
+                        departure,
+                    } => match Self::continue_initialization_shutdown(
                         creations,
-                        ProxyState::ShuttingDown(shutdown),
-                        input,
-                    ),
-                },
-                initialization => Self::unexpected_shutdown(
-                    creations,
-                    ProxyState::ShuttingDown(ProxyShutdown::Initializing {
                         kind,
-                        initialization,
-                    }),
-                    resolution,
-                ),
-            },
+                        Self::rejoin_initialization_departure(
+                            initialization,
+                            departure.shutdown_resolved(resolution),
+                        ),
+                    ) {
+                        Ok(changed) => changed,
+                        Err((creations, shutdown, input)) => Self::unexpected_shutdown(
+                            creations,
+                            ProxyState::ShuttingDown(shutdown),
+                            input,
+                        ),
+                    },
+                    initialization => Self::unexpected_shutdown(
+                        creations,
+                        ProxyState::ShuttingDown(ProxyShutdown::Initializing {
+                            kind,
+                            initialization,
+                        }),
+                        resolution,
+                    ),
+                }
+            }
             ProxyShutdown::Starting { kind, startup } => {
+                let (kind, resolution) = match Self::admit_predecessor_shutdown(kind, resolution) {
+                    Ok(kind) => {
+                        return (
+                            StableProxy {
+                                state: ProxyState::ShuttingDown(ProxyShutdown::Starting {
+                                    kind,
+                                    startup,
+                                }),
+                                creations,
+                            },
+                            Actions::cont(),
+                        );
+                    }
+                    Err(returned) => returned,
+                };
                 let changed = match startup {
                     WorkerStartupShutdown::Departing { startup, departure } => {
                         Self::rejoin_startup_departure(
@@ -2512,14 +2667,19 @@ where
             ProxyShutdown::WaitingForPredecessor {
                 replaces,
                 shutdown: expected,
-                retirement,
+                worker,
+                result,
             } => match resolution.id() {
-                id if id == expected => Self::stop_with(
+                id if id == expected => Self::report_and_stop_with(
                     creations,
-                    ProxyRetirement::ReplacementAfterPredecessor {
-                        replaces,
-                        predecessor: resolution,
-                        retirement,
+                    ProxyRetirement::WorkerStart {
+                        replaces: Some(replaces.clone()),
+                        predecessor: Some(resolution),
+                        worker,
+                        marker: core::marker::PhantomData,
+                    },
+                    ProxyOutcome::Replacement {
+                        outcome: ReplacementOutcome::Resolved { replaces, result },
                     },
                 ),
                 _ => Self::unexpected_shutdown(
@@ -2527,14 +2687,12 @@ where
                     ProxyState::ShuttingDown(ProxyShutdown::WaitingForPredecessor {
                         replaces,
                         shutdown: expected,
-                        retirement,
+                        worker,
+                        result,
                     }),
                     resolution,
                 ),
             },
-            shutdown => {
-                Self::unexpected_shutdown(creations, ProxyState::ShuttingDown(shutdown), resolution)
-            }
         }
     }
 
@@ -2543,7 +2701,7 @@ where
         replaces: WorkerAttempt,
         predecessor: PredecessorReturn<W>,
         departure: WorkerStopping<W>,
-        result: WorkerStartResult<W, P>,
+        readiness: P::Ready,
         resolution: EstablishedShutdownResolved<W::Protocol>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match departure.shutdown_resolved(resolution) {
@@ -2553,14 +2711,14 @@ where
                         replaces,
                         predecessor,
                         departure,
-                        result,
+                        readiness,
                     }),
                     creations,
                 },
                 Actions::cont(),
             ),
             Ok(ControlFlow::Break(departure)) => {
-                Self::successor_departed(creations, replaces, predecessor, result, departure)
+                Self::successor_departed(creations, replaces, predecessor, readiness, departure)
             }
             Err((departure, input)) => Self::unexpected_shutdown(
                 creations,
@@ -2568,7 +2726,7 @@ where
                     replaces,
                     predecessor,
                     departure,
-                    result,
+                    readiness,
                 }),
                 input,
             ),
@@ -2579,28 +2737,45 @@ where
         creations: CreationSequence,
         replaces: WorkerAttempt,
         predecessor: PredecessorReturn<W>,
-        result: WorkerStartResult<W, P>,
+        readiness: P::Ready,
         departure: StoppedWorker<W>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        let retirement = WorkerStartRetirement::ReadyWorker { result, departure };
+        let StoppedWorker {
+            worker,
+            shutdown,
+            stopped,
+        } = departure;
+        let result = WorkerStartResult::Unavailable {
+            attempt: worker.attempt.clone(),
+            drain: ProxyDrain::StartupCompleted {
+                readiness,
+                shutdown: Some(shutdown),
+                stopped,
+            },
+        };
         match predecessor {
             PredecessorReturn::Awaiting { shutdown } => (
                 StableProxy {
                     state: ProxyState::ShuttingDown(ProxyShutdown::WaitingForPredecessor {
                         replaces,
                         shutdown,
-                        retirement,
+                        worker: Some(worker),
+                        result,
                     }),
                     creations,
                 },
                 Actions::cont(),
             ),
-            PredecessorReturn::Returned { resolution } => Self::stop_with(
+            PredecessorReturn::Returned { resolution } => Self::report_and_stop_with(
                 creations,
-                ProxyRetirement::ReplacementAfterPredecessor {
-                    replaces,
-                    predecessor: resolution,
-                    retirement,
+                ProxyRetirement::WorkerStart {
+                    replaces: Some(replaces.clone()),
+                    predecessor: Some(resolution),
+                    worker: Some(worker),
+                    marker: core::marker::PhantomData,
+                },
+                ProxyOutcome::Replacement {
+                    outcome: ReplacementOutcome::Resolved { replaces, result },
                 },
             ),
         }
@@ -2652,11 +2827,19 @@ where
                     shutdown,
                     stopped,
                 })) => {
-                    let result = Self::worker_return_result(worker, failure, shutdown, stopped);
+                    let result = Self::worker_return_result(
+                        worker.attempt.clone(),
+                        failure,
+                        shutdown,
+                        stopped,
+                    );
                     Self::finish_start_retirement(
                         creations,
                         kind,
-                        WorkerStartRetirement::Result(result),
+                        WorkerStartRetirement::Result {
+                            worker: Some(worker),
+                            result,
+                        },
                     )
                 }
                 Err((departure, input)) => Self::unexpected_stop(
@@ -2706,7 +2889,7 @@ where
                 replaces,
                 predecessor,
                 departure,
-                result,
+                readiness,
             } => match departure.worker_stopped(stopped) {
                 Ok(ControlFlow::Continue(departure)) => (
                     StableProxy {
@@ -2714,14 +2897,14 @@ where
                             replaces,
                             predecessor,
                             departure,
-                            result,
+                            readiness,
                         }),
                         creations,
                     },
                     Actions::cont(),
                 ),
                 Ok(ControlFlow::Break(departure)) => {
-                    Self::successor_departed(creations, replaces, predecessor, result, departure)
+                    Self::successor_departed(creations, replaces, predecessor, readiness, departure)
                 }
                 Err((departure, input)) => Self::unexpected_stop(
                     creations,
@@ -2729,7 +2912,7 @@ where
                         replaces,
                         predecessor,
                         departure,
-                        result,
+                        readiness,
                     }),
                     input,
                 ),
@@ -2801,25 +2984,36 @@ where
 
     fn finish_start_retirement(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         retirement: WorkerStartRetirement<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        let (worker, result) = retirement.into_start_result();
         match kind {
-            WorkerStartKind::Initial => Self::stop_with(
+            WorkerStartKind::Initial => Self::report_and_stop_with(
                 creations,
                 ProxyRetirement::WorkerStart {
                     replaces: None,
-                    retirement,
+                    predecessor: None,
+                    worker,
+                    marker: core::marker::PhantomData,
+                },
+                ProxyOutcome::Initial {
+                    outcome: InitialWorkerOutcome::Resolved { result },
                 },
             ),
             WorkerStartKind::Replacement {
                 replaces,
-                predecessor_shutdown: PredecessorShutdown::Settled,
-            } => Self::stop_with(
+                predecessor_shutdown: PredecessorShutdown::Settled(predecessor),
+            } => Self::report_and_stop_with(
                 creations,
                 ProxyRetirement::WorkerStart {
-                    replaces: Some(replaces),
-                    retirement,
+                    replaces: Some(replaces.clone()),
+                    predecessor,
+                    worker,
+                    marker: core::marker::PhantomData,
+                },
+                ProxyOutcome::Replacement {
+                    outcome: ReplacementOutcome::Resolved { replaces, result },
                 },
             ),
             WorkerStartKind::Replacement {
@@ -2830,7 +3024,8 @@ where
                     state: ProxyState::ShuttingDown(ProxyShutdown::WaitingForPredecessor {
                         replaces,
                         shutdown: id,
-                        retirement,
+                        worker,
+                        result,
                     }),
                     creations,
                 },
@@ -2917,6 +3112,32 @@ where
             Actions::stop(),
         )
     }
+
+    fn report_and_stop_with(
+        creations: CreationSequence,
+        retirement: ProxyRetirement<W, P>,
+        outcome: ProxyOutcome<W, P>,
+    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        (
+            StableProxy {
+                state: ProxyState::Stopped(retirement),
+                creations,
+            },
+            Actions::new(
+                ProxyEffects {
+                    worker_observations: InterpreterRequests::empty(),
+                    worker_initializations: InterpreterRequests::empty(),
+                    worker_startups: InterpreterRequests::empty(),
+                    worker_shutdowns: InterpreterRequests::empty(),
+                    worker_deliveries: Vec::new(),
+                    owner_outcomes: InterpreterRequests::one(ReportToParent::new(outcome)),
+                    diagnostics: InterpreterRequests::empty(),
+                },
+                Creations::empty(),
+                behavior::Step::Stop(behavior::Stopped),
+            ),
+        )
+    }
 }
 
 // Worker startup transitions.
@@ -2987,7 +3208,7 @@ where
 
     fn startup_waiting(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         startup: WorkerStartupGrant<W, P>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
@@ -3049,7 +3270,7 @@ where
 
     fn startup_running(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         startup: WorkerStartupGrant<W, P>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
@@ -3063,18 +3284,14 @@ where
                     worker.attempt.clone(),
                     WorkerStartResult::Unavailable {
                         attempt: worker.attempt,
-                        drain: ProxyDrain::StartupCompleted { readiness, stopped },
+                        drain: ProxyDrain::StartupCompleted {
+                            readiness,
+                            shutdown: None,
+                            stopped,
+                        },
                     },
                 ),
-                None => {
-                    let attempt = worker.attempt.clone();
-                    Self::worker_start_ready(
-                        creations,
-                        kind,
-                        worker,
-                        WorkerStartResult::Ready { attempt, readiness },
-                    )
-                }
+                None => Self::worker_start_ready(creations, kind, worker, readiness),
             },
             Err(input) => match input.into_rejection() {
                 Ok(rejection) => match stopped {
@@ -3186,7 +3403,7 @@ where
 
     fn initialization_resolved(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
         initialization: WorkerInitializationReport<W, P>,
@@ -3204,6 +3421,7 @@ where
                         drain: ProxyDrain::InitializationCompleted {
                             permit,
                             startup,
+                            shutdown: None,
                             stopped,
                         },
                     },
@@ -3260,6 +3478,7 @@ where
                 Ok(returned_stop) => {
                     let drain = ProxyDrain::InitializationStopped {
                         startup,
+                        shutdown: None,
                         observed: stopped,
                         returned: returned_stop,
                     };
@@ -3291,7 +3510,7 @@ where
 
     fn unexpected_start_initialization(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
         initialization: WorkerInitializationReport<W, P>,
@@ -3326,7 +3545,7 @@ where
 
     fn return_worker(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         failure: PreReadyFailure<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
@@ -3375,7 +3594,7 @@ where
                     state: ProxyState::Starting(WorkerStart {
                         kind: WorkerStartKind::Replacement {
                             replaces,
-                            predecessor_shutdown: PredecessorShutdown::Settled,
+                            predecessor_shutdown: PredecessorShutdown::Settled(Some(shutdown)),
                         },
                         phase,
                     }),
@@ -3398,7 +3617,7 @@ where
 
     fn worker_start_shutdown_resolved(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         phase: WorkerStartPhase<W, P>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
@@ -3454,24 +3673,23 @@ where
 
     fn worker_returned(
         creations: CreationSequence,
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         worker: CurrentWorker<W>,
         failure: PreReadyFailure<W, P>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         let worker_attempt = worker.attempt.clone();
-        let result = Self::worker_return_result(worker, failure, shutdown, stopped);
+        let result = Self::worker_return_result(worker.attempt, failure, shutdown, stopped);
         Self::worker_start_empty(creations, kind, worker_attempt, result)
     }
 
     fn worker_return_result(
-        worker: CurrentWorker<W>,
+        worker_attempt: WorkerAttempt,
         failure: PreReadyFailure<W, P>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     ) -> WorkerStartResult<W, P> {
-        let worker_attempt = worker.attempt;
         let result = match failure {
             PreReadyFailure::InitializationEffects { failure, startup } => {
                 WorkerStartResult::Unavailable {

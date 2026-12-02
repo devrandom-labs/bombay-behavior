@@ -31,23 +31,55 @@ impl SubmissionId {
 
 /// Pool-issued correlation for one accepted job.
 ///
-/// Applications may inspect a received identifier but cannot mint one:
+/// Each correlation carries opaque per-pool provenance so an identifier issued
+/// by one pool instance never matches work owned by another pool instance.
+/// Applications may inspect a received identifier's ordinal for observation and
+/// persistence, but cannot mint one:
 ///
 /// ```compile_fail,E0599
 /// let _ = behavior_actors::pool::JobId::new(1);
 /// ```
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct JobId(NonZeroU64);
+#[derive(Clone)]
+pub struct JobId {
+    ordinal: NonZeroU64,
+    pool: Arc<()>,
+}
 
 impl JobId {
-    pub(in crate::templates) const fn issued(value: NonZeroU64) -> Self {
-        Self(value)
+    fn issued(ordinal: NonZeroU64, pool: Arc<()>) -> Self {
+        Self { ordinal, pool }
     }
 
-    /// Inspect the opaque correlation for observation and persistence.
+    pub(in crate::templates) const fn ordinal(&self) -> NonZeroU64 {
+        self.ordinal
+    }
+
+    /// Inspect the pool-local ordinal for observation and persistence without
+    /// gaining construction authority.
     #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
+    pub const fn get(&self) -> u64 {
+        self.ordinal.get()
+    }
+}
+
+impl core::fmt::Debug for JobId {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.debug_tuple("JobId").field(&self.ordinal).finish()
+    }
+}
+
+impl PartialEq for JobId {
+    fn eq(&self, other: &Self) -> bool {
+        self.ordinal == other.ordinal && Arc::ptr_eq(&self.pool, &other.pool)
+    }
+}
+
+impl Eq for JobId {}
+
+impl core::hash::Hash for JobId {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.ordinal.hash(state);
+        Arc::as_ptr(&self.pool).hash(state);
     }
 }
 
@@ -152,25 +184,63 @@ where
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::templates) struct AdmissionOrdinal(NonZeroU64);
 
+impl AdmissionOrdinal {
+    pub(in crate::templates) const fn from_job(job: &JobId) -> Self {
+        Self(job.ordinal())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct AssignmentId(NonZeroU64);
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(in crate::templates) struct AcceptedJobSequence {
+    pool: Arc<()>,
     next: Option<NonZeroU64>,
 }
 
+impl PartialEq for AcceptedJobSequence {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool) && self.next == other.next
+    }
+}
+
+impl Eq for AcceptedJobSequence {}
+
 impl AcceptedJobSequence {
-    pub(in crate::templates) const fn new() -> Self {
+    pub(in crate::templates) fn new() -> Self {
         Self {
+            pool: Arc::new(()),
             next: Some(NonZeroU64::MIN),
         }
     }
 
-    pub(in crate::templates) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
+    pub(in crate::templates) fn compare(&self, job: &JobId) -> CorrelationMatch {
+        if Arc::ptr_eq(&self.pool, &job.pool) {
+            CorrelationMatch::Exact
+        } else {
+            CorrelationMatch::Foreign
+        }
+    }
+
+    pub(in crate::templates) fn peek(&self) -> Option<(JobId, AdmissionOrdinal)> {
         let value = self.next?;
-        self.next = value.checked_add(1);
-        Some((JobId::issued(value), AdmissionOrdinal(value)))
+        Some((
+            JobId::issued(value, Arc::clone(&self.pool)),
+            AdmissionOrdinal(value),
+        ))
+    }
+
+    pub(in crate::templates) fn commit(&mut self) {
+        if let Some(value) = self.next {
+            self.next = value.checked_add(1);
+        }
+    }
+
+    pub(in crate::templates) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
+        let issued = self.peek()?;
+        self.commit();
+        Some(issued)
     }
 }
 

@@ -6,13 +6,15 @@ use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
 use behavior::{
-    Behavior, BehaviorAddr, CreationId, CreationKind, CreationSettlement, CreationsSettled,
-    EndpointAddress, EstablishedActor, ItemSettlement, SettledItem,
+    Behavior, BehaviorAddr, ChildReport, CreationId, CreationKind, CreationSettlement,
+    CreationsSettled, EndpointAddress, EstablishedActor,
 };
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{
+    InitialInputResolution, PendingInitialInput, ProxyOperationWitness,
+};
 use crate::templates::roster::RoleName;
-use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, StableProxy};
+use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy};
 
 use super::super::member::RosterOwner;
 use super::super::protocol::{MemberStatus, UnavailablePhase};
@@ -22,6 +24,34 @@ use super::{
     FixedRoster, ProxyBirthResolution, ProxyCreationSettlement, proxy_settlement_identity,
     resolve_proxy_creation,
 };
+
+pub(in super::super) struct SettledInitialOperation<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(in super::super) roster: FixedRoster<Role, Worker, Plan>,
+    pub(in super::super) retired: Option<RoleName<Role>>,
+    pub(in super::super) child: Option<CreationId>,
+    pub(in super::super) replayed: Vec<ProxyOutcome<Worker, Plan>>,
+    pub(in super::super) contradictory: Vec<ProxyOutcome<Worker, Plan>>,
+}
+
+struct MemberOperationAccepted<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    member: RosterOwner<Role, Worker, Plan>,
+    retired: Option<RoleName<Role>>,
+    child: Option<CreationId>,
+    replayed: Vec<ProxyOutcome<Worker, Plan>>,
+    contradictory: Vec<ProxyOutcome<Worker, Plan>>,
+}
 
 pub(in super::super) enum ProxyStartingMember<Role, Worker, Plan>
 where
@@ -45,13 +75,18 @@ where
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: ProxyOperationWitness,
+        pending: PendingInitialInput<Worker, Plan>,
     },
     AwaitingProxyOutcome {
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
         operation: ProxyOperationId,
+    },
+    ProxyOutcomeFailed {
+        role: MemberRole<Role>,
+        creation: CreationId,
+        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
     },
     ProxyInputRejected {
         role: MemberRole<Role>,
@@ -265,7 +300,7 @@ where
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
-        (Self, Option<RoleName<Role>>),
+        SettledInitialOperation<Role, Worker, Plan>,
         (
             Self,
             FixedSupervisorError<
@@ -285,11 +320,23 @@ where
                 for declaration in 0..members.len() {
                     let member = members.swap_remove(declaration);
                     match member.accept_operation(settlement) {
-                        Ok((member, retired)) => {
+                        Ok(MemberOperationAccepted {
+                            member,
+                            retired,
+                            child,
+                            replayed,
+                            contradictory,
+                        }) => {
                             members.push(member);
                             let end = members.len() - 1;
                             members.swap(declaration, end);
-                            return Ok((Self::Operating(members), retired));
+                            return Ok(SettledInitialOperation {
+                                roster: Self::Operating(members),
+                                retired,
+                                child,
+                                replayed,
+                                contradictory,
+                            });
                         }
                         Err((member, returned)) => {
                             members.push(member);
@@ -306,6 +353,46 @@ where
             roster => {
                 let input = FixedSupervisorEvent::ProxyInputSettled(settlement);
                 Err((roster, FixedSupervisorError::InputRejected { input }))
+            }
+        }
+    }
+
+    pub(in super::super) fn accept_early_initial_report(
+        self,
+        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+    ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker, Plan>>)> {
+        let Self::Operating(mut members) = self else {
+            return Err((self, report));
+        };
+        let Some(declaration) = members.iter().position(|member| {
+            matches!(
+                member,
+                RosterOwner::Starting(ProxyStartingMember::InputDispatched { creation, .. })
+                    if *creation == report.child
+            )
+        }) else {
+            return Err((Self::Operating(members), report));
+        };
+        let mut member = members.remove(declaration);
+        match &mut member {
+            RosterOwner::Starting(ProxyStartingMember::InputDispatched { pending, .. }) => {
+                match pending.accept_report(report.report) {
+                    Ok(()) => {
+                        members.insert(declaration, member);
+                        Ok(Self::Operating(members))
+                    }
+                    Err(outcome) => {
+                        members.insert(declaration, member);
+                        Err((
+                            Self::Operating(members),
+                            ChildReport::new(report.child, outcome),
+                        ))
+                    }
+                }
+            }
+            _ => {
+                members.insert(declaration, member);
+                Err((Self::Operating(members), report))
             }
         }
     }
@@ -336,6 +423,7 @@ where
             }
             Self::InputDispatched { role, .. }
             | Self::AwaitingProxyOutcome { role, .. }
+            | Self::ProxyOutcomeFailed { role, .. }
             | Self::ProxyInputRejected { role, .. } => (role, UnavailablePhase::AwaitingProxy),
         };
         (role, phase)
@@ -348,6 +436,7 @@ where
             } if operation.creation() == child => Some(role.name()),
             Self::InputDispatched { role, creation, .. }
             | Self::AwaitingProxyOutcome { role, creation, .. }
+            | Self::ProxyOutcomeFailed { role, creation, .. }
             | Self::ProxyInputRejected { role, creation, .. }
                 if *creation == child =>
             {
@@ -357,6 +446,7 @@ where
             | Self::WaitingForAuthorization { .. }
             | Self::InputDispatched { .. }
             | Self::AwaitingProxyOutcome { .. }
+            | Self::ProxyOutcomeFailed { .. }
             | Self::ProxyInputRejected { .. }
             | Self::ProxyBirthRejected { .. } => None,
         }
@@ -368,6 +458,7 @@ where
             | Self::WaitingForAuthorization { role, .. }
             | Self::InputDispatched { role, .. }
             | Self::AwaitingProxyOutcome { role, .. }
+            | Self::ProxyOutcomeFailed { role, .. }
             | Self::ProxyInputRejected { role, .. }
             | Self::ProxyBirthRejected { role, .. } => role.position(),
         }
@@ -427,6 +518,7 @@ where
             Self::InputDispatched { .. } | Self::AwaitingProxyOutcome { .. } => 1,
             Self::CreatingProxy { .. }
             | Self::WaitingForAuthorization { .. }
+            | Self::ProxyOutcomeFailed { .. }
             | Self::ProxyInputRejected { .. }
             | Self::ProxyBirthRejected { .. } => 0,
         }
@@ -435,37 +527,53 @@ where
     fn accept_operation(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+    ) -> Result<
+        MemberOperationAccepted<Role, Worker, Plan>,
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
         match self {
             Self::InputDispatched {
                 role,
                 creation,
                 proxy,
-                witness,
-            } => match witness.admit(settlement) {
-                Ok(settlement) => Ok(match settlement {
-                    SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
-                        let (creation, proxy, operation) = accepted.into_parts();
-                        Self::AwaitingProxyOutcome {
+                pending,
+            } => match pending.settle(settlement) {
+                Ok(InitialInputResolution::Accepted { receipt, reports }) => {
+                    let (creation, proxy, operation) = receipt.into_parts();
+                    Ok(MemberOperationAccepted {
+                        member: RosterOwner::Starting(Self::AwaitingProxyOutcome {
                             role,
                             creation,
                             proxy,
                             operation,
-                        }
-                    }
-                    settlement => Self::ProxyInputRejected {
+                        }),
+                        retired: None,
+                        child: Some(creation),
+                        replayed: reports.into_vec(),
+                        contradictory: Vec::new(),
+                    })
+                }
+                Ok(InitialInputResolution::Rejected {
+                    settlement,
+                    contradictory,
+                }) => Ok(MemberOperationAccepted {
+                    member: RosterOwner::Starting(Self::ProxyInputRejected {
                         role,
                         creation,
                         proxy,
                         settlement,
-                    },
+                    }),
+                    retired: None,
+                    child: Some(creation),
+                    replayed: Vec::new(),
+                    contradictory: contradictory.into_vec(),
                 }),
-                Err((witness, settlement)) => Err((
+                Err((pending, settlement)) => Err((
                     Self::InputDispatched {
                         role,
                         creation,
                         proxy,
-                        witness,
+                        pending,
                     },
                     settlement,
                 )),
@@ -488,7 +596,7 @@ where
                         role,
                         creation,
                         proxy,
-                        witness,
+                        pending: PendingInitialInput::new(witness),
                     }),
                     operation,
                 }
@@ -499,7 +607,9 @@ where
             member @ Self::ProxyInputRejected { .. } => {
                 ProxyInputAuthorization::Wait(RosterOwner::Starting(member))
             }
-            member @ Self::InputDispatched { .. } | member @ Self::AwaitingProxyOutcome { .. } => {
+            member @ Self::InputDispatched { .. }
+            | member @ Self::AwaitingProxyOutcome { .. }
+            | member @ Self::ProxyOutcomeFailed { .. } => {
                 ProxyInputAuthorization::Continue(RosterOwner::Starting(member))
             }
         }
@@ -557,27 +667,51 @@ where
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
-        (Self, Option<RoleName<Role>>),
+        MemberOperationAccepted<Role, Worker, Plan>,
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
         match self {
             Self::Starting(member) => match member.accept_operation(settlement) {
-                Ok(member) => Ok((Self::Starting(member), None)),
+                Ok(accepted) => Ok(accepted),
                 Err((member, settlement)) => Err((Self::Starting(member), settlement)),
             },
             Self::Stopping(member) => match member.accept_operation(settlement) {
-                Ok(ControlFlow::Continue(stopping)) => Ok((Self::Stopping(stopping), None)),
+                Ok(ControlFlow::Continue(stopping)) => Ok(MemberOperationAccepted {
+                    member: Self::Stopping(stopping),
+                    retired: None,
+                    child: None,
+                    replayed: Vec::new(),
+                    contradictory: Vec::new(),
+                }),
                 Ok(ControlFlow::Break(retired)) => {
                     let role = retired.role_name();
-                    Ok((Self::Retired(retired), Some(role)))
+                    Ok(MemberOperationAccepted {
+                        member: Self::Retired(retired),
+                        retired: Some(role),
+                        child: None,
+                        replayed: Vec::new(),
+                        contradictory: Vec::new(),
+                    })
                 }
                 Err((member, settlement)) => Err((Self::Stopping(member), settlement)),
             },
             Self::Unrecovered(member) => match member.accept_operation(settlement) {
-                Ok(ControlFlow::Continue(member)) => Ok((Self::Unrecovered(member), None)),
+                Ok(ControlFlow::Continue(member)) => Ok(MemberOperationAccepted {
+                    member: Self::Unrecovered(member),
+                    retired: None,
+                    child: None,
+                    replayed: Vec::new(),
+                    contradictory: Vec::new(),
+                }),
                 Ok(ControlFlow::Break(retired)) => {
                     let role = retired.role_name();
-                    Ok((Self::Retired(retired), Some(role)))
+                    Ok(MemberOperationAccepted {
+                        member: Self::Retired(retired),
+                        retired: Some(role),
+                        child: None,
+                        replayed: Vec::new(),
+                        contradictory: Vec::new(),
+                    })
                 }
                 Err((member, settlement)) => Err((Self::Unrecovered(member), settlement)),
             },

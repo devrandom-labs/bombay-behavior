@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 
 use behavior::{Behavior, BehaviorAddr, CreationId, EndpointAddress, EstablishedActor};
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{PendingInitialInput, PendingReplacementInput};
 use crate::{
     ChildStopped, ProxyOperation, ProxyOperationId, StableProxy, StartupPlan, WorkerChange,
     WorkerSubmission,
@@ -15,7 +15,8 @@ use super::{DynamicStatus, WorkerChangeInterruption};
 mod retirement;
 
 pub(super) use retirement::{
-    ProxyInputCustody, ProxyInputPurpose, ProxyRetirement, ProxyShutdown, RetiringWork,
+    PendingRetiringInput, ProxyInputCustody, ProxyInputPurpose, ProxyRetirement, ProxyShutdown,
+    RetiringWork, SettledRetiringWork,
 };
 
 pub(super) enum ServiceAvailability<Ready> {
@@ -26,6 +27,66 @@ pub(super) enum ServiceAvailability<Ready> {
     Empty {
         previous: crate::WorkerAttempt,
     },
+}
+
+pub(super) enum PredecessorState<Ready, Addr: behavior::Address> {
+    Live {
+        readiness: Ready,
+    },
+    Stopped {
+        #[expect(
+            dead_code,
+            reason = "predecessor stop evidence retained across replacement drain"
+        )]
+        stopped: Option<ChildStopped<Addr>>,
+    },
+}
+
+pub(super) struct ReplacementBase<Ready, Addr: behavior::Address> {
+    pub(super) previous: crate::WorkerAttempt,
+    pub(super) state: PredecessorState<Ready, Addr>,
+}
+
+impl<Ready, Addr: behavior::Address> ReplacementBase<Ready, Addr> {
+    pub(super) fn from_availability(service: ServiceAvailability<Ready>) -> Self {
+        match service {
+            ServiceAvailability::Ready { worker, readiness } => Self {
+                previous: worker,
+                state: PredecessorState::Live { readiness },
+            },
+            ServiceAvailability::Empty { previous } => Self {
+                previous,
+                state: PredecessorState::Stopped { stopped: None },
+            },
+        }
+    }
+
+    pub(super) fn into_availability(self) -> ServiceAvailability<Ready> {
+        match self.state {
+            PredecessorState::Live { readiness } => ServiceAvailability::Ready {
+                worker: self.previous,
+                readiness,
+            },
+            PredecessorState::Stopped { stopped: _ } => ServiceAvailability::Empty {
+                previous: self.previous,
+            },
+        }
+    }
+
+    pub(super) fn accept_predecessor_stop(
+        &mut self,
+        worker: &crate::WorkerAttempt,
+        stopped: ChildStopped<Addr>,
+    ) -> Result<(), ChildStopped<Addr>> {
+        if &self.previous == worker && matches!(self.state, PredecessorState::Live { .. }) {
+            self.state = PredecessorState::Stopped {
+                stopped: Some(stopped),
+            };
+            Ok(())
+        } else {
+            Err(stopped)
+        }
+    }
 }
 
 pub(super) enum WorkerChangeDisposition {
@@ -51,7 +112,7 @@ where
     },
     WaitingForProxyInput {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: ProxyOperationWitness,
+        pending: PendingInitialInput<Worker, Plan>,
     },
     WaitingForProxyOutcome {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
@@ -69,17 +130,17 @@ where
     },
     ReplacementQueued {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        service: ServiceAvailability<Plan::Ready>,
+        base: ReplacementBase<Plan::Ready, BehaviorAddr<Worker>>,
         submission: WorkerSubmission<Worker, Plan>,
     },
     ReplacementAwaitingReceipt {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        service: ServiceAvailability<Plan::Ready>,
-        witness: ProxyOperationWitness,
+        base: ReplacementBase<Plan::Ready, BehaviorAddr<Worker>>,
+        pending: PendingReplacementInput<Worker, Plan>,
     },
     ReplacementAwaitingOutcome {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        service: ServiceAvailability<Plan::Ready>,
+        base: ReplacementBase<Plan::Ready, BehaviorAddr<Worker>>,
         operation: ProxyOperationId,
     },
     Stopping {
@@ -163,7 +224,18 @@ where
                     submission,
                 )),
             ),
-            phase => {
+            phase @ (Self::ShuttingDownProxyCreation
+            | Self::DrainingProxyCreationStop
+            | Self::CancellingProxyCreation
+            | Self::Stopping { .. }
+            | Self::Retiring(_)) => (phase, None, None),
+            phase @ (Self::WaitingForStartup { .. }
+            | Self::WaitingForProxyInput { .. }
+            | Self::WaitingForProxyOutcome { .. }
+            | Self::Available { .. }
+            | Self::ReplacementQueued { .. }
+            | Self::ReplacementAwaitingReceipt { .. }
+            | Self::ReplacementAwaitingOutcome { .. }) => {
                 let (creation, proxy, work, interruption) = match phase {
                     Self::WaitingForStartup { proxy, submission } => (
                         creation,
@@ -177,12 +249,14 @@ where
                             submission,
                         )),
                     ),
-                    Self::WaitingForProxyInput { proxy, witness } => (
+                    Self::WaitingForProxyInput { proxy, pending } => (
                         creation,
                         proxy,
                         RetiringWork::Transferred {
                             purpose: ProxyInputPurpose::SupervisorStart(operation),
-                            input: ProxyInputCustody::AwaitingSettlement(witness),
+                            input: ProxyInputCustody::AwaitingSettlement(
+                                PendingRetiringInput::Initial(pending),
+                            ),
                         },
                         None,
                     ),
@@ -210,12 +284,12 @@ where
                     ),
                     Self::ReplacementQueued {
                         proxy,
-                        service,
+                        base,
                         submission,
                     } => (
                         creation,
                         proxy,
-                        RetiringWork::SupervisorShutdown(Some(service)),
+                        RetiringWork::SupervisorShutdown(Some(base.into_availability())),
                         Some((
                             operation,
                             WorkerChangeInterruption::SupervisorShutdown {
@@ -226,37 +300,39 @@ where
                     ),
                     Self::ReplacementAwaitingReceipt {
                         proxy,
-                        service,
-                        witness,
+                        base,
+                        pending,
                     } => (
                         creation,
                         proxy,
                         RetiringWork::Transferred {
-                            purpose: ProxyInputPurpose::SupervisorReplacement {
-                                operation,
-                                service,
-                            },
-                            input: ProxyInputCustody::AwaitingSettlement(witness),
+                            purpose: ProxyInputPurpose::SupervisorReplacement { operation, base },
+                            input: ProxyInputCustody::AwaitingSettlement(
+                                PendingRetiringInput::Replacement(pending),
+                            ),
                         },
                         None,
                     ),
                     Self::ReplacementAwaitingOutcome {
                         proxy,
-                        service,
+                        base,
                         operation: proxy_operation,
                     } => (
                         creation,
                         proxy,
                         RetiringWork::Transferred {
-                            purpose: ProxyInputPurpose::SupervisorReplacement {
-                                operation,
-                                service,
-                            },
+                            purpose: ProxyInputPurpose::SupervisorReplacement { operation, base },
                             input: ProxyInputCustody::AwaitingOutcome(proxy_operation),
                         },
                         None,
                     ),
-                    phase => return (phase, None, None),
+                    Self::CreatingProxy { .. }
+                    | Self::ShuttingDownProxyCreation
+                    | Self::DrainingProxyCreationStop
+                    | Self::CancellingProxyCreation
+                    | Self::StoppingProxyCreation { .. }
+                    | Self::Stopping { .. }
+                    | Self::Retiring(_) => unreachable!("outer match partitions shutdown phases"),
                 };
                 let (retirement, shutdown) = ProxyRetirement::begin(creation, proxy, work);
                 (Self::Retiring(retirement), Some(shutdown), interruption)

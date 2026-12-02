@@ -47,13 +47,13 @@ pub use requests::FixedSupervisorRequests;
 pub use restart::RecoveryDenialReason;
 
 use member::{OnlineMember, RosterOwner};
-use proxy::{FixedRoster, InitialProxyDecision};
+use proxy::{FixedRoster, InitialProxyDecision, SettledInitialOperation};
 use recovery::{
     AcceptedWorkerStop, PreparationAcceptance, PreparedRecoveryDecision, RecoveryChoice,
     RecoveryFailure, RecoveryTicket, ReplacementCompletion, RestartScheduleAdmission,
     SupervisorRecovery, UnrecoveredMember, WorkerPreparationRetirement, WorkerStopDecision,
 };
-use shutdown::FixedShutdown;
+use shutdown::{FixedShutdown, ShutdownOperationAccepted};
 
 /// Ordered member selection for one coordinated automatic recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -562,6 +562,86 @@ where
         }
     }
 
+    fn merge_actions(
+        mut first: Actions<
+            <Self as Behavior>::Sends,
+            <Self as Behavior>::Birth,
+            BehaviorAddr<Worker>,
+            <Self as Behavior>::Ph,
+            behavior::Stopped,
+        >,
+        second: Actions<
+            <Self as Behavior>::Sends,
+            <Self as Behavior>::Birth,
+            BehaviorAddr<Worker>,
+            <Self as Behavior>::Ph,
+            behavior::Stopped,
+        >,
+    ) -> Actions<
+        <Self as Behavior>::Sends,
+        <Self as Behavior>::Birth,
+        BehaviorAddr<Worker>,
+        <Self as Behavior>::Ph,
+        behavior::Stopped,
+    > {
+        first.sends.append(second.sends);
+        first.creates.extend(second.creates);
+        first.become_ = match first.become_ {
+            Step::Continue => second.become_,
+            terminal @ (Step::Stop(_) | Step::Become(_)) => terminal,
+        };
+        first
+    }
+
+    fn replay_proxy_report(
+        &mut self,
+        roster: FixedRoster<Role, Worker, Plan>,
+        report: behavior::ChildReport<crate::proxy::ProxyOutcome<Worker, Plan>>,
+    ) -> BehaviorActed<Self> {
+        match self.accept_proxy_report(roster, report) {
+            Err(FixedSupervisorError::InputRejected { input }) => self.unexpected_input(input),
+            acted => acted,
+        }
+    }
+
+    fn append_contradictory_reports(
+        &self,
+        mut actions: Actions<
+            <Self as Behavior>::Sends,
+            <Self as Behavior>::Birth,
+            BehaviorAddr<Worker>,
+            <Self as Behavior>::Ph,
+            behavior::Stopped,
+        >,
+        child: Option<CreationId>,
+        contradictory: Vec<crate::proxy::ProxyOutcome<Worker, Plan>>,
+    ) -> Actions<
+        <Self as Behavior>::Sends,
+        <Self as Behavior>::Birth,
+        BehaviorAddr<Worker>,
+        <Self as Behavior>::Ph,
+        behavior::Stopped,
+    > {
+        let Some(child) = child else {
+            return actions;
+        };
+        if contradictory.is_empty() {
+            return actions;
+        }
+        let diagnostics = contradictory.into_iter().map(|outcome| {
+            self.diagnostics.action(FixedDiagnostic::UnexpectedInput {
+                input: FixedSupervisorEvent::ProxyReported(behavior::ChildReport::new(
+                    child, outcome,
+                )),
+            })
+        });
+        actions.sends.diagnostics.extend(diagnostics);
+        if matches!(self.diagnostics, DiagnosticDisposition::Terminate) {
+            actions.become_ = Step::Stop(behavior::Stopped);
+        }
+        actions
+    }
+
     fn accept_proxy_operation(
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
@@ -569,7 +649,14 @@ where
     ) -> BehaviorActed<Self> {
         match roster {
             FixedRoster::ShuttingDown(shutdown) => match shutdown.accept_operation(settlement) {
-                Ok(shutdown) => self.retain_shutdown(shutdown, Vec::new()),
+                Ok(ShutdownOperationAccepted {
+                    shutdown,
+                    child,
+                    contradictory,
+                }) => {
+                    let actions = self.retain_shutdown(shutdown, Vec::new())?;
+                    Ok(self.append_contradictory_reports(actions, child, contradictory))
+                }
                 Err((shutdown, settlement)) => {
                     self.roster = FixedRoster::ShuttingDown(shutdown);
                     Err(FixedSupervisorError::InputRejected {
@@ -585,17 +672,34 @@ where
                     }
                     Err(returned) => returned,
                 };
-                let (next, retired) = match roster.accept_operation(settlement) {
+                let SettledInitialOperation {
+                    roster: next,
+                    retired,
+                    child,
+                    replayed,
+                    contradictory,
+                } = match roster.accept_operation(settlement) {
                     Ok(next) => next,
                     Err((next, rejection)) => {
                         self.roster = next;
                         return Err(rejection);
                     }
                 };
-                match retired {
-                    Some(role) => self.member_retired(next, role),
-                    None => self.authorize_waiting(next),
+                let mut actions = match retired {
+                    Some(role) => self.member_retired(next, role)?,
+                    None => self.authorize_waiting(next)?,
+                };
+                if let Some(child) = child {
+                    for outcome in replayed {
+                        let current = mem::replace(&mut self.roster, FixedRoster::Stopped);
+                        let next_actions = self.replay_proxy_report(
+                            current,
+                            behavior::ChildReport::new(child, outcome),
+                        )?;
+                        actions = Self::merge_actions(actions, next_actions);
+                    }
                 }
+                Ok(self.append_contradictory_reports(actions, child, contradictory))
             }
         }
     }
@@ -634,6 +738,13 @@ where
                     Ok(ControlFlow::Continue(roster)) => return self.authorize_waiting(roster),
                     Ok(ControlFlow::Break((owners, completed))) => {
                         return self.accept_replacement_completion(owners, completed);
+                    }
+                    Err(returned) => returned,
+                };
+                let (roster, report) = match roster.accept_early_initial_report(report) {
+                    Ok(next) => {
+                        self.roster = next;
+                        return Ok(Actions::cont());
                     }
                     Err(returned) => returned,
                 };
@@ -758,6 +869,7 @@ where
                 stopped,
                 worker,
                 readiness,
+                successor_stopped,
                 recovery,
             } => {
                 let name = role.name();
@@ -783,6 +895,7 @@ where
                         }
                     };
                 drop(previous_readiness);
+                let successor_worker = worker.clone();
                 owners.push(RosterOwner::Online(OnlineMember {
                     role,
                     creation,
@@ -802,7 +915,22 @@ where
                 let mut requests = FixedSupervisorRequests::empty();
                 requests.proxy_operations = proxy_operations;
                 requests.lifecycle = lifecycle;
-                Ok(Actions::send(requests))
+                let mut actions = Actions::send(requests);
+                if let Some(successor_stop) = successor_stopped {
+                    let current = mem::replace(&mut self.roster, FixedRoster::Stopped);
+                    let stop_actions = self.replay_proxy_report(
+                        current,
+                        behavior::ChildReport::new(
+                            creation,
+                            crate::proxy::ProxyOutcome::WorkerStopped {
+                                worker: successor_worker,
+                                stopped: successor_stop,
+                            },
+                        ),
+                    )?;
+                    actions = Self::merge_actions(actions, stop_actions);
+                }
+                Ok(actions)
             }
             ReplacementCompletion::InputRejected {
                 role,
@@ -813,6 +941,7 @@ where
                 stopped,
                 operation,
                 reason,
+                contradictory,
                 recovery,
             } => {
                 let diagnostic = FixedDiagnostic::ProxyInputRejected(ProxyInputFailure::new(
@@ -820,7 +949,7 @@ where
                     operation,
                     reason,
                 ));
-                self.apply_replacement_failure(
+                let actions = self.apply_replacement_failure(
                     owners,
                     OnlineMember {
                         role,
@@ -832,7 +961,8 @@ where
                     stopped,
                     recovery,
                     diagnostic,
-                )
+                )?;
+                Ok(self.append_contradictory_reports(actions, Some(creation), contradictory))
             }
             ReplacementCompletion::ProxyFailed {
                 role,

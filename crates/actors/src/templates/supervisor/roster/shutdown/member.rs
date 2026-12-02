@@ -7,13 +7,16 @@ use behavior::{
     EndpointAddress, ItemSettlement, SettledItem,
 };
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{
+    BufferedInitialReports, InitialInputResolution, PendingInitialInput, ProxyOperationWitness,
+    ReplacementReportMode,
+};
 use crate::templates::roster::RoleName;
 use crate::templates::worker::WorkerPreparationExpectation;
 use crate::worker::{PrepareWorkers, WorkerSource};
 use crate::{
-    ChildStopped, ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy,
-    WorkerAttempt,
+    ChildStopped, Exit, InitialWorkerOutcome, ProxyInputResult, ProxyOperation, ProxyOperationId,
+    ProxyOutcome, StableProxy, WorkerAttempt, WorkerStartResult,
 };
 
 use super::super::StartupPlan;
@@ -21,6 +24,18 @@ use super::super::protocol::{MemberStatus, UnavailablePhase};
 use super::super::proxy::{ProxyCreationSettlement, ProxyStoppingMember, RetiredProxyMember};
 use super::super::recovery::{ReplacementResponse, WorkerReplacement};
 use super::super::role::{MemberRole, RosterPosition};
+
+pub(super) struct MemberShutdownOperationAccepted<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(super) member: FixedShutdownMember<Role, Worker, Plan>,
+    pub(super) child: Option<CreationId>,
+    pub(super) contradictory: Vec<ProxyOutcome<Worker, Plan>>,
+}
 
 pub(in super::super) enum FixedShutdownMember<Role, Worker, Plan>
 where
@@ -77,7 +92,7 @@ where
         operation: ProxyOperation<behavior::Here, Worker, Plan>,
     },
     InitialInputDispatched {
-        witness: ProxyOperationWitness,
+        pending: PendingInitialInput<Worker, Plan>,
         prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
     },
     InitialOutcomeWaiting {
@@ -88,6 +103,7 @@ where
     InitialOutcomeReceived {
         operation: ProxyOperationId,
         outcome: ProxyOutcome<Worker, Plan>,
+        trailing_stop: Option<ChildStopped<BehaviorAddr<Worker>>>,
         prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
     },
     #[expect(dead_code, reason = "retained until supervisor retirement")]
@@ -184,14 +200,23 @@ where
             Self::Proxy {
                 proxy: ControlFlow::Break(_),
                 ownership:
-                    FixedProxyOwnership::Replacement(WorkerReplacement {
-                        response:
-                            ReplacementResponse::InputPending(_)
-                            | ReplacementResponse::OutcomePending(_),
+                    FixedProxyOwnership::InitialInputDispatched { .. }
+                    | FixedProxyOwnership::Replacement(WorkerReplacement {
+                        response: ReplacementResponse::InputPending(_),
                         ..
                     }),
                 ..
             } => true,
+            Self::Proxy {
+                proxy: ControlFlow::Break(retired),
+                ownership:
+                    FixedProxyOwnership::InitialOutcomeWaiting { .. }
+                    | FixedProxyOwnership::Replacement(WorkerReplacement {
+                        response: ReplacementResponse::OutcomePending(_),
+                        ..
+                    }),
+                ..
+            } if matches!(retired.stopped().outcome, Ok(Exit::Normal)) => true,
             Self::Proxy {
                 proxy: ControlFlow::Break(_),
                 preparation: Some(_),
@@ -241,7 +266,10 @@ where
     pub(in super::super) fn accept_operation(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+    ) -> Result<
+        MemberShutdownOperationAccepted<Role, Worker, Plan>,
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
         match self {
             Self::Proxy {
                 proxy,
@@ -251,21 +279,33 @@ where
                 let (proxy, settlement) = match proxy {
                     ControlFlow::Continue(proxy) => match proxy.accept_operation(settlement) {
                         Ok(proxy) => {
-                            return Ok(Self::Proxy {
-                                proxy,
-                                ownership,
-                                preparation,
+                            return Ok(MemberShutdownOperationAccepted {
+                                member: Self::Proxy {
+                                    proxy,
+                                    ownership,
+                                    preparation,
+                                },
+                                child: None,
+                                contradictory: Vec::new(),
                             });
                         }
                         Err((proxy, settlement)) => (ControlFlow::Continue(proxy), settlement),
                     },
                     proxy @ ControlFlow::Break(_) => (proxy, settlement),
                 };
+                let child = match &proxy {
+                    ControlFlow::Continue(proxy) => proxy.creation(),
+                    ControlFlow::Break(retired) => retired.stopped().child,
+                };
                 match ownership.accept_input(settlement) {
-                    Ok(ownership) => Ok(Self::Proxy {
-                        proxy,
-                        ownership,
-                        preparation,
+                    Ok((ownership, contradictory)) => Ok(MemberShutdownOperationAccepted {
+                        member: Self::Proxy {
+                            proxy,
+                            ownership,
+                            preparation,
+                        },
+                        child: Some(child),
+                        contradictory,
                     }),
                     Err((ownership, settlement)) => Err((
                         Self::Proxy {
@@ -483,31 +523,72 @@ where
     fn accept_input(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+    ) -> Result<
+        (Self, Vec<ProxyOutcome<Worker, Plan>>),
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
         match self {
-            Self::InitialInputDispatched { witness, prepared } => match witness.admit(settlement) {
-                Ok(settlement) => Ok(match settlement {
-                    SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
-                        let (_, _, operation) = accepted.into_parts();
-                        Self::InitialOutcomeWaiting {
+            Self::InitialInputDispatched { pending, prepared } => match pending.settle(settlement) {
+                Ok(InitialInputResolution::Accepted { receipt, reports }) => {
+                    let (_, _, operation) = receipt.into_parts();
+                    let ownership = match reports {
+                        BufferedInitialReports::None => Self::InitialOutcomeWaiting {
                             operation,
                             prepared,
+                        },
+                        BufferedInitialReports::Outcome { outcome } => {
+                            Self::InitialOutcomeReceived {
+                                operation,
+                                outcome: ProxyOutcome::Initial { outcome },
+                                trailing_stop: None,
+                                prepared,
+                            }
                         }
-                    }
-                    settlement => Self::InitialInputRejected {
+                        BufferedInitialReports::ReadyThenStopped {
+                            outcome,
+                            worker: _,
+                            stopped,
+                        } => Self::InitialOutcomeReceived {
+                            operation,
+                            outcome: ProxyOutcome::Initial { outcome },
+                            trailing_stop: Some(stopped),
+                            prepared,
+                        },
+                    };
+                    Ok((ownership, Vec::new()))
+                }
+                Ok(InitialInputResolution::Rejected {
+                    settlement,
+                    contradictory,
+                }) => Ok((
+                    Self::InitialInputRejected {
                         settlement,
                         prepared,
                     },
-                }),
-                Err((witness, settlement)) => Err((
-                    Self::InitialInputDispatched { witness, prepared },
+                    contradictory.into_vec(),
+                )),
+                Err((pending, settlement)) => Err((
+                    Self::InitialInputDispatched { pending, prepared },
                     settlement,
                 )),
             },
-            Self::Replacement(replacement) => match replacement.accept_operation(settlement) {
-                Ok(replacement) => Ok(Self::Replacement(replacement)),
-                Err((replacement, settlement)) => Err((Self::Replacement(replacement), settlement)),
-            },
+            Self::Replacement(replacement) => {
+                match replacement.accept_shutdown_operation(settlement) {
+                    Ok((Ok(replacement), contradictory)) => {
+                        Ok((Self::Replacement(replacement), contradictory))
+                    }
+                    Ok((Err(settlement), contradictory)) => Ok((
+                        Self::InitialInputRejected {
+                            settlement,
+                            prepared: None,
+                        },
+                        contradictory,
+                    )),
+                    Err((replacement, settlement)) => {
+                        Err((Self::Replacement(replacement), settlement))
+                    }
+                }
+            }
             ownership => Err((ownership, settlement)),
         }
     }
@@ -518,6 +599,28 @@ where
     ) -> Result<Self, (Self, ProxyOutcome<Worker, Plan>)> {
         match (self, outcome) {
             (
+                Self::Ready {
+                    worker,
+                    readiness,
+                    prepared,
+                },
+                ProxyOutcome::WorkerStopped {
+                    worker: reported,
+                    stopped,
+                },
+            ) if reported == worker => Ok(Self::WorkerStopped {
+                worker,
+                readiness,
+                stopped: Some(stopped),
+                prepared,
+            }),
+            (Self::InitialInputDispatched { mut pending, prepared }, outcome) => {
+                match pending.accept_report(outcome) {
+                    Ok(()) => Ok(Self::InitialInputDispatched { pending, prepared }),
+                    Err(outcome) => Err((Self::InitialInputDispatched { pending, prepared }, outcome)),
+                }
+            }
+            (
                 Self::InitialOutcomeWaiting {
                     operation,
                     prepared,
@@ -526,10 +629,36 @@ where
             ) => Ok(Self::InitialOutcomeReceived {
                 operation,
                 outcome,
+                trailing_stop: None,
                 prepared,
             }),
+            (
+                Self::InitialOutcomeReceived {
+                    operation,
+                    outcome,
+                    trailing_stop: None,
+                    prepared,
+                },
+                ProxyOutcome::WorkerStopped { worker, stopped },
+            ) if matches!(
+                &outcome,
+                ProxyOutcome::Initial {
+                    outcome:
+                        InitialWorkerOutcome::Resolved {
+                            result: WorkerStartResult::Ready { attempt, .. },
+                        },
+                } if attempt == &worker
+            ) =>
+            {
+                Ok(Self::InitialOutcomeReceived {
+                    operation,
+                    outcome,
+                    trailing_stop: Some(stopped),
+                    prepared,
+                })
+            }
             (Self::Replacement(replacement), ProxyOutcome::Replacement { outcome }) => {
-                match replacement.accept_outcome(outcome) {
+                match replacement.accept_outcome(ReplacementReportMode::Retiring, outcome) {
                     Ok(replacement) => Ok(Self::Replacement(replacement)),
                     Err((replacement, outcome)) => Err((
                         Self::Replacement(replacement),
@@ -538,7 +667,11 @@ where
                 }
             }
             (Self::Replacement(replacement), ProxyOutcome::WorkerStopped { worker, stopped }) => {
-                match replacement.accept_worker_stop(worker, stopped) {
+                match replacement.accept_worker_stop(
+                    ReplacementReportMode::Retiring,
+                    worker,
+                    stopped,
+                ) {
                     Ok(replacement) => Ok(Self::Replacement(replacement)),
                     Err((replacement, worker, stopped)) => Err((
                         Self::Replacement(replacement),

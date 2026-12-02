@@ -108,6 +108,10 @@ where
     ProxyInputRejected,
     /// The proxy produced a late result retained by the lifecycle owner.
     ProxyReported { outcome: ProxyOutcome<Worker, Plan> },
+    /// The proxy exited abnormally before reporting an outcome for the accepted input.
+    ProxyExitedWithoutReport {
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    },
 }
 
 /// Complete worker disposition when a start is interrupted before availability.
@@ -124,6 +128,10 @@ where
     ProxyInputRejected,
     /// The proxy returned the exact result of the interrupted input.
     ProxyReported(ProxyOutcome<Worker, Plan>),
+    /// The proxy exited abnormally before reporting an outcome for the accepted input.
+    ProxyExitedWithoutReport {
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    },
 }
 
 /// Exact replacement failure values not retained by the next service state.

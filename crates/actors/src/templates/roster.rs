@@ -78,6 +78,14 @@ where
 }
 
 impl<Role> OrderedRoles<Role> {
+    /// Construct a single-role roster without fallible uniqueness validation.
+    #[must_use]
+    pub fn single(role: Role) -> Self {
+        Self {
+            declared: vec![role],
+        }
+    }
+
     pub(crate) fn into_roles(self) -> Vec<Role> {
         self.declared
     }

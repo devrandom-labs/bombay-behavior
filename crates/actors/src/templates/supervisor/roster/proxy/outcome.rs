@@ -162,7 +162,7 @@ where
             Self::Operating(mut members) => {
                 let declaration = match members
                     .iter()
-                    .position(|member| member.awaits_initial_outcome(child))
+                    .position(|member| member.initial_outcome_failed(child))
                 {
                     Some(declaration) => declaration,
                     None => return Err(Self::Operating(members)),
@@ -199,6 +199,14 @@ where
         )
     }
 
+    fn initial_outcome_failed(&self, child: behavior::CreationId) -> bool {
+        matches!(
+            self,
+            Self::Starting(ProxyStartingMember::ProxyOutcomeFailed { creation, .. })
+                if *creation == child
+        )
+    }
+
     fn accept_initial_outcome(
         self,
         outcome: ProxyOutcome<Worker, Plan>,
@@ -226,13 +234,13 @@ where
                     })
                 }
                 outcome @ ProxyOutcome::Initial { .. } => {
+                    drop(operation);
                     let diagnostic_role = role.name();
                     MemberInitialDecision::Failed {
-                        member: Self::Starting(ProxyStartingMember::AwaitingProxyOutcome {
+                        member: Self::Starting(ProxyStartingMember::ProxyOutcomeFailed {
                             role,
                             creation,
                             proxy,
-                            operation,
                         }),
                         role: diagnostic_role,
                         outcome,
@@ -256,13 +264,11 @@ where
         self,
     ) -> Result<(Self, crate::ProxyOperation<behavior::Here, Worker, Plan>), Self> {
         match self {
-            Self::Starting(ProxyStartingMember::AwaitingProxyOutcome {
+            Self::Starting(ProxyStartingMember::ProxyOutcomeFailed {
                 role,
                 creation,
                 proxy,
-                operation,
             }) => {
-                drop(operation);
                 let (stopping, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
                 Ok((Self::Stopping(stopping), shutdown))
             }

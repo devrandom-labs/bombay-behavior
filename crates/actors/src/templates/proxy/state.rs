@@ -1,14 +1,14 @@
 //! Closed StableProxy lifecycle states and the values owned by each phase.
 
-use behavior::{Behavior, BehaviorAddr, CreateChild, EndpointAddress};
+use behavior::{Behavior, BehaviorAddr, CreateChild, EndpointAddress, Protocol};
 
 use crate::{ChildStopped, EstablishedShutdownResolved, ShutdownId, StopOnShutdown};
 
 use super::WorkerStopping;
 use super::worker::PendingWorker;
 use super::{
-    CurrentWorker, ProxyPhase, StartWorker, StartupPermit, StartupPlan, StartupRejection,
-    StoppedWorker, WorkerAttempt, WorkerInitializationFailure, WorkerStartResult,
+    CurrentWorker, ProxyDrain, ProxyPhase, StartWorker, StartupPermit, StartupPlan,
+    StartupRejection, StoppedWorker, WorkerAttempt, WorkerInitializationFailure, WorkerStartResult,
     WorkerStartupGrant,
 };
 
@@ -31,16 +31,16 @@ where
     },
 }
 
-pub(super) enum WorkerStartKind {
+pub(super) enum WorkerStartKind<W: Behavior> {
     Initial,
     Replacement {
         replaces: WorkerAttempt,
-        predecessor_shutdown: PredecessorShutdown,
+        predecessor_shutdown: PredecessorShutdown<W::Protocol>,
     },
 }
 
-pub(super) enum PredecessorShutdown {
-    Settled,
+pub(super) enum PredecessorShutdown<P: Protocol> {
+    Settled(Option<EstablishedShutdownResolved<P>>),
     Awaiting { id: ShutdownId },
 }
 
@@ -52,11 +52,11 @@ where
 {
     Ready {
         worker: CurrentWorker<W>,
-        result: WorkerStartResult<W, P>,
+        readiness: P::Ready,
     },
     ReadyAfterStop {
         worker: WorkerAttempt,
-        result: WorkerStartResult<W, P>,
+        readiness: P::Ready,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
     Empty {
@@ -147,7 +147,7 @@ where
     P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    pub(super) kind: WorkerStartKind,
+    pub(super) kind: WorkerStartKind<W>,
     pub(super) phase: WorkerStartPhase<W, P>,
 }
 
@@ -214,17 +214,16 @@ where
     },
 }
 
-#[expect(
-    dead_code,
-    reason = "Bombay retirement custody moves the complete stopped StableProxy"
-)]
 pub(super) enum WorkerStartRetirement<W, P>
 where
     W: Behavior,
     P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    Result(WorkerStartResult<W, P>),
+    Result {
+        worker: Option<CurrentWorker<W>>,
+        result: WorkerStartResult<W, P>,
+    },
     Initialization {
         initialization: WorkerInitializationRetirement<W, P>,
         worker: CurrentWorker<W>,
@@ -237,11 +236,99 @@ where
         shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
-    ReadyWorker {
-        result: WorkerStartResult<W, P>,
-        departure: StoppedWorker<W>,
-    },
-    ReplacementCompletion(ReplacementCompletion<W, P>),
+}
+
+impl<W, P> WorkerStartRetirement<W, P>
+where
+    W: Behavior,
+    P: StartupPlan,
+    BehaviorAddr<W>: EndpointAddress,
+    StopOnShutdown<W>: Behavior<Protocol = W::Protocol, Ph = W::Ph, Birth = W::Birth>,
+{
+    pub(super) fn into_start_result(self) -> (Option<CurrentWorker<W>>, WorkerStartResult<W, P>) {
+        match self {
+            Self::Result { worker, result } => (worker, result),
+            Self::Initialization {
+                initialization,
+                worker,
+                shutdown,
+                stopped,
+            } => {
+                let attempt = worker.attempt.clone();
+                let drain = match initialization {
+                    WorkerInitializationRetirement::Initialized { permit, startup } => {
+                        ProxyDrain::InitializationCompleted {
+                            permit,
+                            startup,
+                            shutdown,
+                            stopped,
+                        }
+                    }
+                    WorkerInitializationRetirement::EffectsRejected { failure, startup } => {
+                        ProxyDrain::InitializationRejected {
+                            failure,
+                            startup,
+                            shutdown,
+                            stopped,
+                        }
+                    }
+                    WorkerInitializationRetirement::Stopped {
+                        startup,
+                        initialization_stop,
+                    } => {
+                        let (observed, returned) = match initialization_stop {
+                            Some(returned) => (Some(stopped), returned),
+                            None => (None, stopped),
+                        };
+                        ProxyDrain::InitializationStopped {
+                            startup,
+                            shutdown,
+                            observed,
+                            returned,
+                        }
+                    }
+                };
+                (
+                    Some(worker),
+                    WorkerStartResult::Unavailable { attempt, drain },
+                )
+            }
+            Self::Startup {
+                startup,
+                worker,
+                shutdown,
+                stopped,
+            } => {
+                let attempt = worker.attempt.clone();
+                let drain = match startup {
+                    WorkerStartupRetirement::StartRejected { request, reason } => {
+                        ProxyDrain::StartupRefused {
+                            request,
+                            reason,
+                            shutdown,
+                            stopped,
+                        }
+                    }
+                    WorkerStartupRetirement::Ready { readiness } => ProxyDrain::StartupCompleted {
+                        readiness,
+                        shutdown,
+                        stopped,
+                    },
+                    WorkerStartupRetirement::Rejected { rejection } => {
+                        ProxyDrain::StartupRejected {
+                            rejection,
+                            shutdown,
+                            stopped,
+                        }
+                    }
+                };
+                (
+                    Some(worker),
+                    WorkerStartResult::Unavailable { attempt, drain },
+                )
+            }
+        }
+    }
 }
 
 #[expect(
@@ -265,12 +352,9 @@ where
     Worker(StoppedWorker<W>),
     WorkerStart {
         replaces: Option<WorkerAttempt>,
-        retirement: WorkerStartRetirement<W, P>,
-    },
-    ReplacementAfterPredecessor {
-        replaces: WorkerAttempt,
-        predecessor: EstablishedShutdownResolved<W::Protocol>,
-        retirement: WorkerStartRetirement<W, P>,
+        predecessor: Option<EstablishedShutdownResolved<W::Protocol>>,
+        worker: Option<CurrentWorker<W>>,
+        marker: core::marker::PhantomData<fn() -> P>,
     },
 }
 
@@ -283,7 +367,7 @@ where
     WaitingForCreation(WorkerStart<W, P>),
     ReturningWorker(WorkerStopping<W>),
     ReturningWorkerStart {
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         departure: WorkerStopping<W>,
         failure: PreReadyFailure<W, P>,
     },
@@ -296,20 +380,21 @@ where
         replaces: WorkerAttempt,
         predecessor: PredecessorReturn<W>,
         departure: WorkerStopping<W>,
-        result: WorkerStartResult<W, P>,
+        readiness: P::Ready,
     },
     Initializing {
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         initialization: WorkerInitializationShutdown<W, P>,
     },
     Starting {
-        kind: WorkerStartKind,
+        kind: WorkerStartKind<W>,
         startup: WorkerStartupShutdown<W, P>,
     },
     WaitingForPredecessor {
         replaces: WorkerAttempt,
         shutdown: ShutdownId,
-        retirement: WorkerStartRetirement<W, P>,
+        worker: Option<CurrentWorker<W>>,
+        result: WorkerStartResult<W, P>,
     },
 }
 

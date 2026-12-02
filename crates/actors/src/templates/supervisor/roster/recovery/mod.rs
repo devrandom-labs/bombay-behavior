@@ -11,6 +11,10 @@ use behavior::{
     ItemSettlement, SettledItem,
 };
 
+use crate::templates::proxy::{
+    BufferedReplacementReports, PendingInitialInput, PendingReplacementInput,
+    ReplacementInputResolution, ReplacementReportMode,
+};
 use crate::templates::roster::RoleName;
 use crate::templates::worker::{
     PreparationTicket, StopKind, WorkerPreparationExpectation, WorkerPreparationOutcome,
@@ -898,7 +902,7 @@ where
         role: super::role::MemberRole<Role>,
         creation: CreationId,
         proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: crate::templates::proxy::ProxyOperationWitness,
+        pending: PendingInitialInput<Worker, Plan>,
     },
     AwaitingInitialOutcome {
         role: super::role::MemberRole<Role>,
@@ -936,6 +940,30 @@ where
         }
     }
 
+    fn authorization_count(&self) -> usize {
+        match self {
+            Self::InitialInputDispatched { .. } | Self::AwaitingInitialOutcome { .. } => 1,
+            Self::Stopped(_) | Self::Online(_) => 0,
+        }
+    }
+
+    fn accepts_early_initial_report(&self, child: CreationId) -> bool {
+        matches!(
+            self,
+            Self::InitialInputDispatched { creation, .. } if *creation == child
+        )
+    }
+
+    fn accept_early_initial_report(
+        &mut self,
+        report: crate::ProxyOutcome<Worker, Plan>,
+    ) -> Result<(), crate::ProxyOutcome<Worker, Plan>> {
+        match self {
+            Self::InitialInputDispatched { pending, .. } => pending.accept_report(report),
+            Self::Stopped(_) | Self::AwaitingInitialOutcome { .. } | Self::Online(_) => Err(report),
+        }
+    }
+
     fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
         match self {
             Self::Stopped(member) => member.live_proxy_role(child),
@@ -960,12 +988,12 @@ where
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             }) => Ok(Self::InitialInputDispatched {
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             }),
             RosterOwner::Starting(ProxyStartingMember::AwaitingProxyOutcome {
                 role,
@@ -1017,12 +1045,12 @@ where
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             } => RosterOwner::Starting(ProxyStartingMember::InputDispatched {
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             }),
             Self::AwaitingInitialOutcome {
                 role,
@@ -1144,12 +1172,16 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    InputPending(crate::templates::proxy::ProxyOperationWitness),
+    InputPending(PendingReplacementInput<Worker, Plan>),
     OutcomePending(ProxyOperationId),
-    OutcomeReturned(ReplacementOutcome<Worker, Plan>),
+    OutcomeReturned {
+        outcome: ReplacementOutcome<Worker, Plan>,
+        successor_stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
+    },
     InputRejected {
         operation: ProxyOperation<behavior::Here, Worker, Plan>,
         reason: ChildInputReason,
+        contradictory: Vec<crate::ProxyOutcome<Worker, Plan>>,
     },
 }
 
@@ -1168,6 +1200,7 @@ where
         stopped: ChildStopped<BehaviorAddr<Worker>>,
         worker: WorkerAttempt,
         readiness: Plan::Ready,
+        successor_stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
         recovery: RecoveryTicket,
     },
     InputRejected {
@@ -1179,6 +1212,7 @@ where
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
         operation: ProxyOperation<behavior::Here, Worker, Plan>,
         reason: ChildInputReason,
+        contradictory: Vec<crate::ProxyOutcome<Worker, Plan>>,
         recovery: RecoveryTicket,
     },
     ProxyFailed {
@@ -1527,10 +1561,10 @@ where
 
     fn authorization_count(&self) -> usize {
         match self {
-            Self::Waiting { .. } => 0,
+            Self::Waiting { member, .. } => member.authorization_count(),
             Self::Replacing { replacement, .. } => match replacement.response {
                 ReplacementResponse::InputPending(_) | ReplacementResponse::OutcomePending(_) => 1,
-                ReplacementResponse::OutcomeReturned(_)
+                ReplacementResponse::OutcomeReturned { .. }
                 | ReplacementResponse::InputRejected { .. } => 0,
             },
         }
@@ -1550,6 +1584,7 @@ where
                 stopped,
             }) => {
                 let (witness, operation) = ProxyOperation::replacement(creation, submission);
+                let pending = PendingReplacementInput::new(witness, worker.clone());
                 (
                     Self::Replacing {
                         role,
@@ -1559,7 +1594,7 @@ where
                             previous: worker,
                             readiness,
                             stopped: Some(stopped),
-                            response: ReplacementResponse::InputPending(witness),
+                            response: ReplacementResponse::InputPending(pending),
                         },
                     },
                     Some(operation),
@@ -1573,6 +1608,7 @@ where
                 readiness,
             }) => {
                 let (witness, operation) = ProxyOperation::replacement(creation, submission);
+                let pending = PendingReplacementInput::new(witness, worker.clone());
                 (
                     Self::Replacing {
                         role,
@@ -1582,7 +1618,7 @@ where
                             previous: worker,
                             readiness,
                             stopped: None,
-                            response: ReplacementResponse::InputPending(witness),
+                            response: ReplacementResponse::InputPending(pending),
                         },
                     },
                     Some(operation),
@@ -1677,29 +1713,38 @@ where
                 }))
             }
             (
-                Self::Replacing {
-                    role,
-                    creation,
-                    proxy,
-                    replacement,
+                Self::Waiting {
+                    member:
+                        RecoveryParticipant::InitialInputDispatched {
+                            role,
+                            creation,
+                            proxy,
+                            mut pending,
+                        },
+                    submission,
                 },
-                crate::ProxyOutcome::Replacement { outcome },
-            ) if creation == report.child => match replacement.accept_outcome(outcome) {
-                Ok(replacement) => Ok(Self::replacement_progress(
-                    role,
-                    creation,
-                    proxy,
-                    replacement,
-                    recovery,
-                )),
-                Err((replacement, outcome)) => Err((
-                    Self::Replacing {
+                outcome,
+            ) if creation == report.child => match pending.accept_report(outcome) {
+                Ok(()) => Ok(ControlFlow::Continue(Self::Waiting {
+                    member: RecoveryParticipant::InitialInputDispatched {
                         role,
                         creation,
                         proxy,
-                        replacement,
+                        pending,
                     },
-                    ChildReport::new(report.child, crate::ProxyOutcome::Replacement { outcome }),
+                    submission,
+                })),
+                Err(outcome) => Err((
+                    Self::Waiting {
+                        member: RecoveryParticipant::InitialInputDispatched {
+                            role,
+                            creation,
+                            proxy,
+                            pending,
+                        },
+                        submission,
+                    },
+                    ChildReport::new(report.child, outcome),
                 )),
             },
             (
@@ -1709,9 +1754,41 @@ where
                     proxy,
                     replacement,
                 },
+                crate::ProxyOutcome::Replacement { outcome },
+            ) if creation == report.child => {
+                match replacement.accept_outcome(ReplacementReportMode::Operating, outcome) {
+                    Ok(replacement) => Ok(Self::replacement_progress(
+                        role,
+                        creation,
+                        proxy,
+                        replacement,
+                        recovery,
+                    )),
+                    Err((replacement, outcome)) => Err((
+                        Self::Replacing {
+                            role,
+                            creation,
+                            proxy,
+                            replacement,
+                        },
+                        ChildReport::new(report.child, crate::ProxyOutcome::Replacement { outcome }),
+                    )),
+                }
+            }
+            (
+                Self::Replacing {
+                    role,
+                    creation,
+                    proxy,
+                    replacement,
+                },
                 crate::ProxyOutcome::WorkerStopped { worker, stopped },
             ) if creation == report.child => {
-                match replacement.accept_worker_stop(worker, stopped) {
+                match replacement.accept_worker_stop(
+                    ReplacementReportMode::Operating,
+                    worker,
+                    stopped,
+                ) {
                     Ok(replacement) => Ok(Self::replacement_progress(
                         role,
                         creation,
@@ -1753,14 +1830,18 @@ where
         match (stopped, response) {
             (
                 Some(stopped),
-                ReplacementResponse::OutcomeReturned(ReplacementOutcome::Resolved {
-                    result:
-                        crate::WorkerStartResult::Ready {
-                            attempt: worker,
-                            readiness,
+                ReplacementResponse::OutcomeReturned {
+                    outcome:
+                        ReplacementOutcome::Resolved {
+                            result:
+                                crate::WorkerStartResult::Ready {
+                                    attempt: worker,
+                                    readiness,
+                                },
+                            ..
                         },
-                    ..
-                }),
+                    successor_stopped,
+                },
             ) => ControlFlow::Break(ReplacementCompletion::Restarted {
                 role,
                 creation,
@@ -1769,33 +1850,44 @@ where
                 stopped,
                 worker,
                 readiness,
+                successor_stopped,
                 recovery,
             }),
-            (Some(stopped), ReplacementResponse::OutcomeReturned(outcome)) => {
-                ControlFlow::Break(ReplacementCompletion::ProxyFailed {
-                    role,
-                    creation,
-                    proxy,
-                    previous,
-                    previous_readiness,
-                    stopped,
+            (
+                Some(stopped),
+                ReplacementResponse::OutcomeReturned {
                     outcome,
-                    recovery,
-                })
-            }
-            (stopped, ReplacementResponse::InputRejected { operation, reason }) => {
-                ControlFlow::Break(ReplacementCompletion::InputRejected {
-                    role,
-                    creation,
-                    proxy,
-                    previous,
-                    previous_readiness,
-                    stopped,
+                    successor_stopped: _,
+                },
+            ) => ControlFlow::Break(ReplacementCompletion::ProxyFailed {
+                role,
+                creation,
+                proxy,
+                previous,
+                previous_readiness,
+                stopped,
+                outcome,
+                recovery,
+            }),
+            (
+                stopped,
+                ReplacementResponse::InputRejected {
                     operation,
                     reason,
-                    recovery,
-                })
-            }
+                    contradictory,
+                },
+            ) => ControlFlow::Break(ReplacementCompletion::InputRejected {
+                role,
+                creation,
+                proxy,
+                previous,
+                previous_readiness,
+                stopped,
+                operation,
+                reason,
+                contradictory,
+                recovery,
+            }),
             (stopped, response) => ControlFlow::Continue(Self::Replacing {
                 role,
                 creation,
@@ -1828,7 +1920,7 @@ where
             stopped,
             response,
         } = self;
-        let ReplacementResponse::InputPending(witness) = response else {
+        let ReplacementResponse::InputPending(pending) = response else {
             return Err((
                 Self {
                     previous,
@@ -1839,61 +1931,190 @@ where
                 settlement,
             ));
         };
-        match settlement {
-            SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => {
-                match witness.admit_receipt(receipt) {
-                    Ok(receipt) => {
-                        let (_, _, operation) = receipt.into_parts();
-                        Ok(Self {
-                            previous,
-                            readiness,
-                            stopped,
-                            response: ReplacementResponse::OutcomePending(operation),
-                        })
-                    }
-                    Err((witness, receipt)) => Err((
-                        Self {
-                            previous,
-                            readiness,
-                            stopped,
-                            response: ReplacementResponse::InputPending(witness),
-                        },
-                        SettledItem::Attempted(ItemSettlement::Accepted(receipt)),
-                    )),
-                }
-            }
-            SettledItem::Attempted(ItemSettlement::Rejected {
-                item: operation,
-                reason,
-            }) => match witness.admit_rejection(operation, reason) {
-                Ok((operation, reason)) => Ok(Self {
-                    previous,
-                    readiness,
-                    stopped,
-                    response: ReplacementResponse::InputRejected { operation, reason },
-                }),
-                Err((witness, operation, reason)) => Err((
-                    Self {
-                        previous,
-                        readiness,
-                        stopped,
-                        response: ReplacementResponse::InputPending(witness),
-                    },
-                    SettledItem::Attempted(ItemSettlement::Rejected {
-                        item: operation,
-                        reason,
-                    }),
-                )),
-            },
-            settlement @ (SettledItem::Attempted(
-                ItemSettlement::Blocked { .. } | ItemSettlement::Corrupt { .. },
-            )
-            | SettledItem::Unattempted(_)) => Err((
+        if matches!(
+            &settlement,
+            SettledItem::Attempted(
+                ItemSettlement::Blocked { .. } | ItemSettlement::Corrupt { .. }
+            ) | SettledItem::Unattempted(_)
+        ) {
+            return Err((
                 Self {
                     previous,
                     readiness,
                     stopped,
-                    response: ReplacementResponse::InputPending(witness),
+                    response: ReplacementResponse::InputPending(pending),
+                },
+                settlement,
+            ));
+        }
+        match pending.settle(settlement) {
+            Ok(ReplacementInputResolution::Accepted { receipt, reports }) => {
+                let (_, _, operation) = receipt.into_parts();
+                let response = match reports {
+                    BufferedReplacementReports::None => ReplacementResponse::OutcomePending(operation),
+                    BufferedReplacementReports::Outcome { outcome } => {
+                        drop(operation);
+                        ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: None,
+                        }
+                    }
+                    BufferedReplacementReports::ReadyThenStopped {
+                        outcome,
+                        worker: _,
+                        stopped: successor_stopped,
+                    } => {
+                        drop(operation);
+                        ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: Some(successor_stopped),
+                        }
+                    }
+                };
+                Ok(Self {
+                    previous,
+                    readiness,
+                    stopped,
+                    response,
+                })
+            }
+            Ok(ReplacementInputResolution::Rejected {
+                settlement:
+                    SettledItem::Attempted(ItemSettlement::Rejected {
+                        item: operation,
+                        reason,
+                    }),
+                contradictory,
+            }) => Ok(Self {
+                previous,
+                readiness,
+                stopped,
+                response: ReplacementResponse::InputRejected {
+                    operation,
+                    reason,
+                    contradictory: contradictory.into_vec(),
+                },
+            }),
+            Ok(ReplacementInputResolution::Rejected {
+                settlement: SettledItem::Attempted(ItemSettlement::Accepted(_)),
+                ..
+            }) => unreachable!("accepted settlements enter ReplacementInputResolution::Accepted"),
+            Ok(ReplacementInputResolution::Rejected {
+                settlement:
+                    SettledItem::Attempted(
+                        ItemSettlement::Blocked { .. } | ItemSettlement::Corrupt { .. },
+                    )
+                    | SettledItem::Unattempted(_),
+                ..
+            }) => unreachable!("uncompleted settlements return before pending.settle"),
+            Err((pending, settlement)) => Err((
+                Self {
+                    previous,
+                    readiness,
+                    stopped,
+                    response: ReplacementResponse::InputPending(pending),
+                },
+                settlement,
+            )),
+        }
+    }
+
+    pub(super) fn accept_shutdown_operation(
+        self,
+        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+    ) -> Result<
+        (
+            Result<Self, ProxyInputResult<behavior::Here, Worker, Plan>>,
+            Vec<crate::ProxyOutcome<Worker, Plan>>,
+        ),
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
+        let Self {
+            previous,
+            readiness,
+            stopped,
+            response,
+        } = self;
+        let ReplacementResponse::InputPending(pending) = response else {
+            return Err((
+                Self {
+                    previous,
+                    readiness,
+                    stopped,
+                    response,
+                },
+                settlement,
+            ));
+        };
+        match pending.settle(settlement) {
+            Ok(ReplacementInputResolution::Accepted { receipt, reports }) => {
+                let (_, _, operation) = receipt.into_parts();
+                let response = match reports {
+                    BufferedReplacementReports::None => ReplacementResponse::OutcomePending(operation),
+                    BufferedReplacementReports::Outcome { outcome } => {
+                        drop(operation);
+                        ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: None,
+                        }
+                    }
+                    BufferedReplacementReports::ReadyThenStopped {
+                        outcome,
+                        worker: _,
+                        stopped: successor_stopped,
+                    } => {
+                        drop(operation);
+                        ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: Some(successor_stopped),
+                        }
+                    }
+                };
+                Ok((
+                    Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response,
+                    }),
+                    Vec::new(),
+                ))
+            }
+            Ok(ReplacementInputResolution::Rejected {
+                settlement:
+                    SettledItem::Attempted(ItemSettlement::Rejected {
+                        item: operation,
+                        reason,
+                    }),
+                contradictory,
+            }) => Ok((
+                Ok(Self {
+                    previous,
+                    readiness,
+                    stopped,
+                    response: ReplacementResponse::InputRejected {
+                        operation,
+                        reason,
+                        contradictory: Vec::new(),
+                    },
+                }),
+                contradictory.into_vec(),
+            )),
+            Ok(ReplacementInputResolution::Rejected {
+                settlement,
+                contradictory,
+            }) => {
+                drop(previous);
+                drop(readiness);
+                drop(stopped);
+                Ok((Err(settlement), contradictory.into_vec()))
+            }
+            Err((pending, settlement)) => Err((
+                Self {
+                    previous,
+                    readiness,
+                    stopped,
+                    response: ReplacementResponse::InputPending(pending),
                 },
                 settlement,
             )),
@@ -1902,6 +2123,7 @@ where
 
     pub(super) fn accept_outcome(
         self,
+        mode: ReplacementReportMode,
         outcome: ReplacementOutcome<Worker, Plan>,
     ) -> Result<Self, (Self, ReplacementOutcome<Worker, Plan>)> {
         let Self {
@@ -1910,40 +2132,91 @@ where
             stopped,
             response,
         } = self;
-        let ReplacementResponse::OutcomePending(operation) = response else {
-            return Err((
+        match response {
+            ReplacementResponse::InputPending(mut pending) => {
+                match pending.accept_report(mode, crate::ProxyOutcome::Replacement { outcome }) {
+                    Ok(()) => Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: ReplacementResponse::InputPending(pending),
+                    }),
+                    Err(crate::ProxyOutcome::Replacement { outcome }) => Err((
+                        Self {
+                            previous,
+                            readiness,
+                            stopped,
+                            response: ReplacementResponse::InputPending(pending),
+                        },
+                        outcome,
+                    )),
+                    Err(
+                        crate::ProxyOutcome::Initial { .. }
+                        | crate::ProxyOutcome::WorkerStopped { .. }
+                        | crate::ProxyOutcome::Unavailable { .. },
+                    ) => unreachable!("PendingReplacementInput returns the submitted Replacement"),
+                }
+            }
+            ReplacementResponse::OutcomePending(operation) => match (&outcome, mode) {
+                (ReplacementOutcome::NotReplaceable { .. }, _) => {
+                    drop(operation);
+                    Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: None,
+                        },
+                    })
+                }
+                (
+                    ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
+                    | ReplacementOutcome::Resolved { replaces, .. },
+                    _,
+                ) if replaces == &previous => {
+                    drop(operation);
+                    Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: None,
+                        },
+                    })
+                }
+                (
+                    ReplacementOutcome::CancelledBeforeBirth { replaces, .. },
+                    ReplacementReportMode::Retiring,
+                ) if replaces == &previous => {
+                    drop(operation);
+                    Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: ReplacementResponse::OutcomeReturned {
+                            outcome,
+                            successor_stopped: None,
+                        },
+                    })
+                }
+                _ => Err((
+                    Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: ReplacementResponse::OutcomePending(operation),
+                    },
+                    outcome,
+                )),
+            },
+            response => Err((
                 Self {
                     previous,
                     readiness,
                     stopped,
                     response,
-                },
-                outcome,
-            ));
-        };
-        match &outcome {
-            ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
-            | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
-            | ReplacementOutcome::Resolved { replaces, .. }
-                if replaces == &previous =>
-            {
-                drop(operation);
-                Ok(Self {
-                    previous,
-                    readiness,
-                    stopped,
-                    response: ReplacementResponse::OutcomeReturned(outcome),
-                })
-            }
-            ReplacementOutcome::NotReplaceable { .. }
-            | ReplacementOutcome::WorkerAttemptsExhausted { .. }
-            | ReplacementOutcome::CancelledBeforeBirth { .. }
-            | ReplacementOutcome::Resolved { .. } => Err((
-                Self {
-                    previous,
-                    readiness,
-                    stopped,
-                    response: ReplacementResponse::OutcomePending(operation),
                 },
                 outcome,
             )),
@@ -1952,6 +2225,7 @@ where
 
     pub(super) fn accept_worker_stop(
         self,
+        mode: ReplacementReportMode,
         worker: WorkerAttempt,
         stopped_worker: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Result<Self, (Self, WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)> {
@@ -1961,14 +2235,71 @@ where
             stopped,
             response,
         } = self;
-        match stopped {
-            None if worker == previous => Ok(Self {
+        if stopped.is_none() && worker == previous {
+            return Ok(Self {
                 previous,
                 readiness,
                 stopped: Some(stopped_worker),
                 response,
-            }),
-            stopped => Err((
+            });
+        }
+        match response {
+            ReplacementResponse::InputPending(mut pending) => {
+                match pending.accept_report(
+                    mode,
+                    crate::ProxyOutcome::WorkerStopped {
+                        worker,
+                        stopped: stopped_worker,
+                    },
+                ) {
+                    Ok(()) => Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: ReplacementResponse::InputPending(pending),
+                    }),
+                    Err(crate::ProxyOutcome::WorkerStopped {
+                        worker,
+                        stopped: stopped_worker,
+                    }) => Err((
+                        Self {
+                            previous,
+                            readiness,
+                            stopped,
+                            response: ReplacementResponse::InputPending(pending),
+                        },
+                        worker,
+                        stopped_worker,
+                    )),
+                    Err(
+                        crate::ProxyOutcome::Initial { .. }
+                        | crate::ProxyOutcome::Replacement { .. }
+                        | crate::ProxyOutcome::Unavailable { .. },
+                    ) => unreachable!("PendingReplacementInput returns the submitted WorkerStopped"),
+                }
+            }
+            ReplacementResponse::OutcomeReturned {
+                outcome,
+                successor_stopped: None,
+            } if matches!(
+                &outcome,
+                ReplacementOutcome::Resolved {
+                    result: crate::WorkerStartResult::Ready { attempt, .. },
+                    ..
+                } if attempt == &worker
+            ) =>
+            {
+                Ok(Self {
+                    previous,
+                    readiness,
+                    stopped,
+                    response: ReplacementResponse::OutcomeReturned {
+                        outcome,
+                        successor_stopped: Some(stopped_worker),
+                    },
+                })
+            }
+            response => Err((
                 Self {
                     previous,
                     readiness,
@@ -2427,7 +2758,7 @@ where
 
     pub(super) fn authorization_count(&self) -> usize {
         match self {
-            Self::Preparing(_) => 0,
+            Self::Preparing(recovery) => recovery.authorization_count(),
             Self::Admitted(recovery) => recovery.authorization_count(),
         }
     }
@@ -2534,6 +2865,24 @@ where
         for declaration in 0..owners.len() {
             let owner = owners.remove(declaration);
             match owner {
+                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(mut recovery)) => {
+                    match recovery.accept_early_initial_report(report) {
+                        Ok(()) => {
+                            owners.insert(
+                                declaration,
+                                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
+                            );
+                            return Ok(ControlFlow::Continue(Self::Operating(owners)));
+                        }
+                        Err(returned) => {
+                            owners.insert(
+                                declaration,
+                                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
+                            );
+                            report = returned;
+                        }
+                    }
+                }
                 RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
                     match recovery.accept_recovery_report(report) {
                         Ok(ControlFlow::Continue(recovery)) => {
@@ -2690,6 +3039,31 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
+    fn authorization_count(&self) -> usize {
+        self.before_trigger
+            .iter()
+            .chain(&self.after_trigger)
+            .map(RecoveryParticipant::authorization_count)
+            .sum()
+    }
+
+    fn accept_early_initial_report(
+        &mut self,
+        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
+    ) -> Result<(), ChildReport<crate::ProxyOutcome<Worker, Plan>>> {
+        if let Some(participant) = self
+            .before_trigger
+            .iter_mut()
+            .chain(&mut self.after_trigger)
+            .find(|participant| participant.accepts_early_initial_report(report.child))
+        {
+            return participant
+                .accept_early_initial_report(report.report)
+                .map_err(|outcome| ChildReport::new(report.child, outcome));
+        }
+        Err(report)
+    }
+
     pub(super) fn begin<Source, PreparationReturn>(
         preparation: RecoveryPreparation<Source>,
         before_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,

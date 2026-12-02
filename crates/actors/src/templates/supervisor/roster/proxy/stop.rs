@@ -88,6 +88,10 @@ where
         self.role.role()
     }
 
+    pub(in super::super) const fn creation(&self) -> CreationId {
+        self.creation
+    }
+
     pub(in super::super) fn begin(
         role: MemberRole<Role>,
         creation: CreationId,
@@ -269,6 +273,10 @@ where
 
     pub(in super::super) fn accepts_child(&self, child: CreationId) -> bool {
         self.stopped.child == child
+    }
+
+    pub(in super::super) const fn stopped(&self) -> &ChildStopped<BehaviorAddr<Worker>> {
+        &self.stopped
     }
 }
 

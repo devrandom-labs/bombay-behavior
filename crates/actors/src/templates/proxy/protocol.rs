@@ -215,16 +215,20 @@ where
         shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
-    /// Initialization stopped after the worker was committed.
+    /// Initialization stopped after the worker was committed, either before or
+    /// during owner shutdown.
     InitializationStopped {
         startup: P,
+        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         observed: Option<ChildStopped<BehaviorAddr<W>>>,
         returned: ChildStopped<BehaviorAddr<W>>,
     },
-    /// Initialization completed, but an exact worker stop prevented startup.
+    /// Initialization completed, but an exact worker stop or owner shutdown
+    /// prevented startup.
     InitializationCompleted {
         permit: StartupPermit<W>,
         startup: P,
+        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
     /// The startup request was rejected before the plan ran.
@@ -240,9 +244,11 @@ where
         shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
-    /// Startup completed, but an exact worker stop prevented availability.
+    /// Startup completed, but an exact worker stop or owner shutdown prevented
+    /// availability.
     StartupCompleted {
         readiness: P::Ready,
+        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
 }

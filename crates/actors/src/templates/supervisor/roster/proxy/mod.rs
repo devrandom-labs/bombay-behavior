@@ -25,7 +25,7 @@ pub(super) use crate::templates::proxy_creation::{
     identity as proxy_settlement_identity, resolve as resolve_proxy_creation,
 };
 pub(super) use outcome::InitialProxyDecision;
-pub(super) use start::ProxyStartingMember;
+pub(super) use start::{ProxyStartingMember, SettledInitialOperation};
 pub(super) use stop::{ProxyStoppingMember, RetiredProxyMember};
 
 pub(super) enum FixedRoster<Role, Worker, Plan>

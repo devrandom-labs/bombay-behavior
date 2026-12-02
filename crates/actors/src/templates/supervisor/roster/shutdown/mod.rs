@@ -32,6 +32,19 @@ use super::{ActorDrainPolicy, StartupPlan};
 use crate::templates::drain::ShutdownDeadline;
 use crate::templates::schedule::ScheduleKey;
 pub(super) use member::{FixedProxyOwnership, FixedShutdownMember};
+use member::MemberShutdownOperationAccepted;
+
+pub(super) struct ShutdownOperationAccepted<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(super) shutdown: FixedShutdown<Role, Worker, Plan>,
+    pub(super) child: Option<CreationId>,
+    pub(super) contradictory: Vec<ProxyOutcome<Worker, Plan>>,
+}
 
 pub(super) struct FixedShutdown<Role, Worker, Plan>
 where
@@ -136,12 +149,12 @@ where
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             } => (
                 role,
                 creation,
                 proxy,
-                FixedProxyOwnership::InitialInputDispatched { witness, prepared },
+                FixedProxyOwnership::InitialInputDispatched { pending, prepared },
             ),
             Self::AwaitingInitialOutcome {
                 role,
@@ -359,7 +372,7 @@ where
                     role,
                     creation,
                     proxy,
-                    witness,
+                    pending,
                 }) => {
                     let position = role.position();
                     let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
@@ -367,7 +380,7 @@ where
                     FixedShutdownMember::Proxy {
                         proxy: ControlFlow::Continue(proxy),
                         ownership: FixedProxyOwnership::InitialInputDispatched {
-                            witness,
+                            pending,
                             prepared: None,
                         },
                         preparation,
@@ -388,6 +401,20 @@ where
                             operation,
                             prepared: None,
                         },
+                        preparation,
+                    }
+                }
+                RosterOwner::Starting(ProxyStartingMember::ProxyOutcomeFailed {
+                    role,
+                    creation,
+                    proxy,
+                }) => {
+                    let position = role.position();
+                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
+                    operations.push((position, shutdown));
+                    FixedShutdownMember::Proxy {
+                        proxy: ControlFlow::Continue(proxy),
+                        ownership: FixedProxyOwnership::Unavailable,
                         preparation,
                     }
                 }
@@ -924,7 +951,10 @@ where
     pub(super) fn accept_operation(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+    ) -> Result<
+        ShutdownOperationAccepted<Role, Worker, Plan>,
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
         let Self {
             members,
             unrouted_proxies,
@@ -936,14 +966,22 @@ where
         let mut settlement = settlement;
         while let Some(member) = remaining_members.next() {
             match member.accept_operation(settlement) {
-                Ok(member) => {
+                Ok(MemberShutdownOperationAccepted {
+                    member,
+                    child,
+                    contradictory,
+                }) => {
                     members.push(member);
                     members.extend(remaining_members);
-                    return Ok(Self {
-                        members,
-                        unrouted_proxies,
-                        cancelled_recoveries,
-                        deadline,
+                    return Ok(ShutdownOperationAccepted {
+                        shutdown: Self {
+                            members,
+                            unrouted_proxies,
+                            cancelled_recoveries,
+                            deadline,
+                        },
+                        child,
+                        contradictory,
                     });
                 }
                 Err((member, returned)) => {

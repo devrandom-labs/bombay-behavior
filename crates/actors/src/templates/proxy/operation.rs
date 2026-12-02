@@ -1,6 +1,7 @@
 //! Exact owner input and settlement for one stable proxy.
 
 use core::marker::PhantomData;
+use core::mem;
 use std::sync::Arc;
 
 use behavior::{
@@ -9,9 +10,12 @@ use behavior::{
     Never, SettledItem, SourceAction,
 };
 
-use crate::WorkerSubmission;
+use crate::{ChildStopped, StopOnShutdown, WorkerSubmission};
 
-use super::{ProxyControl, StableProxy, StartupPlan};
+use super::{
+    InitialWorkerOutcome, ProxyControl, ProxyOutcome, ReplacementOutcome, StableProxy, StartupPlan,
+    WorkerAttempt, WorkerStartResult,
+};
 
 /// Affine correlation returned after one stable-proxy input is accepted.
 #[must_use = "a proxy operation ID must return through settlement or retire outward"]
@@ -104,6 +108,378 @@ impl ProxyOperationWitness {
             Ok((operation, reason))
         } else {
             Err((self, operation, reason))
+        }
+    }
+}
+
+pub(crate) enum BufferedInitialReports<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    None,
+    Outcome {
+        outcome: InitialWorkerOutcome<Worker, Plan>,
+    },
+    ReadyThenStopped {
+        outcome: InitialWorkerOutcome<Worker, Plan>,
+        worker: WorkerAttempt,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    },
+}
+
+impl<Worker, Plan> BufferedInitialReports<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    pub(crate) fn into_vec(self) -> Vec<ProxyOutcome<Worker, Plan>> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Outcome { outcome } => vec![ProxyOutcome::Initial { outcome }],
+            Self::ReadyThenStopped {
+                outcome,
+                worker,
+                stopped,
+            } => vec![
+                ProxyOutcome::Initial { outcome },
+                ProxyOutcome::WorkerStopped { worker, stopped },
+            ],
+        }
+    }
+}
+
+pub(crate) enum InitialInputResolution<Source, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    Accepted {
+        receipt: ProxyInputReceipt<Worker, Plan>,
+        reports: BufferedInitialReports<Worker, Plan>,
+    },
+    Rejected {
+        settlement: ProxyInputResult<Source, Worker, Plan>,
+        contradictory: BufferedInitialReports<Worker, Plan>,
+    },
+}
+
+pub(crate) struct PendingInitialInput<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    witness: ProxyOperationWitness,
+    reports: BufferedInitialReports<Worker, Plan>,
+}
+
+impl<Worker, Plan> PendingInitialInput<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    pub(crate) const fn new(witness: ProxyOperationWitness) -> Self {
+        Self {
+            witness,
+            reports: BufferedInitialReports::None,
+        }
+    }
+
+    pub(crate) const fn reports(&self) -> &BufferedInitialReports<Worker, Plan> {
+        &self.reports
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (ProxyOperationWitness, BufferedInitialReports<Worker, Plan>) {
+        (self.witness, self.reports)
+    }
+
+    pub(crate) fn accept_report(
+        &mut self,
+        report: ProxyOutcome<Worker, Plan>,
+    ) -> Result<(), ProxyOutcome<Worker, Plan>> {
+        let current = mem::replace(&mut self.reports, BufferedInitialReports::None);
+        match (current, report) {
+            (BufferedInitialReports::None, ProxyOutcome::Initial { outcome }) => {
+                self.reports = BufferedInitialReports::Outcome { outcome };
+                Ok(())
+            }
+            (
+                BufferedInitialReports::Outcome { outcome },
+                ProxyOutcome::WorkerStopped { worker, stopped },
+            ) if matches!(
+                &outcome,
+                InitialWorkerOutcome::Resolved {
+                    result: WorkerStartResult::Ready { attempt, .. },
+                } if attempt == &worker
+            ) =>
+            {
+                self.reports = BufferedInitialReports::ReadyThenStopped {
+                    outcome,
+                    worker,
+                    stopped,
+                };
+                Ok(())
+            }
+            (existing, report) => {
+                self.reports = existing;
+                Err(report)
+            }
+        }
+    }
+
+    pub(crate) fn settle<Source>(
+        self,
+        input: ProxyInputResult<Source, Worker, Plan>,
+    ) -> Result<
+        InitialInputResolution<Source, Worker, Plan>,
+        (Self, ProxyInputResult<Source, Worker, Plan>),
+    >
+    where
+        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    {
+        match self.witness.admit(input) {
+            Err((witness, input)) => Err((
+                Self {
+                    witness,
+                    reports: self.reports,
+                },
+                input,
+            )),
+            Ok(SettledItem::Attempted(ItemSettlement::Accepted(receipt))) => {
+                Ok(InitialInputResolution::Accepted {
+                    receipt,
+                    reports: self.reports,
+                })
+            }
+            Ok(settlement) => Ok(InitialInputResolution::Rejected {
+                settlement,
+                contradictory: self.reports,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ReplacementReportMode {
+    Operating,
+    Retiring,
+}
+
+pub(crate) enum BufferedReplacementReports<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    None,
+    Outcome {
+        outcome: ReplacementOutcome<Worker, Plan>,
+    },
+    ReadyThenStopped {
+        outcome: ReplacementOutcome<Worker, Plan>,
+        worker: WorkerAttempt,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    },
+}
+
+impl<Worker, Plan> BufferedReplacementReports<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    pub(crate) fn into_vec(self) -> Vec<ProxyOutcome<Worker, Plan>> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Outcome { outcome } => vec![ProxyOutcome::Replacement { outcome }],
+            Self::ReadyThenStopped {
+                outcome,
+                worker,
+                stopped,
+            } => vec![
+                ProxyOutcome::Replacement { outcome },
+                ProxyOutcome::WorkerStopped { worker, stopped },
+            ],
+        }
+    }
+}
+
+pub(crate) enum ReplacementInputResolution<Source, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    Accepted {
+        receipt: ProxyInputReceipt<Worker, Plan>,
+        reports: BufferedReplacementReports<Worker, Plan>,
+    },
+    Rejected {
+        settlement: ProxyInputResult<Source, Worker, Plan>,
+        contradictory: BufferedReplacementReports<Worker, Plan>,
+    },
+}
+
+pub(crate) struct PendingReplacementInput<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    witness: ProxyOperationWitness,
+    expected_predecessor: WorkerAttempt,
+    reports: BufferedReplacementReports<Worker, Plan>,
+}
+
+impl<Worker, Plan> PendingReplacementInput<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StopOnShutdown<Worker>:
+        Behavior<Protocol = Worker::Protocol, Ph = Worker::Ph, Birth = Worker::Birth>,
+{
+    pub(crate) const fn new(
+        witness: ProxyOperationWitness,
+        expected_predecessor: WorkerAttempt,
+    ) -> Self {
+        Self {
+            witness,
+            expected_predecessor,
+            reports: BufferedReplacementReports::None,
+        }
+    }
+
+    pub(crate) const fn expected_predecessor(&self) -> &WorkerAttempt {
+        &self.expected_predecessor
+    }
+
+    pub(crate) const fn reports(&self) -> &BufferedReplacementReports<Worker, Plan> {
+        &self.reports
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ProxyOperationWitness,
+        WorkerAttempt,
+        BufferedReplacementReports<Worker, Plan>,
+    ) {
+        (self.witness, self.expected_predecessor, self.reports)
+    }
+
+    pub(crate) fn accept_report(
+        &mut self,
+        mode: ReplacementReportMode,
+        report: ProxyOutcome<Worker, Plan>,
+    ) -> Result<(), ProxyOutcome<Worker, Plan>> {
+        let current = mem::replace(&mut self.reports, BufferedReplacementReports::None);
+        match (current, report) {
+            (BufferedReplacementReports::None, ProxyOutcome::Replacement { outcome }) => {
+                match (&outcome, mode) {
+                    (ReplacementOutcome::NotReplaceable { .. }, _) => {
+                        self.reports = BufferedReplacementReports::Outcome { outcome };
+                        Ok(())
+                    }
+                    (
+                        ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
+                        | ReplacementOutcome::Resolved { replaces, .. },
+                        _,
+                    ) if replaces == &self.expected_predecessor => {
+                        self.reports = BufferedReplacementReports::Outcome { outcome };
+                        Ok(())
+                    }
+                    (
+                        ReplacementOutcome::CancelledBeforeBirth { replaces, .. },
+                        ReplacementReportMode::Retiring,
+                    ) if replaces == &self.expected_predecessor => {
+                        self.reports = BufferedReplacementReports::Outcome { outcome };
+                        Ok(())
+                    }
+                    _ => Err(ProxyOutcome::Replacement { outcome }),
+                }
+            }
+            (
+                BufferedReplacementReports::Outcome { outcome },
+                ProxyOutcome::WorkerStopped { worker, stopped },
+            ) if matches!(
+                &outcome,
+                ReplacementOutcome::Resolved {
+                    result: WorkerStartResult::Ready { attempt, .. },
+                    ..
+                } if attempt == &worker
+            ) =>
+            {
+                self.reports = BufferedReplacementReports::ReadyThenStopped {
+                    outcome,
+                    worker,
+                    stopped,
+                };
+                Ok(())
+            }
+            (existing, report) => {
+                self.reports = existing;
+                Err(report)
+            }
+        }
+    }
+
+    pub(crate) fn settle<Source>(
+        self,
+        input: ProxyInputResult<Source, Worker, Plan>,
+    ) -> Result<
+        ReplacementInputResolution<Source, Worker, Plan>,
+        (Self, ProxyInputResult<Source, Worker, Plan>),
+    >
+    where
+        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    {
+        match self.witness.admit(input) {
+            Err((witness, input)) => Err((
+                Self {
+                    witness,
+                    expected_predecessor: self.expected_predecessor,
+                    reports: self.reports,
+                },
+                input,
+            )),
+            Ok(SettledItem::Attempted(ItemSettlement::Accepted(receipt))) => {
+                Ok(ReplacementInputResolution::Accepted {
+                    receipt,
+                    reports: self.reports,
+                })
+            }
+            Ok(settlement) => Ok(ReplacementInputResolution::Rejected {
+                settlement,
+                contradictory: self.reports,
+            }),
         }
     }
 }
