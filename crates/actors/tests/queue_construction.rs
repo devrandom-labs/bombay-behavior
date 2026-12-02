@@ -1,14 +1,29 @@
-use behavior::{Actions, Address, CreationKind, EndpointAddress, Protocol};
+#![deny(
+    clippy::needless_pass_by_value,
+    clippy::unnecessary_wraps,
+    clippy::unused_self
+)]
+
+use core::convert::Infallible;
+use core::marker::PhantomData;
+use core::time::Duration;
 use std::cell::Cell;
+use std::sync::Arc;
+
+use behavior::{Actions, Address, CreationKind, EndpointAddress, Never, Protocol};
 mod installed_control;
 use behavior_actors::Activate as _;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, pool_worker,
+    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
+    pool_worker,
 };
-use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{
+    ImmediateStartup, InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease,
+    StartupLimit, WorkerSource, WorkerSubmission, role_factory,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RuntimeAddr(u64);
@@ -53,16 +68,37 @@ enum SearchRole {
 struct SearchWorker;
 
 #[pool_worker(addr = RuntimeAddr, result = u16)]
-#[allow(
-    clippy::unused_self,
-    clippy::unnecessary_wraps,
-    reason = "the worker answers assignments through the owning Behavior contract"
-)]
 impl SearchWorker {
     fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
         let result = u16::from(*assignment.payload());
         Ok(Actions::cont().with_send(assignment.complete(result)))
     }
+}
+
+struct ClonedPoolSource<Role, Factory, Preparation> {
+    #[expect(dead_code, reason = "test source mirrors Bombay WorkerFactory storage")]
+    factory: Factory,
+    role: PhantomData<fn(&Role) -> Preparation>,
+}
+
+impl<Role, Factory, Preparation> ClonedPoolSource<Role, Factory, Preparation> {
+    const fn new(factory: Factory) -> Self {
+        Self {
+            factory,
+            role: PhantomData,
+        }
+    }
+}
+
+impl<Role, Factory, Preparation> WorkerSource<Role, SearchWorker, ImmediateStartup>
+    for ClonedPoolSource<Role, Factory, Preparation>
+where
+    Factory: FnMut(&Role) -> Preparation + Send,
+    Preparation: InitialWorkerPreparation<Worker = SearchWorker, Plan = ImmediateStartup>,
+    Preparation::Rejection: Send,
+{
+    type WorkerRejection = Preparation::Rejection;
+    type SourceRejection = Never;
 }
 
 #[test]
@@ -175,4 +211,38 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(*route, [173_u8, 179]);
     let returned = (rejection.workers.factory)(&SearchRole::Reserve);
     assert_eq!(returned, Ok(WorkerSubmission::immediate(SearchWorker)));
+}
+
+#[test]
+fn single_role_and_cloned_role_factory_infer_borrowed_role_without_duplicate_closure() {
+    let tag = Arc::new(7_u8);
+    let factory = role_factory(move |role| {
+        let _ = (*role, *tag);
+        WorkerSubmission::immediate(SearchWorker)
+    });
+    let pool = queue::new(
+        factory.clone(),
+        OrderedRoles::single(SearchRole::Primary),
+        queue::Config {
+            startup: StartupLimit::new(1).expect("one activation"),
+            recovery: PoolRecovery::permanent(
+                ClonedPoolSource::new(factory),
+                RecoveryPolicy {
+                    limit: RestartLimit::new(2, Duration::from_secs(30)),
+                    delay: RestartRelease::immediate(),
+                    failure: PoolFailureReaction::RetireRole,
+                },
+            ),
+            backlog: BacklogCapacity::new(2),
+            interruption: Interruption::Retry,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
+        },
+    )
+    .build()
+    .unwrap_or_else(|_| panic!("single role pool builds with cloned factory"));
+    let initialized = pool
+        .initialize()
+        .unwrap_or_else(|_| panic!("single role pool initializes"));
+    assert_eq!(initialized.actions.creates.len(), 1);
 }

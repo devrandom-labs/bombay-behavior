@@ -57,7 +57,8 @@ without importing a private pool phase.
 ## Responsibility
 
 `FifoPool` owns direct worker incarnations, one bounded global backlog,
-immutable admission order, direct assignment authority, completion correlation,
+immutable admission order, single-job queued cancellation of unexecuted backlog
+work, direct assignment authority, completion correlation,
 worker interruption, at-least-once retry or exact failure return, direct-worker
 restart policy, exactly one terminal customer outcome per accepted job, and
 complete shutdown extraction and drain.

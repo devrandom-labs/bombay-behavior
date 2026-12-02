@@ -520,7 +520,7 @@ where
                 let request = AssignWorker::new(current.recipient(), &correlation, assignment);
                 let binding = proposed.commit();
                 let obligation = CustomerJob {
-                    id: job,
+                    id: job.clone(),
                     admitted,
                     payload,
                     customer: KeyedCustomer {
@@ -554,7 +554,7 @@ where
             AdmissionTarget::Queue => {
                 let binding = proposed.commit();
                 let obligation = CustomerJob {
-                    id: job,
+                    id: job.clone(),
                     admitted,
                     payload,
                     customer: KeyedCustomer {

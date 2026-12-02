@@ -1,12 +1,12 @@
 #![no_main]
-//! Arbitrary direct-worker assignment, rejection, exit, and shutdown order.
+//! Arbitrary direct-worker assignment, rejection, cancellation, exit, and shutdown order.
 
 #[path = "installed_control.rs"]
 mod installed_control;
 
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::time::Instant;
 
@@ -15,11 +15,11 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{
-    AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool,
-    QueuedReturnReason,
+    AssignedReturnReason, FifoCancelReply, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind,
+    FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, Interruption,
+    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, Interruption, JobId,
     PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
@@ -70,7 +70,7 @@ impl EndpointAddress for RuntimeAddress {
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
-        installed.endpoint().clone()
+        *installed.endpoint()
     }
 }
 
@@ -82,8 +82,9 @@ enum Role {
 #[derive(Debug, Eq, PartialEq)]
 struct SearchWorker;
 
-type SearchPool =
-    Active<FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, MixedReplies>>;
+type SearchPool = Active<
+    FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, MixedReplies>,
+>;
 
 impl Protocol for SearchWorker {
     type Addr = RuntimeAddress;
@@ -144,12 +145,14 @@ fn ready_pool() -> (SearchPool, CreationId) {
         queue::Config {
             startup: StartupLimit::new(1).expect("one startup is valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
-            backlog: BacklogCapacity::new(0),
+            backlog: BacklogCapacity::new(1),
             interruption: Interruption::Retry,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
-    ).replies_by_address().build()
+    )
+    .replies_by_address()
+    .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs a pool"));
     let initialized = pool
         .initialize()
@@ -198,20 +201,21 @@ fn ready_pool() -> (SearchPool, CreationId) {
 }
 
 struct AcceptedWork {
-    job: u64,
-    assignment: AssignWorker<SearchWorker, u8>,
+    job: JobId,
+    assignment: Option<AssignWorker<SearchWorker, u8>>,
 }
 
-fn submit_work(pool: &mut SearchPool) -> AcceptedWork {
+fn submit_work(pool: &mut SearchPool, submission: u64, payload: u8) -> AcceptedWork {
     let customer = Recipient::<MessageProtocol<RuntimeAddress, FifoOutcome<Role, u8, u16>>>::global(
         RuntimeAddress(88),
     );
     let acted = pool
         .receive(
             RuntimeAddress(7),
-            FifoCommand::submit(SubmissionId::new(41), 37, customer),
+            FifoCommand::submit(SubmissionId::new(submission), payload, customer),
         )
         .unwrap_or_else(|_| panic!("ready worker accepts one job"));
+    assert_eq!(acted.sends.customer_outcomes.as_slice().len(), 1);
     let outcome = match acted
         .sends
         .customer_outcomes
@@ -225,16 +229,10 @@ fn submit_work(pool: &mut SearchPool) -> AcceptedWork {
     let (_, job) = outcome
         .into_accepted()
         .unwrap_or_else(|_| panic!("ready admission is accepted"));
-    let assignment = acted
-        .sends
-        .worker_assignments
-        .into_items()
-        .pop()
-        .expect("ready worker receives the accepted job");
-    AcceptedWork {
-        job: job.get(),
-        assignment,
-    }
+    let mut assignments = acted.sends.worker_assignments.into_items();
+    let assignment = assignments.pop();
+    assert!(assignments.is_empty());
+    AcceptedWork { job, assignment }
 }
 
 enum DeliveryCustody {
@@ -257,11 +255,14 @@ enum FuzzInput {
     ShutdownAccepted,
     ShutdownRejected,
     ReplayShutdown,
+    CancelFirstJob,
+    CancelSecondJob,
+    CancelForeignJob,
 }
 
 impl FuzzInput {
     const fn from_byte(byte: u8) -> Self {
-        match byte % 11 {
+        match byte % 14 {
             0 => Self::AcceptDelivery,
             1 => Self::Complete,
             2 => Self::RejectDelivery,
@@ -272,7 +273,10 @@ impl FuzzInput {
             7 => Self::Shutdown,
             8 => Self::ShutdownAccepted,
             9 => Self::ShutdownRejected,
-            _ => Self::ReplayShutdown,
+            10 => Self::ReplayShutdown,
+            11 => Self::CancelFirstJob,
+            12 => Self::CancelSecondJob,
+            _ => Self::CancelForeignJob,
         }
     }
 }
@@ -294,13 +298,15 @@ struct Scenario {
     pool: SearchPool,
     worker: CreationId,
     foreign_worker: CreationId,
-    job: u64,
+    first_job: JobId,
+    second_job: JobId,
+    foreign_job: JobId,
     delivery: DeliveryCustody,
     foreign_receipts: VecDeque<AssignmentReceipt>,
     foreign_completion: Option<Completion<u16>>,
     pending_shutdowns: VecDeque<ShutdownId>,
     stale_shutdowns: VecDeque<ShutdownId>,
-    terminal_jobs: BTreeSet<u64>,
+    terminal_jobs: HashSet<JobId>,
     progress: PoolProgress,
 }
 
@@ -310,7 +316,9 @@ impl Scenario {
             mut pool,
             worker,
             foreign_worker,
-            job,
+            first_job,
+            second_job,
+            foreign_job,
             delivery,
             mut foreign_receipts,
             mut foreign_completion,
@@ -319,6 +327,13 @@ impl Scenario {
             mut terminal_jobs,
             progress,
         } = self;
+        let cancel_target = match (progress, input) {
+            (PoolProgress::PoolStopped, _) => None,
+            (_, FuzzInput::CancelFirstJob) => Some(&first_job),
+            (_, FuzzInput::CancelSecondJob) => Some(&second_job),
+            (_, FuzzInput::CancelForeignJob) => Some(&foreign_job),
+            _ => None,
+        };
         let (delivery, selected) = match (delivery, input) {
             (DeliveryCustody::Emitted(action), FuzzInput::AcceptDelivery) => {
                 let (receipt, delivery) = accept_assignment(action);
@@ -342,13 +357,14 @@ impl Scenario {
             (DeliveryCustody::Emitted(action), FuzzInput::Complete) => {
                 let (receipt, delivery) = accept_assignment(action);
                 let assignment = delivery.message;
+                let result = u16::from(*assignment.payload()) + 100;
                 (
                     DeliveryCustody::CompletionBeforeDelivery { receipt },
                     Some((
                         CustomerEmission::MustWait,
                         pool.on(ChildReport::new(
                             worker,
-                            assignment.complete(137).into_inner(),
+                            assignment.complete(result).into_inner(),
                         )),
                     )),
                 )
@@ -370,16 +386,19 @@ impl Scenario {
                     )),
                 )
             }
-            (DeliveryCustody::Delivered(assignment), FuzzInput::Complete) => (
-                DeliveryCustody::Settled,
-                Some((
-                    CustomerEmission::MayFinish,
-                    pool.on(ChildReport::new(
-                        worker,
-                        assignment.complete(137).into_inner(),
+            (DeliveryCustody::Delivered(assignment), FuzzInput::Complete) => {
+                let result = u16::from(*assignment.payload()) + 100;
+                (
+                    DeliveryCustody::Settled,
+                    Some((
+                        CustomerEmission::MayFinish,
+                        pool.on(ChildReport::new(
+                            worker,
+                            assignment.complete(result).into_inner(),
+                        )),
                     )),
-                )),
-            ),
+                )
+            }
             (DeliveryCustody::CompletionBeforeDelivery { receipt }, FuzzInput::AcceptDelivery) => {
                 let accepted: ActionItemResult<AssignWorker<SearchWorker, u8>> =
                     SettledItem::Attempted(ItemSettlement::Accepted(receipt));
@@ -483,6 +502,16 @@ impl Scenario {
                 ),
                 None => (delivery, None),
             },
+            (delivery, _) if let Some(target) = cancel_target => (
+                delivery,
+                Some((
+                    CustomerEmission::MayFinish,
+                    pool.receive(
+                        RuntimeAddress(7),
+                        FifoCommand::cancel(target.clone(), Recipient::global(RuntimeAddress(89))),
+                    ),
+                )),
+            ),
             (delivery, _) => (delivery, None),
         };
         let Some((expected, acted)) = selected else {
@@ -490,7 +519,9 @@ impl Scenario {
                 pool,
                 worker,
                 foreign_worker,
-                job,
+                first_job,
+                second_job,
+                foreign_job,
                 delivery,
                 foreign_receipts,
                 foreign_completion,
@@ -505,15 +536,46 @@ impl Scenario {
         assert!(acted.sends.worker_observations.is_empty());
         assert!(acted.sends.worker_initializations.is_empty());
         assert!(acted.sends.worker_startups.is_empty());
-        assert!(acted.sends.worker_assignments.is_empty());
         assert!(acted.sends.worker_preparations.is_empty());
         assert!(acted.sends.restart_schedules.is_empty());
         assert!(acted.sends.diagnostics.len() <= 1);
 
+        let replies = acted.sends.cancel_replies.into_deliveries();
+        let cancelled = match (cancel_target, replies.as_slice()) {
+            (None, []) => None,
+            (Some(target), [ReplyDelivery::Logical(delivery)]) => {
+                assert_eq!(delivery.to.address(), RuntimeAddress(89));
+                match &delivery.message {
+                    FifoCancelReply::Removed { job: removed } => {
+                        assert_eq!(removed, target);
+                        assert_eq!(removed, &second_job);
+                        Some(removed)
+                    }
+                    FifoCancelReply::AlreadyAssigned { job } | FifoCancelReply::Stale { job } => {
+                        assert_eq!(job, target);
+                        assert_ne!(job, &foreign_job);
+                        None
+                    }
+                    FifoCancelReply::Unknown { job } => {
+                        assert_eq!(job, target);
+                        assert_eq!(job, &foreign_job);
+                        None
+                    }
+                    FifoCancelReply::ShuttingDown { job } => {
+                        assert_eq!(job, target);
+                        None
+                    }
+                }
+            }
+            _ => panic!("each cancel emits exactly one logical reply"),
+        };
         let outcomes = acted.sends.customer_outcomes.into_deliveries();
-        match expected {
-            CustomerEmission::MustWait => assert!(outcomes.is_empty()),
-            CustomerEmission::MayFinish => assert!(outcomes.len() <= 1),
+        match (cancel_target, cancelled, expected) {
+            (_, Some(_), _) => assert_eq!(outcomes.len(), 1),
+            (Some(_), None, _) | (None, None, CustomerEmission::MustWait) => {
+                assert!(outcomes.is_empty());
+            }
+            (None, None, CustomerEmission::MayFinish) => assert!(outcomes.len() <= 2),
         }
         for outcome in outcomes {
             let outcome = match outcome {
@@ -528,43 +590,63 @@ impl Scenario {
                     let (completed, result) = outcome
                         .into_completed()
                         .unwrap_or_else(|_| panic!("completion retains its result"));
-                    assert_eq!(result, 137);
-                    completed.get()
+                    assert!(cancelled.is_none());
+                    let payload = if completed == first_job { 37 } else { 38 };
+                    assert_eq!(result, payload + 100);
+                    completed
                 }
                 FifoOutcomeKind::ReturnedQueued => {
                     let (returned, payload, reason) = outcome
                         .into_returned_queued()
                         .unwrap_or_else(|_| panic!("queued return retains its payload"));
-                    assert_eq!(payload, 37);
-                    assert!(matches!(
-                        reason,
-                        QueuedReturnReason::NoRecoverableWorkers | QueuedReturnReason::PoolShutdown
-                    ));
-                    returned.get()
+                    assert_eq!(payload, if returned == first_job { 37 } else { 38 });
+                    match cancelled {
+                        Some(cancelled) => {
+                            assert_eq!(&returned, cancelled);
+                            assert_eq!(reason, QueuedReturnReason::Cancelled);
+                        }
+                        None => assert!(matches!(
+                            reason,
+                            QueuedReturnReason::NoRecoverableWorkers
+                                | QueuedReturnReason::PoolShutdown
+                        )),
+                    }
+                    returned
                 }
                 FifoOutcomeKind::ReturnedAssigned => {
                     let (returned, payload, reason) = outcome
                         .into_returned_assigned()
                         .unwrap_or_else(|_| panic!("assigned return retains its payload"));
-                    assert_eq!(payload, 37);
+                    assert!(cancelled.is_none());
+                    assert_eq!(payload, if returned == first_job { 37 } else { 38 });
                     assert!(matches!(
                         reason,
                         AssignedReturnReason::WorkerStopped | AssignedReturnReason::PoolShutdown
                     ));
-                    returned.get()
+                    returned
                 }
                 FifoOutcomeKind::Accepted | FifoOutcomeKind::Rejected => {
                     panic!("no later admission command was sent")
                 }
             };
-            assert_eq!(terminal, job);
+            assert!(terminal == first_job || terminal == second_job);
             let newly_terminal = terminal_jobs.insert(terminal);
             assert!(newly_terminal);
         }
         for shutdown in acted.sends.worker_shutdowns.into_requests() {
             pending_shutdowns.push_back(shutdown.id);
         }
-        assert!(terminal_jobs.len() <= 1);
+        let mut assignments = acted.sends.worker_assignments.into_items();
+        let delivery = match assignments.pop() {
+            Some(assignment) => {
+                assert!(assignments.is_empty());
+                assert!(matches!(delivery, DeliveryCustody::Settled));
+                assert!(terminal_jobs.contains(&first_job));
+                assert!(!terminal_jobs.contains(&second_job));
+                DeliveryCustody::Emitted(assignment)
+            }
+            None => delivery,
+        };
         let progress = match (progress, input, acted.become_) {
             (_, _, Step::Stop(_)) => PoolProgress::PoolStopped,
             (PoolProgress::WorkerPresent, FuzzInput::WorkerStopped, Step::Continue) => {
@@ -578,7 +660,9 @@ impl Scenario {
             pool,
             worker,
             foreign_worker,
-            job,
+            first_job,
+            second_job,
+            foreign_job,
             delivery,
             foreign_receipts,
             foreign_completion,
@@ -592,10 +676,18 @@ impl Scenario {
 
 fn exercise(bytes: &[u8]) {
     let (mut pool, worker) = ready_pool();
-    let accepted = submit_work(&mut pool);
+    let accepted = submit_work(&mut pool, 41, 37);
+    let waiting = submit_work(&mut pool, 42, 38);
+    assert!(waiting.assignment.is_none());
     let (mut foreign_pool, _) = ready_pool();
-    let foreign = submit_work(&mut foreign_pool);
-    let (foreign_receipt, foreign_delivery) = accept_assignment(foreign.assignment);
+    let foreign = submit_work(&mut foreign_pool, 41, 37);
+    assert_eq!(foreign.job.get(), accepted.job.get());
+    assert_ne!(foreign.job, accepted.job);
+    let (foreign_receipt, foreign_delivery) = accept_assignment(
+        foreign
+            .assignment
+            .expect("foreign worker receives its assignment"),
+    );
     let foreign_receipts = VecDeque::from([foreign_receipt]);
     let foreign_completion = Some(foreign_delivery.message.complete(999).into_inner());
     let mut sequence = CreationSequence::new();
@@ -606,13 +698,19 @@ fn exercise(bytes: &[u8]) {
         pool,
         worker,
         foreign_worker,
-        job: accepted.job,
-        delivery: DeliveryCustody::Emitted(accepted.assignment),
+        first_job: accepted.job,
+        second_job: waiting.job,
+        foreign_job: foreign.job,
+        delivery: DeliveryCustody::Emitted(
+            accepted
+                .assignment
+                .expect("ready worker receives its assignment"),
+        ),
         foreign_receipts,
         foreign_completion,
         pending_shutdowns: VecDeque::new(),
         stale_shutdowns: VecDeque::new(),
-        terminal_jobs: BTreeSet::new(),
+        terminal_jobs: HashSet::new(),
         progress: PoolProgress::WorkerPresent,
     };
     for byte in bytes.iter().copied().take(256) {

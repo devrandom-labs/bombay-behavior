@@ -388,3 +388,14 @@ pub use super::restart::{
 };
 pub use super::roster::{DuplicateRole, OrderedRoles};
 pub use limit::StartupLimit;
+
+/// Constrain a borrowed-role worker factory closure at construction so it can
+/// be cloned across initial roster preparation and automatic recovery without
+/// repeating the closure or annotating the borrowed role parameter.
+#[must_use]
+pub const fn role_factory<Role, Preparation, Factory>(factory: Factory) -> Factory
+where
+    Factory: FnMut(&Role) -> Preparation,
+{
+    factory
+}
