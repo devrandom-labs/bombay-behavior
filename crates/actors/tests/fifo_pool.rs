@@ -5088,6 +5088,173 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
 }
 
 #[tokio::test]
+async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatches() {
+    let roles = OrderedRoles::new(Role::Search, [Role::Index])
+        .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
+    let ReadySearchPool { mut pool, workers } = ready_search_pool(
+        roles,
+        BacklogCapacity::new(1),
+        Interruption::Retry,
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
+    )
+    .await;
+    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
+        RuntimeAddr(88),
+    );
+    let cancel_recipient =
+        Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(RuntimeAddr(89));
+    let mut assignments = Vec::new();
+    for (submission, payload) in [(1, 41), (2, 42)] {
+        let submitted = pool
+            .receive(
+                RuntimeAddr(7),
+                FifoCommand::submit(SubmissionId::new(submission), payload, customer),
+            )
+            .expect("idle worker receives the submission");
+        assert_eq!(submitted.sends.customer_outcomes.as_slice().len(), 1);
+        let Ok([assignment]): Result<[_; 1], _> =
+            submitted.sends.worker_assignments.into_items().try_into()
+        else {
+            panic!("one assignment per idle worker");
+        };
+        assignments.push(assignment);
+    }
+    let Ok([rejected_assignment, busy_assignment]): Result<[_; 2], _> = assignments.try_into()
+    else {
+        panic!("both workers have assignments");
+    };
+    let (receipt, delivered) = accepted_assignment(busy_assignment);
+    let settled = pool
+        .transition(FifoEvent::AssignmentSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(receipt),
+        )))
+        .expect("the second worker accepts its assignment");
+    assert!(settled.sends.customer_outcomes.as_slice().is_empty());
+    assert!(settled.sends.worker_assignments.is_empty());
+
+    let queued = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(3), 43, customer),
+        )
+        .expect("third submission reaches the backlog");
+    assert!(queued.sends.worker_assignments.is_empty());
+    let Ok([ReplyDelivery::Logical(admitted)]): Result<[_; 1], _> =
+        queued.sends.customer_outcomes.into_deliveries().try_into()
+    else {
+        panic!("queued submission emits one logical outcome");
+    };
+    let (_, queued_job) = admitted
+        .message
+        .into_accepted()
+        .unwrap_or_else(|_| panic!("third submission is queued"));
+
+    let mut host = AssignmentDeliveryHost::rejecting();
+    let mut progress = Some(InterpretationProgress::Original(rejected_assignment));
+    AssignWorker::<SearchWorker, u8>::settle::<_, (), Here>(&mut progress, &mut host).await;
+    let Some(InterpretationProgress::Completed(rejected)) = progress else {
+        panic!("rejected delivery settles");
+    };
+    let requeued = pool
+        .transition(FifoEvent::AssignmentSettled(SettledItem::Attempted(
+            rejected.into_settlement(),
+        )))
+        .expect("rejected delivery requeues while the other worker is busy");
+    assert!(requeued.sends.worker_assignments.is_empty());
+    assert!(requeued.sends.customer_outcomes.as_slice().is_empty());
+    assert_eq!(requeued.sends.worker_shutdowns.len(), 1);
+
+    let cancelled = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::cancel(queued_job.clone(), cancel_recipient),
+        )
+        .expect("cancellation settles with the retry still queued");
+    assert!(cancelled.sends.worker_assignments.is_empty());
+    let Ok([ReplyDelivery::Logical(reply)]): Result<[_; 1], _> =
+        cancelled.sends.cancel_replies.into_deliveries().try_into()
+    else {
+        panic!("cancellation emits one logical reply");
+    };
+    assert_eq!(reply.to.address(), RuntimeAddr(89));
+    assert_eq!(
+        reply.message,
+        FifoCancelReply::Removed {
+            job: queued_job.clone()
+        }
+    );
+    let Ok([ReplyDelivery::Logical(outcome)]): Result<[_; 1], _> = cancelled
+        .sends
+        .customer_outcomes
+        .into_deliveries()
+        .try_into()
+    else {
+        panic!("cancellation emits one logical customer outcome");
+    };
+    assert_eq!(outcome.to.address(), RuntimeAddr(88));
+    let returned = outcome
+        .message
+        .into_returned_queued()
+        .unwrap_or_else(|_| panic!("cancellation returns the original queued custody"));
+    assert_eq!(returned, (queued_job, 43, QueuedReturnReason::Cancelled));
+
+    let full = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(4), 44, customer),
+        )
+        .expect("submission settles with backlog at capacity");
+    assert!(full.sends.worker_assignments.is_empty());
+    let Ok([ReplyDelivery::Logical(rejected)]): Result<[_; 1], _> =
+        full.sends.customer_outcomes.into_deliveries().try_into()
+    else {
+        panic!("full backlog emits one logical outcome");
+    };
+    let rejection = rejected
+        .message
+        .into_rejected()
+        .unwrap_or_else(|_| panic!("the retry still fills the backlog"));
+    assert_eq!(
+        rejection,
+        (SubmissionId::new(4), 44, AdmissionRejection::BacklogFull)
+    );
+
+    let completed = pool
+        .on(ChildReport::new(
+            workers[1],
+            delivered.message.complete(142).into_inner(),
+        ))
+        .expect("completion dispatches the retry to the remaining worker");
+    let Ok([retry]): Result<[_; 1], _> = completed.sends.worker_assignments.into_items().try_into()
+    else {
+        panic!("completion emits one retry assignment");
+    };
+    let (_, retry_delivery) = accepted_assignment(retry);
+    assert_eq!(*retry_delivery.message.payload(), 41);
+
+    let reopened = pool
+        .receive(
+            RuntimeAddr(7),
+            FifoCommand::submit(SubmissionId::new(5), 45, customer),
+        )
+        .expect("submission settles after the retry dispatches");
+    assert!(reopened.sends.worker_assignments.is_empty());
+    let Ok([ReplyDelivery::Logical(admitted)]): Result<[_; 1], _> = reopened
+        .sends
+        .customer_outcomes
+        .into_deliveries()
+        .try_into()
+    else {
+        panic!("reopened backlog emits one logical outcome");
+    };
+    let (admitted_submission, _) = admitted
+        .message
+        .into_accepted()
+        .unwrap_or_else(|_| panic!("new work can queue once the retry dispatches"));
+    assert_eq!(admitted_submission, SubmissionId::new(5));
+}
+
+#[tokio::test]
 async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors() {
     let roles = OrderedRoles::single(Role::Search);
     let ReadySearchPool { mut pool, workers } = ready_search_pool(

@@ -292,9 +292,10 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
 /// the job and leaves its customer custody and position untouched.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FifoCancelReply {
-    /// Waiting work was removed before any worker assignment; its payload
-    /// returned to its customer via [`FifoOutcome::into_returned_queued`] with
-    /// [`QueuedReturnReason::Cancelled`].
+    /// One waiting job was removed from the backlog before worker assignment.
+    /// Its payload is returned to its customer via [`FifoOutcome::into_returned_queued`]
+    /// with [`QueuedReturnReason::Cancelled`]. New work can queue once the total
+    /// backlog, including requeued retries, is below capacity.
     Removed {
         /// Pool-issued accepted-job correlation.
         job: JobId,
@@ -338,8 +339,9 @@ where
         /// Temporary typed customer capability.
         customer: Replies::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
     },
-    /// Cancel one waiting accepted job before worker assignment while keeping
-    /// pool admission open.
+    /// Cancel one waiting accepted job before worker assignment. A successful
+    /// cancellation removes one backlog entry. New work can queue only while
+    /// the total backlog, including requeued retries, is below capacity.
     Cancel {
         /// Pool-issued correlation returned when the submission was accepted.
         job: JobId,
@@ -602,14 +604,19 @@ where
 mod live_startup_correlation {
     use super::super::requests::FifoRequests;
     use super::super::{FifoEvent, FifoOperating, FifoPool, PoolState};
-    use super::{FifoDiagnostic, FifoDiagnosticCause};
+    use super::{
+        AdmissionRejection, FifoCancelReply, FifoCommand, FifoDiagnostic, FifoDiagnosticCause,
+        QueuedReturnReason,
+    };
     use crate::composition::replies::MixedReplies;
     use crate::lifecycle::ActorDrainPolicy;
-    use crate::pool::{BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery};
+    use crate::pool::{
+        BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, SubmissionId,
+    };
     use crate::templates::pool::ShutdownSequence;
     use crate::templates::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
     use crate::templates::pool::worker::startup_pool_correlation::{
-        StartupEndpoint, StartupWorker, assert_current_worker, initialized_startup,
+        StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, initialized_startup,
     };
     use crate::templates::pool::worker::{CurrentWorker, Member, MemberState, Worker, WorkerPhase};
     use crate::templates::restart::RecoveryCount;
@@ -618,13 +625,147 @@ mod live_startup_correlation {
     use crate::templates::worker::WorkerStartupOutcome;
     use crate::worker::{ImmediateStartup, StartupLimit, WorkerAttempt};
     use crate::{
-        Active, ChildStopped, DiagnosticAction, DiagnosticDisposition, Exit, StopOnShutdown,
+        Active, ChildStopped, DiagnosticAction, DiagnosticDisposition, Exit, ReplyDelivery,
+        StopOnShutdown,
     };
-    use behavior::{Actions, CreationSequence, EstablishedActor, Never, Step};
+    use behavior::{Actions, CreationSequence, EstablishedActor, Never, Recipient, Step};
     use core::convert::Infallible;
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Instant;
+
+    #[test]
+    fn failed_dispatch_retires_the_job_id_before_later_queued_cancellation() {
+        let mut creations = CreationSequence::new();
+        let busy = creations
+            .issue()
+            .expect("first worker creation correlation");
+        let idle = creations
+            .issue()
+            .expect("second worker creation correlation");
+        let workers = [(busy, 19), (idle, 23)].map(|(creation, address)| Member {
+            role: RoleName::new(address),
+            recoveries: RecoveryCount::default(),
+            state: MemberState::Worker(Worker {
+                current: CurrentWorker::new(
+                    WorkerAttempt::issued(creation),
+                    EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(
+                        address,
+                    )),
+                ),
+                phase: WorkerPhase::Idle,
+            }),
+        });
+        let pool: FifoPool<
+            u64,
+            StartupWorker,
+            ImmediateStartup,
+            Never,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+        > = FifoPool {
+            state: PoolState::Operating(FifoOperating {
+                members: workers.into(),
+                backlog: BTreeMap::new(),
+                cursor: 0,
+            }),
+            startup: StartupLimit::new(1).expect("one startup slot is valid"),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
+            restarts: RestartBudget::empty(),
+            backlog: BacklogCapacity::new(1),
+            interruption: Interruption::Retry,
+            actor_drain: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::terminate(),
+            creations,
+            jobs: AcceptedJobSequence::new(),
+            assignments: AssignmentSequence::with_one_remaining(),
+            shutdowns: ShutdownSequence::new(),
+            next_restart_timer: 1,
+        };
+        let mut pool = Active { behavior: pool };
+        let customer = Recipient::global(StartupAddress(88));
+        let mut outcomes = Vec::new();
+        for (submission, payload, assignments) in [(1, 41, 1), (2, 42, 0), (3, 43, 0)] {
+            if submission == 3 {
+                let stopped = pool
+                    .on(ChildStopped::new(idle, Ok(Exit::Normal), Instant::now()))
+                    .expect("idle worker retirement settles");
+                assert!(stopped.sends.customer_outcomes.as_slice().is_empty());
+                assert!(stopped.sends.worker_assignments.is_empty());
+            }
+            let submitted = pool
+                .receive(
+                    StartupAddress(7),
+                    FifoCommand::submit(SubmissionId::new(submission), payload, customer),
+                )
+                .expect("submission settles");
+            assert_eq!(submitted.sends.worker_assignments.len(), assignments);
+            let Ok([ReplyDelivery::Logical(outcome)]): Result<[_; 1], _> = submitted
+                .sends
+                .customer_outcomes
+                .into_deliveries()
+                .try_into()
+            else {
+                panic!("submission emits one logical customer outcome");
+            };
+            outcomes.push(outcome.message);
+        }
+        let Ok([first, rejected, queued]): Result<[_; 3], _> = outcomes.try_into() else {
+            panic!("three admissions settled");
+        };
+        let (_, first_job) = first
+            .into_accepted()
+            .unwrap_or_else(|_| panic!("last assignment is available"));
+        let rejection = rejected
+            .into_rejected()
+            .unwrap_or_else(|_| panic!("dispatch correlation is exhausted"));
+        assert_eq!(
+            rejection,
+            (
+                SubmissionId::new(2),
+                42,
+                AdmissionRejection::AssignmentCorrelationUnavailable
+            )
+        );
+        let (_, queued_job) = queued
+            .into_accepted()
+            .unwrap_or_else(|_| panic!("the next job queues behind the busy worker"));
+        assert_eq!(queued_job.get(), first_job.get() + 2);
+
+        let cancelled = pool
+            .receive(
+                StartupAddress(7),
+                FifoCommand::cancel(queued_job.clone(), Recipient::global(StartupAddress(89))),
+            )
+            .expect("queued cancellation settles");
+        let Ok([ReplyDelivery::Logical(reply)]): Result<[_; 1], _> =
+            cancelled.sends.cancel_replies.into_deliveries().try_into()
+        else {
+            panic!("cancellation emits one logical reply");
+        };
+        assert_eq!(
+            reply.message,
+            FifoCancelReply::Removed {
+                job: queued_job.clone()
+            }
+        );
+        let Ok([ReplyDelivery::Logical(outcome)]): Result<[_; 1], _> = cancelled
+            .sends
+            .customer_outcomes
+            .into_deliveries()
+            .try_into()
+        else {
+            panic!("cancellation emits one logical customer outcome");
+        };
+        let returned = outcome
+            .message
+            .into_returned_queued()
+            .unwrap_or_else(|_| panic!("cancellation returns queued custody"));
+        assert_eq!(returned, (queued_job, 43, QueuedReturnReason::Cancelled));
+        assert!(cancelled.sends.worker_assignments.is_empty());
+    }
 
     #[tokio::test]
     async fn fifo_dispatched_live_returns_the_original_foreign_startup_twice() {

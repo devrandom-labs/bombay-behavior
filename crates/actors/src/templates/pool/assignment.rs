@@ -223,24 +223,13 @@ impl AcceptedJobSequence {
         }
     }
 
-    pub(in crate::templates) fn peek(&self) -> Option<(JobId, AdmissionOrdinal)> {
+    pub(in crate::templates) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
         let value = self.next?;
+        self.next = value.checked_add(1);
         Some((
             JobId::issued(value, Arc::clone(&self.pool)),
             AdmissionOrdinal(value),
         ))
-    }
-
-    pub(in crate::templates) fn commit(&mut self) {
-        if let Some(value) = self.next {
-            self.next = value.checked_add(1);
-        }
-    }
-
-    pub(in crate::templates) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
-        let issued = self.peek()?;
-        self.commit();
-        Some(issued)
     }
 }
 
@@ -253,6 +242,13 @@ impl AssignmentSequence {
     pub(in crate::templates) const fn new() -> Self {
         Self {
             next: Some(NonZeroU64::MIN),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_one_remaining() -> Self {
+        Self {
+            next: Some(NonZeroU64::MAX),
         }
     }
 

@@ -416,7 +416,7 @@ where
             },
         };
 
-        let Some((job, admitted)) = self.jobs.peek() else {
+        let Some((job, admitted)) = self.jobs.issue() else {
             actions.sends.customer_outcomes = customer.deliver(FifoOutcome::rejected(
                 submission,
                 payload,
@@ -437,14 +437,12 @@ where
 
         match ready {
             None => {
-                self.jobs.commit();
                 actions.sends.customer_outcomes =
                     admission_customer.deliver(FifoOutcome::accepted(submission, job));
                 operating.backlog.insert(admitted, queued);
             }
             Some(_) => match operating.dispatch(&mut self.assignments, queued) {
                 FifoDispatch::Assigned(assignment) => {
-                    self.jobs.commit();
                     actions.sends.customer_outcomes =
                         admission_customer.deliver(FifoOutcome::accepted(submission, job));
                     actions.sends.worker_assignments.send(assignment);
@@ -452,7 +450,6 @@ where
                 FifoDispatch::WorkerUnavailable(queued) => {
                     match operating.backlog.len().cmp(&self.backlog.maximum()) {
                         core::cmp::Ordering::Less => {
-                            self.jobs.commit();
                             actions.sends.customer_outcomes =
                                 admission_customer.deliver(FifoOutcome::accepted(submission, job));
                             operating.backlog.insert(admitted, queued);

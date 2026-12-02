@@ -609,6 +609,7 @@ FifoPoolActions = {
     deadline_schedules: [ScheduleDrainDeadline { timer, deadline }],
     admission_deliveries: [DeliverAdmission { route, outcome }],
     terminal_customer_deliveries: [DeliverCustomerTerminal { route, outcome }],
+    cancel_replies: [DeliverCancelReply { route, reply }],
     diagnostic_deliveries: [DeliverDiagnostic { route, diagnostic }],
     terminal_diagnostic_transfers: [TransferTerminalDiagnostic { diagnostic }],
     rejected_fact_transfers: [TransferRejectedFact { fact, reason }],
@@ -638,6 +639,7 @@ OwnedOperation =
   | ScheduleDrainDeadline { timer, deadline }
   | DeliverAdmission { route, outcome }
   | DeliverCustomerTerminal { route, outcome }
+  | DeliverCancelReply { route, reply }
   | DeliverDiagnostic { route, diagnostic }
   | TransferTerminalDiagnostic { diagnostic }
   | TransferRejectedFact { fact, reason }
@@ -656,6 +658,7 @@ AppliedOperation =
   | DrainDeadlineScheduleSubmitted { timer }
   | AdmissionDelivered { request }
   | CustomerTerminalDelivered { job }
+  | CancelReplyDelivered { job }
   | DiagnosticDelivered { diagnostic_correlation }
   | TerminalDiagnosticTransferred { diagnostic }
   | RejectedFactTransferred { fact, reason }
@@ -694,6 +697,10 @@ complete prefix result nor the rejected parent operation: local parent
 reporting discards a closed-parent send rejection. Both are explicit AA-30
 blockers.
 
+A rejected `DeliverCancelReply` returns the route and reply in the rejected
+operation. The reply carries no customer custody. The cancelled payload travels
+only with `DeliverCustomerTerminal` and settles through that operation.
+
 These are named semantic operations. No positional `.inner` traversal, proxy lane,
 supervisor report, runtime registry, callback, channel, untyped envelope, or
 ambient effect occurs inside the fold. A production representation may reuse
@@ -701,8 +708,9 @@ existing concrete lower-order products only after proving that it preserves
 every lane, source, ordering, and rejection owner.
 
 Initialization creation is interpreted before dependent observations. For one
-fold, admission outcomes precede assignments, terminal customer outcomes
-precede successor assignments, and diagnostics precede a terminal verdict.
+fold, the `customer_outcomes` lane carries admission and terminal customer
+outcomes before `cancel_replies`, which precedes `worker_assignments`.
+Diagnostics precede a terminal verdict.
 These interpretation orders are explicit Bombay policies, not general actor-
 model ordering guarantees.
 
@@ -858,10 +866,10 @@ keeping global pool admission open:
 2. in `Operating`, if `job`'s pool provenance does not match this pool
    instance, reply `Unknown { job }`;
 3. if `backlog` contains `job`'s `AdmissionOrdinal` with `assigned_role: None`,
-   remove that entry, immediately freeing its new-admission slot while
-   preserving the relative FIFO order of remaining waiting jobs, emit
+   remove that one entry, preserve the relative FIFO order of remaining jobs, emit
    `ReturnedQueued { job, payload, Cancelled }` on `customer_outcomes`, and
-   reply `Removed { job }`;
+   reply `Removed { job }` on `cancel_replies`. A new submission may queue only
+   while the total backlog, including requeued retries, is below capacity;
 4. if `backlog` contains `job` with `assigned_role: Some(_)` (requeued after
    rejected delivery or worker interruption) or an active `Busy` worker owns
    `job`, leave customer custody untouched and reply `AlreadyAssigned { job }`;
