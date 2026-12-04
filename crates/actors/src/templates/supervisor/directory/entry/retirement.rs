@@ -59,14 +59,7 @@ where
     AwaitingSettlement(PendingProxyInput<Worker, Plan>),
     AwaitingOutcome(ProxyOperationId),
     InputRejected,
-    ProxyReported {
-        outcome: ProxyOutcome<Worker, Plan>,
-        #[expect(
-            dead_code,
-            reason = "the exact stop stays in terminal custody while the proxy drains"
-        )]
-        stopped: Option<(WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
-    },
+    ProxyReported(ProxyOutcome<Worker, Plan>),
 }
 
 impl<Worker, Plan> ProxyInputCustody<Worker, Plan>
@@ -81,7 +74,7 @@ where
     ) -> Result<InterruptedWorker<Worker, Plan>, Self> {
         match self {
             Self::InputRejected => Ok(InterruptedWorker::ProxyInputRejected),
-            Self::ProxyReported { outcome, .. } => Ok(InterruptedWorker::ProxyReported(outcome)),
+            Self::ProxyReported(outcome) => Ok(InterruptedWorker::ProxyReported(outcome)),
             input => Err(input),
         }
     }
@@ -104,6 +97,7 @@ where
                 ProxyInputResult<behavior::Here, Worker, Plan>,
                 Option<InitialProxyReport<Worker, Plan>>,
             )>,
+            Option<(WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
         ),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
@@ -117,16 +111,14 @@ where
         match pending.settle(input) {
             Ok((SettledItem::Attempted(ItemSettlement::Accepted(receipt)), initial)) => {
                 let (_, _, operation) = receipt.into_parts();
-                let input = match initial {
-                    Some(InitialProxyReport { outcome, stopped }) => {
-                        ProxyInputCustody::ProxyReported {
-                            outcome: ProxyOutcome::Initial { outcome },
-                            stopped,
-                        }
-                    }
-                    None => ProxyInputCustody::AwaitingOutcome(operation),
+                let (input, stopped) = match initial {
+                    Some(InitialProxyReport { outcome, stopped }) => (
+                        ProxyInputCustody::ProxyReported(ProxyOutcome::Initial { outcome }),
+                        stopped,
+                    ),
+                    None => (ProxyInputCustody::AwaitingOutcome(operation), None),
                 };
-                Ok((Self::Transferred { purpose, input }, None))
+                Ok((Self::Transferred { purpose, input }, None, stopped))
             }
             Ok((input, initial)) => Ok((
                 Self::Transferred {
@@ -134,6 +126,7 @@ where
                     input: ProxyInputCustody::InputRejected,
                 },
                 Some((input, initial)),
+                None,
             )),
             Err((pending, input)) => Err((
                 Self::Transferred {
@@ -207,7 +200,7 @@ mod tests {
             ProxyInputCustody::AwaitingSettlement(_) => {}
             ProxyInputCustody::AwaitingOutcome(_) => {}
             ProxyInputCustody::InputRejected => {}
-            ProxyInputCustody::ProxyReported { .. } => {}
+            ProxyInputCustody::ProxyReported(_) => {}
         }
     }
 

@@ -132,7 +132,7 @@ where
                     prepared,
                 },
             ),
-            Self::InitialInputDispatched {
+            Self::Initial {
                 role,
                 creation,
                 proxy,
@@ -141,21 +141,7 @@ where
                 role,
                 creation,
                 proxy,
-                FixedProxyOwnership::InitialInputDispatched { pending, prepared },
-            ),
-            Self::AwaitingInitialOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
-            } => (
-                role,
-                creation,
-                proxy,
-                FixedProxyOwnership::InitialOutcomeWaiting {
-                    operation,
-                    prepared,
-                },
+                FixedProxyOwnership::Initial { pending, prepared },
             ),
             Self::Online(super::member::OnlineMember {
                 role,
@@ -355,7 +341,7 @@ where
                         preparation,
                     }
                 }
-                RosterOwner::Starting(ProxyStartingMember::InputDispatched {
+                RosterOwner::Starting(ProxyStartingMember::Initial {
                     role,
                     creation,
                     proxy,
@@ -366,46 +352,8 @@ where
                     operations.push((position, shutdown));
                     FixedShutdownMember::Proxy {
                         proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::InitialInputDispatched {
+                        ownership: FixedProxyOwnership::Initial {
                             pending,
-                            prepared: None,
-                        },
-                        preparation,
-                    }
-                }
-                RosterOwner::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                    role,
-                    creation,
-                    proxy,
-                    operation,
-                }) => {
-                    let position = role.position();
-                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                    operations.push((position, shutdown));
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::InitialOutcomeWaiting {
-                            operation,
-                            prepared: None,
-                        },
-                        preparation,
-                    }
-                }
-                RosterOwner::Starting(ProxyStartingMember::ProxyInputRejected {
-                    role,
-                    creation,
-                    proxy,
-                    settlement,
-                    initial,
-                }) => {
-                    let position = role.position();
-                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                    operations.push((position, shutdown));
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::InitialInputRejected {
-                            settlement,
-                            initial,
                             prepared: None,
                         },
                         preparation,

@@ -806,6 +806,11 @@ input and returns any contradictory report through diagnostics.
 An exact worker stop following retained readiness also waits for the receipt.
 Acceptance applies the ordinary unexpected-exit policy with the original
 readiness and stop, without making the entry ready or emitting `Started`.
+If cancellation or shutdown takes over first, the original startup outcome
+settles the interruption and the exact worker stop returns through the
+rejected-report diagnostic. Retirement accepts a delayed original result
+after proxy exit, or the proxy's explicit terminal custody report when the
+original startup remains with the stopped proxy.
 
 After every occupancy release, waiting starts/replacements issue in increasing
 `OperationCorrelation` up to the positive limit.

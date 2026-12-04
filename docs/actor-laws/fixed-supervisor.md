@@ -1078,11 +1078,14 @@ order.
 
 An `AwaitingInitial` participant continues to process its exact `InitialPhase`:
 
-- accepted input settlement advances normally;
-- a ready initial outcome emits `Started`, supplies the exact predecessor,
-  satisfies readiness, and may issue replacement in the same fold;
-- rejected input or non-ready atomic outcome cannot satisfy readiness. The
-  participant leaves the batch and applies topology failure for that role;
+- the participant accepts the original input settlement and initial outcome in
+  either order and retains a matching stop for a known ready worker.
+- joined readiness supplies the exact current or stopped predecessor for an
+  admitted replacement. The role stays unavailable during coordination. If the
+  peer returns to ordinary startup, that owner decides whether to publish
+  readiness or apply the exact worker stop.
+- an admitted participant with a refused input or a non-ready outcome returns
+  to the ordinary startup disposition for that role.
 - the remaining admitted participants continue. Already emitted replacements
   are not rolled back, because atomicity governed admission, not cross-actor
   completion.
@@ -1249,11 +1252,13 @@ The normal proxy report lane is not required to fabricate an initial or
 replacement outcome during child shutdown.
 
 While the supervisor drains, proxy exit alone does not settle a dispatched
-initial input. The supervisor still accepts its original receipt and any
-initial report delivered before that receipt settles. An accepted operation
-whose report is still absent at closure remains with the stopped supervisor's
-terminal custody, since the proxy may have retained the result at its own
-retirement.
+initial input. The supervisor accepts the original receipt and the original
+outcome in either order, including after the exact proxy exit. If the proxy
+retains the original startup in terminal custody, its explicit
+`RetainedByProxy` report settles the outcome position. A proxy exit alone cannot
+distinguish that custody from an outcome already in flight. If the interpreter
+reports a proxy crash, graph shutdown settles the original input and retains
+any startup report already received in terminal custody.
 
 This exact child-drain settlement is a model requirement exposed by AA-01 and
 remains an open real-boundary proof obligation. If the interpreter cannot

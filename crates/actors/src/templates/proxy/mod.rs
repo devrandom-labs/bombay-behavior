@@ -34,11 +34,11 @@ pub(crate) use operation::ProxyOperationId;
 pub(crate) use operation::ProxyOperationWitness;
 pub(in crate::templates) use operation::{InitialProxyReport, PendingProxyInput};
 pub use operation::{ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation};
+use protocol::{InitialOwner, ProxyCommand, ProxyEvent};
 pub use protocol::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyDrain, ProxyOutcome, ProxyPhase,
     ReplacementOutcome,
 };
-use protocol::{ProxyCommand, ProxyEvent};
 use state::{
     PreReadyFailure, PredecessorReturn, PredecessorShutdown, ProxyReplacement, ProxyRetirement,
     ProxyShutdown, ProxyState, ReplacementCompletion, StartupDuringDeparture, StartupProgress,
@@ -405,8 +405,8 @@ where
         control: ProxyControl<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match control.command {
-            ProxyCommand::Start(submission) => {
-                Self::start_initial(current, submission.worker, submission.startup)
+            ProxyCommand::Start(submission, owner) => {
+                Self::start_initial(current, submission.worker, submission.startup, owner)
             }
             ProxyCommand::Replace(submission) => {
                 Self::replace_worker(current, submission.worker, submission.startup)
@@ -419,9 +419,10 @@ where
         current: StableProxy<W, P>,
         worker: W,
         startup: P,
+        owner: InitialOwner,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match current.state {
-            ProxyState::Dormant => Self::begin_initial(current.creations, worker, startup),
+            ProxyState::Dormant => Self::begin_initial(current.creations, worker, startup, owner),
             state => {
                 let phase = state.phase();
                 let outcome = ProxyOutcome::Initial {
@@ -446,6 +447,7 @@ where
         mut creations: CreationSequence,
         worker: W,
         startup: P,
+        owner: InitialOwner,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match PendingWorker::birth(&mut creations, worker, startup) {
             Ok((pending_worker, creation)) => {
@@ -453,7 +455,7 @@ where
                 (
                     StableProxy {
                         state: ProxyState::Starting(WorkerStart {
-                            kind: WorkerStartKind::Initial,
+                            kind: WorkerStartKind::Initial(owner),
                             phase: WorkerStartPhase::Creating {
                                 worker: pending_worker,
                                 stopped: None,
@@ -759,7 +761,7 @@ where
         result: WorkerStartResult<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
-            WorkerStartKind::Initial => (
+            WorkerStartKind::Initial(_) => (
                 StableProxy {
                     state: ProxyState::EmptyInitial,
                     creations,
@@ -790,7 +792,7 @@ where
         result: WorkerStartResult<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
-            WorkerStartKind::Initial => (
+            WorkerStartKind::Initial(_) => (
                 StableProxy {
                     state: ProxyState::Ready { worker },
                     creations,
@@ -818,7 +820,7 @@ where
         result: WorkerStartResult<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
-            WorkerStartKind::Initial => (
+            WorkerStartKind::Initial(_) => (
                 StableProxy {
                     state: ProxyState::EmptyAfter { previous },
                     creations,
@@ -2796,7 +2798,7 @@ where
         let result = Self::worker_return_result(worker.attempt.clone(), failure, shutdown, stopped);
         match (kind, result) {
             (
-                WorkerStartKind::Initial,
+                WorkerStartKind::Initial(_),
                 result @ WorkerStartResult::Unavailable {
                     drain: ProxyDrain::StartupRejected { .. },
                     ..
@@ -2816,8 +2818,8 @@ where
         retirement: WorkerStartRetirement<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
-            WorkerStartKind::Initial => {
-                Self::finish_initial_start_retirement(creations, retirement)
+            WorkerStartKind::Initial(owner) => {
+                Self::finish_initial_start_retirement(creations, retirement, owner)
             }
             WorkerStartKind::Replacement {
                 replaces,
@@ -2849,6 +2851,7 @@ where
     fn finish_initial_start_retirement(
         creations: CreationSequence,
         retirement: WorkerStartRetirement<W, P>,
+        owner: InitialOwner,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         let (worker, drain) = match retirement {
             WorkerStartRetirement::Startup {
@@ -2878,13 +2881,21 @@ where
                 },
             ),
             retirement => {
-                return Self::stop_with(
+                let (proxy, mut actions) = Self::stop_with(
                     creations,
                     ProxyRetirement::WorkerStart {
                         replaces: None,
                         retirement,
                     },
                 );
+                if let InitialOwner::Supervisor = owner {
+                    actions.sends.owner_outcomes = Self::report(ProxyOutcome::Initial {
+                        outcome: InitialWorkerOutcome::RetainedByProxy {},
+                    })
+                    .sends
+                    .owner_outcomes;
+                }
+                return (proxy, actions);
             }
         };
         let result = WorkerStartResult::Unavailable {

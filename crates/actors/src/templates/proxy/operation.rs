@@ -30,8 +30,33 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    witness: ProxyOperationWitness,
-    initial: Option<InitialProxyReport<Worker, Plan>>,
+    admission: InitialProxyAdmission<Worker, Plan>,
+    initial: InitialProxyOutcome<Worker, Plan>,
+}
+
+enum InitialProxyAdmission<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    Dispatched(ProxyOperationWitness),
+    #[expect(dead_code, reason = "retained with the accepted initial startup")]
+    Accepted(ProxyOperationId),
+    Rejected(ProxyInputResult<behavior::Here, Worker, Plan>),
+}
+
+enum InitialProxyOutcome<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    Awaiting,
+    Received(InitialProxyReport<Worker, Plan>),
+    Transferred,
 }
 
 pub(in crate::templates) struct InitialProxyReport<Worker, Plan>
@@ -54,8 +79,8 @@ where
 {
     pub(in crate::templates) const fn new(witness: ProxyOperationWitness) -> Self {
         Self {
-            witness,
-            initial: None,
+            admission: InitialProxyAdmission::Dispatched(witness),
+            initial: InitialProxyOutcome::Awaiting,
         }
     }
 
@@ -63,16 +88,19 @@ where
         &mut self,
         report: ProxyOutcome<Worker, Plan>,
     ) -> Result<(), ProxyOutcome<Worker, Plan>> {
+        if self.rejected() {
+            return Err(report);
+        }
         match (&mut self.initial, report) {
-            (initial @ None, ProxyOutcome::Initial { outcome }) => {
-                *initial = Some(InitialProxyReport {
+            (initial @ InitialProxyOutcome::Awaiting, ProxyOutcome::Initial { outcome }) => {
+                *initial = InitialProxyOutcome::Received(InitialProxyReport {
                     outcome,
                     stopped: None,
                 });
                 Ok(())
             }
             (
-                Some(InitialProxyReport {
+                InitialProxyOutcome::Received(InitialProxyReport {
                     outcome:
                         InitialWorkerOutcome::Resolved {
                             result: WorkerStartResult::Ready { attempt, .. },
@@ -98,11 +126,118 @@ where
         ),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
-        let Self { witness, initial } = self;
+        let Self {
+            admission: InitialProxyAdmission::Dispatched(witness),
+            initial,
+        } = self
+        else {
+            return Err((self, input));
+        };
         match witness.admit(input) {
-            Ok(input) => Ok((input, initial)),
-            Err((witness, input)) => Err((Self { witness, initial }, input)),
+            Ok(input) => Ok((
+                input,
+                match initial {
+                    InitialProxyOutcome::Received(report) => Some(report),
+                    InitialProxyOutcome::Awaiting | InitialProxyOutcome::Transferred => None,
+                },
+            )),
+            Err((witness, input)) => Err((
+                Self {
+                    admission: InitialProxyAdmission::Dispatched(witness),
+                    initial,
+                },
+                input,
+            )),
         }
+    }
+
+    pub(in crate::templates) fn admit(
+        &mut self,
+        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+    ) -> Result<
+        Option<EstablishedActor<StableProxy<Worker, Plan>>>,
+        ProxyInputResult<behavior::Here, Worker, Plan>,
+    > {
+        if !matches!(&self.admission, InitialProxyAdmission::Dispatched(witness) if witness.accepts(&input))
+        {
+            return Err(input);
+        }
+        match input {
+            SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => {
+                let (_, proxy, operation) = receipt.into_parts();
+                self.admission = InitialProxyAdmission::Accepted(operation);
+                Ok(Some(proxy))
+            }
+            input => {
+                self.admission = InitialProxyAdmission::Rejected(input);
+                Ok(None)
+            }
+        }
+    }
+
+    pub(in crate::templates) fn rejected(&self) -> bool {
+        matches!(self.admission, InitialProxyAdmission::Rejected(_))
+    }
+
+    pub(in crate::templates) fn awaits_settlement(&self) -> bool {
+        matches!(self.admission, InitialProxyAdmission::Dispatched(_))
+    }
+
+    pub(in crate::templates) fn awaits_return(&self) -> bool {
+        self.awaits_settlement()
+            || (!self.rejected() && matches!(self.initial, InitialProxyOutcome::Awaiting))
+    }
+
+    fn ready_report(&self) -> bool {
+        matches!(
+            &self.initial,
+            InitialProxyOutcome::Received(InitialProxyReport {
+                outcome: InitialWorkerOutcome::Resolved {
+                    result: WorkerStartResult::Ready { .. }
+                },
+                ..
+            })
+        )
+    }
+
+    pub(in crate::templates) fn failed(&self) -> bool {
+        self.rejected()
+            || (matches!(self.admission, InitialProxyAdmission::Accepted(_))
+                && matches!(self.initial, InitialProxyOutcome::Received(_))
+                && !self.ready_report())
+    }
+
+    pub(in crate::templates) fn take_readiness(
+        &mut self,
+    ) -> Option<(
+        WorkerAttempt,
+        Plan::Ready,
+        Option<ChildStopped<BehaviorAddr<Worker>>>,
+    )> {
+        if !self.ready_report() {
+            return None;
+        }
+        self.take_report().map(|report| match report {
+            InitialProxyReport {
+                outcome:
+                    InitialWorkerOutcome::Resolved {
+                        result: WorkerStartResult::Ready { attempt, readiness },
+                    },
+                stopped,
+            } => (attempt, readiness, stopped.map(|(_, stopped)| stopped)),
+            _ => unreachable!("the exact retained report supplies readiness"),
+        })
+    }
+
+    pub(in crate::templates) fn take_report(&mut self) -> Option<InitialProxyReport<Worker, Plan>> {
+        if matches!(self.admission, InitialProxyAdmission::Accepted(_))
+            && matches!(self.initial, InitialProxyOutcome::Received(_))
+            && let InitialProxyOutcome::Received(report) =
+                core::mem::replace(&mut self.initial, InitialProxyOutcome::Transferred)
+        {
+            return Some(report);
+        }
+        None
     }
 }
 
@@ -130,7 +265,24 @@ impl ProxyOperationWitness {
         BehaviorAddr<Worker>: EndpointAddress,
         StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
     {
-        let operation = match &settlement {
+        if self.accepts(&settlement) {
+            Ok(settlement)
+        } else {
+            Err((self, settlement))
+        }
+    }
+
+    fn accepts<Source, Worker, Plan>(
+        &self,
+        settlement: &ProxyInputResult<Source, Worker, Plan>,
+    ) -> bool
+    where
+        Worker: Behavior,
+        Plan: StartupPlan,
+        BehaviorAddr<Worker>: EndpointAddress,
+        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    {
+        let operation = match settlement {
             SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => &receipt.operation,
             SettledItem::Attempted(
                 ItemSettlement::Rejected {
@@ -145,11 +297,7 @@ impl ProxyOperationWitness {
                 match *prerequisite {}
             }
         };
-        if Arc::ptr_eq(&self.token, &operation.token) {
-            Ok(settlement)
-        } else {
-            Err((self, settlement))
-        }
+        Arc::ptr_eq(&self.token, &operation.token)
     }
 
     pub(crate) fn admit_receipt<Worker, Plan>(
@@ -311,7 +459,7 @@ where
             witness,
             Self {
                 creation,
-                control: ProxyControl::start_with(submission.worker, submission.startup),
+                control: ProxyControl::supervised_start(submission),
                 operation,
                 source: PhantomData,
             },
@@ -813,7 +961,7 @@ mod tests {
             Never,
         > {
             let worker = match &control.command {
-                ProxyCommand::Start(submission) | ProxyCommand::Replace(submission) => {
+                ProxyCommand::Start(submission, _) | ProxyCommand::Replace(submission) => {
                     submission.worker.0
                 }
                 ProxyCommand::Shutdown => panic!("this witness issues worker starts only"),
@@ -880,7 +1028,7 @@ mod tests {
             Never,
         > {
             let observed = match &control.command {
-                ProxyCommand::Start(submission) => {
+                ProxyCommand::Start(submission, _) => {
                     ObservedControl::Start(submission.startup.0.as_ptr() as usize)
                 }
                 ProxyCommand::Replace(submission) => {
@@ -958,7 +1106,7 @@ mod tests {
         assert_eq!(returned_creation, first_creation);
         assert_eq!(reason, ChildInputReason::ClosedControlLane);
         match control.command {
-            ProxyCommand::Start(submission) => assert_eq!(submission.worker, Worker(7)),
+            ProxyCommand::Start(submission, _) => assert_eq!(submission.worker, Worker(7)),
             ProxyCommand::Replace(_) | ProxyCommand::Shutdown => {
                 panic!("rejection returns the original start control")
             }
@@ -1013,7 +1161,7 @@ mod tests {
         let (creation, control, operation) = returned.into_parts();
         assert_eq!(creation, first_creation);
         match control.command {
-            ProxyCommand::Start(submission) => {
+            ProxyCommand::Start(submission, _) => {
                 assert_eq!(submission.worker, Worker(9));
                 assert_eq!(submission.startup.0.as_ptr(), expected_plan);
                 assert_eq!(&*submission.startup.0, "startup custody");
@@ -1075,7 +1223,7 @@ mod tests {
                 assert_eq!(submission.startup.0.as_ptr(), expected_replacement_plan);
                 assert_eq!(&*submission.startup.0, "replacement custody");
             }
-            ProxyCommand::Start(_) | ProxyCommand::Shutdown => {
+            ProxyCommand::Start(..) | ProxyCommand::Shutdown => {
                 panic!("the rejected replacement remains a replacement")
             }
         }
@@ -1104,7 +1252,7 @@ mod tests {
         );
         let (creation, control, operation) = operation.into_parts();
         match control.command {
-            ProxyCommand::Start(submission) => assert_eq!(submission.worker, Worker(7)),
+            ProxyCommand::Start(submission, _) => assert_eq!(submission.worker, Worker(7)),
             ProxyCommand::Replace(_) | ProxyCommand::Shutdown => {
                 panic!("initial operation retains initial control")
             }
@@ -1184,7 +1332,7 @@ mod tests {
         drop(operation);
         match control.command {
             ProxyCommand::Shutdown => {}
-            ProxyCommand::Start(_) | ProxyCommand::Replace(_) => {
+            ProxyCommand::Start(..) | ProxyCommand::Replace(_) => {
                 panic!("proxy retirement cannot start or replace a worker")
             }
         }
@@ -1215,7 +1363,7 @@ mod tests {
                     ProxyCommand::Replace(submission) => {
                         assert_eq!(submission.worker, Worker(10));
                     }
-                    ProxyCommand::Start(_) | ProxyCommand::Shutdown => {
+                    ProxyCommand::Start(..) | ProxyCommand::Shutdown => {
                         panic!("replacement rejection retains replacement control")
                     }
                 }
@@ -2349,7 +2497,7 @@ mod tests {
             .as_ref()
             .expect("unacquired proxy input remains caller-owned after call disposal");
         let returned_worker = match &original_control.command {
-            ProxyCommand::Start(submission) => submission.worker.0,
+            ProxyCommand::Start(submission, _) => submission.worker.0,
             ProxyCommand::Replace(_) | ProxyCommand::Shutdown => {
                 panic!("original input is the issued worker start")
             }
@@ -2807,7 +2955,7 @@ mod tests {
                     SettledItem::Attempted(ItemSettlement::Rejected { item, reason }),
                 ) => {
                     let (returned_creation, original_control, operation) = item.into_parts();
-                    let ProxyCommand::Start(submission) = original_control.command else {
+                    let ProxyCommand::Start(submission, _) = original_control.command else {
                         panic!("original proxy input is Start");
                     };
                     assert_eq!(returned_creation, proxy_creation);
@@ -2820,7 +2968,7 @@ mod tests {
                     SettledItem::Attempted(ItemSettlement::Corrupt { item, fault }),
                 ) => {
                     let (returned_creation, original_control, operation) = item.into_parts();
-                    let ProxyCommand::Start(submission) = original_control.command else {
+                    let ProxyCommand::Start(submission, _) = original_control.command else {
                         panic!("original proxy input is Start");
                     };
                     assert_eq!(returned_creation, proxy_creation);
@@ -2908,7 +3056,7 @@ mod tests {
             .admit_rejection(item, reason)
             .unwrap_or_else(|_| panic!("the same operation authority remains paired"));
         let (returned_creation, control, authority) = item.into_parts();
-        let ProxyCommand::Start(submission) = control.command else {
+        let ProxyCommand::Start(submission, _) = control.command else {
             panic!("the original cold input is a start control");
         };
         assert_eq!(returned_creation, creation);
@@ -2960,7 +3108,7 @@ mod tests {
         let Ok(returned) = Event::recover_child_input(event) else {
             panic!("the parent input must return through its exact port");
         };
-        let ProxyCommand::Start(submission) = returned.command else {
+        let ProxyCommand::Start(submission, _) = returned.command else {
             panic!("the original start command must survive");
         };
         assert_eq!(submission.worker.message.as_ptr(), message_allocation);

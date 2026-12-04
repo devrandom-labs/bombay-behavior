@@ -1864,7 +1864,7 @@ where
         let work = match remaining_input {
             None => work,
             Some(input) => match work.settle_input(input) {
-                Ok((work, rejected)) => {
+                Ok((work, rejected, departure)) => {
                     if let Some((input, initial)) = rejected {
                         requests.diagnostics = InterpreterRequests::one(self.diagnostics.action(
                             DynamicDiagnostic::ProxyInputRejected {
@@ -1874,6 +1874,11 @@ where
                             },
                         ));
                         self.reject_start_reports(creation, initial, &mut requests.diagnostics);
+                    }
+                    if let Some((worker, stopped)) = departure {
+                        requests.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
+                            DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, ProxyOutcome::WorkerStopped { worker, stopped }) },
+                        )));
                     }
                     work
                 }
@@ -2045,7 +2050,7 @@ where
             } => {
                 let outcome = match input {
                     ProxyInputCustody::InputRejected => CancellationOutcome::ProxyInputRejected,
-                    ProxyInputCustody::ProxyReported { outcome, .. } => {
+                    ProxyInputCustody::ProxyReported(outcome) => {
                         CancellationOutcome::ProxyReported { outcome }
                     }
                     input => {
@@ -2612,7 +2617,7 @@ where
                     shutdown,
                     work: RetiringWork::Transferred {
                         purpose,
-                        input: ProxyInputCustody::ProxyReported { outcome, stopped: None },
+                        input: ProxyInputCustody::ProxyReported(outcome),
                     },
                     stopped,
                 };

@@ -16,7 +16,6 @@ use behavior::{
 
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::{ProxyOperation, StableProxy};
-use crate::templates::proxy::InitialProxyReport;
 use crate::templates::roster::RoleName;
 use crate::worker::{PreparedWorker, RestartLimit, RestartRelease, StartupLimit, StartupPlan};
 
@@ -336,19 +335,58 @@ where
 
     fn authorize_waiting(
         &mut self,
-        roster: FixedRoster<Role, Worker, Plan>,
+        mut roster: FixedRoster<Role, Worker, Plan>,
     ) -> BehaviorActed<Self> {
-        let (next, proxy_operations) = match self.authorize_roster(roster) {
-            Ok(authorized) => authorized,
+        let mut sends = <Self as Behavior>::Sends::empty();
+        while let FixedRoster::Operating(owners) = &mut roster {
+            let mut returned = Vec::new();
+            owners.retain_mut(|owner| match owner {
+                RosterOwner::Recovery(recovery) => recovery.return_failed_startups(&mut returned),
+                _ => true,
+            });
+            owners.append(&mut returned);
+            match FixedRoster::take_initial_outcome(owners) {
+                Some(InitialProxyDecision::Ready(member, None)) => {
+                    if let Some(route) = self.lifecycle.clone() {
+                        sends.lifecycle.append(route.deliver(FixedLifecycle::started(
+                            member.role.name(), member.proxy.clone(),
+                        )));
+                    }
+                    owners.push(RosterOwner::Online(member));
+                    continue;
+                }
+                Some(decision) => {
+                    let FixedRoster::Operating(owners) = roster else {
+                        unreachable!("only operating members publish initial readiness")
+                    };
+                    let actions = match decision {
+                        InitialProxyDecision::Ready(member, Some(stopped)) => self.accept_initial_worker_stop(
+                            AcceptedWorkerStop::new(owners, member, stopped),
+                        )?,
+                        InitialProxyDecision::Failed { child, role, outcome } =>
+                            self.accept_initial_failure(owners, child, role, outcome)?,
+                        InitialProxyDecision::Ready(_, None) => unreachable!("ready worker was published"),
+                    };
+                    sends.append(actions.sends);
+                    if let Step::Stop(stopped) = actions.become_ {
+                        return Ok(Actions::new(sends, actions.creates, Step::Stop(stopped)));
+                    }
+                    roster = mem::replace(&mut self.roster, FixedRoster::Stopped);
+                }
+                None => break,
+            }
+        }
+        match self.authorize_roster(roster) {
+            Ok((next, proxy_operations)) => {
+                self.roster = next;
+                sends.proxy_operations.append(proxy_operations);
+                Ok(Actions::send(sends))
+            }
             Err((next, rejection)) => {
                 self.roster = next;
-                return Err(rejection);
+                Err(rejection)
             }
-        };
-        self.roster = next;
-        let mut requests = FixedSupervisorRequests::empty();
-        requests.proxy_operations = proxy_operations;
-        Ok(Actions::send(requests))
+        }
     }
 
     fn member_retired(
@@ -362,7 +400,7 @@ where
         };
         match self.lifecycle.clone() {
             Some(route) => {
-                actions.sends.lifecycle = route.deliver(FixedLifecycle::member_retired(role));
+                actions.sends.lifecycle.append(route.deliver(FixedLifecycle::member_retired(role)));
             }
             None => {}
         }
@@ -378,29 +416,12 @@ where
         >,
         schedule: Option<ScheduleAfter>,
     ) -> BehaviorActed<Self> {
-        let (roster, operations) = match roster.authorize(self.startup.maximum()) {
-            Ok(authorized) => authorized,
-            Err((roster, rejection)) => {
-                self.roster = roster;
-                self.recovery = recovery;
-                return Err(rejection);
-            }
-        };
-        self.roster = roster;
         self.recovery = recovery;
-        let mut proxy_operations = SourceActions::empty();
-        for operation in operations {
-            proxy_operations.send(operation);
+        let mut actions = self.authorize_waiting(roster)?;
+        if let Some(schedule) = schedule {
+            actions.sends.restart_schedules.send(schedule);
         }
-        let mut restart_schedules = SourceActions::empty();
-        match schedule {
-            Some(schedule) => restart_schedules.send(schedule),
-            None => {}
-        }
-        let mut requests = FixedSupervisorRequests::empty();
-        requests.proxy_operations = proxy_operations;
-        requests.restart_schedules = restart_schedules;
-        Ok(Actions::send(requests))
+        Ok(actions)
     }
 
     fn accept_restart_schedule(
@@ -459,14 +480,10 @@ where
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 let (roster, operation) = failed.retire_member();
-                self.roster = roster;
-                let mut proxy_operations = SourceActions::empty();
-                proxy_operations.send(operation);
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.diagnostics =
-                    InterpreterRequests::one(self.diagnostics.action(diagnostic));
-                Ok(Actions::send(requests))
+                let mut actions = self.authorize_waiting(roster)?;
+                actions.sends.proxy_operations.send(operation);
+                actions.sends.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(diagnostic)));
+                Ok(actions)
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
                 let (shutdown, operations, schedule) = failed.stop_supervisor(self.actor_drain);
@@ -595,15 +612,8 @@ where
                     }
                 };
                 match progress {
-                    ControlFlow::Break(role) => self.member_retired(next, role),
-                    ControlFlow::Continue(Some(behavior::ChildReport {
-                        child, report: InitialProxyReport { outcome, stopped },
-                    })) => self.accept_proxy_report(
-                        next,
-                        behavior::ChildReport::new(child, crate::ProxyOutcome::Initial { outcome }),
-                        stopped.map(|(_, stopped)| stopped),
-                    ),
-                    ControlFlow::Continue(None) => self.authorize_waiting(next),
+                    Some(role) => self.member_retired(next, role),
+                    None => self.authorize_waiting(next),
                 }
             }
         }
@@ -613,7 +623,6 @@ where
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
         report: behavior::ChildReport<crate::proxy::ProxyOutcome<Worker, Plan>>,
-        initial_stop: Option<crate::ChildStopped<BehaviorAddr<Worker>>>,
     ) -> BehaviorActed<Self> {
         let behavior::ChildReport {
             child,
@@ -642,8 +651,7 @@ where
             mut roster => {
                 let report = match roster.retain_initial_report(report) {
                     Ok(()) => {
-                        self.roster = roster;
-                        return Ok(Actions::cont());
+                        return self.authorize_waiting(roster);
                     }
                     Err(report) => report,
                 };
@@ -669,50 +677,11 @@ where
                             }
                         }
                     }
-                    outcome => {
-                        let report = behavior::ChildReport::new(report.child, outcome);
-                        match roster.accept_initial_outcome(report) {
-                            InitialProxyDecision::Ready { mut owners, member } => {
-                                if let Some(stopped) = initial_stop {
-                                    return self.accept_initial_worker_stop(
-                                        AcceptedWorkerStop::new(owners, member, stopped),
-                                    );
-                                }
-                                let lifecycle = match self.lifecycle.clone() {
-                                    Some(route_to_lifecycle) => {
-                                        route_to_lifecycle.deliver(FixedLifecycle::started(
-                                            member.role.name(),
-                                            member.proxy.clone(),
-                                        ))
-                                    }
-                                    None => LifecycleRoute::Sends::empty(),
-                                };
-                                owners.push(RosterOwner::Online(member));
-                                let (roster, proxy_operations) =
-                                    match self.authorize_roster(FixedRoster::Operating(owners)) {
-                                        Ok(authorized) => authorized,
-                                        Err((roster, rejection)) => {
-                                            self.roster = roster;
-                                            return Err(rejection);
-                                        }
-                                    };
-                                self.roster = roster;
-                                let mut requests = FixedSupervisorRequests::empty();
-                                requests.proxy_operations = proxy_operations;
-                                requests.lifecycle = lifecycle;
-                                Ok(Actions::send(requests))
-                            }
-                            InitialProxyDecision::Failed {
-                                owners,
-                                child,
-                                role,
-                                outcome,
-                            } => self.accept_initial_failure(owners, child, role, outcome),
-                            InitialProxyDecision::Rejected { roster, rejection } => {
-                                self.roster = roster;
-                                Err(rejection)
-                            }
-                        }
+                    _ => {
+                        self.roster = roster;
+                        Err(FixedSupervisorError::InputRejected {
+                            input: FixedSupervisorEvent::ProxyReported(report),
+                        })
                     }
                 }
             }
@@ -985,15 +954,10 @@ where
         &mut self,
         stopped: AcceptedWorkerStop<Role, Worker, Plan>,
     ) -> BehaviorActed<Self> {
-        let mut actions = match self.accept_worker_stop(stopped, ReadinessPublication::Pending) {
-            Err(FixedSupervisorError::InputRejected { input }) => self.unexpected_input(input)?,
-            acted => acted?,
-        };
-        if matches!(actions.become_, Step::Continue) {
-            let roster = mem::replace(&mut self.roster, FixedRoster::Stopped);
-            actions.sends.proxy_operations.append(self.authorize_waiting(roster)?.sends.proxy_operations);
+        match self.accept_worker_stop(stopped, ReadinessPublication::Pending) {
+            Err(FixedSupervisorError::InputRejected { input }) => self.unexpected_input(input),
+            acted => acted,
         }
-        Ok(actions)
     }
 
     fn accept_worker_stop(
@@ -1073,16 +1037,12 @@ where
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 let (roster, source, failure, operation) = failed.retire_member();
                 self.recovery = awaiting.restore(source);
-                self.roster = roster;
-                let mut proxy_operations = SourceActions::empty();
-                proxy_operations.send(operation);
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.diagnostics = InterpreterRequests::one(
-                    self.diagnostics
-                        .action(FixedDiagnostic::WorkerPreparationFailed(failure)),
-                );
-                Ok(Actions::send(requests))
+                let mut actions = self.authorize_waiting(roster)?;
+                actions.sends.proxy_operations.send(operation);
+                actions.sends.diagnostics.append(InterpreterRequests::one(
+                    self.diagnostics.action(FixedDiagnostic::WorkerPreparationFailed(failure)),
+                ));
+                Ok(actions)
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
                 let (shutdown, source, failure, operations, schedule) =
@@ -1526,7 +1486,7 @@ where
             FixedSupervisorEvent::ProxyInputSettled(settlement) => {
                 self.accept_proxy_operation(roster, settlement)
             }
-            FixedSupervisorEvent::ProxyReported(report) => self.accept_proxy_report(roster, report, None),
+            FixedSupervisorEvent::ProxyReported(report) => self.accept_proxy_report(roster, report),
             FixedSupervisorEvent::ProxyDiagnosed(report) => {
                 self.roster = roster;
                 Err(FixedSupervisorError::InputRejected {
