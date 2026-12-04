@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.32.0...bombay-behavior-actors-v0.33.0) - 2026-12-04
+
+### Added
+
+- feat!(pool): single-job FIFO queued cancellation and roster construction helpers ([#128](https://github.com/devrandom-labs/bombay-behavior/pull/128))
+
+### Fixed
+
+- *(actors)* [**breaking**] settle cancellation of an admitted worker startup ([#132](https://github.com/devrandom-labs/bombay-behavior/pull/132))
+
 ## [0.32.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.31.0...bombay-behavior-actors-v0.32.0) - 2026-11-20
 
 ### Other
