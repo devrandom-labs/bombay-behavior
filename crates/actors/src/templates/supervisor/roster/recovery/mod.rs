@@ -11,6 +11,7 @@ use behavior::{
     ItemSettlement, SettledItem,
 };
 
+use crate::templates::proxy::PendingProxyInput;
 use crate::templates::roster::RoleName;
 use crate::templates::worker::{
     PreparationTicket, StopKind, WorkerPreparationExpectation, WorkerPreparationOutcome,
@@ -36,7 +37,9 @@ use correlation::{AcceptedRecoveryCorrelations, RecoveryCorrelations, RecoveryTi
 
 use crate::templates::schedule::ScheduleKey;
 pub(super) use correlation::RecoveryTicket;
-pub(super) use stop::{AcceptedWorkerStop, EmptyMember, StoppedMember, WorkerStopDecision};
+pub(super) use stop::{
+    AcceptedWorkerStop, EmptyMember, ReadinessPublication, StoppedMember, WorkerStopDecision,
+};
 
 #[derive(Clone, Copy)]
 enum AutomaticEligibility {
@@ -894,17 +897,11 @@ where
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
     Stopped(StoppedMember<Role, Worker, Plan>),
-    InitialInputDispatched {
+    Initial {
         role: super::role::MemberRole<Role>,
         creation: CreationId,
         proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: crate::templates::proxy::ProxyOperationWitness,
-    },
-    AwaitingInitialOutcome {
-        role: super::role::MemberRole<Role>,
-        creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        operation: crate::ProxyOperationId,
+        pending: PendingProxyInput<Worker, Plan>,
     },
     Online(OnlineMember<Role, Worker, Plan>),
 }
@@ -930,8 +927,7 @@ where
     fn role(&self) -> &Role {
         match self {
             Self::Stopped(member) => member.role.role(),
-            Self::InitialInputDispatched { role, .. }
-            | Self::AwaitingInitialOutcome { role, .. } => role.role(),
+            Self::Initial { role, .. } => role.role(),
             Self::Online(member) => member.role.role(),
         }
     }
@@ -939,16 +935,9 @@ where
     fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
         match self {
             Self::Stopped(member) => member.live_proxy_role(child),
-            Self::InitialInputDispatched { role, creation, .. }
-            | Self::AwaitingInitialOutcome { role, creation, .. }
-                if *creation == child =>
-            {
-                Some(role.name())
-            }
+            Self::Initial { role, creation, .. } if *creation == child => Some(role.name()),
             Self::Online(member) if member.creation == child => Some(member.role.name()),
-            Self::InitialInputDispatched { .. }
-            | Self::AwaitingInitialOutcome { .. }
-            | Self::Online(_) => None,
+            Self::Initial { .. } | Self::Online(_) => None,
         }
     }
 
@@ -956,27 +945,16 @@ where
         owner: RosterOwner<Role, Worker, Plan>,
     ) -> Result<Self, RosterOwner<Role, Worker, Plan>> {
         match owner {
-            RosterOwner::Starting(ProxyStartingMember::InputDispatched {
+            RosterOwner::Starting(ProxyStartingMember::Initial {
                 role,
                 creation,
                 proxy,
-                witness,
-            }) => Ok(Self::InitialInputDispatched {
+                pending,
+            }) if !pending.rejected() => Ok(Self::Initial {
                 role,
                 creation,
                 proxy,
-                witness,
-            }),
-            RosterOwner::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
-            }) => Ok(Self::AwaitingInitialOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
+                pending,
             }),
             RosterOwner::Online(member) => Ok(Self::Online(member)),
             owner => Err(owner),
@@ -986,8 +964,7 @@ where
     fn name(&self) -> RoleName<Role> {
         match self {
             Self::Stopped(member) => member.role.name(),
-            Self::InitialInputDispatched { role, .. }
-            | Self::AwaitingInitialOutcome { role, .. } => role.name(),
+            Self::Initial { role, .. } => role.name(),
             Self::Online(member) => member.role.name(),
         }
     }
@@ -995,45 +972,73 @@ where
     pub(super) fn position(&self) -> RosterPosition {
         match self {
             Self::Stopped(member) => member.role.position(),
-            Self::InitialInputDispatched { role, .. }
-            | Self::AwaitingInitialOutcome { role, .. } => role.position(),
+            Self::Initial { role, .. } => role.position(),
             Self::Online(member) => member.role.position(),
+        }
+    }
+
+    fn startup_occupancy(&self) -> usize {
+        match self {
+            Self::Initial { pending, .. } => usize::from(pending.awaits_return()),
+            Self::Stopped(_) | Self::Online(_) => 0,
+        }
+    }
+
+    fn with_predecessor(self) -> Self {
+        let Self::Initial {
+            role,
+            creation,
+            proxy,
+            mut pending,
+        } = self
+        else {
+            return self;
+        };
+        match pending.take_readiness() {
+            Some((worker, readiness, Some(stopped))) => Self::Stopped(StoppedMember {
+                role,
+                creation,
+                proxy,
+                worker,
+                readiness,
+                stopped,
+            }),
+            Some((worker, readiness, None)) => Self::Online(OnlineMember {
+                role,
+                creation,
+                proxy,
+                worker,
+                readiness,
+            }),
+            None => Self::Initial {
+                role,
+                creation,
+                proxy,
+                pending,
+            },
         }
     }
 
     fn into_stopped(self) -> Result<StoppedMember<Role, Worker, Plan>, Self> {
         match self {
             Self::Stopped(member) => Ok(member),
-            member @ (Self::InitialInputDispatched { .. }
-            | Self::AwaitingInitialOutcome { .. }
-            | Self::Online(_)) => Err(member),
+            member @ (Self::Initial { .. } | Self::Online(_)) => Err(member),
         }
     }
 
     pub(super) fn release(self) -> RosterOwner<Role, Worker, Plan> {
         match self {
             Self::Stopped(member) => RosterOwner::Empty(member.retain_stop()),
-            Self::InitialInputDispatched {
+            Self::Initial {
                 role,
                 creation,
                 proxy,
-                witness,
-            } => RosterOwner::Starting(ProxyStartingMember::InputDispatched {
+                pending,
+            } => RosterOwner::Starting(ProxyStartingMember::Initial {
                 role,
                 creation,
                 proxy,
-                witness,
-            }),
-            Self::AwaitingInitialOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
-            } => RosterOwner::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
+                pending,
             }),
             Self::Online(member) => RosterOwner::Online(member),
         }
@@ -1527,7 +1532,7 @@ where
 
     fn authorization_count(&self) -> usize {
         match self {
-            Self::Waiting { .. } => 0,
+            Self::Waiting { member, .. } => member.startup_occupancy(),
             Self::Replacing { replacement, .. } => match replacement.response {
                 ReplacementResponse::InputPending(_) | ReplacementResponse::OutcomePending(_) => 1,
                 ReplacementResponse::OutcomeReturned(_)
@@ -1540,7 +1545,7 @@ where
         let Self::Waiting { member, submission } = self else {
             return (self, None);
         };
-        match member {
+        match member.with_predecessor() {
             RecoveryParticipant::Stopped(StoppedMember {
                 role,
                 creation,
@@ -1588,8 +1593,7 @@ where
                     Some(operation),
                 )
             }
-            member @ (RecoveryParticipant::InitialInputDispatched { .. }
-            | RecoveryParticipant::AwaitingInitialOutcome { .. }) => {
+            member @ RecoveryParticipant::Initial { .. } => {
                 (Self::Waiting { member, submission }, None)
             }
         }
@@ -2427,7 +2431,12 @@ where
 
     pub(super) fn authorization_count(&self) -> usize {
         match self {
-            Self::Preparing(_) => 0,
+            Self::Preparing(recovery) => recovery
+                .before_trigger
+                .iter()
+                .chain(&recovery.after_trigger)
+                .map(RecoveryParticipant::startup_occupancy)
+                .sum(),
             Self::Admitted(recovery) => recovery.authorization_count(),
         }
     }
@@ -2440,6 +2449,83 @@ where
             }
             recovery @ Self::Preparing(_) => (recovery, None),
         }
+    }
+
+    pub(super) fn return_failed_startups(
+        &mut self,
+        returned: &mut Vec<RosterOwner<Role, Worker, Plan>>,
+    ) -> bool {
+        let Self::Admitted(recovery) = self else {
+            return true;
+        };
+        for member in core::mem::take(&mut recovery.members) {
+            match member {
+                RecoveryMember::Waiting { member, .. } if matches!(&member, RecoveryParticipant::Initial { pending, .. } if pending.failed()) =>
+                {
+                    returned.push(member.release());
+                }
+                member => recovery.members.push_back(member),
+            }
+        }
+        !recovery.members.is_empty()
+    }
+
+    fn initial_participants(
+        &mut self,
+    ) -> impl Iterator<Item = &mut RecoveryParticipant<Role, Worker, Plan>> {
+        let (preparing, admitted) = match self {
+            Self::Preparing(preparing) => (Some(preparing), None),
+            Self::Admitted(admitted) => (None, Some(admitted)),
+        };
+        preparing
+            .into_iter()
+            .flat_map(|preparing| {
+                preparing
+                    .before_trigger
+                    .iter_mut()
+                    .chain(&mut preparing.after_trigger)
+            })
+            .chain(admitted.into_iter().flat_map(|admitted| {
+                admitted
+                    .members
+                    .iter_mut()
+                    .filter_map(|member| match member {
+                        RecoveryMember::Waiting { member, .. } => Some(member),
+                        RecoveryMember::Replacing { .. } => None,
+                    })
+            }))
+    }
+
+    pub(super) fn initial_startup(
+        &mut self,
+        child: CreationId,
+    ) -> Option<&mut PendingProxyInput<Worker, Plan>> {
+        self.initial_participants().find_map(|member| match member {
+            RecoveryParticipant::Initial {
+                creation, pending, ..
+            } if *creation == child => Some(pending),
+            _ => None,
+        })
+    }
+
+    pub(super) fn accept_initial_operation(
+        &mut self,
+        mut settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+    ) -> Result<(), ProxyInputResult<behavior::Here, Worker, Plan>> {
+        for member in self.initial_participants() {
+            if let RecoveryParticipant::Initial { pending, proxy, .. } = member {
+                match pending.admit(settlement) {
+                    Ok(accepted) => {
+                        if let Some(accepted) = accepted {
+                            *proxy = accepted;
+                        }
+                        return Ok(());
+                    }
+                    Err(returned) => settlement = returned,
+                }
+            }
+        }
+        Err(settlement)
     }
 
     fn accept_elapsed(self, elapsed: TimerElapsed) -> Result<Self, (Self, TimerElapsed)> {

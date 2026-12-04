@@ -7,12 +7,12 @@ use std::collections::VecDeque;
 
 use behavior::{
     Behavior, BehaviorAddr, CreationId, CreationKind, CreationSettlement, CreationsSettled,
-    EndpointAddress, EstablishedActor, ItemSettlement, SettledItem,
+    EndpointAddress, EstablishedActor,
 };
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::templates::roster::RoleName;
-use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, StableProxy};
+use crate::{ProxyInputResult, ProxyOperation, StableProxy};
 
 use super::super::member::RosterOwner;
 use super::super::protocol::{MemberStatus, UnavailablePhase};
@@ -41,23 +41,11 @@ where
         witness: ProxyOperationWitness,
         operation: ProxyOperation<behavior::Here, Worker, Plan>,
     },
-    InputDispatched {
+    Initial {
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: ProxyOperationWitness,
-    },
-    AwaitingProxyOutcome {
-        role: MemberRole<Role>,
-        creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        operation: ProxyOperationId,
-    },
-    ProxyInputRejected {
-        role: MemberRole<Role>,
-        creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        pending: PendingProxyInput<Worker, Plan>,
     },
     ProxyBirthRejected {
         role: MemberRole<Role>,
@@ -334,9 +322,7 @@ where
             Self::WaitingForAuthorization { role, .. } => {
                 (role, UnavailablePhase::WaitingForStartup)
             }
-            Self::InputDispatched { role, .. }
-            | Self::AwaitingProxyOutcome { role, .. }
-            | Self::ProxyInputRejected { role, .. } => (role, UnavailablePhase::AwaitingProxy),
+            Self::Initial { role, .. } => (role, UnavailablePhase::AwaitingProxy),
         };
         (role, phase)
     }
@@ -346,18 +332,10 @@ where
             Self::WaitingForAuthorization {
                 role, operation, ..
             } if operation.creation() == child => Some(role.name()),
-            Self::InputDispatched { role, creation, .. }
-            | Self::AwaitingProxyOutcome { role, creation, .. }
-            | Self::ProxyInputRejected { role, creation, .. }
-                if *creation == child =>
-            {
-                Some(role.name())
-            }
+            Self::Initial { role, creation, .. } if *creation == child => Some(role.name()),
             Self::CreatingProxy { .. }
             | Self::WaitingForAuthorization { .. }
-            | Self::InputDispatched { .. }
-            | Self::AwaitingProxyOutcome { .. }
-            | Self::ProxyInputRejected { .. }
+            | Self::Initial { .. }
             | Self::ProxyBirthRejected { .. } => None,
         }
     }
@@ -366,9 +344,7 @@ where
         match self {
             Self::CreatingProxy { role, .. }
             | Self::WaitingForAuthorization { role, .. }
-            | Self::InputDispatched { role, .. }
-            | Self::AwaitingProxyOutcome { role, .. }
-            | Self::ProxyInputRejected { role, .. }
+            | Self::Initial { role, .. }
             | Self::ProxyBirthRejected { role, .. } => role.position(),
         }
     }
@@ -424,10 +400,9 @@ where
 
     fn authorization_count(&self) -> usize {
         match self {
-            Self::InputDispatched { .. } | Self::AwaitingProxyOutcome { .. } => 1,
+            Self::Initial { pending, .. } => usize::from(pending.awaits_return()),
             Self::CreatingProxy { .. }
             | Self::WaitingForAuthorization { .. }
-            | Self::ProxyInputRejected { .. }
             | Self::ProxyBirthRejected { .. } => 0,
         }
     }
@@ -436,42 +411,19 @@ where
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
-        match self {
-            Self::InputDispatched {
-                role,
-                creation,
-                proxy,
-                witness,
-            } => match witness.admit(settlement) {
-                Ok(settlement) => Ok(match settlement {
-                    SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
-                        let (creation, proxy, operation) = accepted.into_parts();
-                        Self::AwaitingProxyOutcome {
-                            role,
-                            creation,
-                            proxy,
-                            operation,
-                        }
+        let mut member = self;
+        if let Self::Initial { proxy, pending, .. } = &mut member {
+            match pending.admit(settlement) {
+                Ok(accepted) => {
+                    if let Some(accepted) = accepted {
+                        *proxy = accepted;
                     }
-                    settlement => Self::ProxyInputRejected {
-                        role,
-                        creation,
-                        proxy,
-                        settlement,
-                    },
-                }),
-                Err((witness, settlement)) => Err((
-                    Self::InputDispatched {
-                        role,
-                        creation,
-                        proxy,
-                        witness,
-                    },
-                    settlement,
-                )),
-            },
-            member => Err((member, settlement)),
+                    return Ok(member);
+                }
+                Err(settlement) => return Err((member, settlement)),
+            }
         }
+        Err((member, settlement))
     }
 
     fn authorize(self) -> ProxyInputAuthorization<Role, Worker, Plan> {
@@ -484,11 +436,11 @@ where
             } => {
                 let creation = operation.creation();
                 ProxyInputAuthorization::Issued {
-                    member: RosterOwner::Starting(Self::InputDispatched {
+                    member: RosterOwner::Starting(Self::Initial {
                         role,
                         creation,
                         proxy,
-                        witness,
+                        pending: PendingProxyInput::new(witness),
                     }),
                     operation,
                 }
@@ -496,10 +448,10 @@ where
             member @ Self::CreatingProxy { .. } | member @ Self::ProxyBirthRejected { .. } => {
                 ProxyInputAuthorization::Wait(RosterOwner::Starting(member))
             }
-            member @ Self::ProxyInputRejected { .. } => {
+            member if matches!(&member, Self::Initial { pending, .. } if pending.rejected()) => {
                 ProxyInputAuthorization::Wait(RosterOwner::Starting(member))
             }
-            member @ Self::InputDispatched { .. } | member @ Self::AwaitingProxyOutcome { .. } => {
+            member @ Self::Initial { .. } => {
                 ProxyInputAuthorization::Continue(RosterOwner::Starting(member))
             }
         }
@@ -581,10 +533,13 @@ where
                 }
                 Err((member, settlement)) => Err((Self::Unrecovered(member), settlement)),
             },
-            member @ Self::Recovery(_)
-            | member @ Self::Online(_)
-            | member @ Self::Empty(_)
-            | member @ Self::Retired(_) => Err((member, settlement)),
+            Self::Recovery(mut recovery) => match recovery.accept_initial_operation(settlement) {
+                Ok(()) => Ok((Self::Recovery(recovery), None)),
+                Err(settlement) => Err((Self::Recovery(recovery), settlement)),
+            },
+            member @ Self::Online(_) | member @ Self::Empty(_) | member @ Self::Retired(_) => {
+                Err((member, settlement))
+            }
         }
     }
 

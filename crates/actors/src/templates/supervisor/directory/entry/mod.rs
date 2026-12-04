@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 
 use behavior::{Behavior, BehaviorAddr, CreationId, EndpointAddress, EstablishedActor};
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::{
     ChildStopped, ProxyOperation, ProxyOperationId, StableProxy, StartupPlan, WorkerChange,
     WorkerSubmission,
@@ -51,7 +51,7 @@ where
     },
     WaitingForProxyInput {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: ProxyOperationWitness,
+        pending: PendingProxyInput<Worker, Plan>,
     },
     WaitingForProxyOutcome {
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
@@ -177,12 +177,12 @@ where
                             submission,
                         )),
                     ),
-                    Self::WaitingForProxyInput { proxy, witness } => (
+                    Self::WaitingForProxyInput { proxy, pending } => (
                         creation,
                         proxy,
                         RetiringWork::Transferred {
                             purpose: ProxyInputPurpose::SupervisorStart(operation),
-                            input: ProxyInputCustody::AwaitingSettlement(witness),
+                            input: ProxyInputCustody::AwaitingSettlement(pending),
                         },
                         None,
                     ),
@@ -236,7 +236,9 @@ where
                                 operation,
                                 service,
                             },
-                            input: ProxyInputCustody::AwaitingSettlement(witness),
+                            input: ProxyInputCustody::AwaitingSettlement(PendingProxyInput::new(
+                                witness,
+                            )),
                         },
                         None,
                     ),

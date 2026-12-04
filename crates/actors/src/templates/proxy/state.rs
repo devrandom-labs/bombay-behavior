@@ -32,7 +32,7 @@ where
 }
 
 pub(super) enum WorkerStartKind {
-    Initial,
+    Initial(super::protocol::InitialOwner),
     Replacement {
         replaces: WorkerAttempt,
         predecessor_shutdown: PredecessorShutdown,

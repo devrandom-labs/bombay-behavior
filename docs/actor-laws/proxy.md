@@ -473,7 +473,11 @@ already began worker departure. It owns the unavailable worker's
 exact startup result, worker exit, and any worker shutdown settlement. The
 lifecycle host retains the installed worker capability in the retired proxy.
 The supervisor can then finish the outstanding operation after joining that
-report with the exact proxy exit and shutdown input settlement.
+report with the exact proxy exit and shutdown input settlement. If a
+supervised startup remains in the stopped proxy's custody, the proxy
+emits `RetainedByProxy` in the same owner lane. The retained startup values stay
+in the proxy's terminal state. An outcome emitted before shutdown stays the
+original disposition, even when it arrives after the exit.
 
 For shutdown during initialization, the lifecycle host
 receives `BirthDrainResult` for a pre-birth behavior/host rejection

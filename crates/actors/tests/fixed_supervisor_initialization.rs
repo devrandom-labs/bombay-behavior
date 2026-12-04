@@ -37,8 +37,9 @@ use behavior_actors::supervisor::roster::{
     RecoveryDenialReason, RecoveryPolicy, Strategy, WorkerPreparationFailureReason,
 };
 use behavior_actors::worker::{
-    OrderedRoles, RestartLimit, RestartRelease, StartingWorkerPreparation, StartupLimit,
-    StartupPlan, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, RestartLimit, RestartRelease, StartWorker, StartingWorkerPreparation,
+    StartupLimit, StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome,
+    WorkerSubmission,
 };
 use behavior_actors::worker::{
     PendingWorkerPreparation, PrepareWorkers, WorkerPreparation, WorkerSource,
@@ -51,7 +52,7 @@ use behavior_actors::{
 #[path = "support/proxy_control.rs"]
 mod proxy_control;
 
-use proxy_control::admit_proxy_operation;
+use proxy_control::{admit_proxy_operation, refuse_proxy_operation};
 
 const ONE_WORKER: NonZeroUsize = NonZeroUsize::new(1).expect("one is positive");
 const THREE_WORKERS: NonZeroUsize = NonZeroUsize::new(3).expect("three is positive");
@@ -621,6 +622,34 @@ fn routed_start(
 async fn ready_proxy_outcome(
     control: ProxyControl<SearchWorker, SearchStartup>,
 ) -> ProxyOutcome<SearchWorker, SearchStartup> {
+    ready_search_proxy(control).await.1
+}
+
+async fn ready_search_proxy(
+    control: ProxyControl<SearchWorker, SearchStartup>,
+) -> (
+    Active<StableProxy<SearchWorker, SearchStartup>>,
+    ProxyOutcome<SearchWorker, SearchStartup>,
+) {
+    let (mut proxy, startup) = starting_search_proxy(control);
+    let outcome = proxy
+        .on(startup.start().await)
+        .unwrap_or_else(|_| panic!("startup readiness completes startup"))
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .pop()
+        .expect("ready proxy reports one initial outcome")
+        .into_inner();
+    (proxy, outcome)
+}
+
+fn starting_search_proxy(
+    control: ProxyControl<SearchWorker, SearchStartup>,
+) -> (
+    Active<StableProxy<SearchWorker, SearchStartup>>,
+    StartWorker<SearchWorker, SearchStartup>,
+) {
     let initialized = StableProxy::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
@@ -670,15 +699,7 @@ async fn ready_proxy_outcome(
         .on(startup.started())
         .unwrap_or_else(|_| panic!("startup begins once"));
     assert_eq!(started.sends.owner_outcomes.len(), 0);
-    proxy
-        .on(startup.start().await)
-        .unwrap_or_else(|_| panic!("startup readiness completes startup"))
-        .sends
-        .owner_outcomes
-        .into_requests()
-        .pop()
-        .expect("ready proxy reports one initial outcome")
-        .into_inner()
+    (proxy, startup)
 }
 
 async fn ready_tracked_proxy_outcome(
@@ -1189,6 +1210,423 @@ fn accepted_proxy_input_keeps_its_authorization_occupied() {
         .unwrap_or_else(|_| panic!("exact accepted input advances its dispatched member"));
 
     assert_eq!(settled.sends.proxy_operations.len(), 0);
+}
+
+enum StartupArrival {
+    Receipt,
+    Report,
+}
+
+#[test]
+fn initial_admission_and_worker_birth_failures_return_their_original_evidence() {
+    let (mut refused, operation) = single_proxy_dispatched(491);
+    let creation = operation.creation();
+    let (mut foreign, _) = single_proxy_dispatched(492);
+    let refused_input = refuse_proxy_operation(operation);
+    let rejection = foreign
+        .on(refused_input)
+        .unwrap_or_else(|_| panic!("the foreign input returns"));
+    let FixedSupervisorEvent::ProxyInputSettled(returned) =
+        terminal_unexpected(rejection.sends.diagnostics.into_requests())
+    else {
+        panic!("the original refusal retains its input lane")
+    };
+    assert!(
+        matches!(&returned, SettledItem::Attempted(ItemSettlement::Rejected {
+        item, reason: ChildInputReason::ClosedControlLane,
+    }) if item.creation() == creation)
+    );
+    let parked = refused
+        .on(returned)
+        .unwrap_or_else(|_| panic!("the real owner settles its refusal"));
+    assert!(matches!(parked.become_, Step::Continue));
+    assert!(parked.sends.proxy_operations.is_empty());
+    assert!(parked.sends.diagnostics.is_empty());
+
+    let (mut failed, operation) = first_proxy_dispatched(493);
+    let (creation, control, receipt) = admit_proxy_operation(
+        operation,
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(593))),
+    );
+    let mut proxy = StableProxy::new()
+        .initialize()
+        .unwrap_or_else(|_| panic!("initialize proxy"))
+        .behavior;
+    let starting = proxy
+        .on(control)
+        .unwrap_or_else(|_| panic!("the proxy takes its initial worker"));
+    let rejected = proxy
+        .on(CreationsSettled::new(CreationSettlement::Rejected {
+            creations: starting.creates,
+            reason: ChildNamespaceExhausted,
+        }))
+        .unwrap_or_else(|_| panic!("the exact worker birth failed"));
+    let [report]: [_; 1] = rejected
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the proxy returns one failed birth"));
+    let waiting = failed
+        .on(ChildReport::from((creation, report)))
+        .unwrap_or_else(|_| panic!("the genuine failure waits for its receipt"));
+    assert!(matches!(waiting.become_, Step::Continue));
+    assert!(waiting.sends.diagnostics.is_empty());
+    let settled = failed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the exact receipt settles the failure"));
+    assert!(matches!(settled.become_, Step::Stop(_)));
+    let diagnostics = settled.sends.diagnostics.into_requests();
+    assert!(matches!(diagnostics.as_slice(),
+    [DiagnosticAction::Terminal { diagnostic: FixedDiagnostic::ProxyOutcomeFailed(failure) }]
+    if failure.role() == &SearchRole::Search && matches!(failure.outcome(),
+        ProxyOutcome::Initial { outcome: InitialWorkerOutcome::Resolved { result:
+            WorkerStartResult::CreationRejected {
+                rejection: WorkerCreationRejection::NamespaceExhausted { worker: SearchWorker(SearchRole::Search) },
+                startup: SearchStartup, stopped: None,
+            }
+        }}
+    )));
+}
+
+#[tokio::test]
+async fn recovery_source_veto_returns_the_waiting_worker_stop_without_reviving_it() {
+    let (mut fixed, mut operations) = three_role_initial_operations_with_policies(
+        Recovery::permanent(
+            SearchWorkshop,
+            RecoveryPolicy {
+                strategy: Strategy::OneForOne,
+                limit: RestartLimit::new(3, Duration::from_secs(60)),
+                delay: RestartRelease::immediate(),
+            },
+        ),
+        THREE_WORKERS,
+        FailureReaction::StopSupervisor,
+        DiagnosticDisposition::deliver_to(
+            EstablishedRecipient::<SearchRecoveryDiagnosticProtocol>::issued(Endpoint(505)),
+        ),
+    );
+    let search = accept_initial_operation(&mut fixed, operations.remove(0))
+        .await
+        .0;
+    let (child, control, receipt) = admit_proxy_operation(
+        operations.remove(0),
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(506))),
+    );
+    let (mut proxy, ready) = ready_search_proxy(control).await;
+    let ProxyOutcome::Initial {
+        outcome:
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Ready { attempt, .. },
+            },
+    } = &ready
+    else {
+        panic!("Index became ready at the proxy")
+    };
+    let attempt = attempt.clone();
+    let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
+    let retained = fixed
+        .on(ChildReport::new(child, ready))
+        .unwrap_or_else(|_| panic!("Index waits for its receipt"));
+    assert!(retained.sends.lifecycle.is_empty());
+    let previous = begin_recovery(&mut fixed, &search);
+    let departed = proxy
+        .on(stopped)
+        .unwrap_or_else(|_| panic!("Index departs at its proxy"));
+    let [report]: [_; 1] = departed
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the proxy reports the original Index stop"));
+    let waiting = fixed
+        .on(ChildReport::from((child, report)))
+        .unwrap_or_else(|_| panic!("the stop waits for the original receipt"));
+    assert!(waiting.sends.diagnostics.is_empty());
+    let joined = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the joined stop respects the busy recovery source"));
+    assert!(joined.sends.lifecycle.is_empty());
+    assert!(joined.sends.worker_preparations.is_empty());
+    let diagnostics: [_; 1] = joined
+        .sends
+        .diagnostics
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the veto returns one exact diagnostic"));
+    let [
+        DiagnosticAction::Deliver {
+            diagnostic:
+                FixedDiagnostic::UnexpectedInput {
+                    input:
+                        FixedSupervisorEvent::ProxyReported(ChildReport {
+                            child: routed,
+                            report:
+                                ProxyOutcome::WorkerStopped {
+                                    worker,
+                                    stopped: returned,
+                                },
+                        }),
+                },
+            ..
+        },
+    ] = diagnostics
+    else {
+        panic!("the veto keeps its worker-stop meaning")
+    };
+    assert_eq!((routed, worker, returned), (child, attempt, stopped));
+    let status = fixed
+        .receive(
+            RuntimeAddr(970),
+            FixedCommand::status(Recipient::global(RuntimeAddr(971))),
+        )
+        .unwrap_or_else(|_| panic!("the two roles retain their independent ownership"));
+    let status = logical_reply(status.sends.status_replies.into_deliveries());
+    assert!(matches!(
+        status.members.as_slice(),
+        [
+            MemberStatus::Recovering,
+            MemberStatus::Empty,
+            MemberStatus::AwaitingProxy
+        ]
+    ));
+    let mut preparation = start_fixed_preparation!(fixed, previous);
+    assert_eq!(preparation.source_and_role().1, &SearchRole::Search);
+}
+
+#[tokio::test]
+async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
+    let (mut fixed, mut operations) = three_role_initial_operations_with_policies(
+        Recovery::permanent(
+            SearchWorkshop,
+            RecoveryPolicy {
+                strategy: Strategy::OneForOne,
+                limit: RestartLimit::new(3, Duration::from_secs(60)),
+                delay: RestartRelease::immediate(),
+            },
+        ),
+        ONE_WORKER,
+        FailureReaction::StopSupervisor,
+        DiagnosticDisposition::deliver_to(
+            EstablishedRecipient::<SearchRecoveryDiagnosticProtocol>::issued(Endpoint(502)),
+        ),
+    );
+    let (creation, control, receipt) = admit_proxy_operation(
+        operations.remove(0),
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(501))),
+    );
+    let (mut proxy, ready) = ready_search_proxy(control).await;
+    let ProxyOutcome::Initial {
+        outcome:
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Ready { attempt, .. },
+            },
+    } = &ready
+    else {
+        panic!("the real proxy started a worker")
+    };
+    let attempt = attempt.clone();
+    let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
+    let retained = fixed
+        .on(ChildReport::new(creation, ready))
+        .unwrap_or_else(|_| panic!("the exact input is accepted"));
+    assert!(retained.sends.lifecycle.is_empty());
+    let (mut foreign, operation) = single_proxy_dispatched(492);
+    let (_, foreign_control, foreign_receipt) = admit_proxy_operation(
+        operation,
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(592))),
+    );
+    let foreign_input = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(
+            foreign_receipt,
+        )))
+        .unwrap_or_else(|_| panic!("return the foreign receipt"));
+    let diagnostics: [_; 1] = foreign_input
+        .sends
+        .diagnostics
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("only the foreign receipt returns"));
+    let [
+        DiagnosticAction::Deliver {
+            diagnostic:
+                FixedDiagnostic::UnexpectedInput {
+                    input: FixedSupervisorEvent::ProxyInputSettled(returned),
+                },
+            ..
+        },
+    ] = diagnostics
+    else {
+        panic!("the receipt retains its settlement lane")
+    };
+    let accepted = foreign
+        .on(returned)
+        .unwrap_or_else(|_| panic!("the exact receipt still works at its owner"));
+    assert!(accepted.sends.diagnostics.is_empty());
+
+    let (_, other_ready) = ready_search_proxy(foreign_control).await;
+    let ProxyOutcome::Initial {
+        outcome:
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Ready { attempt: wrong, .. },
+            },
+    } = other_ready
+    else {
+        panic!("the other proxy started its own worker")
+    };
+    assert_eq!(wrong.creation(), stopped.child);
+    let mismatch = fixed
+        .on(ChildReport::new(
+            creation,
+            ProxyOutcome::WorkerStopped {
+                worker: wrong.clone(),
+                stopped,
+            },
+        ))
+        .unwrap_or_else(|_| panic!("return the mismatched stop"));
+    let diagnostics: [_; 1] = mismatch
+        .sends
+        .diagnostics
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("only the wrong attempt returns"));
+    let [
+        DiagnosticAction::Deliver {
+            diagnostic:
+                FixedDiagnostic::UnexpectedInput {
+                    input:
+                        FixedSupervisorEvent::ProxyReported(ChildReport {
+                            child,
+                            report:
+                                ProxyOutcome::WorkerStopped {
+                                    worker,
+                                    stopped: returned,
+                                },
+                        }),
+                },
+            ..
+        },
+    ] = diagnostics
+    else {
+        panic!("the mismatched stop retains its report lane")
+    };
+    assert_eq!((child, worker, returned), (creation, wrong, stopped));
+
+    let departed = proxy
+        .on(stopped)
+        .unwrap_or_else(|_| panic!("the exact input is accepted"));
+    let [report]: [_; 1] = departed
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the proxy reports the exact departure once"));
+    let waiting = fixed
+        .on(ChildReport::new(creation, report.into_inner()))
+        .unwrap_or_else(|_| panic!("the exact input is accepted"));
+    assert!(waiting.sends.lifecycle.is_empty());
+    assert!(waiting.sends.worker_preparations.is_empty());
+    let joined = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the exact input is accepted"));
+    assert!(
+        joined.sends.lifecycle.is_empty(),
+        "a departed worker must never publish Started"
+    );
+    assert!(matches!(waiting.become_, Step::Continue));
+    assert!(waiting.sends.diagnostics.is_empty());
+    assert!(joined.sends.diagnostics.is_empty());
+    let [mut preparation]: [_; 1] = joined
+        .sends
+        .worker_preparations
+        .into_items()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the exact departure enters recovery once"));
+    assert_eq!(preparation.source_and_role().1, &SearchRole::Search);
+    let queried = fixed
+        .receive(
+            RuntimeAddr(970),
+            FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(971))),
+        )
+        .unwrap_or_else(|_| panic!("the exact input is accepted"));
+    let capability = logical_reply(queried.sends.capability_replies.into_deliveries());
+    assert!(matches!(
+        capability,
+        CapabilityResult::Unavailable {
+            phase: roster::UnavailablePhase::Recovering,
+            ..
+        }
+    ));
+    let duplicate = fixed
+        .on(ChildReport::new(
+            creation,
+            ProxyOutcome::WorkerStopped {
+                worker: attempt,
+                stopped,
+            },
+        ))
+        .unwrap_or_else(|_| panic!("the consumed stop returns as stale"));
+    assert!(duplicate.sends.worker_preparations.is_empty());
+    assert!(duplicate.sends.lifecycle.is_empty());
+    assert_eq!(duplicate.sends.diagnostics.len(), 1);
+}
+
+#[tokio::test]
+async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
+    for order in [StartupArrival::Receipt, StartupArrival::Report] {
+        let (mut fixed, operation) = first_proxy_dispatched(401);
+        let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+            installed_control::InstalledControl::new(Endpoint(501)),
+        );
+        let (creation, control, receipt) = admit_proxy_operation(operation, proxy);
+        let receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(receipt),
+        ));
+        let outcome = ready_proxy_outcome(control).await;
+        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(creation, outcome));
+        let [first, second] = match order {
+            StartupArrival::Receipt => [receipt, report],
+            StartupArrival::Report => [report, receipt],
+        };
+        let pending = fixed
+            .transition(first)
+            .unwrap_or_else(|_| panic!("the first original waits for its counterpart"));
+        assert!(matches!(pending.become_, Step::Continue));
+        assert!(pending.creates.is_empty());
+        assert!(pending.sends.proxy_operations.is_empty());
+        assert!(pending.sends.diagnostics.is_empty());
+        let capability = fixed
+            .receive(
+                RuntimeAddr(970),
+                FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(971))),
+            )
+            .unwrap_or_else(|_| panic!("startup remains queryable"));
+        let capability = logical_reply(capability.sends.capability_replies.into_deliveries());
+        assert!(matches!(capability, CapabilityResult::Unavailable { .. }));
+
+        let ready = fixed
+            .transition(second)
+            .unwrap_or_else(|_| panic!("the two originals finish startup"));
+        assert!(matches!(ready.become_, Step::Continue));
+        assert!(ready.creates.is_empty());
+        assert!(ready.sends.diagnostics.is_empty());
+        assert_eq!(ready.sends.proxy_operations.len(), 1);
+        let status = fixed
+            .receive(
+                RuntimeAddr(970),
+                FixedCommand::status(Recipient::global(RuntimeAddr(971))),
+            )
+            .unwrap_or_else(|_| panic!("the completed startup is queryable"));
+        let status = logical_reply(status.sends.status_replies.into_deliveries());
+        assert!(matches!(
+            status.members.as_slice(),
+            [
+                MemberStatus::Ready { .. },
+                MemberStatus::AwaitingProxy,
+                MemberStatus::WaitingForStartup
+            ]
+        ));
+    }
 }
 
 #[tokio::test]
@@ -1855,7 +2293,7 @@ fn another_supervisors_proxy_input_settlement_returns_to_its_owner() {
 }
 
 fn single_proxy_dispatched(
-    nonce: u64,
+    endpoint_base: u64,
 ) -> (
     Active<
         FixedSupervisor<
@@ -1871,11 +2309,11 @@ fn single_proxy_dispatched(
     >,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
 ) {
-    single_proxy_dispatched_with_recovery(nonce, Recovery::temporary())
+    single_proxy_dispatched_with_recovery(endpoint_base, Recovery::temporary())
 }
 
 fn single_proxy_dispatched_with_recovery<Source>(
-    nonce: u64,
+    endpoint_base: u64,
     recovery: Recovery<Source>,
 ) -> (
     Active<
@@ -1896,7 +2334,7 @@ where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
 {
     single_proxy_dispatched_with_policies(
-        nonce,
+        endpoint_base,
         recovery,
         FailureReaction::StopSupervisor,
         ActorDrainPolicy::WaitForActorGraph,
@@ -1905,7 +2343,7 @@ where
 }
 
 fn single_proxy_dispatched_with_policies<Source, DiagnosticRoute>(
-    nonce: u64,
+    endpoint_base: u64,
     recovery: Recovery<Source>,
     failure_reaction: FailureReaction,
     actor_drain: ActorDrainPolicy,
@@ -1960,7 +2398,7 @@ where
     let dispatched = fixed
         .on(commit_proxy_births(
             initialized.actions.creates,
-            nonce + 100,
+            endpoint_base + 100,
         ))
         .unwrap_or_else(|_| panic!("the committed proxy receives its initial input"));
     let initial = match dispatched
@@ -4864,6 +5302,273 @@ fn shutdown_retains_pending_proxy_creation_and_stops_an_exact_committed_proxy() 
         ))
         .unwrap_or_else(|_| panic!("exact proxy exit completes shutdown"));
     assert!(matches!(stopped.become_, Step::Stop(_)));
+}
+
+enum ShutdownArrival {
+    InitialReport,
+    ProxyExit,
+    ReceiptBeforeReport,
+}
+
+#[test]
+fn shutdown_completes_when_the_proxy_startup_task_fails() {
+    enum LastArrival {
+        ProxyExit,
+        ShutdownReceipt,
+        StartupReceipt,
+    }
+
+    for last in [
+        LastArrival::ProxyExit,
+        LastArrival::ShutdownReceipt,
+        LastArrival::StartupReceipt,
+    ] {
+        let (mut fixed, initial) = single_proxy_dispatched(736);
+        let endpoint =
+            EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(836)));
+        let (creation, control, initial_receipt) = admit_proxy_operation(initial, endpoint.clone());
+        let (mut proxy, startup) = starting_search_proxy(control);
+        let initial_receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(initial_receipt),
+        ));
+        let late_initial_receipt = match last {
+            LastArrival::StartupReceipt => Some(initial_receipt),
+            LastArrival::ProxyExit | LastArrival::ShutdownReceipt => {
+                let accepted = fixed
+                    .transition(initial_receipt)
+                    .unwrap_or_else(|_| panic!("the exact initial receipt is accepted"));
+                assert!(matches!(accepted.become_, Step::Continue));
+                let NoSends = accepted.sends.lifecycle;
+                assert!(accepted.sends.diagnostics.is_empty());
+                None
+            }
+        };
+
+        let draining = fixed
+            .receive(RuntimeAddr(930), FixedCommand::shutdown())
+            .unwrap_or_else(|_| panic!("the pending startup enters graph shutdown"));
+        assert!(matches!(draining.become_, Step::Continue));
+        assert!(draining.sends.restart_schedules.is_empty());
+        let [shutdown]: [_; 1] = draining
+            .sends
+            .proxy_operations
+            .into_items()
+            .try_into()
+            .unwrap_or_else(|_| panic!("one shutdown reaches the proxy"));
+        let (target, control, shutdown_receipt) = admit_proxy_operation(shutdown, endpoint);
+        assert_eq!(target, creation);
+        let waiting = proxy
+            .on(control)
+            .unwrap_or_else(|_| panic!("the proxy waits for its running startup"));
+        assert!(matches!(waiting.become_, Step::Continue));
+        assert!(waiting.sends.owner_outcomes.is_empty());
+
+        // A failed capability task returns no WorkerStartup to the proxy.
+        drop(startup);
+        let exit = FixedSupervisorEvent::ProxyStopped(ChildStopped::new(
+            creation,
+            Err(Crash::CapabilityFailed),
+            Instant::now(),
+        ));
+        let shutdown_receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(shutdown_receipt),
+        ));
+        let (first, second) = match last {
+            LastArrival::ShutdownReceipt => (exit, shutdown_receipt),
+            LastArrival::ProxyExit | LastArrival::StartupReceipt => (shutdown_receipt, exit),
+        };
+        let pending = fixed
+            .transition(first)
+            .unwrap_or_else(|_| panic!("the other exact input is still outstanding"));
+        assert!(matches!(pending.become_, Step::Continue));
+        assert!(pending.sends.diagnostics.is_empty());
+        let joined = fixed
+            .transition(second)
+            .unwrap_or_else(|_| panic!("the second exact input settles"));
+        let stopped = match late_initial_receipt {
+            Some(receipt) => {
+                assert!(matches!(joined.become_, Step::Continue));
+                assert!(joined.sends.diagnostics.is_empty());
+                fixed
+                    .transition(receipt)
+                    .unwrap_or_else(|_| panic!("the exact initial receipt still settles"))
+            }
+            None => joined,
+        };
+        assert!(
+            matches!(stopped.become_, Step::Stop(_)),
+            "a failed startup task cannot send a report"
+        );
+        assert!(stopped.creates.is_empty());
+        assert!(stopped.sends.proxy_operations.is_empty());
+        let NoSends = stopped.sends.lifecycle;
+        assert!(stopped.sends.diagnostics.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn shutdown_joins_an_early_startup_report_after_proxy_exit() {
+    for order in [
+        ShutdownArrival::InitialReport,
+        ShutdownArrival::ProxyExit,
+        ShutdownArrival::ReceiptBeforeReport,
+    ] {
+        let (mut fixed, initial) = single_proxy_dispatched(731);
+        let endpoint = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+            installed_control::InstalledControl::new(Endpoint(831)),
+        );
+        let (creation, control, initial_receipt) = admit_proxy_operation(initial, endpoint.clone());
+        let (mut proxy, outcome) = ready_search_proxy(control).await;
+        let ProxyOutcome::Initial {
+            outcome:
+                InitialWorkerOutcome::Resolved {
+                    result: WorkerStartResult::Ready { attempt, .. },
+                },
+        } = &outcome
+        else {
+            panic!("the real proxy started a worker")
+        };
+        let worker = attempt.creation();
+
+        let draining = fixed
+            .receive(RuntimeAddr(930), FixedCommand::shutdown())
+            .unwrap_or_else(|_| panic!("the prior startup enters shutdown"));
+        let shutdown = draining.sends.proxy_operations.into_items().pop().unwrap();
+        let (target, control, shutdown_receipt) = admit_proxy_operation(shutdown, endpoint);
+        assert_eq!(target, creation);
+        let draining = proxy
+            .on(control)
+            .unwrap_or_else(|_| panic!("the exact proxy drains"));
+        let [shutdown]: [_; 1] = draining
+            .sends
+            .worker_shutdowns
+            .into_requests()
+            .try_into()
+            .unwrap_or_else(|_| panic!("the ready worker receives shutdown"));
+        let settled = proxy
+            .on(behavior_actors::EstablishedShutdownResolved::accepted(
+                shutdown.id,
+            ))
+            .unwrap_or_else(|_| panic!("the worker shutdown settles"));
+        assert!(matches!(settled.become_, Step::Continue));
+        let exited = proxy
+            .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
+            .unwrap_or_else(|_| panic!("the exact worker exits"));
+        assert!(matches!(exited.become_, Step::Stop(_)));
+        assert!(exited.sends.owner_outcomes.is_empty());
+
+        let settled = fixed
+            .on(SettledItem::Attempted(ItemSettlement::Accepted(
+                shutdown_receipt,
+            )))
+            .unwrap_or_else(|_| panic!("the different shutdown operation settles independently"));
+        assert!(matches!(settled.become_, Step::Continue));
+        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(creation, outcome));
+        let exit = FixedSupervisorEvent::ProxyStopped(ChildStopped::new(
+            creation,
+            Ok(Exit::Normal),
+            Instant::now(),
+        ));
+        let receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(initial_receipt),
+        ));
+        let inputs = match order {
+            ShutdownArrival::InitialReport => [report, exit, receipt],
+            ShutdownArrival::ProxyExit => [exit, report, receipt],
+            ShutdownArrival::ReceiptBeforeReport => [exit, receipt, report],
+        };
+        let [first, second, last] = inputs;
+        for input in [first, second] {
+            let pending = fixed
+                .transition(input)
+                .unwrap_or_else(|_| panic!("the initial join is still outstanding"));
+            assert!(matches!(pending.become_, Step::Continue));
+            assert!(pending.sends.proxy_operations.is_empty());
+            assert!(pending.sends.diagnostics.is_empty());
+        }
+
+        let stopped = fixed.transition(last).unwrap_or_else(|_| {
+            panic!("the last original input completes the outstanding startup")
+        });
+        assert!(matches!(stopped.become_, Step::Stop(_)));
+        assert!(stopped.sends.proxy_operations.is_empty());
+        assert!(stopped.sends.diagnostics.is_empty());
+    }
+}
+
+#[test]
+fn shutdown_settles_the_receipt_when_the_proxy_owns_the_terminal_startup() {
+    let (mut fixed, initial) = single_proxy_dispatched(736);
+    let endpoint =
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(836)));
+    let (creation, start, receipt) = admit_proxy_operation(initial, endpoint.clone());
+    let mut proxy = StableProxy::new()
+        .initialize()
+        .unwrap_or_else(|_| panic!("start proxy"))
+        .behavior;
+    let creating = proxy
+        .on(start)
+        .unwrap_or_else(|_| panic!("initial input dispatches the worker"));
+    let draining = fixed
+        .receive(RuntimeAddr(930), FixedCommand::shutdown())
+        .unwrap_or_else(|_| panic!("shutdown owns the unresolved startup"));
+    let [shutdown]: [_; 1] = draining
+        .sends
+        .proxy_operations
+        .into_items()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one shutdown reaches the exact proxy"));
+    let (route, shutdown, shutdown_receipt) = admit_proxy_operation(shutdown, endpoint);
+    assert_eq!(route, creation);
+    let waiting = proxy
+        .on(shutdown)
+        .unwrap_or_else(|_| panic!("the proxy waits for the birth settlement"));
+    assert!(matches!(waiting.become_, Step::Continue));
+    let retired = proxy
+        .on(CreationsSettled::new(CreationSettlement::Rejected {
+            creations: creating.creates,
+            reason: ChildNamespaceExhausted,
+        }))
+        .unwrap_or_else(|_| panic!("the proxy owns the failed birth at its retirement"));
+    assert!(matches!(retired.become_, Step::Stop(_)));
+    let [custody]: [_; 1] = retired
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the proxy reports its terminal startup custody"));
+    let custody = custody.into_inner();
+    assert!(matches!(
+        &custody,
+        ProxyOutcome::Initial {
+            outcome: InitialWorkerOutcome::RetainedByProxy { .. },
+        }
+    ));
+    let settled = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(
+            shutdown_receipt,
+        )))
+        .unwrap_or_else(|_| panic!("shutdown receipt settles independently"));
+    assert!(matches!(settled.become_, Step::Continue));
+    let exited = fixed
+        .on(ChildStopped::new(
+            creation,
+            Ok(Exit::Normal),
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("the original input is still in flight"));
+    assert!(matches!(exited.become_, Step::Continue));
+    let pending = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the startup receipt settles independently"));
+    assert!(matches!(pending.become_, Step::Continue));
+    let stopped = fixed
+        .on(ChildReport::new(creation, custody))
+        .unwrap_or_else(|_| {
+            panic!("actual terminal custody closes the graph without an original outcome")
+        });
+    assert!(matches!(stopped.become_, Step::Stop(_)));
+    assert!(stopped.sends.diagnostics.is_empty());
 }
 
 #[tokio::test]
@@ -9991,4 +10696,239 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
         }
     ));
     drop(replacement);
+}
+
+#[tokio::test]
+async fn selected_initial_peer_accepts_original_receipt_and_report() {
+    for order in [StartupArrival::Receipt, StartupArrival::Report] {
+        let (mut fixed, _preparation, _, mut operations) =
+            one_for_all_with_dispatched_initial_peers().await;
+        let (child, control, receipt) = admit_proxy_operation(
+            operations.remove(0),
+            EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(1901))),
+        );
+        let report = ready_proxy_outcome(control).await;
+        let receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(receipt),
+        ));
+        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(child, report));
+        let inputs = match order {
+            StartupArrival::Receipt => [receipt, report],
+            StartupArrival::Report => [report, receipt],
+        };
+        for input in inputs {
+            let accepted = fixed
+                .transition(input)
+                .unwrap_or_else(|_| panic!("recovery owns the original startup"));
+            assert!(accepted.sends.diagnostics.is_empty());
+            assert!(matches!(accepted.become_, Step::Continue));
+            assert!(accepted.sends.lifecycle.is_empty());
+            assert!(accepted.sends.proxy_operations.is_empty());
+        }
+        let draining = fixed
+            .receive(RuntimeAddr(1903), FixedCommand::shutdown())
+            .unwrap_or_else(|_| panic!("shutdown takes over the same peer"));
+        assert!(draining.sends.diagnostics.is_empty());
+        assert_eq!(draining.sends.proxy_operations.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn denied_coordinated_recovery_returns_the_exact_stopped_initial_peer() {
+    let (mut fixed, mut operations) = three_role_initial_operations_with_policies(
+        Recovery::permanent(
+            SearchWorkshop,
+            RecoveryPolicy {
+                strategy: Strategy::OneForAll,
+                limit: RestartLimit::new(0, Duration::from_secs(60)),
+                delay: RestartRelease::immediate(),
+            },
+        ),
+        THREE_WORKERS,
+        FailureReaction::RetireMember,
+        DiagnosticDisposition::deliver_to(
+            EstablishedRecipient::<SearchRecoveryDiagnosticProtocol>::issued(Endpoint(1900)),
+        ),
+    );
+    let search = accept_initial_operation(&mut fixed, operations.remove(0))
+        .await
+        .0;
+    let (child, control, receipt) = admit_proxy_operation(
+        operations.remove(0),
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(1901))),
+    );
+    let (mut proxy, ready) = ready_search_proxy(control).await;
+    let ProxyOutcome::Initial {
+        outcome:
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Ready { attempt, .. },
+            },
+    } = &ready
+    else {
+        panic!("Index starts at its proxy");
+    };
+    let attempt = attempt.clone();
+    let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
+    let pending = fixed
+        .on(ChildReport::new(child, ready))
+        .unwrap_or_else(|_| panic!("Index's original receipt is held"));
+    assert!(pending.sends.lifecycle.is_empty());
+    let request = begin_recovery(&mut fixed, &search);
+    let departed = proxy
+        .on(stopped)
+        .unwrap_or_else(|_| panic!("Index actually stops"));
+    let [report]: [_; 1] = departed
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the proxy publishes its exact worker stop"));
+    let selected = fixed
+        .on(ChildReport::from((child, report)))
+        .unwrap_or_else(|_| panic!("the selected peer still owns its initial startup"));
+    let preparation = complete_coordinated_preparation(start_fixed_preparation!(fixed, request));
+    let denied = fixed
+        .transition(FixedSupervisorEvent::WorkerPreparationReturned(preparation))
+        .unwrap_or_else(|_| panic!("the restart limit refuses the selected set"));
+    assert_eq!(denied.sends.proxy_operations.len(), 1);
+    assert!(
+        matches!(denied.sends.diagnostics.as_slice(), [DiagnosticAction::Deliver {
+        diagnostic: FixedDiagnostic::RecoveryDenied(denial), ..
+    }] if denial.role() == &SearchRole::Search)
+    );
+    let released = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the original Index receipt settles after its peer returns"));
+    assert!(
+        released.sends.lifecycle.is_empty(),
+        "a dead worker became ready"
+    );
+    assert!(
+        selected.sends.diagnostics.is_empty(),
+        "recovery returned the exact stop"
+    );
+    assert!(selected.sends.lifecycle.is_empty());
+    assert!(selected.sends.proxy_operations.is_empty());
+    let replay = fixed
+        .on(ChildReport::new(
+            child,
+            ProxyOutcome::WorkerStopped {
+                worker: attempt.clone(),
+                stopped,
+            },
+        ))
+        .unwrap_or_else(|_| panic!("a duplicate returns through diagnostics"));
+    assert!(replay.sends.lifecycle.is_empty());
+    assert!(
+        matches!(replay.sends.diagnostics.as_slice(), [DiagnosticAction::Deliver {
+        diagnostic: FixedDiagnostic::UnexpectedInput {
+            input: FixedSupervisorEvent::ProxyReported(ChildReport {
+                child: route,
+                report: ProxyOutcome::WorkerStopped { worker: returned, stopped: departure },
+            }),
+        }, ..
+    }] if *route == child && returned == &attempt && departure == &stopped)
+    );
+}
+
+#[tokio::test]
+async fn admitted_recovery_uses_the_original_ready_worker_as_predecessor() {
+    let (mut fixed, request, search, mut operations) =
+        one_for_all_with_dispatched_initial_peers().await;
+    let preparation = complete_coordinated_preparation(start_fixed_preparation!(fixed, request));
+    let admitted = fixed
+        .transition(FixedSupervisorEvent::WorkerPreparationReturned(preparation))
+        .unwrap_or_else(|_| panic!("the coordinated set is admitted"));
+    let [replacement]: [_; 1] = admitted
+        .sends
+        .proxy_operations
+        .into_items()
+        .try_into()
+        .unwrap_or_else(|_| panic!("only the trigger can replace its worker yet"));
+    assert_eq!(replacement.creation(), search.proxy);
+    let (child, control, receipt) = admit_proxy_operation(
+        operations.remove(0),
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(1901))),
+    );
+    let (mut proxy, ready) = ready_search_proxy(control).await;
+    let waiting = fixed
+        .on(ChildReport::new(child, ready))
+        .unwrap_or_else(|_| panic!("the admitted peer takes its original report"));
+    assert!(waiting.sends.proxy_operations.is_empty());
+    assert!(waiting.sends.diagnostics.is_empty());
+    let joined = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the admitted peer joins its exact receipt"));
+    assert!(joined.sends.diagnostics.is_empty());
+    assert!(joined.sends.lifecycle.is_empty());
+    let [replacement]: [_; 1] = joined
+        .sends
+        .proxy_operations
+        .into_items()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the exact predecessor is ready for replacement"));
+    let (target, control, _) = admit_proxy_operation(
+        replacement,
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(1901))),
+    );
+    assert_eq!(target, child);
+    let replacing = proxy
+        .on(control)
+        .unwrap_or_else(|_| panic!("replacement uses the original worker"));
+    assert_eq!(replacing.sends.worker_shutdowns.len(), 1);
+    assert!(replacing.sends.owner_outcomes.is_empty());
+}
+
+#[test]
+fn shutdown_settles_startup_after_proxy_panic_without_a_report() {
+    let (mut fixed, initial) = single_proxy_dispatched(736);
+    let endpoint =
+        EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(836)));
+    let (creation, start, receipt) = admit_proxy_operation(initial, endpoint.clone());
+    let mut proxy = StableProxy::new()
+        .initialize()
+        .unwrap_or_else(|_| panic!("the proxy initializes"))
+        .behavior;
+    let creating = proxy
+        .on(start)
+        .unwrap_or_else(|_| panic!("the accepted start awaits worker creation"));
+    assert_eq!(creating.creates.len(), 1);
+    assert!(creating.sends.owner_outcomes.is_empty());
+
+    let draining = fixed
+        .receive(RuntimeAddr(930), FixedCommand::shutdown())
+        .unwrap_or_else(|_| panic!("shutdown takes over the initial startup"));
+    let [shutdown]: [_; 1] = draining
+        .sends
+        .proxy_operations
+        .into_items()
+        .try_into()
+        .unwrap_or_else(|_| panic!("the proxy receives one shutdown"));
+    let (_, control, shutdown_receipt) = admit_proxy_operation(shutdown, endpoint);
+    let waiting = proxy
+        .on(control)
+        .unwrap_or_else(|_| panic!("the real proxy drains"));
+    assert!(matches!(waiting.become_, Step::Continue));
+    assert!(waiting.sends.owner_outcomes.is_empty());
+    let settled = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(
+            shutdown_receipt,
+        )))
+        .unwrap_or_else(|_| panic!("shutdown receipt settles independently"));
+    assert!(matches!(settled.become_, Step::Continue));
+    let exited = fixed
+        .on(ChildStopped::new(
+            creation,
+            Err(Crash::Panicked),
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("the graph records an interpreter-observed crash"));
+    assert!(matches!(exited.become_, Step::Continue));
+    assert!(exited.sends.diagnostics.is_empty());
+    let stopped = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("no owner report can be emitted after the crash"));
+    assert!(matches!(stopped.become_, Step::Stop(_)));
+    assert!(stopped.sends.proxy_operations.is_empty());
+    assert!(stopped.sends.diagnostics.is_empty());
 }

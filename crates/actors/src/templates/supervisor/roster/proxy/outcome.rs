@@ -1,71 +1,34 @@
 //! Exact StableProxy outcome correlation for fixed-roster members.
 
-use crate::composition::replies::ReplyRoutes;
+use behavior::{Behavior, BehaviorAddr, ChildReport, CreationId, EndpointAddress};
 
-use behavior::{Behavior, BehaviorAddr, ChildReport, EndpointAddress};
-
+use crate::templates::proxy::InitialProxyReport;
 use crate::templates::roster::RoleName;
-use crate::{InitialWorkerOutcome, ProxyOutcome, StableProxy, WorkerStartResult};
+use crate::{
+    ChildStopped, InitialWorkerOutcome, ProxyOperation, ProxyOutcome, StableProxy,
+    WorkerStartResult,
+};
 
+use super::super::StartupPlan;
 use super::super::member::{OnlineMember, RosterOwner};
-use super::super::{FixedSupervisorError, FixedSupervisorEvent, StartupPlan};
 use super::FixedRoster;
 use super::start::ProxyStartingMember;
 use super::stop::ProxyStoppingMember;
 
-pub(in super::super) enum InitialProxyDecision<
-    Role,
-    Worker,
-    Plan,
-    PreparationStart,
-    PreparationReturn,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
-> where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-{
-    Ready {
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
-        member: OnlineMember<Role, Worker, Plan>,
-    },
-    Failed {
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
-        child: behavior::CreationId,
-        role: RoleName<Role>,
-        outcome: ProxyOutcome<Worker, Plan>,
-    },
-    Rejected {
-        roster: FixedRoster<Role, Worker, Plan>,
-        rejection: FixedSupervisorError<
-            Role,
-            Worker,
-            Plan,
-            PreparationStart,
-            PreparationReturn,
-            StatusReplies,
-            CapabilityReplies,
-        >,
-    },
-}
-
-enum MemberInitialDecision<Role, Worker, Plan>
+pub(in super::super) enum InitialProxyDecision<Role, Worker, Plan>
 where
     Worker: Behavior,
     Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    Ready(OnlineMember<Role, Worker, Plan>),
+    Ready(
+        OnlineMember<Role, Worker, Plan>,
+        Option<ChildStopped<BehaviorAddr<Worker>>>,
+    ),
     Failed {
-        member: RosterOwner<Role, Worker, Plan>,
+        child: CreationId,
         role: RoleName<Role>,
-        outcome: ProxyOutcome<Worker, Plan>,
-    },
-    Rejected {
-        member: RosterOwner<Role, Worker, Plan>,
         outcome: ProxyOutcome<Worker, Plan>,
     },
 }
@@ -77,196 +40,112 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(in super::super) fn accept_initial_outcome<
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies: ReplyRoutes,
-        CapabilityReplies: ReplyRoutes,
-    >(
-        self,
+    pub(in super::super) fn retain_initial_report(
+        &mut self,
         report: ChildReport<ProxyOutcome<Worker, Plan>>,
-    ) -> InitialProxyDecision<
-        Role,
-        Worker,
-        Plan,
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies,
-        CapabilityReplies,
-    > {
-        match self {
-            Self::Operating(mut members) => {
-                match members
-                    .iter()
-                    .position(|member| member.awaits_initial_outcome(report.child))
-                {
-                    Some(declaration) => {
-                        let member = members.remove(declaration);
-                        match member.accept_initial_outcome(report.report) {
-                            MemberInitialDecision::Ready(member) => InitialProxyDecision::Ready {
-                                owners: members,
-                                member,
-                            },
-                            MemberInitialDecision::Failed {
-                                member,
-                                role,
-                                outcome,
-                            } => {
-                                members.insert(declaration, member);
-                                InitialProxyDecision::Failed {
-                                    owners: members,
-                                    child: report.child,
-                                    role,
-                                    outcome,
-                                }
-                            }
-                            MemberInitialDecision::Rejected { member, outcome } => {
-                                members.insert(declaration, member);
-                                let roster = Self::Operating(members);
-                                let input = FixedSupervisorEvent::ProxyReported(ChildReport::new(
-                                    report.child,
-                                    outcome,
-                                ));
-                                InitialProxyDecision::Rejected {
-                                    roster,
-                                    rejection: FixedSupervisorError::InputRejected { input },
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        let roster = Self::Operating(members);
-                        let input = FixedSupervisorEvent::ProxyReported(report);
-                        InitialProxyDecision::Rejected {
-                            roster,
-                            rejection: FixedSupervisorError::InputRejected { input },
-                        }
-                    }
-                }
+    ) -> Result<(), ChildReport<ProxyOutcome<Worker, Plan>>> {
+        if matches!(
+            &report.report,
+            ProxyOutcome::Initial {
+                outcome: InitialWorkerOutcome::RetainedByProxy { .. }
             }
-            roster => {
-                let input = FixedSupervisorEvent::ProxyReported(report);
-                InitialProxyDecision::Rejected {
-                    roster,
-                    rejection: FixedSupervisorError::InputRejected { input },
-                }
+        ) {
+            return Err(report);
+        }
+        let Self::Operating(members) = self else {
+            return Err(report);
+        };
+        let Some(pending) = members.iter_mut().find_map(|member| match member {
+            RosterOwner::Starting(ProxyStartingMember::Initial {
+                creation, pending, ..
+            }) if *creation == report.child => Some(pending),
+            RosterOwner::Recovery(recovery) => recovery.initial_startup(report.child),
+            _ => None,
+        }) else {
+            return Err(report);
+        };
+        pending
+            .retain_report(report.report)
+            .map_err(|outcome| ChildReport::new(report.child, outcome))
+    }
+
+    pub(in super::super) fn take_initial_outcome(
+        members: &mut Vec<RosterOwner<Role, Worker, Plan>>,
+    ) -> Option<InitialProxyDecision<Role, Worker, Plan>> {
+        let (index, initial) =
+            members
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, member)| match member {
+                    RosterOwner::Starting(ProxyStartingMember::Initial { pending, .. }) => {
+                        pending.take_report().map(|initial| (index, initial))
+                    }
+                    _ => None,
+                })?;
+        let RosterOwner::Starting(ProxyStartingMember::Initial {
+            role,
+            creation,
+            proxy,
+            pending,
+        }) = members.remove(index)
+        else {
+            unreachable!("the selected member owns its initial startup")
+        };
+        let InitialProxyReport { outcome, stopped } = initial;
+        match outcome {
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Ready { attempt, readiness },
+            } => Some(InitialProxyDecision::Ready(
+                OnlineMember {
+                    role,
+                    creation,
+                    proxy,
+                    worker: attempt,
+                    readiness,
+                },
+                stopped.map(|(_, stopped)| stopped),
+            )),
+            outcome => {
+                let name = role.name();
+                members.insert(
+                    index,
+                    RosterOwner::Starting(ProxyStartingMember::Initial {
+                        role,
+                        creation,
+                        proxy,
+                        pending,
+                    }),
+                );
+                Some(InitialProxyDecision::Failed {
+                    child: creation,
+                    role: name,
+                    outcome: ProxyOutcome::Initial { outcome },
+                })
             }
         }
     }
 
     pub(in super::super) fn begin_stop_after_initial_failure(
         self,
-        child: behavior::CreationId,
-    ) -> Result<(Self, crate::ProxyOperation<behavior::Here, Worker, Plan>), Self> {
-        match self {
-            Self::Operating(mut members) => {
-                let declaration = match members
-                    .iter()
-                    .position(|member| member.awaits_initial_outcome(child))
-                {
-                    Some(declaration) => declaration,
-                    None => return Err(Self::Operating(members)),
-                };
-                let member = members.remove(declaration);
-                match member.begin_stop_after_initial_failure() {
-                    Ok((member, shutdown)) => {
-                        members.insert(declaration, member);
-                        Ok((Self::Operating(members), shutdown))
-                    }
-                    Err(member) => {
-                        members.insert(declaration, member);
-                        Err(Self::Operating(members))
-                    }
-                }
-            }
-            roster => Err(roster),
-        }
-    }
-}
-
-impl<Role, Worker, Plan> RosterOwner<Role, Worker, Plan>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-{
-    fn awaits_initial_outcome(&self, child: behavior::CreationId) -> bool {
-        matches!(
-            self,
-            Self::Starting(ProxyStartingMember::AwaitingProxyOutcome { creation, .. })
-                if *creation == child
-        )
-    }
-
-    fn accept_initial_outcome(
-        self,
-        outcome: ProxyOutcome<Worker, Plan>,
-    ) -> MemberInitialDecision<Role, Worker, Plan> {
-        match self {
-            Self::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
-            }) => match outcome {
-                ProxyOutcome::Initial {
-                    outcome:
-                        InitialWorkerOutcome::Resolved {
-                            result: WorkerStartResult::Ready { attempt, readiness },
-                        },
-                } => {
-                    drop(operation);
-                    MemberInitialDecision::Ready(OnlineMember {
-                        role,
-                        creation,
-                        proxy,
-                        worker: attempt,
-                        readiness,
-                    })
-                }
-                outcome @ ProxyOutcome::Initial { .. } => {
-                    let diagnostic_role = role.name();
-                    MemberInitialDecision::Failed {
-                        member: Self::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                            role,
-                            creation,
-                            proxy,
-                            operation,
-                        }),
-                        role: diagnostic_role,
-                        outcome,
-                    }
-                }
-                outcome => MemberInitialDecision::Rejected {
-                    member: Self::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                        role,
-                        creation,
-                        proxy,
-                        operation,
-                    }),
-                    outcome,
-                },
-            },
-            member => MemberInitialDecision::Rejected { member, outcome },
-        }
-    }
-
-    fn begin_stop_after_initial_failure(
-        self,
-    ) -> Result<(Self, crate::ProxyOperation<behavior::Here, Worker, Plan>), Self> {
-        match self {
-            Self::Starting(ProxyStartingMember::AwaitingProxyOutcome {
-                role,
-                creation,
-                proxy,
-                operation,
-            }) => {
-                drop(operation);
-                let (stopping, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                Ok((Self::Stopping(stopping), shutdown))
-            }
-            member => Err(member),
-        }
+        child: CreationId,
+    ) -> Result<(Self, ProxyOperation<behavior::Here, Worker, Plan>), Self> {
+        let Self::Operating(mut members) = self else {
+            return Err(self);
+        };
+        let Some(index) = members.iter().position(|member| matches!(
+            member, RosterOwner::Starting(ProxyStartingMember::Initial { creation, .. }) if *creation == child
+        )) else { return Err(Self::Operating(members)) };
+        let RosterOwner::Starting(ProxyStartingMember::Initial {
+            role,
+            creation,
+            proxy,
+            ..
+        }) = members.remove(index)
+        else {
+            unreachable!("the selected member owns its initial startup")
+        };
+        let (stopping, operation) = ProxyStoppingMember::begin(role, creation, proxy);
+        members.insert(index, RosterOwner::Stopping(stopping));
+        Ok((Self::Operating(members), operation))
     }
 }

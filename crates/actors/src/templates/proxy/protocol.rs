@@ -21,9 +21,14 @@ pub struct ProxyControl<W, P> {
 }
 
 pub(super) enum ProxyCommand<W, P> {
-    Start(WorkerSubmission<W, P>),
+    Start(WorkerSubmission<W, P>, InitialOwner),
     Replace(WorkerSubmission<W, P>),
     Shutdown,
+}
+
+pub(super) enum InitialOwner {
+    Direct,
+    Supervisor,
 }
 
 impl<W> ProxyControl<W, ImmediateStartup> {
@@ -31,7 +36,7 @@ impl<W> ProxyControl<W, ImmediateStartup> {
     #[must_use]
     pub const fn start(worker: W) -> Self {
         Self {
-            command: ProxyCommand::Start(WorkerSubmission::immediate(worker)),
+            command: ProxyCommand::Start(WorkerSubmission::immediate(worker), InitialOwner::Direct),
         }
     }
 
@@ -57,7 +62,16 @@ impl<W, P> ProxyControl<W, P> {
     #[must_use]
     pub const fn start_with(worker: W, startup: P) -> Self {
         Self {
-            command: ProxyCommand::Start(WorkerSubmission::with_startup(worker, startup)),
+            command: ProxyCommand::Start(
+                WorkerSubmission::with_startup(worker, startup),
+                InitialOwner::Direct,
+            ),
+        }
+    }
+
+    pub(super) const fn supervised_start(submission: WorkerSubmission<W, P>) -> Self {
+        Self {
+            command: ProxyCommand::Start(submission, InitialOwner::Supervisor),
         }
     }
 
@@ -104,6 +118,10 @@ where
     },
     /// The proxy cannot reserve another non-reused worker attempt.
     WorkerAttemptsExhausted { worker: W, startup: P },
+    /// The stopped proxy retains the original startup in its terminal state.
+    /// This disposition is emitted instead of a separate startup result.
+    #[non_exhaustive]
+    RetainedByProxy {},
     /// The worker-start operation reached one complete semantic result.
     Resolved { result: WorkerStartResult<W, P> },
 }

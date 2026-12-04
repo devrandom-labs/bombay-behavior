@@ -267,6 +267,10 @@ where
         self.role.role()
     }
 
+    pub(in super::super) fn crashed(&self) -> bool {
+        self.stopped.outcome.is_err()
+    }
+
     pub(in super::super) fn accepts_child(&self, child: CreationId) -> bool {
         self.stopped.child == child
     }

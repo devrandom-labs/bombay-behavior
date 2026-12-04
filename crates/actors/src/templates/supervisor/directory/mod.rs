@@ -22,7 +22,7 @@ use crate::{
 use crate::composition::replies::{ExactReplies, MixedReplies, ReplyRoutes};
 use crate::proxy::{ProxyInputResult, ProxyOperation, StableProxy};
 use crate::templates::drain::ShutdownDeadline;
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{InitialProxyReport, PendingProxyInput, ProxyOperationWitness};
 use crate::templates::proxy_creation::{StableProxyCreation, identity, resolve};
 use crate::worker::StartupLimit;
 
@@ -237,7 +237,10 @@ where
                         creation,
                         generation,
                         operation,
-                        phase: DynamicEntryPhase::WaitingForProxyInput { proxy, witness },
+                        phase: DynamicEntryPhase::WaitingForProxyInput {
+                            proxy,
+                            pending: PendingProxyInput::new(witness),
+                        },
                     },
                 );
                 SourceActions::sending(request)
@@ -551,14 +554,14 @@ where
                         });
                 (creation, proxy, None, operation, lifecycle)
             }
-            DynamicEntryPhase::WaitingForProxyInput { proxy, witness } => {
+            DynamicEntryPhase::WaitingForProxyInput { proxy, pending } => {
                 let Some(stop_operation) = self.operations else {
                     return self.stop_operation_exhausted(
                         key,
                         creation,
                         generation,
                         previous_operation,
-                        DynamicEntryPhase::WaitingForProxyInput { proxy, witness },
+                        DynamicEntryPhase::WaitingForProxyInput { proxy, pending },
                         reply_to,
                     );
                 };
@@ -568,7 +571,7 @@ where
                     proxy,
                     RetiringWork::Transferred {
                         purpose: ProxyInputPurpose::InterruptedStart(previous_operation),
-                        input: ProxyInputCustody::AwaitingSettlement(witness),
+                        input: ProxyInputCustody::AwaitingSettlement(pending),
                     },
                 );
                 self.services.insert(
@@ -938,13 +941,13 @@ where
                     },
                 )
             }
-            DynamicEntryPhase::WaitingForProxyInput { proxy, witness } => {
+            DynamicEntryPhase::WaitingForProxyInput { proxy, pending } => {
                 let (retirement, shutdown_request) = ProxyRetirement::begin(
                     creation,
                     proxy,
                     RetiringWork::Transferred {
                         purpose: ProxyInputPurpose::Cancellation(WorkerChange::Start),
-                        input: ProxyInputCustody::AwaitingSettlement(witness),
+                        input: ProxyInputCustody::AwaitingSettlement(pending),
                     },
                 );
                 proxy_operations.send(shutdown_request);
@@ -1058,7 +1061,7 @@ where
                     proxy,
                     RetiringWork::Transferred {
                         purpose: ProxyInputPurpose::Cancellation(WorkerChange::Replacement),
-                        input: ProxyInputCustody::AwaitingSettlement(witness),
+                        input: ProxyInputCustody::AwaitingSettlement(PendingProxyInput::new(witness)),
                     },
                 );
                 proxy_operations.send(shutdown_request);
@@ -1395,8 +1398,8 @@ where
             phase,
         } = entry;
         match phase {
-            DynamicEntryPhase::WaitingForProxyInput { proxy, witness } => {
-                self.accept_start_input(key, generation, operation, creation, proxy, witness, input)
+            DynamicEntryPhase::WaitingForProxyInput { proxy, pending } => {
+                self.accept_start_input(key, generation, operation, creation, proxy, pending, input)
             }
             DynamicEntryPhase::ReplacementAwaitingReceipt {
                 proxy,
@@ -1456,19 +1459,19 @@ where
         operation: NonZeroU64,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: ProxyOperationWitness,
+        pending: PendingProxyInput<Worker, Plan>,
         input: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> BehaviorActed<Self> {
-        let input = match witness.admit(input) {
-            Ok(input) => input,
-            Err((witness, input)) => {
+        let (input, initial) = match pending.settle(input) {
+            Ok(settled) => settled,
+            Err((pending, input)) => {
                 self.services.insert(
                     key,
                     DynamicEntry {
                         creation,
                         generation,
                         operation,
-                        phase: DynamicEntryPhase::WaitingForProxyInput { proxy, witness },
+                        phase: DynamicEntryPhase::WaitingForProxyInput { proxy, pending },
                     },
                 );
                 return self.reject_input(DynamicSupervisorEvent::ProxyInputSettled(input));
@@ -1489,7 +1492,12 @@ where
                         },
                     },
                 );
-                Ok(Actions::cont())
+                match initial {
+                    Some(InitialProxyReport { outcome, stopped }) => self.accept_proxy_report(
+    ChildReport::new(creation, ProxyOutcome::Initial { outcome }), stopped,
+),
+                    None => Ok(Actions::cont()),
+                }
             }
             input => {
                 let (retirement, operation_request) =
@@ -1523,6 +1531,7 @@ where
                         input,
                     },
                 ));
+                self.reject_start_reports(creation, initial, &mut requests.diagnostics);
                 Ok(Actions::send(requests))
             }
         }
@@ -1855,8 +1864,8 @@ where
         let work = match remaining_input {
             None => work,
             Some(input) => match work.settle_input(input) {
-                Ok((work, rejected)) => {
-                    if let Some(input) = rejected {
+                Ok((work, rejected, departure)) => {
+                    if let Some((input, initial)) = rejected {
                         requests.diagnostics = InterpreterRequests::one(self.diagnostics.action(
                             DynamicDiagnostic::ProxyInputRejected {
                                 key: key.clone(),
@@ -1864,6 +1873,12 @@ where
                                 input,
                             },
                         ));
+                        self.reject_start_reports(creation, initial, &mut requests.diagnostics);
+                    }
+                    if let Some((worker, stopped)) = departure {
+                        requests.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
+                            DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, ProxyOutcome::WorkerStopped { worker, stopped }) },
+                        )));
                     }
                     work
                 }
@@ -2264,7 +2279,7 @@ where
         }
     }
 
-    fn replacement_rejected(
+    fn reject_proxy_report(
         &mut self,
         key: Key,
         entry: DynamicEntry<Worker, Plan>,
@@ -2282,9 +2297,10 @@ where
     fn accept_proxy_report(
         &mut self,
         report: ChildReport<ProxyOutcome<Worker, Plan>>,
+        initial_stop: Option<(crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
     ) -> BehaviorActed<Self> {
         let child = report.child;
-        let Some((key, entry)) = self.take_proxy_entry(child) else {
+        let Some((key, mut entry)) = self.take_proxy_entry(child) else {
             let mut requests = DynamicSupervisorRequests::empty();
             requests.diagnostics = InterpreterRequests::one(
                 self.diagnostics
@@ -2292,13 +2308,36 @@ where
             );
             return Ok(Actions::send(requests));
         };
+        let pending = match &mut entry.phase {
+            DynamicEntryPhase::WaitingForProxyInput { pending, .. }
+            | DynamicEntryPhase::Retiring(ProxyRetirement {
+                work: RetiringWork::Transferred {
+                    purpose: ProxyInputPurpose::Cancellation(WorkerChange::Start)
+                        | ProxyInputPurpose::InterruptedStart(_)
+                        | ProxyInputPurpose::SupervisorStart(_),
+                    input: ProxyInputCustody::AwaitingSettlement(pending),
+                },
+                ..
+            }) => Some(pending),
+            _ => None,
+        };
+        let outcome = match (pending, report.report) {
+            (Some(pending), outcome @ (ProxyOutcome::Initial { .. } | ProxyOutcome::WorkerStopped { .. })) => return match pending.retain_report(outcome) {
+                Ok(()) => {
+                    self.services.insert(key, entry);
+                    Ok(Actions::cont())
+                }
+                Err(outcome) => self.reject_proxy_report(key, entry, ChildReport::new(child, outcome)),
+            },
+            (_, outcome) => outcome,
+        };
         let DynamicEntry {
             creation,
             generation,
             operation,
             phase,
         } = entry;
-        match (phase, report.report) {
+        match (phase, outcome) {
             (
                 DynamicEntryPhase::WaitingForProxyOutcome {
                     proxy,
@@ -2312,6 +2351,14 @@ where
                 },
             ) => {
                 drop(proxy_operation);
+                if let Some((worker, stopped)) = initial_stop {
+                    let mut requests = self.worker_stopped(
+                        key, generation, operation, creation, proxy, attempt, readiness,
+                        WorkerChangeDisposition::Committed, (worker, stopped),
+                    );
+                    requests.proxy_operations.append(self.authorize_waiting());
+                    return Ok(Actions::send(requests));
+                }
                 self.services.insert(
                     key.clone(),
                     DynamicEntry {
@@ -2393,7 +2440,7 @@ where
                     | ReplacementOutcome::Resolved { replaces, .. }
                         if replaces != current_worker =>
                     {
-                        return self.replacement_rejected(
+                        return self.reject_proxy_report(
                             key,
                             DynamicEntry {
                                 creation,
@@ -2463,7 +2510,7 @@ where
                         ReplacementFailure::WorkerUnavailable { drain },
                     )),
                     outcome @ ReplacementOutcome::CancelledBeforeBirth { .. } => {
-                        return self.replacement_rejected(
+                        return self.reject_proxy_report(
                             key,
                             DynamicEntry {
                                 creation,
@@ -2544,7 +2591,7 @@ where
                         ProxyOutcome::Replacement { .. },
                     ) => {}
                     _ => {
-                        return self.replacement_rejected(
+                        return self.reject_proxy_report(
                             key,
                             DynamicEntry {
                                 creation,
@@ -2621,47 +2668,9 @@ where
                     stopped,
                 },
             ) if worker == stopped_worker => {
-                let disposition = self.unexpected_exit;
-                let mut proxy_operations = SourceActions::empty();
-                let phase = match disposition {
-                    UnexpectedExit::KeepEmpty => DynamicEntryPhase::Available {
-                        proxy,
-                        service: ServiceAvailability::Empty { previous: worker },
-                        latest,
-                    },
-                    UnexpectedExit::Retire => {
-                        let (retirement, shutdown_request) = ProxyRetirement::begin(
-                            creation,
-                            proxy,
-                            RetiringWork::UnexpectedWorkerStopped,
-                        );
-                        proxy_operations.send(shutdown_request);
-                        DynamicEntryPhase::Retiring(retirement)
-                    }
-                };
-                self.services.insert(
-                    key.clone(),
-                    DynamicEntry {
-                        creation,
-                        generation,
-                        operation,
-                        phase,
-                    },
-                );
-                let mut requests = DynamicSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.lifecycle =
-                    self.lifecycle
-                        .clone()
-                        .deliver(DynamicLifecycle::UnexpectedWorkerStopped {
-                            key,
-                            generation: generation.get(),
-                            worker: stopped_worker,
-                            readiness,
-                            stopped,
-                            disposition,
-                        });
-                Ok(Actions::send(requests))
+                Ok(Actions::send(self.worker_stopped(
+                    key, generation, operation, creation, proxy, worker, readiness, latest, (stopped_worker, stopped),
+                )))
             }
             (phase, outcome) => {
                 self.services.insert(
@@ -2680,6 +2689,81 @@ where
                     },
                 ));
                 Ok(Actions::send(requests))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the current directory entry and the exact departure"
+    )]
+    fn worker_stopped(
+        &mut self,
+        key: Key,
+        generation: NonZeroU64,
+        operation: NonZeroU64,
+        creation: CreationId,
+        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        worker: crate::WorkerAttempt,
+        readiness: Plan::Ready,
+        latest: WorkerChangeDisposition,
+        (reported_worker, stopped): (crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>),
+    ) -> <Self as Behavior>::Sends {
+        let disposition = self.unexpected_exit;
+        let mut proxy_operations = SourceActions::empty();
+        let phase = match disposition {
+            UnexpectedExit::KeepEmpty => DynamicEntryPhase::Available {
+                proxy,
+                service: ServiceAvailability::Empty { previous: worker },
+                latest,
+            },
+            UnexpectedExit::Retire => {
+                let (retirement, shutdown_request) = ProxyRetirement::begin(
+                    creation,
+                    proxy,
+                    RetiringWork::UnexpectedWorkerStopped,
+                );
+                proxy_operations.send(shutdown_request);
+                DynamicEntryPhase::Retiring(retirement)
+            }
+        };
+        self.services.insert(
+            key.clone(),
+            DynamicEntry {
+                creation,
+                generation,
+                operation,
+                phase,
+            },
+        );
+        let mut requests = DynamicSupervisorRequests::empty();
+        requests.proxy_operations = proxy_operations;
+        requests.lifecycle =
+            self.lifecycle
+                .clone()
+                .deliver(DynamicLifecycle::UnexpectedWorkerStopped {
+                    key,
+                    generation: generation.get(),
+                    worker: reported_worker,
+                    readiness,
+                    stopped,
+                    disposition,
+                });
+        requests
+    }
+
+    fn reject_start_reports(
+        &self,
+        creation: CreationId,
+        initial: Option<InitialProxyReport<Worker, Plan>>,
+        diagnostics: &mut InterpreterRequests<DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>>,
+    ) {
+        if let Some(InitialProxyReport { outcome, stopped }) = initial {
+            let stopped = stopped.map(|(worker, stopped)| ProxyOutcome::WorkerStopped { worker, stopped });
+            for outcome in [Some(ProxyOutcome::Initial { outcome }), stopped].into_iter().flatten() {
+                diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
+                    DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, outcome) },
+                )));
             }
         }
     }
@@ -2830,7 +2914,7 @@ where
                 self.accept_creations(proxies)
             }
             DynamicSupervisorEvent::ProxyInputSettled(input) => self.accept_proxy_input(input),
-            DynamicSupervisorEvent::ProxyReported(report) => self.accept_proxy_report(report),
+            DynamicSupervisorEvent::ProxyReported(report) => self.accept_proxy_report(report, None),
             DynamicSupervisorEvent::ProxyDiagnosed(report) => {
                 let mut requests = DynamicSupervisorRequests::empty();
                 requests.diagnostics = InterpreterRequests::one(
