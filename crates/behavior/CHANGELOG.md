@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-v0.32.0...bombay-behavior-v0.33.0) - 2026-12-04
+
+### Changed
+
+- Align the shared version with Actors 0.33.0 and raise the minimum
+  `bombay-behavior-macros` dependency to 0.16.1.
+
 ## [0.32.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-v0.31.0...bombay-behavior-v0.32.0) - 2026-11-20
 
 ### Changed

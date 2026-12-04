@@ -1,9 +1,8 @@
 # Bombay Behavior
 
-> Core and Actors `0.29` add bounded holding and generic send insertion. Named
-> policy configuration, inferred startup and replies, and complete action
-> custody remain available. Standard interpreter requests can use `OwnedItem`. This release pairs with Macros `0.16.0`.
-> See the changelogs for public module moves and other breaking API changes.
+> Actors `0.33` adds FIFO job cancellation and reports the outcome when owner
+> shutdown interrupts an admitted worker startup. Core and Actors `0.33` use
+> Macros `0.16.1`. See the [Actors changelog](crates/actors/CHANGELOG.md) for migration details.
 
 Bombay Behavior is the statically typed functional core of the Bombay actor
 stack. `bombay-behavior` defines the pure `Behavior` fold and its explicit
