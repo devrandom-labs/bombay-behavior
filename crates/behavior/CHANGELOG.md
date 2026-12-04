@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-v0.33.0...bombay-behavior-v0.34.0) - 2026-12-04
+
+### Changed
+
+- Align the shared Core version with Actors 0.34.0.
+
 ## [0.33.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-v0.32.0...bombay-behavior-v0.33.0) - 2026-12-04
 
 ### Changed
