@@ -13,9 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - feat!(pool): single-job FIFO queued cancellation and roster construction helpers ([#128](https://github.com/devrandom-labs/bombay-behavior/pull/128))
 
+  `JobId` now identifies its pool. Borrow or clone it when sharing an ID,
+  and use equality or hashing when storing it. Update exhaustive matches for
+  `FifoCommand::Cancel` and `QueuedReturnReason::Cancelled`.
+
 ### Fixed
 
 - *(actors)* [**breaking**] settle cancellation of an admitted worker startup ([#132](https://github.com/devrandom-labs/bombay-behavior/pull/132))
+
+  Matches on `ProxyDrain::StartupCompleted` now receive a `shutdown` field.
+  Handle `Some(settlement)` when the proxy requested shutdown of the worker,
+  or `None` when it made no request. Use `..` in matches that only need the
+  existing readiness and stop evidence.
 
 ## [0.32.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.31.0...bombay-behavior-actors-v0.32.0) - 2026-11-20
 

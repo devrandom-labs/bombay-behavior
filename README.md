@@ -142,8 +142,8 @@ See [Nominal Behavior attribute](docs/behavior-attribute.md).
 
 ```toml
 [dependencies]
-bombay-behavior = "0.32"
-bombay-behavior-actors = "0.32"
+bombay-behavior = "0.33"
+bombay-behavior-actors = "0.33"
 ```
 
 Composition has two axes. `Behavior::layer` invokes a statically typed
