@@ -468,7 +468,8 @@ in the worker environment. That settlement follows the one runtime retirement
 path; it is not a second Behavior outcome channel.
 
 If owner shutdown drains an admitted initial startup, the proxy's terminal
-action emits the existing initial outcome. It owns the unavailable worker's
+action emits the existing initial outcome, including when startup rejection
+already began worker departure. It owns the unavailable worker's
 exact startup result, worker exit, and any worker shutdown settlement. The
 lifecycle host retains the installed worker capability in the retired proxy.
 The supervisor can then finish the outstanding operation after joining that

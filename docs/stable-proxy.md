@@ -208,10 +208,11 @@ unchanged. It owns no start, replacement, supervisor, pool, or runtime policy.
 
 Owner shutdown is total in every implemented live phase. It closes stable
 service admission immediately and never emits the same worker shutdown twice.
-When an admitted initial startup returns while the proxy is draining it, the
-terminal action carries one initial outcome with an unavailable worker. The
-report owns the exact startup result, shutdown settlement when requested,
-and worker exit. The retired proxy retains the installed worker capability.
+When owner shutdown interrupts an admitted initial startup or the worker's
+departure after startup rejection, the terminal action carries one initial
+outcome with an unavailable worker. The report owns the exact startup result,
+shutdown settlement when requested, and worker exit. The retired proxy retains
+the installed worker capability.
 An uncreated successor is returned through the
 existing replacement-cancellation outcome and is never created. Pending
 creation still settles because its worker has already moved into the emitted

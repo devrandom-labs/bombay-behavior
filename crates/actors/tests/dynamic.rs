@@ -4639,19 +4639,50 @@ fn short_admission_query_sequences_are_exhaustive() {
 
 #[test]
 fn cancelling_a_held_startup_retires_the_original_operation() {
-    cancel_held_search_startup(Ok(73));
+    cancel_held_search_startup(Ok(73), HeldStartupReturn::AfterCancellation);
 }
 
 #[test]
 fn cancelling_a_held_startup_retains_its_rejection() {
-    cancel_held_search_startup(Err(47));
+    cancel_held_search_startup(Err(47), HeldStartupReturn::AfterCancellation);
+}
+
+#[test]
+fn cancelling_a_rejected_held_startup_retires_the_original_operation() {
+    for departure in [
+        [WorkerDeparture::ShutdownSettled, WorkerDeparture::Stopped],
+        [WorkerDeparture::Stopped, WorkerDeparture::ShutdownSettled],
+    ] {
+        for (before_cancel, after_cancel) in [departure.split_at(0), departure.split_at(1)] {
+            cancel_held_search_startup(
+                Err(47),
+                HeldStartupReturn::BeforeCancellation {
+                    before_cancel,
+                    after_cancel,
+                },
+            );
+        }
+    }
+}
+
+enum HeldStartupReturn<'a> {
+    AfterCancellation,
+    BeforeCancellation {
+        before_cancel: &'a [WorkerDeparture],
+        after_cancel: &'a [WorkerDeparture],
+    },
+}
+
+enum WorkerDeparture {
+    ShutdownSettled,
+    Stopped,
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "keep the complete cancellation trace in order"
 )]
-fn cancel_held_search_startup(startup_outcome: Result<u8, u8>) {
+fn cancel_held_search_startup(startup_outcome: Result<u8, u8>, order: HeldStartupReturn<'_>) {
     let mut supervisor = directory::new(directory::Config {
         entries: EntryCapacity::new(1).unwrap(),
         startup: StartupLimit::new(1).unwrap(),
@@ -4748,6 +4779,65 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>) {
     let held = work.as_mut().poll(&mut context);
     assert!(held.is_pending());
 
+    let return_startup = |proxy: &mut Active<StableProxy<SearchWorker, HeldSearchStartup>>| {
+        let released = release.send(startup_outcome);
+        assert_eq!(released, Ok(()));
+        let Poll::Ready(result) = work.as_mut().poll(&mut context) else {
+            panic!("startup completes once released");
+        };
+        let completed = proxy
+            .on(result)
+            .unwrap_or_else(|_| panic!("the real startup result returns"));
+        assert!(matches!(completed.become_, Step::Continue));
+        assert!(completed.sends.owner_outcomes.is_empty());
+        assert!(completed.sends.diagnostics.is_empty());
+        completed.sends.worker_shutdowns.into_requests()
+    };
+    let worker_exit_at = Instant::now();
+    let depart = |proxy: &mut Active<StableProxy<SearchWorker, HeldSearchStartup>>,
+                  departure: &WorkerDeparture,
+                  shutdown| {
+        match departure {
+            WorkerDeparture::ShutdownSettled => {
+                proxy.on(EstablishedShutdownResolved::accepted(shutdown))
+            }
+            WorkerDeparture::Stopped => proxy.on(ChildStopped::new(
+                attempt.creation(),
+                Ok(Exit::Normal),
+                worker_exit_at,
+            )),
+        }
+        .unwrap_or_else(|_| panic!("the exact worker departure is accepted"))
+    };
+    let observe_departure = |proxy: &mut Active<StableProxy<SearchWorker, HeldSearchStartup>>,
+                             departure: &WorkerDeparture,
+                             shutdown| {
+        let departing = depart(proxy, departure, shutdown);
+        assert!(matches!(departing.become_, Step::Continue));
+        assert!(departing.sends.owner_outcomes.is_empty());
+        assert!(departing.sends.worker_shutdowns.is_empty());
+        assert!(departing.sends.diagnostics.is_empty());
+    };
+    let (rejection_shutdown, pending_startup, after_cancel) = match order {
+        HeldStartupReturn::AfterCancellation => (
+            None,
+            Some(return_startup),
+            &[WorkerDeparture::ShutdownSettled, WorkerDeparture::Stopped][..],
+        ),
+        HeldStartupReturn::BeforeCancellation {
+            before_cancel,
+            after_cancel,
+        } => {
+            let [shutdown]: [_; 1] = return_startup(&mut proxy)
+                .try_into()
+                .unwrap_or_else(|_| panic!("startup rejection requests one worker shutdown"));
+            for departure in before_cancel {
+                observe_departure(&mut proxy, departure, shutdown.id);
+            }
+            (Some(shutdown), None, after_cancel)
+        }
+    };
+
     let cancelling = supervisor
         .receive(
             customer,
@@ -4787,12 +4877,19 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>) {
         .on(control)
         .unwrap_or_else(|_| panic!("the exact proxy begins shutdown"));
     assert!(draining.sends.owner_outcomes.is_empty());
-    let worker_shutdown = draining
-        .sends
-        .worker_shutdowns
-        .into_requests()
-        .pop()
-        .expect("the worker must drain");
+    let shutdowns = draining.sends.worker_shutdowns.into_requests();
+    let worker_shutdown = match rejection_shutdown {
+        Some(shutdown) => {
+            assert!(shutdowns.is_empty());
+            shutdown
+        }
+        None => {
+            let [shutdown]: [_; 1] = shutdowns
+                .try_into()
+                .unwrap_or_else(|_| panic!("cancellation requests one worker shutdown"));
+            shutdown
+        }
+    };
     let settled = supervisor
         .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
         .unwrap_or_else(|_| panic!("the actual shutdown receipt settles"));
@@ -4820,28 +4917,18 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>) {
     let CancellationReceipt::Cancelled { authority } = reply.message else {
         panic!("a repeated cancellation returns the same authority");
     };
-    let released = release.send(startup_outcome);
-    assert_eq!(released, Ok(()));
-    let Poll::Ready(result) = work.as_mut().poll(&mut context) else {
-        panic!("startup completes once released");
-    };
-    let completed = proxy
-        .on(result)
-        .unwrap_or_else(|_| panic!("the real startup result returns"));
-    assert!(completed.sends.owner_outcomes.is_empty());
-    let shutdown_settled = proxy
-        .on(EstablishedShutdownResolved::accepted(worker_shutdown.id))
-        .unwrap_or_else(|_| panic!("worker shutdown settles"));
-    assert!(shutdown_settled.sends.owner_outcomes.is_empty());
-    let worker_exit_at = Instant::now();
-    let terminal = proxy
-        .on(ChildStopped::new(
-            attempt.creation(),
-            Ok(Exit::Normal),
-            worker_exit_at,
-        ))
-        .unwrap_or_else(|_| panic!("the exact worker exit completes the drain"));
+    if let Some(return_startup) = pending_startup {
+        let shutdowns = return_startup(&mut proxy);
+        assert!(shutdowns.is_empty());
+    }
+    let (last, preceding) = after_cancel.split_last().expect("the worker must depart");
+    for departure in preceding {
+        observe_departure(&mut proxy, departure, worker_shutdown.id);
+    }
+    let terminal = depart(&mut proxy, last, worker_shutdown.id);
     assert!(matches!(terminal.become_, Step::Stop(_)));
+    assert!(terminal.sends.worker_shutdowns.is_empty());
+    assert!(terminal.sends.diagnostics.is_empty());
     let [report]: [_; 1] = terminal
         .sends
         .owner_outcomes
@@ -4857,6 +4944,7 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>) {
     let retired = supervisor
         .on(ChildReport::new(creation, report.into_inner()))
         .unwrap_or_else(|_| panic!("the proxy report completes the original cancellation"));
+    assert!(retired.sends.diagnostics.is_empty());
     let [cancelled, retired] = retired.sends.lifecycle.as_slice() else {
         panic!("one cancellation and one retirement must be published");
     };
@@ -4987,6 +5075,13 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>) {
         .on(ChildStopped::new(creation, Ok(Exit::Normal), proxy_exit_at))
         .unwrap_or_else(|_| panic!("the old exit cannot retire the new key"));
     assert!(duplicate.sends.lifecycle.is_empty());
+    assert!(matches!(
+        duplicate.sends.diagnostics.as_slice(),
+        [DiagnosticAction::Deliver {
+            diagnostic: DynamicDiagnostic::RejectedProxyStop { stopped },
+            ..
+        }] if stopped.child == creation && stopped.at == proxy_exit_at
+    ));
     let stale = supervisor
         .receive(
             customer,
