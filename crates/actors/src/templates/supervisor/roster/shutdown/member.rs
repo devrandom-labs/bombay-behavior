@@ -7,13 +7,13 @@ use behavior::{
     EndpointAddress, ItemSettlement, SettledItem,
 };
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::templates::roster::RoleName;
 use crate::templates::worker::WorkerPreparationExpectation;
 use crate::worker::{PrepareWorkers, WorkerSource};
 use crate::{
-    ChildStopped, ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy,
-    WorkerAttempt,
+    ChildStopped, InitialWorkerOutcome, ProxyInputResult, ProxyOperation, ProxyOperationId,
+    ProxyOutcome, StableProxy, WorkerAttempt,
 };
 
 use super::super::StartupPlan;
@@ -77,7 +77,7 @@ where
         operation: ProxyOperation<behavior::Here, Worker, Plan>,
     },
     InitialInputDispatched {
-        witness: ProxyOperationWitness,
+        pending: PendingProxyInput<Worker, Plan>,
         prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
     },
     InitialOutcomeWaiting {
@@ -93,6 +93,7 @@ where
     #[expect(dead_code, reason = "retained until supervisor retirement")]
     InitialInputRejected {
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        initial: Option<InitialWorkerOutcome<Worker, Plan>>,
         prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
     },
     Replacement(WorkerReplacement<Worker, Plan>),
@@ -197,6 +198,11 @@ where
                 preparation: Some(_),
                 ..
             } => true,
+            Self::Proxy {
+                proxy: ControlFlow::Break(_),
+                ownership: FixedProxyOwnership::InitialInputDispatched { pending, .. },
+                ..
+            } => pending.has_initial(),
             Self::Proxy {
                 proxy: ControlFlow::Break(_),
                 preparation: None,
@@ -485,25 +491,35 @@ where
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
         match self {
-            Self::InitialInputDispatched { witness, prepared } => match witness.admit(settlement) {
-                Ok(settlement) => Ok(match settlement {
-                    SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
-                        let (_, _, operation) = accepted.into_parts();
-                        Self::InitialOutcomeWaiting {
-                            operation,
-                            prepared,
+            Self::InitialInputDispatched { pending, prepared } => {
+                match pending.settle(settlement) {
+                    Ok((settlement, initial)) => Ok(match settlement {
+                        SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
+                            let (_, _, operation) = accepted.into_parts();
+                            match initial {
+                                Some(outcome) => Self::InitialOutcomeReceived {
+                                    operation,
+                                    outcome: ProxyOutcome::Initial { outcome },
+                                    prepared,
+                                },
+                                None => Self::InitialOutcomeWaiting {
+                                    operation,
+                                    prepared,
+                                },
+                            }
                         }
-                    }
-                    settlement => Self::InitialInputRejected {
+                        settlement => Self::InitialInputRejected {
+                            settlement,
+                            initial,
+                            prepared,
+                        },
+                    }),
+                    Err((pending, settlement)) => Err((
+                        Self::InitialInputDispatched { pending, prepared },
                         settlement,
-                        prepared,
-                    },
-                }),
-                Err((witness, settlement)) => Err((
-                    Self::InitialInputDispatched { witness, prepared },
-                    settlement,
-                )),
-            },
+                    )),
+                }
+            }
             Self::Replacement(replacement) => match replacement.accept_operation(settlement) {
                 Ok(replacement) => Ok(Self::Replacement(replacement)),
                 Err((replacement, settlement)) => Err((Self::Replacement(replacement), settlement)),
@@ -517,6 +533,20 @@ where
         outcome: ProxyOutcome<Worker, Plan>,
     ) -> Result<Self, (Self, ProxyOutcome<Worker, Plan>)> {
         match (self, outcome) {
+            (
+                Self::InitialInputDispatched {
+                    mut pending,
+                    prepared,
+                },
+                ProxyOutcome::Initial { outcome },
+            ) => {
+                let retained = pending.retain_initial(outcome);
+                let ownership = Self::InitialInputDispatched { pending, prepared };
+                match retained {
+                    Ok(()) => Ok(ownership),
+                    Err(outcome) => Err((ownership, ProxyOutcome::Initial { outcome })),
+                }
+            }
             (
                 Self::InitialOutcomeWaiting {
                     operation,

@@ -798,9 +798,11 @@ the empty stable proxy, and never retries automatically.
 An exact initial `Ready` outcome releases occupancy, enters `Ready`, stores the
 opaque worker evidence privately, and emits exactly one durable `Started` with
 the stable proxy. Any non-ready outcome emits `StartFailed` and retires/drains
-the proxy. A report before accepted input settlement is rejected; the
-interpreter must discharge source settlement before later child report
-admission.
+the proxy. An initial report from the exact dispatched proxy may also arrive
+first. The entry keeps the first report and its occupied slot until the
+original receipt settles. If cancellation or shutdown intervenes, the report
+and outstanding receipt transfer to retirement. A refusal retains the complete
+input and returns any contradictory report through diagnostics.
 
 After every occupancy release, waiting starts/replacements issue in increasing
 `OperationCorrelation` up to the positive limit.

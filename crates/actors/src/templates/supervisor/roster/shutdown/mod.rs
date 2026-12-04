@@ -136,12 +136,12 @@ where
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             } => (
                 role,
                 creation,
                 proxy,
-                FixedProxyOwnership::InitialInputDispatched { witness, prepared },
+                FixedProxyOwnership::InitialInputDispatched { pending, prepared },
             ),
             Self::AwaitingInitialOutcome {
                 role,
@@ -359,7 +359,7 @@ where
                     role,
                     creation,
                     proxy,
-                    witness,
+                    pending,
                 }) => {
                     let position = role.position();
                     let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
@@ -367,7 +367,7 @@ where
                     FixedShutdownMember::Proxy {
                         proxy: ControlFlow::Continue(proxy),
                         ownership: FixedProxyOwnership::InitialInputDispatched {
-                            witness,
+                            pending,
                             prepared: None,
                         },
                         preparation,
@@ -404,6 +404,7 @@ where
                         proxy: ControlFlow::Continue(proxy),
                         ownership: FixedProxyOwnership::InitialInputRejected {
                             settlement,
+                            initial: None,
                             prepared: None,
                         },
                         preparation,

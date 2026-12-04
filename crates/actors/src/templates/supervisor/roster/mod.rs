@@ -585,16 +585,17 @@ where
                     }
                     Err(returned) => returned,
                 };
-                let (next, retired) = match roster.accept_operation(settlement) {
+                let (next, progress) = match roster.accept_operation(settlement) {
                     Ok(next) => next,
                     Err((next, rejection)) => {
                         self.roster = next;
                         return Err(rejection);
                     }
                 };
-                match retired {
-                    Some(role) => self.member_retired(next, role),
-                    None => self.authorize_waiting(next),
+                match progress {
+                    ControlFlow::Break(role) => self.member_retired(next, role),
+                    ControlFlow::Continue(Some(report)) => self.accept_proxy_report(next, report),
+                    ControlFlow::Continue(None) => self.authorize_waiting(next),
                 }
             }
         }
@@ -629,7 +630,14 @@ where
                     })
                 }
             },
-            roster => {
+            mut roster => {
+                let report = match roster.retain_initial_report(report) {
+                    Ok(()) => {
+                        self.roster = roster;
+                        return Ok(Actions::cont());
+                    }
+                    Err(report) => report,
+                };
                 let (roster, report) = match roster.accept_recovery_report(report) {
                     Ok(ControlFlow::Continue(roster)) => return self.authorize_waiting(roster),
                     Ok(ControlFlow::Break((owners, completed))) => {

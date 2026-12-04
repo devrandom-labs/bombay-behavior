@@ -77,6 +77,33 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(in super::super) fn retain_initial_report(
+        &mut self,
+        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+    ) -> Result<(), ChildReport<ProxyOutcome<Worker, Plan>>> {
+        let Self::Operating(members) = self else {
+            return Err(report);
+        };
+        let Some(pending) = members.iter_mut().find_map(|member| match member {
+            RosterOwner::Starting(ProxyStartingMember::InputDispatched {
+                creation,
+                pending,
+                ..
+            }) if *creation == report.child => Some(pending),
+            _ => None,
+        }) else {
+            return Err(report);
+        };
+        match report.report {
+            ProxyOutcome::Initial { outcome } => {
+                pending.retain_initial(outcome).map_err(|outcome| {
+                    ChildReport::new(report.child, ProxyOutcome::Initial { outcome })
+                })
+            }
+            _ => Err(report),
+        }
+    }
+
     pub(in super::super) fn accept_initial_outcome<
         PreparationStart,
         PreparationReturn,

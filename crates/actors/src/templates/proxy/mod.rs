@@ -30,6 +30,7 @@ use super::worker::{
     WorkerInitializationReport,
 };
 pub use effects::ProxyEffects;
+pub(in crate::templates) use operation::PendingProxyInput;
 pub(crate) use operation::ProxyOperationId;
 pub(crate) use operation::ProxyOperationWitness;
 pub use operation::{ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation};

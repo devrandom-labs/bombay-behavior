@@ -237,6 +237,120 @@ async fn ready_search_proxy(
     (proxy, outcome)
 }
 
+#[tokio::test]
+async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
+    for order in [StartupArrival::Receipt, StartupArrival::Report] {
+        let mut supervisor = search_supervisor(
+            EntryCapacity::new(1).unwrap(),
+            StartupLimit::new(1).unwrap(),
+            ActorDrainPolicy::WaitForActorGraph,
+            RootPeers {
+                lifecycle: Recipient::global(SearchAddress(11)),
+                diagnostics: Recipient::global(SearchAddress(12)),
+            },
+        );
+        let key = SearchKey("index");
+        let sender = SearchAddress(13);
+        let recipient = SearchAddress(14);
+        let starting = supervisor
+            .receive(
+                sender,
+                DynamicCommand::Start {
+                    key: key.clone(),
+                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    reply_to: ReplyRoute::logical(Recipient::global(recipient)),
+                },
+            )
+            .unwrap_or_else(|_| panic!("start is admitted"));
+        let (creation, committed) = committed_proxy(starting.creates.into_iter().next().unwrap());
+        let dispatched = supervisor
+            .on(committed)
+            .unwrap_or_else(|_| panic!("the exact proxy creation commits"));
+        let operation = dispatched
+            .sends
+            .proxy_operations
+            .into_items()
+            .pop()
+            .unwrap();
+        let (target, control, receipt) = admit_proxy_operation(
+            operation,
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        );
+        assert_eq!(target, creation);
+        let (_proxy, outcome) = ready_search_proxy(control).await;
+        let receipt = DynamicSupervisorEvent::ProxyInputSettled(accepted_search_input(receipt));
+        let report = DynamicSupervisorEvent::ProxyReported(ChildReport::new(creation, outcome));
+        let [first, second] = match order {
+            StartupArrival::Receipt => [receipt, report],
+            StartupArrival::Report => [report, receipt],
+        };
+        let pending = supervisor
+            .transition(first)
+            .unwrap_or_else(|_| panic!("the first original waits for its counterpart"));
+        assert!(matches!(pending.become_, Step::Continue));
+        assert!(pending.creates.is_empty());
+        assert!(pending.sends.proxy_operations.is_empty());
+        assert!(pending.sends.lifecycle.is_empty());
+        assert!(
+            pending.sends.diagnostics.is_empty(),
+            "the original report must be retained"
+        );
+        let queried = supervisor
+            .receive(
+                sender,
+                DynamicCommand::Query {
+                    key: key.clone(),
+                    reply_to: ReplyRoute::logical(Recipient::global(recipient)),
+                },
+            )
+            .unwrap_or_else(|_| panic!("startup remains queryable"));
+        assert!(matches!(
+            queried.sends.query_replies.as_slice(),
+            [ReplyDelivery::Logical(delivery)]
+                if matches!(delivery.message, QueryReply::Known {
+                    status: DynamicStatus::AwaitingProxy, ..
+                })
+        ));
+
+        if matches!(order, StartupArrival::Report) {
+            let duplicate = supervisor
+                .on(overlapping_initial_report(creation))
+                .unwrap_or_else(|_| panic!("a duplicate is returned with its original evidence"));
+            assert!(duplicate.sends.lifecycle.is_empty());
+            assert!(duplicate.sends.proxy_operations.is_empty());
+            assert!(matches!(
+                duplicate.sends.diagnostics.as_slice(),
+                [DiagnosticAction::Deliver {
+                    diagnostic: DynamicDiagnostic::RejectedProxyOutcome {
+                        report: ChildReport {
+                            child,
+                            report: ProxyOutcome::Initial {
+                                outcome: InitialWorkerOutcome::Overlap {
+                                    worker: SearchWorker, startup: SearchStartup, phase: ProxyPhase::Ready,
+                                },
+                            },
+                        },
+                    },
+                    ..
+                }] if *child == creation
+            ));
+        }
+
+        let ready = supervisor
+            .transition(second)
+            .unwrap_or_else(|_| panic!("the two originals finish startup"));
+        assert!(matches!(ready.become_, Step::Continue));
+        assert!(ready.creates.is_empty());
+        assert!(ready.sends.proxy_operations.is_empty());
+        assert!(ready.sends.diagnostics.is_empty());
+        assert!(matches!(
+            ready.sends.lifecycle.as_slice(),
+            [delivery] if matches!(&delivery.message, DynamicLifecycle::Started { key: started, .. }
+                if started == &key)
+        ));
+    }
+}
+
 fn prepare_search_worker<P: StartupPlan>(
     proxy: &mut Active<StableProxy<SearchWorker, P>>,
     control: ProxyControl<SearchWorker, P>,
@@ -4639,12 +4753,31 @@ fn short_admission_query_sequences_are_exhaustive() {
 
 #[test]
 fn cancelling_a_held_startup_retires_the_original_operation() {
-    cancel_held_search_startup(Ok(73), HeldStartupReturn::AfterCancellation);
+    cancel_held_search_startup(
+        Ok(73),
+        HeldStartupReturn::AfterCancellation,
+        StartupArrival::Receipt,
+    );
 }
 
 #[test]
 fn cancelling_a_held_startup_retains_its_rejection() {
-    cancel_held_search_startup(Err(47), HeldStartupReturn::AfterCancellation);
+    cancel_held_search_startup(
+        Err(47),
+        HeldStartupReturn::AfterCancellation,
+        StartupArrival::Receipt,
+    );
+}
+
+#[test]
+fn cancelled_startup_report_can_precede_its_original_receipt() {
+    for outcome in [Ok(73), Err(47)] {
+        cancel_held_search_startup(
+            outcome,
+            HeldStartupReturn::AfterCancellation,
+            StartupArrival::Report,
+        );
+    }
 }
 
 #[test]
@@ -4660,6 +4793,7 @@ fn cancelling_a_rejected_held_startup_retires_the_original_operation() {
                     before_cancel,
                     after_cancel,
                 },
+                StartupArrival::Receipt,
             );
         }
     }
@@ -4673,6 +4807,11 @@ enum HeldStartupReturn<'a> {
     },
 }
 
+enum StartupArrival {
+    Receipt,
+    Report,
+}
+
 enum WorkerDeparture {
     ShutdownSettled,
     Stopped,
@@ -4682,7 +4821,11 @@ enum WorkerDeparture {
     clippy::too_many_lines,
     reason = "keep the complete cancellation trace in order"
 )]
-fn cancel_held_search_startup(startup_outcome: Result<u8, u8>, order: HeldStartupReturn<'_>) {
+fn cancel_held_search_startup(
+    startup_outcome: Result<u8, u8>,
+    order: HeldStartupReturn<'_>,
+    first: StartupArrival,
+) {
     let mut supervisor = directory::new(directory::Config {
         entries: EntryCapacity::new(1).unwrap(),
         startup: StartupLimit::new(1).unwrap(),
@@ -4764,10 +4907,16 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>, order: HeldStartu
         .expect("the startup slot authorizes the proxy");
     let (target, control, receipt) = admit_proxy_operation(start, endpoint.clone());
     assert_eq!(target, creation);
-    let accepted = supervisor
-        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
-        .unwrap_or_else(|_| panic!("the actual input receipt settles"));
-    assert!(accepted.sends.lifecycle.is_empty());
+    let initial_receipt = match first {
+        StartupArrival::Receipt => {
+            let accepted = supervisor
+                .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+                .unwrap_or_else(|_| panic!("the actual input receipt settles"));
+            assert!(accepted.sends.lifecycle.is_empty());
+            None
+        }
+        StartupArrival::Report => Some(receipt),
+    };
     let startup = prepare_search_worker(&mut proxy, control);
     let attempt = startup.worker();
     let started = proxy
@@ -4944,6 +5093,19 @@ fn cancel_held_search_startup(startup_outcome: Result<u8, u8>, order: HeldStartu
     let retired = supervisor
         .on(ChildReport::new(creation, report.into_inner()))
         .unwrap_or_else(|_| panic!("the proxy report completes the original cancellation"));
+    assert!(retired.sends.diagnostics.is_empty());
+    let retired = match initial_receipt {
+        None => retired,
+        Some(receipt) => {
+            assert!(matches!(retired.become_, Step::Continue));
+            assert!(retired.creates.is_empty());
+            assert!(retired.sends.lifecycle.is_empty());
+            assert!(retired.sends.proxy_operations.is_empty());
+            supervisor
+                .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+                .unwrap_or_else(|_| panic!("the delayed original receipt completes cancellation"))
+        }
+    };
     assert!(retired.sends.diagnostics.is_empty());
     let [cancelled, retired] = retired.sends.lifecycle.as_slice() else {
         panic!("one cancellation and one retirement must be published");

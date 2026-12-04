@@ -6,13 +6,13 @@ use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
 use behavior::{
-    Behavior, BehaviorAddr, CreationId, CreationKind, CreationSettlement, CreationsSettled,
-    EndpointAddress, EstablishedActor, ItemSettlement, SettledItem,
+    Behavior, BehaviorAddr, ChildReport, CreationId, CreationKind, CreationSettlement,
+    CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement, SettledItem,
 };
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::templates::roster::RoleName;
-use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, StableProxy};
+use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy};
 
 use super::super::member::RosterOwner;
 use super::super::protocol::{MemberStatus, UnavailablePhase};
@@ -45,7 +45,7 @@ where
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: ProxyOperationWitness,
+        pending: PendingProxyInput<Worker, Plan>,
     },
     AwaitingProxyOutcome {
         role: MemberRole<Role>,
@@ -265,7 +265,10 @@ where
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
-        (Self, Option<RoleName<Role>>),
+        (
+            Self,
+            ControlFlow<RoleName<Role>, Option<ChildReport<ProxyOutcome<Worker, Plan>>>>,
+        ),
         (
             Self,
             FixedSupervisorError<
@@ -435,37 +438,46 @@ where
     fn accept_operation(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+    ) -> Result<
+        (Self, Option<ChildReport<ProxyOutcome<Worker, Plan>>>),
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
         match self {
             Self::InputDispatched {
                 role,
                 creation,
                 proxy,
-                witness,
-            } => match witness.admit(settlement) {
-                Ok(settlement) => Ok(match settlement {
-                    SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
-                        let (creation, proxy, operation) = accepted.into_parts();
-                        Self::AwaitingProxyOutcome {
+                pending,
+            } => match pending.settle(settlement) {
+                Ok((settlement, initial)) => {
+                    let report = initial.map(|outcome| {
+                        ChildReport::new(creation, ProxyOutcome::Initial { outcome })
+                    });
+                    let member = match settlement {
+                        SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
+                            let (creation, proxy, operation) = accepted.into_parts();
+                            Self::AwaitingProxyOutcome {
+                                role,
+                                creation,
+                                proxy,
+                                operation,
+                            }
+                        }
+                        settlement => Self::ProxyInputRejected {
                             role,
                             creation,
                             proxy,
-                            operation,
-                        }
-                    }
-                    settlement => Self::ProxyInputRejected {
-                        role,
-                        creation,
-                        proxy,
-                        settlement,
-                    },
-                }),
-                Err((witness, settlement)) => Err((
+                            settlement,
+                        },
+                    };
+                    Ok((member, report))
+                }
+                Err((pending, settlement)) => Err((
                     Self::InputDispatched {
                         role,
                         creation,
                         proxy,
-                        witness,
+                        pending,
                     },
                     settlement,
                 )),
@@ -488,7 +500,7 @@ where
                         role,
                         creation,
                         proxy,
-                        witness,
+                        pending: PendingProxyInput::new(witness),
                     }),
                     operation,
                 }
@@ -557,27 +569,34 @@ where
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
-        (Self, Option<RoleName<Role>>),
+        (
+            Self,
+            ControlFlow<RoleName<Role>, Option<ChildReport<ProxyOutcome<Worker, Plan>>>>,
+        ),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
         match self {
             Self::Starting(member) => match member.accept_operation(settlement) {
-                Ok(member) => Ok((Self::Starting(member), None)),
+                Ok((member, report)) => Ok((Self::Starting(member), ControlFlow::Continue(report))),
                 Err((member, settlement)) => Err((Self::Starting(member), settlement)),
             },
             Self::Stopping(member) => match member.accept_operation(settlement) {
-                Ok(ControlFlow::Continue(stopping)) => Ok((Self::Stopping(stopping), None)),
+                Ok(ControlFlow::Continue(stopping)) => {
+                    Ok((Self::Stopping(stopping), ControlFlow::Continue(None)))
+                }
                 Ok(ControlFlow::Break(retired)) => {
                     let role = retired.role_name();
-                    Ok((Self::Retired(retired), Some(role)))
+                    Ok((Self::Retired(retired), ControlFlow::Break(role)))
                 }
                 Err((member, settlement)) => Err((Self::Stopping(member), settlement)),
             },
             Self::Unrecovered(member) => match member.accept_operation(settlement) {
-                Ok(ControlFlow::Continue(member)) => Ok((Self::Unrecovered(member), None)),
+                Ok(ControlFlow::Continue(member)) => {
+                    Ok((Self::Unrecovered(member), ControlFlow::Continue(None)))
+                }
                 Ok(ControlFlow::Break(retired)) => {
                     let role = retired.role_name();
-                    Ok((Self::Retired(retired), Some(role)))
+                    Ok((Self::Retired(retired), ControlFlow::Break(role)))
                 }
                 Err((member, settlement)) => Err((Self::Unrecovered(member), settlement)),
             },

@@ -898,7 +898,7 @@ where
         role: super::role::MemberRole<Role>,
         creation: CreationId,
         proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        witness: crate::templates::proxy::ProxyOperationWitness,
+        pending: crate::templates::proxy::PendingProxyInput<Worker, Plan>,
     },
     AwaitingInitialOutcome {
         role: super::role::MemberRole<Role>,
@@ -960,12 +960,12 @@ where
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             }) => Ok(Self::InitialInputDispatched {
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             }),
             RosterOwner::Starting(ProxyStartingMember::AwaitingProxyOutcome {
                 role,
@@ -1017,12 +1017,12 @@ where
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             } => RosterOwner::Starting(ProxyStartingMember::InputDispatched {
                 role,
                 creation,
                 proxy,
-                witness,
+                pending,
             }),
             Self::AwaitingInitialOutcome {
                 role,

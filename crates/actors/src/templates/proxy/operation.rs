@@ -11,7 +11,7 @@ use behavior::{
 
 use crate::WorkerSubmission;
 
-use super::{ProxyControl, StableProxy, StartupPlan};
+use super::{InitialWorkerOutcome, ProxyControl, StableProxy, StartupPlan};
 
 /// Affine correlation returned after one stable-proxy input is accepted.
 #[must_use = "a proxy operation ID must return through settlement or retire outward"]
@@ -21,6 +21,66 @@ pub(crate) struct ProxyOperationId {
 
 pub(crate) struct ProxyOperationWitness {
     token: Arc<()>,
+}
+
+pub(in crate::templates) struct PendingProxyInput<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    witness: ProxyOperationWitness,
+    initial: Option<InitialWorkerOutcome<Worker, Plan>>,
+}
+
+impl<Worker, Plan> PendingProxyInput<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(in crate::templates) const fn new(witness: ProxyOperationWitness) -> Self {
+        Self {
+            witness,
+            initial: None,
+        }
+    }
+
+    pub(in crate::templates) const fn has_initial(&self) -> bool {
+        self.initial.is_some()
+    }
+
+    pub(in crate::templates) fn retain_initial(
+        &mut self,
+        outcome: InitialWorkerOutcome<Worker, Plan>,
+    ) -> Result<(), InitialWorkerOutcome<Worker, Plan>> {
+        match &mut self.initial {
+            slot @ None => {
+                *slot = Some(outcome);
+                Ok(())
+            }
+            Some(_) => Err(outcome),
+        }
+    }
+
+    pub(in crate::templates) fn settle(
+        self,
+        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+    ) -> Result<
+        (
+            ProxyInputResult<behavior::Here, Worker, Plan>,
+            Option<InitialWorkerOutcome<Worker, Plan>>,
+        ),
+        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+    > {
+        let Self { witness, initial } = self;
+        match witness.admit(input) {
+            Ok(input) => Ok((input, initial)),
+            Err((witness, input)) => Err((Self { witness, initial }, input)),
+        }
+    }
 }
 
 impl ProxyOperationWitness {

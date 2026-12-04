@@ -7,10 +7,10 @@ use behavior::{
     SettledItem,
 };
 
-use crate::templates::proxy::ProxyOperationWitness;
+use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::{
-    ChildStopped, InterruptedWorker, ProxyInputResult, ProxyOperation, ProxyOperationId,
-    ProxyOutcome, StableProxy, StartupPlan, WorkerChange,
+    ChildStopped, InitialWorkerOutcome, InterruptedWorker, ProxyInputResult, ProxyOperation,
+    ProxyOperationId, ProxyOutcome, StableProxy, StartupPlan, WorkerChange,
 };
 
 use super::ServiceAvailability;
@@ -56,7 +56,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    AwaitingSettlement(ProxyOperationWitness),
+    AwaitingSettlement(PendingProxyInput<Worker, Plan>),
     AwaitingOutcome(ProxyOperationId),
     InputRejected,
     ProxyReported(ProxyOutcome<Worker, Plan>),
@@ -91,38 +91,44 @@ where
         self,
         input: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
-        (Self, Option<ProxyInputResult<behavior::Here, Worker, Plan>>),
+        (
+            Self,
+            Option<(
+                ProxyInputResult<behavior::Here, Worker, Plan>,
+                Option<InitialWorkerOutcome<Worker, Plan>>,
+            )>,
+        ),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
         let Self::Transferred {
             purpose,
-            input: ProxyInputCustody::AwaitingSettlement(witness),
+            input: ProxyInputCustody::AwaitingSettlement(pending),
         } = self
         else {
             return Err((self, input));
         };
-        match witness.admit(input) {
-            Ok(SettledItem::Attempted(ItemSettlement::Accepted(receipt))) => {
+        match pending.settle(input) {
+            Ok((SettledItem::Attempted(ItemSettlement::Accepted(receipt)), initial)) => {
                 let (_, _, operation) = receipt.into_parts();
-                Ok((
-                    Self::Transferred {
-                        purpose,
-                        input: ProxyInputCustody::AwaitingOutcome(operation),
-                    },
-                    None,
-                ))
+                let input = match initial {
+                    Some(outcome) => {
+                        ProxyInputCustody::ProxyReported(ProxyOutcome::Initial { outcome })
+                    }
+                    None => ProxyInputCustody::AwaitingOutcome(operation),
+                };
+                Ok((Self::Transferred { purpose, input }, None))
             }
-            Ok(input) => Ok((
+            Ok((input, initial)) => Ok((
                 Self::Transferred {
                     purpose,
                     input: ProxyInputCustody::InputRejected,
                 },
-                Some(input),
+                Some((input, initial)),
             )),
-            Err((witness, input)) => Err((
+            Err((pending, input)) => Err((
                 Self::Transferred {
                     purpose,
-                    input: ProxyInputCustody::AwaitingSettlement(witness),
+                    input: ProxyInputCustody::AwaitingSettlement(pending),
                 },
                 input,
             )),

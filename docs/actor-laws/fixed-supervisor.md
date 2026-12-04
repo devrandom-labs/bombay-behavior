@@ -927,9 +927,11 @@ settlement then follows:
 - `Rejected` releases the ticket and returns the exact input. It emits one
   `ProxyInputRejected` diagnostic and applies the configured failure reaction.
   There is no automatic retry.
-- A proxy outcome before accepted settlement is `F-`; the interpreter must
-  discharge install settlement before making the later child report
-  admissible.
+- An initial outcome from the exact dispatched proxy may arrive before its
+  receipt. Retain the first outcome and keep the startup slot occupied until
+  the original operation settles. Acceptance joins the retained outcome with
+  the receipt. Rejection preserves the refused input and the contradictory
+  report without publishing readiness.
 
 In `AwaitingOutcome`, an exact `InitialInstallation` result releases the
 operation ticket:
