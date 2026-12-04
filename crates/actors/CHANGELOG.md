@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.32.0...bombay-behavior-actors-v0.33.0) - 2026-12-04
+
+### Added
+
+- feat!(pool): single-job FIFO queued cancellation and roster construction helpers ([#128](https://github.com/devrandom-labs/bombay-behavior/pull/128))
+
+  `JobId` equality and hashing now include the issuing pool. Borrow or clone
+  shared IDs and use a hash map for keyed lookup. `Copy`, `Ord` and
+  `PartialOrd` are no longer implemented. The ordinal from `get()` is
+  unique only within its pool.
+  Handle `FifoCommand::Cancel` and `QueuedReturnReason::Cancelled` in
+  exhaustive matches. In explicit `FifoRequests` types, insert `CancelReplies`
+  between `CustomerOutcomes` and `WorkerAssignments`. Interpreters deliver
+  `customer_outcomes`, then `cancel_replies`, then `worker_assignments`.
+
+### Fixed
+
+- *(actors)* [**breaking**] settle cancellation of an admitted worker startup ([#132](https://github.com/devrandom-labs/bombay-behavior/pull/132))
+
+  Owners now receive a final `ProxyOutcome::Initial` when shutdown interrupts
+  an admitted initial startup. Handle its unavailable result, which carries
+  `ProxyDrain::StartupCompleted` or `ProxyDrain::StartupRejected`.
+  Matches on `StartupCompleted` now receive a `shutdown` field containing
+  the exact settlement when the proxy requested worker shutdown, or `None`
+  when it made no request.
+
 ## [0.32.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.31.0...bombay-behavior-actors-v0.32.0) - 2026-11-20
 
 ### Other
