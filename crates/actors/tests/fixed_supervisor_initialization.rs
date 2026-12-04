@@ -37,8 +37,9 @@ use behavior_actors::supervisor::roster::{
     RecoveryDenialReason, RecoveryPolicy, Strategy, WorkerPreparationFailureReason,
 };
 use behavior_actors::worker::{
-    OrderedRoles, RestartLimit, RestartRelease, StartingWorkerPreparation, StartupLimit,
-    StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, RestartLimit, RestartRelease, StartWorker, StartingWorkerPreparation,
+    StartupLimit, StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome,
+    WorkerSubmission,
 };
 use behavior_actors::worker::{
     PendingWorkerPreparation, PrepareWorkers, WorkerPreparation, WorkerSource,
@@ -630,6 +631,25 @@ async fn ready_search_proxy(
     Active<StableProxy<SearchWorker, SearchStartup>>,
     ProxyOutcome<SearchWorker, SearchStartup>,
 ) {
+    let (mut proxy, startup) = starting_search_proxy(control);
+    let outcome = proxy
+        .on(startup.start().await)
+        .unwrap_or_else(|_| panic!("startup readiness completes startup"))
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .pop()
+        .expect("ready proxy reports one initial outcome")
+        .into_inner();
+    (proxy, outcome)
+}
+
+fn starting_search_proxy(
+    control: ProxyControl<SearchWorker, SearchStartup>,
+) -> (
+    Active<StableProxy<SearchWorker, SearchStartup>>,
+    StartWorker<SearchWorker, SearchStartup>,
+) {
     let initialized = StableProxy::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
@@ -679,16 +699,7 @@ async fn ready_search_proxy(
         .on(startup.started())
         .unwrap_or_else(|_| panic!("startup begins once"));
     assert_eq!(started.sends.owner_outcomes.len(), 0);
-    let outcome = proxy
-        .on(startup.start().await)
-        .unwrap_or_else(|_| panic!("startup readiness completes startup"))
-        .sends
-        .owner_outcomes
-        .into_requests()
-        .pop()
-        .expect("ready proxy reports one initial outcome")
-        .into_inner();
-    (proxy, outcome)
+    (proxy, startup)
 }
 
 async fn ready_tracked_proxy_outcome(
@@ -5297,6 +5308,102 @@ enum ShutdownArrival {
     InitialReport,
     ProxyExit,
     ReceiptBeforeReport,
+}
+
+#[test]
+fn shutdown_completes_when_the_proxy_startup_task_fails() {
+    enum LastArrival {
+        ProxyExit,
+        ShutdownReceipt,
+        StartupReceipt,
+    }
+
+    for last in [
+        LastArrival::ProxyExit,
+        LastArrival::ShutdownReceipt,
+        LastArrival::StartupReceipt,
+    ] {
+        let (mut fixed, initial) = single_proxy_dispatched(736);
+        let endpoint =
+            EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(836)));
+        let (creation, control, initial_receipt) = admit_proxy_operation(initial, endpoint.clone());
+        let (mut proxy, startup) = starting_search_proxy(control);
+        let initial_receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(initial_receipt),
+        ));
+        let late_initial_receipt = match last {
+            LastArrival::StartupReceipt => Some(initial_receipt),
+            LastArrival::ProxyExit | LastArrival::ShutdownReceipt => {
+                let accepted = fixed
+                    .transition(initial_receipt)
+                    .unwrap_or_else(|_| panic!("the exact initial receipt is accepted"));
+                assert!(matches!(accepted.become_, Step::Continue));
+                let NoSends = accepted.sends.lifecycle;
+                assert!(accepted.sends.diagnostics.is_empty());
+                None
+            }
+        };
+
+        let draining = fixed
+            .receive(RuntimeAddr(930), FixedCommand::shutdown())
+            .unwrap_or_else(|_| panic!("the pending startup enters graph shutdown"));
+        assert!(matches!(draining.become_, Step::Continue));
+        assert!(draining.sends.restart_schedules.is_empty());
+        let [shutdown]: [_; 1] = draining
+            .sends
+            .proxy_operations
+            .into_items()
+            .try_into()
+            .unwrap_or_else(|_| panic!("one shutdown reaches the proxy"));
+        let (target, control, shutdown_receipt) = admit_proxy_operation(shutdown, endpoint);
+        assert_eq!(target, creation);
+        let waiting = proxy
+            .on(control)
+            .unwrap_or_else(|_| panic!("the proxy waits for its running startup"));
+        assert!(matches!(waiting.become_, Step::Continue));
+        assert!(waiting.sends.owner_outcomes.is_empty());
+
+        // A failed capability task returns no WorkerStartup to the proxy.
+        drop(startup);
+        let exit = FixedSupervisorEvent::ProxyStopped(ChildStopped::new(
+            creation,
+            Err(Crash::CapabilityFailed),
+            Instant::now(),
+        ));
+        let shutdown_receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
+            ItemSettlement::Accepted(shutdown_receipt),
+        ));
+        let (first, second) = match last {
+            LastArrival::ShutdownReceipt => (exit, shutdown_receipt),
+            LastArrival::ProxyExit | LastArrival::StartupReceipt => (shutdown_receipt, exit),
+        };
+        let pending = fixed
+            .transition(first)
+            .unwrap_or_else(|_| panic!("the other exact input is still outstanding"));
+        assert!(matches!(pending.become_, Step::Continue));
+        assert!(pending.sends.diagnostics.is_empty());
+        let joined = fixed
+            .transition(second)
+            .unwrap_or_else(|_| panic!("the second exact input settles"));
+        let stopped = match late_initial_receipt {
+            Some(receipt) => {
+                assert!(matches!(joined.become_, Step::Continue));
+                assert!(joined.sends.diagnostics.is_empty());
+                fixed
+                    .transition(receipt)
+                    .unwrap_or_else(|_| panic!("the exact initial receipt still settles"))
+            }
+            None => joined,
+        };
+        assert!(
+            matches!(stopped.become_, Step::Stop(_)),
+            "a failed startup task cannot send a report"
+        );
+        assert!(stopped.creates.is_empty());
+        assert!(stopped.sends.proxy_operations.is_empty());
+        let NoSends = stopped.sends.lifecycle;
+        assert!(stopped.sends.diagnostics.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -10773,7 +10880,7 @@ async fn admitted_recovery_uses_the_original_ready_worker_as_predecessor() {
 }
 
 #[test]
-fn shutdown_settles_startup_after_proxy_crash_without_a_report() {
+fn shutdown_settles_startup_after_proxy_panic_without_a_report() {
     let (mut fixed, initial) = single_proxy_dispatched(736);
     let endpoint =
         EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(836)));
@@ -10812,7 +10919,7 @@ fn shutdown_settles_startup_after_proxy_crash_without_a_report() {
     let exited = fixed
         .on(ChildStopped::new(
             creation,
-            Err(Crash::Failed),
+            Err(Crash::Panicked),
             Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the graph records an interpreter-observed crash"));

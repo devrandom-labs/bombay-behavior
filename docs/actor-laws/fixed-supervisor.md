@@ -1258,7 +1258,10 @@ retains the original startup in terminal custody, its explicit
 `RetainedByProxy` report settles the outcome position. A proxy exit alone cannot
 distinguish that custody from an outcome already in flight. If the interpreter
 reports a proxy crash, graph shutdown settles the original input and retains
-any startup report already received in terminal custody.
+any startup report already received in terminal custody. The interpreter must
+deliver an admitted owner report before the corresponding proxy crash on the
+supervisor control lane. The crash ends the wait for a missing startup report.
+The supervisor still waits for the exact startup input settlement.
 
 This exact child-drain settlement is a model requirement exposed by AA-01 and
 remains an open real-boundary proof obligation. If the interpreter cannot
