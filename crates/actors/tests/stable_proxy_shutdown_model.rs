@@ -11,7 +11,10 @@ use behavior::{
     CreationId, CreationSequence, CreationSettlement, CreationsSettled, EndpointAddress,
     ItemSettlement, Never, NoBirths, Protocol, SettledItem, Step, User,
 };
-use behavior_actors::proxy::{ProxyControl, ProxyPhase, StableProxy};
+use behavior_actors::proxy::{
+    InitialWorkerOutcome, ProxyControl, ProxyDrain, ProxyOutcome, ProxyPhase, StableProxy,
+    WorkerStartResult,
+};
 use behavior_actors::worker::{
     StartWorker, StartupPlan, StartupRejection, WorkerAttempt, WorkerInitializationOutcome,
     WorkerStartup,
@@ -344,6 +347,7 @@ fn compare_activation_custody(
     startup: WorkerStartup<Worker, Prepare>,
     shutdown: ShutdownId,
     order: &[WorkerShutdownArrival],
+    reported_attempt: Option<WorkerAttempt>,
 ) {
     let mut custody = WorkerShutdownCustody::AllExpected;
     let worker = startup.worker().creation();
@@ -370,24 +374,56 @@ fn compare_activation_custody(
                 .on(EstablishedShutdownResolved::accepted(ShutdownId(999)))
                 .expect("a foreign startup shutdown result is returned"),
         };
+        let reports = actions.sends.owner_outcomes.into_requests();
         match prediction {
             Prediction::Wait => {
                 assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
+                assert!(reports.is_empty());
             }
             Prediction::Reject => {
                 assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
+                assert!(reports.is_empty());
             }
             Prediction::Stop => {
                 assert_eq!(proxy.phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
+                match &reported_attempt {
+                    None => assert!(reports.is_empty()),
+                    Some(expected) => {
+                        let [report]: [_; 1] = reports.try_into().unwrap_or_else(|_| {
+                            panic!("one completed startup report accompanies the terminal action")
+                        });
+                        let ProxyOutcome::Initial {
+                            outcome:
+                                InitialWorkerOutcome::Resolved {
+                                    result:
+                                        WorkerStartResult::Unavailable {
+                                            attempt,
+                                            drain:
+                                                ProxyDrain::StartupCompleted {
+                                                    readiness: (),
+                                                    shutdown: Some(resolution),
+                                                    stopped,
+                                                },
+                                        },
+                                },
+                        } = report.into_inner()
+                        else {
+                            panic!("the startup report owns the complete drain");
+                        };
+                        assert_eq!(&attempt, expected);
+                        assert_eq!(resolution.id(), shutdown);
+                        assert_eq!(stopped.child, worker);
+                        assert!(matches!(stopped.outcome, Ok(Exit::Normal)));
+                    }
+                }
             }
         }
-        assert!(actions.sends.owner_outcomes.is_empty());
         assert!(actions.sends.worker_shutdowns.is_empty());
         assert!(actions.creates.is_empty());
     }
@@ -406,7 +442,7 @@ fn waiting_activation_follows(order: &[WorkerShutdownArrival]) {
         .pop()
         .expect("waiting startup shutdown emits one worker shutdown");
     let returned = startup.start_rejected(StartupRejection::OwnerStopped);
-    compare_activation_custody(proxy, returned, shutdown.id, order);
+    compare_activation_custody(proxy, returned, shutdown.id, order, None);
 }
 
 async fn running_activation_follows(order: &[WorkerShutdownArrival]) {
@@ -424,8 +460,9 @@ async fn running_activation_follows(order: &[WorkerShutdownArrival]) {
         .into_requests()
         .pop()
         .expect("running startup shutdown emits one worker shutdown");
+    let worker = startup.worker();
     let returned = startup.start().await;
-    compare_activation_custody(proxy, returned, shutdown.id, order);
+    compare_activation_custody(proxy, returned, shutdown.id, order, Some(worker));
 }
 
 async fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {

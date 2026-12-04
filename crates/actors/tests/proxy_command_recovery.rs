@@ -679,7 +679,34 @@ async fn owner_shutdown_during_running_activation_never_publishes_late_readiness
         .expect("late readiness and worker departure close shutdown");
     assert_eq!(proxy.phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
-    assert!(terminal.sends.owner_outcomes.is_empty());
+    let [report]: [_; 1] = terminal
+        .sends
+        .owner_outcomes
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one terminal report settles the admitted startup"));
+    let ProxyOutcome::Initial {
+        outcome:
+            InitialWorkerOutcome::Resolved {
+                result:
+                    WorkerStartResult::Unavailable {
+                        attempt,
+                        drain:
+                            ProxyDrain::StartupCompleted {
+                                readiness,
+                                shutdown: Some(resolution),
+                                stopped,
+                            },
+                    },
+            },
+    } = report.into_inner()
+    else {
+        panic!("late readiness is reported only as an unavailable worker");
+    };
+    assert_eq!(attempt, worker);
+    assert_eq!(readiness, 19);
+    assert_eq!(resolution.id(), shutdown.id);
+    assert_eq!(stopped.child, worker.creation());
 }
 
 #[tokio::test]
@@ -719,7 +746,12 @@ async fn worker_stop_during_running_activation_prevents_availability() {
                 },
         } => {
             assert_eq!(attempt, worker);
-            let ProxyDrain::StartupCompleted { readiness, stopped } = drain else {
+            let ProxyDrain::StartupCompleted {
+                readiness,
+                shutdown: None,
+                stopped,
+            } = drain
+            else {
                 panic!("readiness or the exact stop was lost");
             };
             assert_eq!(readiness, 22);

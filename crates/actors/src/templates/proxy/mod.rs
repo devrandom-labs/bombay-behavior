@@ -2805,13 +2805,9 @@ where
         retirement: WorkerStartRetirement<W, P>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
         match kind {
-            WorkerStartKind::Initial => Self::stop_with(
-                creations,
-                ProxyRetirement::WorkerStart {
-                    replaces: None,
-                    retirement,
-                },
-            ),
+            WorkerStartKind::Initial => {
+                Self::finish_initial_start_retirement(creations, retirement)
+            }
             WorkerStartKind::Replacement {
                 replaces,
                 predecessor_shutdown: PredecessorShutdown::Settled,
@@ -2837,6 +2833,65 @@ where
                 Actions::cont(),
             ),
         }
+    }
+
+    fn finish_initial_start_retirement(
+        creations: CreationSequence,
+        retirement: WorkerStartRetirement<W, P>,
+    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        let (worker, drain) = match retirement {
+            WorkerStartRetirement::Startup {
+                startup: WorkerStartupRetirement::Ready { readiness },
+                worker,
+                shutdown,
+                stopped,
+            } => (
+                worker,
+                ProxyDrain::StartupCompleted {
+                    readiness,
+                    shutdown,
+                    stopped,
+                },
+            ),
+            WorkerStartRetirement::Startup {
+                startup: WorkerStartupRetirement::Rejected { rejection },
+                worker,
+                shutdown,
+                stopped,
+            } => (
+                worker,
+                ProxyDrain::StartupRejected {
+                    rejection,
+                    shutdown,
+                    stopped,
+                },
+            ),
+            retirement => {
+                return Self::stop_with(
+                    creations,
+                    ProxyRetirement::WorkerStart {
+                        replaces: None,
+                        retirement,
+                    },
+                );
+            }
+        };
+        let mut actions = Self::report(ProxyOutcome::Initial {
+            outcome: InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Unavailable {
+                    attempt: worker.attempt.clone(),
+                    drain,
+                },
+            },
+        });
+        actions.become_ = behavior::Step::Stop(behavior::Stopped);
+        (
+            StableProxy {
+                state: ProxyState::Stopped(ProxyRetirement::ReportedStartup { worker }),
+                creations,
+            },
+            actions,
+        )
     }
 
     fn unexpected_worker_start(
@@ -3063,7 +3118,11 @@ where
                     worker.attempt.clone(),
                     WorkerStartResult::Unavailable {
                         attempt: worker.attempt,
-                        drain: ProxyDrain::StartupCompleted { readiness, stopped },
+                        drain: ProxyDrain::StartupCompleted {
+                            readiness,
+                            shutdown: None,
+                            stopped,
+                        },
                     },
                 ),
                 None => {
