@@ -56,7 +56,7 @@ jobs:
         run: |
           test "$(command -v cargo)" = "${CARGO_HOME:?}/bin/cargo"
           nix develop -c bash --noprofile --norc -euo pipefail <<'BASH'
-          : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}" "${GITHUB_PATH:?}"
+          : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}" "${GITHUB_ENV:?}"
           audit_root="$(mktemp -d "$RUNNER_TEMP/semver-checks-stack-safe-json.XXXXXX")"
           curl --fail --show-error --location \
             https://static.crates.io/crates/cargo-semver-checks/cargo-semver-checks-0.51.0.crate \
@@ -80,14 +80,19 @@ jobs:
           cp "$GITHUB_WORKSPACE/.github/semver-checks-stack-safe-json.Cargo.lock" "$checker_source/Cargo.lock"
           cargo build --locked --release --bin cargo-semver-checks \
             --manifest-path "$checker_source/Cargo.toml" --target-dir "$audit_root/target"
-          mkdir "$audit_root/bin"
-          cp "$audit_root/target/release/cargo-semver-checks" "$audit_root/bin/cargo-semver-checks"
-          "$audit_root/bin/cargo-semver-checks" --version
-          printf '%s\n' "${CARGO_HOME:?}/bin" "$audit_root/bin" >> "$GITHUB_PATH"
+          printf 'RELEASE_API_CHECKER=%s\n' "$audit_root/target/release/cargo-semver-checks" >> "$GITHUB_ENV"
           BASH
 
       - name: Assemble and inspect published crates
         run: bash scripts/check_published_packages.sh
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
+        with:
+          version: 1.29.0
+
+      - name: Install release-plz
+        run: cargo-binstall 'release-plz@=0.5.0' --strategies=crate-meta-data,compile --no-confirm
 
       - name: Generate GitHub App token
         id: app-token
@@ -96,17 +101,24 @@ jobs:
           app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
           private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
-      - name: Create or update release PR
-        uses: release-plz/action@v0.5
-        with:
-          command: release-pr
+      - name: Configure the release commit author
+        uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
 
+      - name: Create or update release PR
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          # release-plz resolves cargo-semver-checks directly through PATH.
+          test -x "${RELEASE_API_CHECKER:?}"
+          export PATH="${RELEASE_API_CHECKER%/*}:$PATH"
+          test "$(command -v cargo-semver-checks)" = "$RELEASE_API_CHECKER"
+          cargo-semver-checks --version
+          release-plz release-pr --git-token "$GITHUB_TOKEN" --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+
       - name: Publish and tag releases
-        uses: release-plz/action@v0.5
-        with:
-          command: release
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_SECRET }}
+        run: release-plz release --git-token "$GITHUB_TOKEN"
