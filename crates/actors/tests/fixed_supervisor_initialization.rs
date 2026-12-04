@@ -2293,7 +2293,7 @@ fn another_supervisors_proxy_input_settlement_returns_to_its_owner() {
 }
 
 fn single_proxy_dispatched(
-    nonce: u64,
+    endpoint_base: u64,
 ) -> (
     Active<
         FixedSupervisor<
@@ -2309,11 +2309,11 @@ fn single_proxy_dispatched(
     >,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
 ) {
-    single_proxy_dispatched_with_recovery(nonce, Recovery::temporary())
+    single_proxy_dispatched_with_recovery(endpoint_base, Recovery::temporary())
 }
 
 fn single_proxy_dispatched_with_recovery<Source>(
-    nonce: u64,
+    endpoint_base: u64,
     recovery: Recovery<Source>,
 ) -> (
     Active<
@@ -2334,7 +2334,7 @@ where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
 {
     single_proxy_dispatched_with_policies(
-        nonce,
+        endpoint_base,
         recovery,
         FailureReaction::StopSupervisor,
         ActorDrainPolicy::WaitForActorGraph,
@@ -2343,7 +2343,7 @@ where
 }
 
 fn single_proxy_dispatched_with_policies<Source, DiagnosticRoute>(
-    nonce: u64,
+    endpoint_base: u64,
     recovery: Recovery<Source>,
     failure_reaction: FailureReaction,
     actor_drain: ActorDrainPolicy,
@@ -2398,7 +2398,7 @@ where
     let dispatched = fixed
         .on(commit_proxy_births(
             initialized.actions.creates,
-            nonce + 100,
+            endpoint_base + 100,
         ))
         .unwrap_or_else(|_| panic!("the committed proxy receives its initial input"));
     let initial = match dispatched
