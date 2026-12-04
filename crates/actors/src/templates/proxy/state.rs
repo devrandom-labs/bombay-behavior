@@ -263,6 +263,9 @@ where
         predecessor: StoppedWorker<W>,
     },
     Worker(StoppedWorker<W>),
+    ReportedStartup {
+        worker: CurrentWorker<W>,
+    },
     WorkerStart {
         replaces: Option<WorkerAttempt>,
         retirement: WorkerStartRetirement<W, P>,

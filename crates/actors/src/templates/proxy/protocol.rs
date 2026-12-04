@@ -240,9 +240,11 @@ where
         shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
-    /// Startup completed, but an exact worker stop prevented availability.
+    /// Startup completed while worker exit or owner shutdown prevented availability.
     StartupCompleted {
         readiness: P::Ready,
+        /// The exact worker shutdown settlement when a request was issued.
+        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
 }
