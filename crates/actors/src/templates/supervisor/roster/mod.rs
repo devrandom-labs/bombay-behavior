@@ -16,6 +16,7 @@ use behavior::{
 
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::{ProxyOperation, StableProxy};
+use crate::templates::proxy::InitialProxyReport;
 use crate::templates::roster::RoleName;
 use crate::worker::{PreparedWorker, RestartLimit, RestartRelease, StartupLimit, StartupPlan};
 
@@ -49,9 +50,10 @@ pub use restart::RecoveryDenialReason;
 use member::{OnlineMember, RosterOwner};
 use proxy::{FixedRoster, InitialProxyDecision};
 use recovery::{
-    AcceptedWorkerStop, PreparationAcceptance, PreparedRecoveryDecision, RecoveryChoice,
-    RecoveryFailure, RecoveryTicket, ReplacementCompletion, RestartScheduleAdmission,
-    SupervisorRecovery, UnrecoveredMember, WorkerPreparationRetirement, WorkerStopDecision,
+    AcceptedWorkerStop, PreparationAcceptance, PreparedRecoveryDecision, ReadinessPublication,
+    RecoveryChoice, RecoveryFailure, RecoveryTicket, ReplacementCompletion,
+    RestartScheduleAdmission, SupervisorRecovery, UnrecoveredMember, WorkerPreparationRetirement,
+    WorkerStopDecision,
 };
 use shutdown::FixedShutdown;
 
@@ -594,7 +596,13 @@ where
                 };
                 match progress {
                     ControlFlow::Break(role) => self.member_retired(next, role),
-                    ControlFlow::Continue(Some(report)) => self.accept_proxy_report(next, report),
+                    ControlFlow::Continue(Some(behavior::ChildReport {
+                        child, report: InitialProxyReport { outcome, stopped },
+                    })) => self.accept_proxy_report(
+                        next,
+                        behavior::ChildReport::new(child, crate::ProxyOutcome::Initial { outcome }),
+                        stopped.map(|(_, stopped)| stopped),
+                    ),
                     ControlFlow::Continue(None) => self.authorize_waiting(next),
                 }
             }
@@ -605,6 +613,7 @@ where
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
         report: behavior::ChildReport<crate::proxy::ProxyOutcome<Worker, Plan>>,
+        initial_stop: Option<crate::ChildStopped<BehaviorAddr<Worker>>>,
     ) -> BehaviorActed<Self> {
         let behavior::ChildReport {
             child,
@@ -650,7 +659,7 @@ where
                         let report = behavior::ChildReport::new(report.child, outcome);
                         match roster.accept_worker_stop(report) {
                             WorkerStopDecision::Accepted(stopped) => {
-                                self.accept_worker_stop(stopped)
+                                self.accept_worker_stop(stopped, ReadinessPublication::Published)
                             }
                             WorkerStopDecision::Rejected { roster, report } => {
                                 self.roster = roster;
@@ -664,6 +673,11 @@ where
                         let report = behavior::ChildReport::new(report.child, outcome);
                         match roster.accept_initial_outcome(report) {
                             InitialProxyDecision::Ready { mut owners, member } => {
+                                if let Some(stopped) = initial_stop {
+                                    return self.accept_initial_worker_stop(
+                                        AcceptedWorkerStop::new(owners, member, stopped),
+                                    );
+                                }
                                 let lifecycle = match self.lifecycle.clone() {
                                     Some(route_to_lifecycle) => {
                                         route_to_lifecycle.deliver(FixedLifecycle::started(
@@ -967,9 +981,25 @@ where
         }
     }
 
+    fn accept_initial_worker_stop(
+        &mut self,
+        stopped: AcceptedWorkerStop<Role, Worker, Plan>,
+    ) -> BehaviorActed<Self> {
+        let mut actions = match self.accept_worker_stop(stopped, ReadinessPublication::Pending) {
+            Err(FixedSupervisorError::InputRejected { input }) => self.unexpected_input(input)?,
+            acted => acted?,
+        };
+        if matches!(actions.become_, Step::Continue) {
+            let roster = mem::replace(&mut self.roster, FixedRoster::Stopped);
+            actions.sends.proxy_operations.append(self.authorize_waiting(roster)?.sends.proxy_operations);
+        }
+        Ok(actions)
+    }
+
     fn accept_worker_stop(
         &mut self,
         stopped: AcceptedWorkerStop<Role, Worker, Plan>,
+        publication: ReadinessPublication,
     ) -> BehaviorActed<Self> {
         let recovery = mem::replace(&mut self.recovery, SupervisorRecovery::temporary());
         match recovery.choose(stopped.kind()) {
@@ -992,7 +1022,7 @@ where
             }
             RecoveryChoice::SourceUnavailable(recovery) => {
                 self.recovery = recovery;
-                let (roster, report) = stopped.reject();
+                let (roster, report) = stopped.reject(publication);
                 self.roster = roster;
                 Err(FixedSupervisorError::InputRejected {
                     input: FixedSupervisorEvent::ProxyReported(report),
@@ -1010,7 +1040,7 @@ where
                 }
                 Err((stopped, preparation)) => {
                     self.recovery = preparation.restore();
-                    let (roster, report) = stopped.reject();
+                    let (roster, report) = stopped.reject(publication);
                     self.roster = roster;
                     Err(FixedSupervisorError::InputRejected {
                         input: FixedSupervisorEvent::ProxyReported(report),
@@ -1496,7 +1526,7 @@ where
             FixedSupervisorEvent::ProxyInputSettled(settlement) => {
                 self.accept_proxy_operation(roster, settlement)
             }
-            FixedSupervisorEvent::ProxyReported(report) => self.accept_proxy_report(roster, report),
+            FixedSupervisorEvent::ProxyReported(report) => self.accept_proxy_report(roster, report, None),
             FixedSupervisorEvent::ProxyDiagnosed(report) => {
                 self.roster = roster;
                 Err(FixedSupervisorError::InputRejected {

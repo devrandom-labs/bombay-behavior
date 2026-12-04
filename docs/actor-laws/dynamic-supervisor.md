@@ -803,6 +803,9 @@ first. The entry keeps the first report and its occupied slot until the
 original receipt settles. If cancellation or shutdown intervenes, the report
 and outstanding receipt transfer to retirement. A refusal retains the complete
 input and returns any contradictory report through diagnostics.
+An exact worker stop following retained readiness also waits for the receipt.
+Acceptance applies the ordinary unexpected-exit policy with the original
+readiness and stop, without making the entry ready or emitting `Started`.
 
 After every occupancy release, waiting starts/replacements issue in increasing
 `OperationCorrelation` up to the positive limit.

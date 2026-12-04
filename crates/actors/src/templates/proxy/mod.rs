@@ -30,9 +30,9 @@ use super::worker::{
     WorkerInitializationReport,
 };
 pub use effects::ProxyEffects;
-pub(in crate::templates) use operation::PendingProxyInput;
 pub(crate) use operation::ProxyOperationId;
 pub(crate) use operation::ProxyOperationWitness;
+pub(in crate::templates) use operation::{InitialProxyReport, PendingProxyInput};
 pub use operation::{ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation};
 pub use protocol::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyDrain, ProxyOutcome, ProxyPhase,

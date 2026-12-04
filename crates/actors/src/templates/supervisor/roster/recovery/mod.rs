@@ -36,7 +36,9 @@ use correlation::{AcceptedRecoveryCorrelations, RecoveryCorrelations, RecoveryTi
 
 use crate::templates::schedule::ScheduleKey;
 pub(super) use correlation::RecoveryTicket;
-pub(super) use stop::{AcceptedWorkerStop, EmptyMember, StoppedMember, WorkerStopDecision};
+pub(super) use stop::{
+    AcceptedWorkerStop, EmptyMember, ReadinessPublication, StoppedMember, WorkerStopDecision,
+};
 
 #[derive(Clone, Copy)]
 enum AutomaticEligibility {

@@ -10,9 +10,9 @@ use behavior::{
     CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement, SettledItem,
 };
 
-use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
+use crate::templates::proxy::{InitialProxyReport, PendingProxyInput, ProxyOperationWitness};
 use crate::templates::roster::RoleName;
-use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy};
+use crate::{ProxyInputResult, ProxyOperation, ProxyOperationId, StableProxy};
 
 use super::super::member::RosterOwner;
 use super::super::protocol::{MemberStatus, UnavailablePhase};
@@ -58,6 +58,7 @@ where
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker, Plan>>,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        initial: Option<InitialProxyReport<Worker, Plan>>,
     },
     ProxyBirthRejected {
         role: MemberRole<Role>,
@@ -267,7 +268,7 @@ where
     ) -> Result<
         (
             Self,
-            ControlFlow<RoleName<Role>, Option<ChildReport<ProxyOutcome<Worker, Plan>>>>,
+            ControlFlow<RoleName<Role>, Option<ChildReport<InitialProxyReport<Worker, Plan>>>>,
         ),
         (
             Self,
@@ -439,7 +440,7 @@ where
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
-        (Self, Option<ChildReport<ProxyOutcome<Worker, Plan>>>),
+        (Self, Option<ChildReport<InitialProxyReport<Worker, Plan>>>),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
         match self {
@@ -449,29 +450,28 @@ where
                 proxy,
                 pending,
             } => match pending.settle(settlement) {
-                Ok((settlement, initial)) => {
-                    let report = initial.map(|outcome| {
-                        ChildReport::new(creation, ProxyOutcome::Initial { outcome })
-                    });
-                    let member = match settlement {
-                        SettledItem::Attempted(ItemSettlement::Accepted(accepted)) => {
-                            let (creation, proxy, operation) = accepted.into_parts();
-                            Self::AwaitingProxyOutcome {
-                                role,
-                                creation,
-                                proxy,
-                                operation,
-                            }
-                        }
-                        settlement => Self::ProxyInputRejected {
+                Ok((SettledItem::Attempted(ItemSettlement::Accepted(accepted)), initial)) => {
+                    let (creation, proxy, operation) = accepted.into_parts();
+                    Ok((
+                        Self::AwaitingProxyOutcome {
                             role,
                             creation,
                             proxy,
-                            settlement,
+                            operation,
                         },
-                    };
-                    Ok((member, report))
+                        initial.map(|report| ChildReport::new(creation, report)),
+                    ))
                 }
+                Ok((settlement, initial)) => Ok((
+                    Self::ProxyInputRejected {
+                        role,
+                        creation,
+                        proxy,
+                        settlement,
+                        initial,
+                    },
+                    None,
+                )),
                 Err((pending, settlement)) => Err((
                     Self::InputDispatched {
                         role,
@@ -571,7 +571,7 @@ where
     ) -> Result<
         (
             Self,
-            ControlFlow<RoleName<Role>, Option<ChildReport<ProxyOutcome<Worker, Plan>>>>,
+            ControlFlow<RoleName<Role>, Option<ChildReport<InitialProxyReport<Worker, Plan>>>>,
         ),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {

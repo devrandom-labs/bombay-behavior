@@ -94,14 +94,9 @@ where
         }) else {
             return Err(report);
         };
-        match report.report {
-            ProxyOutcome::Initial { outcome } => {
-                pending.retain_initial(outcome).map_err(|outcome| {
-                    ChildReport::new(report.child, ProxyOutcome::Initial { outcome })
-                })
-            }
-            _ => Err(report),
-        }
+        pending
+            .retain_report(report.report)
+            .map_err(|outcome| ChildReport::new(report.child, outcome))
     }
 
     pub(in super::super) fn accept_initial_outcome<

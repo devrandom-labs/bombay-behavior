@@ -396,6 +396,7 @@ where
                     creation,
                     proxy,
                     settlement,
+                    initial,
                 }) => {
                     let position = role.position();
                     let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
@@ -404,7 +405,7 @@ where
                         proxy: ControlFlow::Continue(proxy),
                         ownership: FixedProxyOwnership::InitialInputRejected {
                             settlement,
-                            initial: None,
+                            initial,
                             prepared: None,
                         },
                         preparation,

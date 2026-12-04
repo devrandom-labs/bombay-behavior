@@ -126,6 +126,11 @@ where
     member: StoppedMember<Role, Worker, Plan>,
 }
 
+pub(in super::super) enum ReadinessPublication {
+    Published,
+    Pending,
+}
+
 pub(in super::super) enum WorkerStopDecision<Role, Worker, Plan>
 where
     Worker: Behavior,
@@ -269,17 +274,17 @@ where
                 ),
             };
         }
-        WorkerStopDecision::Accepted(AcceptedWorkerStop {
+        WorkerStopDecision::Accepted(AcceptedWorkerStop::new(
             owners,
-            member: StoppedMember {
+            OnlineMember {
                 role,
                 creation,
                 proxy,
                 worker,
                 readiness,
-                stopped,
             },
-        })
+            stopped,
+        ))
     }
 }
 
@@ -290,6 +295,30 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(in super::super) fn new(
+        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        OnlineMember {
+            role,
+            creation,
+            proxy,
+            worker,
+            readiness,
+        }: OnlineMember<Role, Worker, Plan>,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    ) -> Self {
+        Self {
+            owners,
+            member: StoppedMember {
+                role,
+                creation,
+                proxy,
+                worker,
+                readiness,
+                stopped,
+            },
+        }
+    }
+
     pub(in super::super) fn kind(&self) -> StopKind {
         stop_kind(&self.member.stopped.outcome)
     }
@@ -317,31 +346,31 @@ where
 
     pub(in super::super) fn reject(
         self,
+        publication: ReadinessPublication,
     ) -> (
         FixedRoster<Role, Worker, Plan>,
         ChildReport<ProxyOutcome<Worker, Plan>>,
     ) {
-        let StoppedMember {
-            role,
-            creation,
-            proxy,
-            worker,
-            readiness,
-            stopped,
-        } = self.member;
-        let child = creation;
         let mut owners = self.owners;
-        owners.push(RosterOwner::Online(OnlineMember {
-            role,
-            creation,
-            proxy,
-            worker: worker.clone(),
-            readiness,
-        }));
-        (
-            FixedRoster::Operating(owners),
-            ChildReport::new(child, ProxyOutcome::WorkerStopped { worker, stopped }),
-        )
+        let (member, stopped) = self.member.into_empty();
+        let report = ChildReport::new(
+            member.creation,
+            ProxyOutcome::WorkerStopped {
+                worker: member.worker.clone(),
+                stopped,
+            },
+        );
+        owners.push(match publication {
+            ReadinessPublication::Pending => RosterOwner::Empty(member),
+            ReadinessPublication::Published => RosterOwner::Online(OnlineMember {
+                role: member.role,
+                creation: member.creation,
+                proxy: member.proxy,
+                worker: member.worker,
+                readiness: member.readiness,
+            }),
+        });
+        (FixedRoster::Operating(owners), report)
     }
 
     pub(in super::super) fn begin_recovery<Source, PreparationReturn>(

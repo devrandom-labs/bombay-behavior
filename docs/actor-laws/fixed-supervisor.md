@@ -932,6 +932,10 @@ settlement then follows:
   the original operation settles. Acceptance joins the retained outcome with
   the receipt. Rejection preserves the refused input and the contradictory
   report without publishing readiness.
+- If the ready worker reports its exact stop while the receipt is pending,
+  retain the stop with readiness. Acceptance releases startup capacity and
+  applies the existing worker-exit policy without emitting `Started`. A
+  recovery admission veto returns the stop and leaves the role empty.
 
 In `AwaitingOutcome`, an exact `InitialInstallation` result releases the
 operation ticket:
@@ -1243,6 +1247,13 @@ outstanding operation through the child's typed drain settlement, preserves
 its complete result with the lifecycle host, and enters `Drained(Graceful)`.
 The normal proxy report lane is not required to fabricate an initial or
 replacement outcome during child shutdown.
+
+While the supervisor drains, proxy exit alone does not settle a dispatched
+initial input. The supervisor still accepts its original receipt and any
+initial report delivered before that receipt settles. An accepted operation
+whose report is still absent at closure remains with the stopped supervisor's
+terminal custody, since the proxy may have retained the result at its own
+retirement.
 
 This exact child-drain settlement is a model requirement exposed by AA-01 and
 remains an open real-boundary proof obligation. If the interpreter cannot

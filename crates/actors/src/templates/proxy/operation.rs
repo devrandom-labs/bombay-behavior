@@ -9,7 +9,7 @@ use behavior::{
     Never, SettledItem, SourceAction,
 };
 
-use crate::WorkerSubmission;
+use crate::{ChildStopped, ProxyOutcome, WorkerAttempt, WorkerStartResult, WorkerSubmission};
 
 use super::{InitialWorkerOutcome, ProxyControl, StableProxy, StartupPlan};
 
@@ -31,7 +31,18 @@ where
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
     witness: ProxyOperationWitness,
-    initial: Option<InitialWorkerOutcome<Worker, Plan>>,
+    initial: Option<InitialProxyReport<Worker, Plan>>,
+}
+
+pub(in crate::templates) struct InitialProxyReport<Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(in crate::templates) outcome: InitialWorkerOutcome<Worker, Plan>,
+    pub(in crate::templates) stopped: Option<(WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
 }
 
 impl<Worker, Plan> PendingProxyInput<Worker, Plan>
@@ -48,20 +59,32 @@ where
         }
     }
 
-    pub(in crate::templates) const fn has_initial(&self) -> bool {
-        self.initial.is_some()
-    }
-
-    pub(in crate::templates) fn retain_initial(
+    pub(in crate::templates) fn retain_report(
         &mut self,
-        outcome: InitialWorkerOutcome<Worker, Plan>,
-    ) -> Result<(), InitialWorkerOutcome<Worker, Plan>> {
-        match &mut self.initial {
-            slot @ None => {
-                *slot = Some(outcome);
+        report: ProxyOutcome<Worker, Plan>,
+    ) -> Result<(), ProxyOutcome<Worker, Plan>> {
+        match (&mut self.initial, report) {
+            (initial @ None, ProxyOutcome::Initial { outcome }) => {
+                *initial = Some(InitialProxyReport {
+                    outcome,
+                    stopped: None,
+                });
                 Ok(())
             }
-            Some(_) => Err(outcome),
+            (
+                Some(InitialProxyReport {
+                    outcome:
+                        InitialWorkerOutcome::Resolved {
+                            result: WorkerStartResult::Ready { attempt, .. },
+                        },
+                    stopped: departure @ None,
+                }),
+                ProxyOutcome::WorkerStopped { worker, stopped },
+            ) if *attempt == worker && stopped.child == worker.creation() => {
+                *departure = Some((worker, stopped));
+                Ok(())
+            }
+            (_, report) => Err(report),
         }
     }
 
@@ -71,7 +94,7 @@ where
     ) -> Result<
         (
             ProxyInputResult<behavior::Here, Worker, Plan>,
-            Option<InitialWorkerOutcome<Worker, Plan>>,
+            Option<InitialProxyReport<Worker, Plan>>,
         ),
         (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
     > {
