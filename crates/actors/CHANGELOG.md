@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(actors)* [**breaking**] settle initial startup reports in either order ([#135](https://github.com/devrandom-labs/bombay-behavior/pull/135))
 
+  Add an `InitialWorkerOutcome::RetainedByProxy { .. }` arm to exhaustive
+  matches. It means the stopped proxy retains the original startup request.
+  This outcome can also appear when dynamic cancellation or an interrupted
+  worker change returns the initial outcome.
+
 ## [0.33.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.32.0...bombay-behavior-actors-v0.33.0) - 2026-12-04
 
 ### Added

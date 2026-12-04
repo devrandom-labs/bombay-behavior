@@ -1,9 +1,9 @@
 # Bombay Behavior
 
-> Actors `0.33` adds FIFO job cancellation and reports the outcome when owner
-> shutdown interrupts an admitted worker startup. Core and Actors `0.33` use
-> Macros `0.16.1`. See the [stable proxy](docs/stable-proxy.md) and
-> [FIFO pool](docs/actor-laws/fifo-pool.md) contracts for the updated protocols.
+> Actors `0.34` accepts an initial worker's startup report before or after
+> the proxy input receipt. Exhaustive matches on `InitialWorkerOutcome` need
+> a `RetainedByProxy { .. }` arm. Core and Actors `0.34` use Macros `0.16.1`.
+> See the [stable proxy contract](docs/stable-proxy.md).
 
 Bombay Behavior is the statically typed functional core of the Bombay actor
 stack. `bombay-behavior` defines the pure `Behavior` fold and its explicit
@@ -142,8 +142,8 @@ See [Nominal Behavior attribute](docs/behavior-attribute.md).
 
 ```toml
 [dependencies]
-bombay-behavior = "0.33"
-bombay-behavior-actors = "0.33"
+bombay-behavior = "0.34"
+bombay-behavior-actors = "0.34"
 ```
 
 Composition has two axes. `Behavior::layer` invokes a statically typed
