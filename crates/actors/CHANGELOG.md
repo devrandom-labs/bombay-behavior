@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.34.0...bombay-behavior-actors-v0.35.0) - 2026-12-20
+
+### Added
+
+- *(actors)* [**breaking**] add KeyRetentionPolicy::EvictIdleLru to KeyedPool and fix #137, #138, #139, #140, #142 ([#143](https://github.com/devrandom-labs/bombay-behavior/pull/143))
+
 ## [0.34.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.33.0...bombay-behavior-actors-v0.34.0) - 2026-12-04
 
 ### Fixed
