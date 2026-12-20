@@ -171,11 +171,20 @@ where
                     FixedProxyOwnership::Replacement(WorkerReplacement {
                         response:
                             ReplacementResponse::InputPending(_)
-                            | ReplacementResponse::OutcomePending(_),
+                            | ReplacementResponse::EarlyOutcome { .. },
                         ..
                     }),
                 ..
             } => true,
+            Self::Proxy {
+                proxy: ControlFlow::Break(proxy),
+                ownership:
+                    FixedProxyOwnership::Replacement(WorkerReplacement {
+                        response: ReplacementResponse::OutcomePending(_),
+                        ..
+                    }),
+                ..
+            } => !proxy.crashed(),
             Self::Proxy {
                 proxy: ControlFlow::Break(_),
                 preparation: Some(_),

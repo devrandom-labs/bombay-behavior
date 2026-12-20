@@ -7,20 +7,51 @@ use std::sync::Arc;
 use crate::templates::capacity::{PositiveCapacity, ZeroCapacity};
 use crate::templates::roster::RoleName;
 
-/// Positive maximum number of retained key bindings.
+/// Policy applied when a submission for an unbound key arrives at a full [`BindingTable`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeyRetentionPolicy {
+    /// Retain all bindings until explicitly unbound; reject new distinct keys
+    /// with `KeyedAdmissionRejection::BindingCapacityExhausted`.
+    #[default]
+    RejectWhenFull,
+    /// Evict the least-recently-used binding that has zero queued or busy jobs
+    /// to admit the new key; if every retained binding has in-flight work,
+    /// still reject with `KeyedAdmissionRejection::BindingCapacityExhausted`.
+    EvictIdleLru,
+}
+
+/// Positive maximum number of retained key bindings and eviction policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BindingCapacity {
     maximum: PositiveCapacity,
+    retention: KeyRetentionPolicy,
 }
 
 impl BindingCapacity {
-    /// Validate the maximum number of retained bindings.
+    /// Validate the maximum number of retained bindings (defaulting to
+    /// [`KeyRetentionPolicy::RejectWhenFull`]).
     ///
     /// # Errors
     ///
     /// Returns [`ZeroCapacity`] when `maximum` is zero.
     pub fn new(maximum: usize) -> Result<Self, ZeroCapacity> {
-        PositiveCapacity::new(maximum).map(|maximum| Self { maximum })
+        PositiveCapacity::new(maximum).map(|maximum| Self {
+            maximum,
+            retention: KeyRetentionPolicy::RejectWhenFull,
+        })
+    }
+
+    /// Select the retention/eviction policy applied when the binding table is full.
+    #[must_use]
+    pub const fn with_retention(mut self, retention: KeyRetentionPolicy) -> Self {
+        self.retention = retention;
+        self
+    }
+
+    /// Read the configured retention/eviction policy.
+    #[must_use]
+    pub const fn retention(self) -> KeyRetentionPolicy {
+        self.retention
     }
 
     const fn maximum(self) -> usize {
@@ -149,6 +180,7 @@ impl BindingRequestId {
 struct Binding<Key, Role> {
     key: Key,
     evidence: BindingEvidence<Role>,
+    last_used_ordinal: u64,
 }
 
 impl<Key, Role> Binding<Key, Role> {
@@ -187,6 +219,7 @@ pub(super) struct BindingTable<Key, Role> {
     capacity: BindingCapacity,
     bindings: Vec<Binding<Key, Role>>,
     generations: GenerationSequence,
+    usage_clock: u64,
 }
 
 impl<Key, Role> BindingTable<Key, Role>
@@ -198,6 +231,14 @@ where
             capacity,
             bindings: Vec::new(),
             generations: GenerationSequence::new(),
+            usage_clock: 0,
+        }
+    }
+
+    pub(super) fn touch(&mut self, key: &Key) {
+        if let Ok(position) = self.position(key) {
+            self.usage_clock = self.usage_clock.saturating_add(1);
+            self.bindings[position].last_used_ordinal = self.usage_clock;
         }
     }
 
@@ -220,14 +261,59 @@ where
         key: Key,
         role: RoleName<Role>,
     ) -> Result<ReservedBinding<'_, Key, Role>, BindingReservationRejected<Key>> {
+        self.reserve_inner(key, role, None)
+    }
+
+    pub(super) fn reserve_for_submission<F>(
+        &mut self,
+        key: Key,
+        role: RoleName<Role>,
+        is_quiescent: F,
+    ) -> Result<ReservedBinding<'_, Key, Role>, BindingReservationRejected<Key>>
+    where
+        F: Fn(&BindingEvidence<Role>) -> bool,
+    {
+        let evict_position = match (
+            self.bindings.len().cmp(&self.capacity.maximum()),
+            self.capacity.retention(),
+        ) {
+            (Ordering::Less, _) => None,
+            (Ordering::Equal | Ordering::Greater, KeyRetentionPolicy::RejectWhenFull) => {
+                return Err(BindingReservationRejected::CapacityExhausted(key));
+            }
+            (Ordering::Equal | Ordering::Greater, KeyRetentionPolicy::EvictIdleLru) => {
+                let victim = self
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, binding)| is_quiescent(&binding.evidence))
+                    .min_by_key(|(_, binding)| binding.last_used_ordinal)
+                    .map(|(index, _)| index);
+                match victim {
+                    Some(index) => Some(index),
+                    None => return Err(BindingReservationRejected::CapacityExhausted(key)),
+                }
+            }
+        };
+        self.reserve_inner(key, role, evict_position)
+    }
+
+    fn reserve_inner(
+        &mut self,
+        key: Key,
+        role: RoleName<Role>,
+        evict_position: Option<usize>,
+    ) -> Result<ReservedBinding<'_, Key, Role>, BindingReservationRejected<Key>> {
         let position = match self.position(&key) {
             Ok(_) => return Err(BindingReservationRejected::AlreadyBound(key)),
             Err(position) => position,
         };
-        match self.bindings.len().cmp(&self.capacity.maximum()) {
-            Ordering::Less => {}
-            Ordering::Equal | Ordering::Greater => {
-                return Err(BindingReservationRejected::CapacityExhausted(key));
+        if evict_position.is_none() {
+            match self.bindings.len().cmp(&self.capacity.maximum()) {
+                Ordering::Less => {}
+                Ordering::Equal | Ordering::Greater => {
+                    return Err(BindingReservationRejected::CapacityExhausted(key));
+                }
             }
         }
         let generation = match self.generations.issue() {
@@ -236,7 +322,9 @@ where
         };
         Ok(ReservedBinding {
             bindings: &mut self.bindings,
+            usage_clock: &mut self.usage_clock,
             position,
+            evict_position,
             key,
             generation,
             role,
@@ -272,7 +360,9 @@ where
 #[must_use = "a reserved binding must commit or return its key"]
 pub(super) struct ReservedBinding<'table, Key, Role> {
     bindings: &'table mut Vec<Binding<Key, Role>>,
+    usage_clock: &'table mut u64,
     position: usize,
+    evict_position: Option<usize>,
     key: Key,
     generation: BindingGeneration,
     role: RoleName<Role>,
@@ -300,11 +390,25 @@ impl<Key, Role> ReservedBinding<'_, Key, Role> {
     pub(super) fn commit(self) -> BindingEvidence<Role> {
         let evidence = BindingEvidence::issued(self.generation, self.role);
         let admitted = evidence.clone();
+        let insert_position = match self.evict_position {
+            Some(victim) => {
+                self.bindings.remove(victim);
+                if victim < self.position {
+                    self.position - 1
+                } else {
+                    self.position
+                }
+            }
+            None => self.position,
+        };
+        *self.usage_clock = self.usage_clock.saturating_add(1);
+        let last_used_ordinal = *self.usage_clock;
         self.bindings.insert(
-            self.position,
+            insert_position,
             Binding {
                 key: self.key,
                 evidence,
+                last_used_ordinal,
             },
         );
         admitted
@@ -532,5 +636,61 @@ mod tests {
             .unwrap_or_else(|| panic!("exhaustion cannot remove the binding"));
         assert_eq!(retained.generation(), original.generation());
         assert_eq!(retained.role(), &SearchRole::Primary);
+    }
+
+    #[test]
+    fn evict_idle_lru_reclaims_oldest_quiescent_key_and_preserves_busy_keys() {
+        let capacity = BindingCapacity::new(2)
+            .unwrap_or_else(|_| panic!("positive capacity"))
+            .with_retention(super::KeyRetentionPolicy::EvictIdleLru);
+        let mut table = BindingTable::new(capacity);
+
+        let gen1 = table
+            .reserve_for_submission(Account(1), RoleName::new(SearchRole::Primary), |_| true)
+            .unwrap_or_else(|_| panic!("first key fits"))
+            .commit();
+        let gen2 = table
+            .reserve_for_submission(Account(2), RoleName::new(SearchRole::Replica), |_| true)
+            .unwrap_or_else(|_| panic!("second key fits"))
+            .commit();
+
+        // Touch Account(1) so Account(2) becomes the LRU candidate.
+        table.touch(&Account(1));
+
+        // When ALL bound keys have in-flight work, eviction is refused.
+        let busy_full =
+            table.reserve_for_submission(Account(3), RoleName::new(SearchRole::Primary), |_| false);
+        assert!(matches!(
+            busy_full,
+            Err(BindingReservationRejected::CapacityExhausted(Account(3)))
+        ));
+        assert!(table.binding(&Account(1)).is_some());
+        assert!(table.binding(&Account(2)).is_some());
+
+        // If Account(2) is busy, LRU eviction skips it and evicts quiescent Account(1).
+        let rejected = table
+            .reserve_for_submission(Account(3), RoleName::new(SearchRole::Primary), |ev| {
+                ev.generation() != gen2.generation()
+            })
+            .unwrap_or_else(|_| panic!("quiescent Account(1) can be reserved for eviction"));
+        // Rejecting the admission leaves Account(1) untouched.
+        let returned_key = rejected.reject();
+        assert_eq!(returned_key, Account(3));
+        assert_eq!(
+            table.binding(&Account(1)).map(BindingEvidence::generation),
+            Some(gen1.generation())
+        );
+
+        // Committing evicts quiescent Account(2) (the true LRU) when both are idle.
+        let gen3 = table
+            .reserve_for_submission(Account(3), RoleName::new(SearchRole::Primary), |_| true)
+            .unwrap_or_else(|_| panic!("LRU quiescent Account(2) can be evicted"))
+            .commit();
+        assert!(table.binding(&Account(1)).is_some());
+        assert!(table.binding(&Account(2)).is_none());
+        assert_eq!(
+            table.binding(&Account(3)).map(BindingEvidence::generation),
+            Some(gen3.generation())
+        );
     }
 }

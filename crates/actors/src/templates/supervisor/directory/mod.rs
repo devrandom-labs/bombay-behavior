@@ -2423,6 +2423,58 @@ where
                 Ok(Actions::send(requests))
             }
             (
+                DynamicEntryPhase::ReplacementAwaitingReceipt {
+                    proxy,
+                    service: ServiceAvailability::Ready { worker, .. },
+                    witness,
+                },
+                ProxyOutcome::WorkerStopped {
+                    worker: stopped_worker,
+                    ..
+                },
+            ) if stopped_worker == worker => {
+                self.services.insert(
+                    key,
+                    DynamicEntry {
+                        creation,
+                        generation,
+                        operation,
+                        phase: DynamicEntryPhase::ReplacementAwaitingReceipt {
+                            proxy,
+                            service: ServiceAvailability::Empty { previous: worker },
+                            witness,
+                        },
+                    },
+                );
+                Ok(Actions::cont())
+            }
+            (
+                DynamicEntryPhase::ReplacementAwaitingOutcome {
+                    proxy,
+                    service: ServiceAvailability::Ready { worker, .. },
+                    operation: proxy_operation,
+                },
+                ProxyOutcome::WorkerStopped {
+                    worker: stopped_worker,
+                    ..
+                },
+            ) if stopped_worker == worker => {
+                self.services.insert(
+                    key,
+                    DynamicEntry {
+                        creation,
+                        generation,
+                        operation,
+                        phase: DynamicEntryPhase::ReplacementAwaitingOutcome {
+                            proxy,
+                            service: ServiceAvailability::Empty { previous: worker },
+                            operation: proxy_operation,
+                        },
+                    },
+                );
+                Ok(Actions::cont())
+            }
+            (
                 DynamicEntryPhase::ReplacementAwaitingOutcome {
                     proxy,
                     service,
@@ -2437,6 +2489,7 @@ where
                 match &outcome {
                     ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
                     | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
+                    | ReplacementOutcome::RetainedByProxy { replaces, .. }
                     | ReplacementOutcome::Resolved { replaces, .. }
                         if replaces != current_worker =>
                     {
@@ -2509,7 +2562,9 @@ where
                         ServiceAvailability::Empty { previous: attempt },
                         ReplacementFailure::WorkerUnavailable { drain },
                     )),
-                    outcome @ ReplacementOutcome::CancelledBeforeBirth { .. } => {
+                    outcome
+                    @ (ReplacementOutcome::CancelledBeforeBirth { .. }
+                    | ReplacementOutcome::RetainedByProxy { .. }) => {
                         return self.reject_proxy_report(
                             key,
                             DynamicEntry {

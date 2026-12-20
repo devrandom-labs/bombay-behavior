@@ -1150,6 +1150,10 @@ where
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
     InputPending(crate::templates::proxy::ProxyOperationWitness),
+    EarlyOutcome {
+        witness: crate::templates::proxy::ProxyOperationWitness,
+        outcome: ReplacementOutcome<Worker, Plan>,
+    },
     OutcomePending(ProxyOperationId),
     OutcomeReturned(ReplacementOutcome<Worker, Plan>),
     InputRejected {
@@ -1536,6 +1540,7 @@ where
             Self::Replacing { replacement, .. } => match replacement.response {
                 ReplacementResponse::InputPending(_) | ReplacementResponse::OutcomePending(_) => 1,
                 ReplacementResponse::OutcomeReturned(_)
+                | ReplacementResponse::EarlyOutcome { .. }
                 | ReplacementResponse::InputRejected { .. } => 0,
             },
         }
@@ -1832,27 +1837,42 @@ where
             stopped,
             response,
         } = self;
-        let ReplacementResponse::InputPending(witness) = response else {
-            return Err((
-                Self {
-                    previous,
-                    readiness,
-                    stopped,
-                    response,
-                },
-                settlement,
-            ));
+        let (witness, early_outcome) = match response {
+            ReplacementResponse::InputPending(witness) => (witness, None),
+            ReplacementResponse::EarlyOutcome { witness, outcome } => (witness, Some(outcome)),
+            other => {
+                return Err((
+                    Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: other,
+                    },
+                    settlement,
+                ));
+            }
+        };
+        let restore = |witness, early_outcome| match early_outcome {
+            Some(outcome) => ReplacementResponse::EarlyOutcome { witness, outcome },
+            None => ReplacementResponse::InputPending(witness),
         };
         match settlement {
             SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => {
                 match witness.admit_receipt(receipt) {
                     Ok(receipt) => {
                         let (_, _, operation) = receipt.into_parts();
+                        let next_response = match early_outcome {
+                            Some(outcome) => {
+                                drop(operation);
+                                ReplacementResponse::OutcomeReturned(outcome)
+                            }
+                            None => ReplacementResponse::OutcomePending(operation),
+                        };
                         Ok(Self {
                             previous,
                             readiness,
                             stopped,
-                            response: ReplacementResponse::OutcomePending(operation),
+                            response: next_response,
                         })
                     }
                     Err((witness, receipt)) => Err((
@@ -1860,7 +1880,7 @@ where
                             previous,
                             readiness,
                             stopped,
-                            response: ReplacementResponse::InputPending(witness),
+                            response: restore(witness, early_outcome),
                         },
                         SettledItem::Attempted(ItemSettlement::Accepted(receipt)),
                     )),
@@ -1870,18 +1890,24 @@ where
                 item: operation,
                 reason,
             }) => match witness.admit_rejection(operation, reason) {
-                Ok((operation, reason)) => Ok(Self {
-                    previous,
-                    readiness,
-                    stopped,
-                    response: ReplacementResponse::InputRejected { operation, reason },
-                }),
+                Ok((operation, reason)) => {
+                    let next_response = match early_outcome {
+                        Some(outcome) => ReplacementResponse::OutcomeReturned(outcome),
+                        None => ReplacementResponse::InputRejected { operation, reason },
+                    };
+                    Ok(Self {
+                        previous,
+                        readiness,
+                        stopped,
+                        response: next_response,
+                    })
+                }
                 Err((witness, operation, reason)) => Err((
                     Self {
                         previous,
                         readiness,
                         stopped,
-                        response: ReplacementResponse::InputPending(witness),
+                        response: restore(witness, early_outcome),
                     },
                     SettledItem::Attempted(ItemSettlement::Rejected {
                         item: operation,
@@ -1897,7 +1923,7 @@ where
                     previous,
                     readiness,
                     stopped,
-                    response: ReplacementResponse::InputPending(witness),
+                    response: restore(witness, early_outcome),
                 },
                 settlement,
             )),
@@ -1914,23 +1940,16 @@ where
             stopped,
             response,
         } = self;
-        let ReplacementResponse::OutcomePending(operation) = response else {
-            return Err((
-                Self {
-                    previous,
-                    readiness,
-                    stopped,
-                    response,
-                },
-                outcome,
-            ));
-        };
-        match &outcome {
+        let matches_previous = matches!(
+            &outcome,
             ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
-            | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
-            | ReplacementOutcome::Resolved { replaces, .. }
-                if replaces == &previous =>
-            {
+                | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
+                | ReplacementOutcome::RetainedByProxy { replaces, .. }
+                | ReplacementOutcome::Resolved { replaces, .. }
+                if replaces == &previous
+        );
+        match response {
+            ReplacementResponse::OutcomePending(operation) if matches_previous => {
                 drop(operation);
                 Ok(Self {
                     previous,
@@ -1939,15 +1958,18 @@ where
                     response: ReplacementResponse::OutcomeReturned(outcome),
                 })
             }
-            ReplacementOutcome::NotReplaceable { .. }
-            | ReplacementOutcome::WorkerAttemptsExhausted { .. }
-            | ReplacementOutcome::CancelledBeforeBirth { .. }
-            | ReplacementOutcome::Resolved { .. } => Err((
+            ReplacementResponse::InputPending(witness) if matches_previous => Ok(Self {
+                previous,
+                readiness,
+                stopped,
+                response: ReplacementResponse::EarlyOutcome { witness, outcome },
+            }),
+            other => Err((
                 Self {
                     previous,
                     readiness,
                     stopped,
-                    response: ReplacementResponse::OutcomePending(operation),
+                    response: other,
                 },
                 outcome,
             )),
