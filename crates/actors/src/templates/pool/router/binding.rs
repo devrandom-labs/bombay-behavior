@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::templates::capacity::{PositiveCapacity, ZeroCapacity};
 use crate::templates::roster::RoleName;
 
-/// Policy applied when a submission for an unbound key arrives at a full [`BindingTable`].
+/// Policy applied when a submission for an unbound key arrives at a full binding table.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum KeyRetentionPolicy {
     /// Retain all bindings until explicitly unbound; reject new distinct keys
