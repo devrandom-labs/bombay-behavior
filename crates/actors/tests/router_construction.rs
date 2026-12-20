@@ -1,10 +1,11 @@
 use behavior::{Actions, Address, CreationKind, EndpointAddress, Protocol, Step};
 mod installed_control;
 use behavior_actors::Activate as _;
+use behavior_actors::WorkerCreationRejection;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::router;
-use behavior_actors::pool::router::BindingCapacity;
+use behavior_actors::pool::router::{BindingCapacity, KeyRetentionPolicy};
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, pool_worker,
 };
@@ -207,4 +208,23 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(*route, [173_u8, 179]);
     let returned = (rejection.workers.factory)(&SearchRole::Reserve);
     assert_eq!(returned, Ok(WorkerSubmission::immediate(SearchWorker)));
+}
+
+#[test]
+fn binding_capacity_retains_evict_idle_lru_and_exports_worker_creation_rejection() {
+    let capacity = BindingCapacity::new(2)
+        .expect("two retained bindings")
+        .with_retention(KeyRetentionPolicy::EvictIdleLru);
+    assert_eq!(capacity.retention(), KeyRetentionPolicy::EvictIdleLru);
+
+    let rejection: WorkerCreationRejection<SearchWorker> =
+        WorkerCreationRejection::WorkerPanicked {
+            worker: SearchWorker,
+        };
+    assert!(matches!(
+        rejection,
+        WorkerCreationRejection::WorkerPanicked { .. }
+    ));
+    let formatted = format!("{rejection:?}");
+    assert!(formatted.contains("WorkerPanicked"));
 }

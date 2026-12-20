@@ -161,9 +161,8 @@ pub use time::{
     LeaseSends, LeaseState, OneShot, Periodic, ReceiveTimeout, TimedEvent, TimedReaction,
 };
 pub use watch::{LinkReaction, Watch, WatchEvent, stop_on_abnormal_death};
-pub(crate) use worker::{
-    RestartReleaseFailure, StartupPlan, WorkerAttempt, WorkerCreationRejection, WorkerSubmission,
-};
+pub use worker::WorkerCreationRejection;
+pub(crate) use worker::{RestartReleaseFailure, StartupPlan, WorkerAttempt, WorkerSubmission};
 pub use workflow::{
     Barrier, BarrierArrival, BarrierConfigError, BarrierError, BarrierGeneration,
     BarrierMembership, BarrierMessage, BarrierReleased, BarrierState, Latch, LatchMessage,

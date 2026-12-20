@@ -132,6 +132,47 @@ where
     InterpretationSkipped { worker: W },
 }
 
+impl<W> core::fmt::Debug for WorkerCreationRejection<W>
+where
+    W: Behavior,
+    W::Error: core::fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unavailable { id, kind } => formatter
+                .debug_struct("Unavailable")
+                .field("id", id)
+                .field("kind", kind)
+                .finish(),
+            Self::NamespaceExhausted { .. } => formatter
+                .debug_struct("NamespaceExhausted")
+                .finish_non_exhaustive(),
+            Self::WorkerRejected { error, .. } => formatter
+                .debug_struct("WorkerRejected")
+                .field("error", error)
+                .finish_non_exhaustive(),
+            Self::WorkerPanicked { .. } => formatter
+                .debug_struct("WorkerPanicked")
+                .finish_non_exhaustive(),
+            Self::HostRejected { reason, .. } => formatter
+                .debug_struct("HostRejected")
+                .field("reason", reason)
+                .finish_non_exhaustive(),
+            Self::CreationRejected { reason, .. } => formatter
+                .debug_struct("CreationRejected")
+                .field("reason", reason)
+                .finish_non_exhaustive(),
+            Self::InterpreterCorrupt { fault, .. } => formatter
+                .debug_struct("InterpreterCorrupt")
+                .field("fault", fault)
+                .finish_non_exhaustive(),
+            Self::InterpretationSkipped { .. } => formatter
+                .debug_struct("InterpretationSkipped")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 pub(in crate::templates) type WorkerCreationSettlement<W> = SettledItem<
     RoutedCreation<BehaviorAddr<W>, StopOnShutdown<W>>,
     ItemSettlement<

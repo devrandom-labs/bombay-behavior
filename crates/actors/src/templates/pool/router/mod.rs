@@ -45,6 +45,7 @@ mod shutdown;
 
 pub use binding::{
     BindingCapacity, BindingEvidence, BindingExpectation, BindingGeneration, BindingRequestId,
+    KeyRetentionPolicy,
 };
 pub use config::{Config, KeyedConstructionRejected, new};
 pub use event::KeyedEvent;
@@ -160,19 +161,24 @@ where
 
 enum AdmissionBinding<'table, Key, Role> {
     Retained {
+        table: &'table mut BindingTable<Key, Role>,
         submitted_key: Key,
         evidence: BindingEvidence<Role>,
     },
     Reserved(ReservedBinding<'table, Key, Role>),
 }
 
-impl<Key, Role> AdmissionBinding<'_, Key, Role> {
+impl<Key: Ord, Role> AdmissionBinding<'_, Key, Role> {
     fn commit(self) -> BindingEvidence<Role> {
         match self {
             Self::Retained {
-                submitted_key: _,
+                table,
+                submitted_key,
                 evidence,
-            } => evidence,
+            } => {
+                table.touch(&submitted_key);
+                evidence
+            }
             Self::Reserved(binding) => binding.commit(),
         }
     }
@@ -382,9 +388,8 @@ where
         KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
     ) {
-        let (position, proposed) = match operating.bindings.binding(&key) {
+        let (position, proposed) = match operating.bindings.binding(&key).cloned() {
             Some(evidence) => {
-                let evidence = evidence.clone();
                 let Some(position) = operating.role_position(evidence.role()) else {
                     return self.reject_submission(
                         operating,
@@ -398,6 +403,7 @@ where
                 (
                     position,
                     AdmissionBinding::Retained {
+                        table: &mut operating.bindings,
                         submitted_key: key,
                         evidence,
                     },
@@ -416,7 +422,30 @@ where
                     );
                 };
                 let role = operating.roles[position].member.role_name();
-                let proposed = match operating.bindings.reserve(key, role.clone()) {
+                let roles = &operating.roles;
+                let proposed = match operating.bindings.reserve_for_submission(
+                    key,
+                    role.clone(),
+                    |evidence| {
+                        let Some(role_pos) = roles.iter().position(|cell| cell.role() == evidence.role())
+                        else {
+                            return true;
+                        };
+                        let cell = &roles[role_pos];
+                        let busy_match = matches!(
+                            &cell.member.state,
+                            MemberState::Worker(Worker {
+                                phase: WorkerPhase::Busy(assigned),
+                                ..
+                            }) if assigned.customer.customer.binding.generation() == evidence.generation()
+                        );
+                        !busy_match
+                            && !cell
+                                .queue
+                                .values()
+                                .any(|job| job.customer.binding.generation() == evidence.generation())
+                    },
+                ) {
                     Ok(binding) => AdmissionBinding::Reserved(binding),
                     Err(BindingReservationRejected::CapacityExhausted(key)) => {
                         return self.reject_submission(

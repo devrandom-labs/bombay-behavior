@@ -78,10 +78,12 @@ where
 
 pub(super) enum CancelledRecovery {
     Awaiting(ScheduleKey),
-    Returned(
-        #[expect(dead_code, reason = "retained by the stopped supervisor")]
-        ActionItemResult<ScheduleAfter>,
-    ),
+    Waiting(ScheduleKey),
+    Returned {
+        timer: Option<ScheduleKey>,
+        input: ActionItemResult<ScheduleAfter>,
+    },
+    Elapsed,
 }
 
 impl CancelledRecovery {
@@ -93,8 +95,43 @@ impl CancelledRecovery {
             return Err((self, input));
         };
         match timer.admit_result(input) {
-            Ok(input) => Ok(Self::Returned(input)),
+            Ok(input) => {
+                let armed = matches!(
+                    input,
+                    behavior::SettledItem::Attempted(behavior::ItemSettlement::Accepted(_))
+                );
+                Ok(Self::Returned {
+                    timer: armed.then_some(timer),
+                    input,
+                })
+            }
             Err(input) => Err((Self::Awaiting(timer), input)),
+        }
+    }
+
+    fn accept_elapsed(
+        self,
+        elapsed: crate::TimerElapsed,
+    ) -> Result<Self, (Self, crate::TimerElapsed)> {
+        match self {
+            Self::Waiting(timer) => match timer.admit_elapsed(elapsed) {
+                Ok(_elapsed) => Ok(Self::Elapsed),
+                Err(elapsed) => Err((Self::Waiting(timer), elapsed)),
+            },
+            Self::Returned {
+                timer: Some(timer),
+                input,
+            } => match timer.admit_elapsed(elapsed) {
+                Ok(_elapsed) => Ok(Self::Returned { timer: None, input }),
+                Err(elapsed) => Err((
+                    Self::Returned {
+                        timer: Some(timer),
+                        input,
+                    },
+                    elapsed,
+                )),
+            },
+            other => Err((other, elapsed)),
         }
     }
 }
@@ -229,7 +266,8 @@ where
         } = self;
         let cancelled = match release {
             RestartReleaseState::Scheduling { timer } => Some(CancelledRecovery::Awaiting(timer)),
-            RestartReleaseState::Ready | RestartReleaseState::Waiting { .. } => None,
+            RestartReleaseState::Waiting { timer } => Some(CancelledRecovery::Waiting(timer)),
+            RestartReleaseState::Ready => None,
         };
         let mut members = Vec::new();
         let mut operations = Vec::new();
@@ -565,6 +603,27 @@ where
             cancelled_recoveries,
             mut deadline,
         } = self;
+        let mut remaining_recoveries = cancelled_recoveries.into_iter();
+        let mut cancelled_recoveries = Vec::with_capacity(remaining_recoveries.len());
+        let mut elapsed = elapsed;
+        while let Some(recovery) = remaining_recoveries.next() {
+            match recovery.accept_elapsed(elapsed) {
+                Ok(recovery) => {
+                    cancelled_recoveries.push(recovery);
+                    cancelled_recoveries.extend(remaining_recoveries);
+                    return Ok(Self {
+                        members,
+                        unrouted_proxies,
+                        cancelled_recoveries,
+                        deadline,
+                    });
+                }
+                Err((recovery, returned)) => {
+                    cancelled_recoveries.push(recovery);
+                    elapsed = returned;
+                }
+            }
+        }
         match deadline.accept_elapsed(elapsed) {
             Ok(()) => Ok(Self {
                 members,

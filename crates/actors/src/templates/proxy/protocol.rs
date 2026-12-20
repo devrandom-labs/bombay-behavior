@@ -152,6 +152,10 @@ where
         worker: W,
         startup: P,
     },
+    /// The stopped proxy retains the original replacement startup in its terminal state.
+    /// This disposition is emitted instead of a separate startup result.
+    #[non_exhaustive]
+    RetainedByProxy { replaces: WorkerAttempt },
     /// The successor start produced one complete result.
     Resolved {
         replaces: WorkerAttempt,

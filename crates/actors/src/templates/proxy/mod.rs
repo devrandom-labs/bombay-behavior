@@ -2824,13 +2824,21 @@ where
             WorkerStartKind::Replacement {
                 replaces,
                 predecessor_shutdown: PredecessorShutdown::Settled,
-            } => Self::stop_with(
-                creations,
-                ProxyRetirement::WorkerStart {
-                    replaces: Some(replaces),
-                    retirement,
-                },
-            ),
+            } => {
+                let (proxy, mut actions) = Self::stop_with(
+                    creations,
+                    ProxyRetirement::WorkerStart {
+                        replaces: Some(replaces.clone()),
+                        retirement,
+                    },
+                );
+                actions.sends.owner_outcomes = Self::report(ProxyOutcome::Replacement {
+                    outcome: ReplacementOutcome::RetainedByProxy { replaces },
+                })
+                .sends
+                .owner_outcomes;
+                (proxy, actions)
+            }
             WorkerStartKind::Replacement {
                 replaces,
                 predecessor_shutdown: PredecessorShutdown::Awaiting { id },
