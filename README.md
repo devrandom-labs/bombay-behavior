@@ -1,8 +1,9 @@
 # Bombay Behavior
 
-> Actors `0.34` accepts an initial worker's startup report before or after
-> the proxy input receipt. Exhaustive matches on `InitialWorkerOutcome` need
-> a `RetainedByProxy { .. }` arm. Core and Actors `0.34` use Macros `0.16.1`.
+> Actors `0.35` adds `KeyRetentionPolicy::EvictIdleLru` to `KeyedPool` and
+> settles replacement startup/proxy drains cleanly. Exhaustive matches on
+> `ReplacementOutcome` need a `RetainedByProxy` arm. Core and Actors `0.35`
+> use Macros `0.16.1`.
 > See the [stable proxy contract](docs/stable-proxy.md).
 
 Bombay Behavior is the statically typed functional core of the Bombay actor
@@ -142,8 +143,8 @@ See [Nominal Behavior attribute](docs/behavior-attribute.md).
 
 ```toml
 [dependencies]
-bombay-behavior = "0.34"
-bombay-behavior-actors = "0.34"
+bombay-behavior = "0.35"
+bombay-behavior-actors = "0.35"
 ```
 
 Composition has two axes. `Behavior::layer` invokes a statically typed
