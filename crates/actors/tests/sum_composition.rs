@@ -171,8 +171,9 @@ async fn periodic_branches_schedule_at_distinct_paths_inside_the_shutdown_layer(
 #[test]
 fn elapsed_timers_return_through_their_exact_branch_path() {
     let mut clocks = Clocks::new(SumBehavior::Left(periodic()));
+    let opening = initialize(&mut clocks);
     assert_eq!(
-        initialize(&mut clocks),
+        opening,
         Ok(clock_actions(
             vec![OwnedScheduleAfter::new(TimerGeneration(0), EVERY)],
             vec![],
@@ -184,8 +185,9 @@ fn elapsed_timers_return_through_their_exact_branch_path() {
         <ClockEvent as InjectEvent<OwnedTimerElapsed, Inside<InLeft<Here>>>>::inject_at(
             OwnedTimerElapsed::new(TimerGeneration(0)),
         );
+    let after_left = delegate_transition(&mut clocks, left_elapsed);
     assert_eq!(
-        delegate_transition(&mut clocks, left_elapsed),
+        after_left,
         Ok(clock_actions(
             vec![OwnedScheduleAfter::new(TimerGeneration(1), EVERY)],
             vec![],
@@ -199,8 +201,9 @@ fn elapsed_timers_return_through_their_exact_branch_path() {
         <ClockEvent as InjectEvent<OwnedTimerElapsed, Inside<InRight<Here>>>>::inject_at(
             OwnedTimerElapsed::new(TimerGeneration(1)),
         );
+    let after_right = delegate_transition(&mut clocks, right_elapsed);
     assert_eq!(
-        delegate_transition(&mut clocks, right_elapsed),
+        after_right,
         Ok(clock_actions(
             vec![],
             vec![],

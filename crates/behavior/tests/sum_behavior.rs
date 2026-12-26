@@ -174,24 +174,28 @@ fn misrouted_actions(event: Misrouted) -> Actions<MailAddr, Never, SumSendsOf, N
 #[test]
 fn the_live_branch_alone_folds_its_events_into_its_own_lane() {
     let mut sum = Sum::Left(Counter { total: 0 });
+    let first = delegate_transition(&mut sum, left(3));
     assert_eq!(
-        delegate_transition(&mut sum, left(3)),
+        first,
         Ok(branch_actions(vec![Note(3)], vec![], Step::Continue))
     );
+    let second = delegate_transition(&mut sum, left(4));
     assert_eq!(
-        delegate_transition(&mut sum, left(4)),
+        second,
         Ok(branch_actions(vec![Note(7)], vec![], Step::Continue))
     );
 
     let mut sum = Sum::Right(Ledger {
         entries: Vec::new(),
     });
+    let appended = delegate_transition(&mut sum, right("a"));
     assert_eq!(
-        delegate_transition(&mut sum, right("a")),
+        appended,
         Ok(branch_actions(vec![], vec![Note(1)], Step::Continue))
     );
+    let stopped = delegate_transition(&mut sum, right("stop"));
     assert_eq!(
-        delegate_transition(&mut sum, right("stop")),
+        stopped,
         Ok(branch_actions(
             vec![],
             vec![Note(2)],
@@ -203,46 +207,46 @@ fn the_live_branch_alone_folds_its_events_into_its_own_lane() {
 #[test]
 fn branch_failures_keep_the_side_that_failed() {
     let mut sum = Sum::Left(Counter { total: 5 });
-    assert_eq!(
-        delegate_transition(&mut sum, left(0)),
-        Err(SumError::Left(ZeroIncrement))
-    );
+    let left_err = delegate_transition(&mut sum, left(0));
+    assert_eq!(left_err, Err(SumError::Left(ZeroIncrement)));
     let mut sum = Sum::Right(Ledger {
         entries: Vec::new(),
     });
-    assert_eq!(
-        delegate_transition(&mut sum, right("")),
-        Err(SumError::Right(EmptyEntry))
-    );
+    let right_err = delegate_transition(&mut sum, right(""));
+    assert_eq!(right_err, Err(SumError::Right(EmptyEntry)));
 }
 
 #[test]
 fn a_misrouted_event_is_settled_with_full_custody_and_the_actor_continues() {
     let mut sum = Sum::Left(Counter { total: 1 });
+    let misrouted_right = delegate_transition(&mut sum, right("lost"));
     assert_eq!(
-        delegate_transition(&mut sum, right("lost")),
+        misrouted_right,
         Ok(misrouted_actions(MisroutedSumEvent::Right(User::new(
             SENDER,
             "lost".to_owned()
         ))))
     );
     // The misrouted event did not touch the live branch's state.
+    let after_misrouted = delegate_transition(&mut sum, left(2));
     assert_eq!(
-        delegate_transition(&mut sum, left(2)),
+        after_misrouted,
         Ok(branch_actions(vec![Note(3)], vec![], Step::Continue))
     );
 
     let mut sum = Sum::Right(Ledger {
         entries: vec!["first".to_owned()],
     });
+    let misrouted_left = delegate_transition(&mut sum, left(9));
     assert_eq!(
-        delegate_transition(&mut sum, left(9)),
+        misrouted_left,
         Ok(misrouted_actions(MisroutedSumEvent::Left(User::new(
             SENDER, 9
         ))))
     );
+    let after_left = delegate_transition(&mut sum, right("second"));
     assert_eq!(
-        delegate_transition(&mut sum, right("second")),
+        after_left,
         Ok(branch_actions(vec![], vec![Note(2)], Step::Continue))
     );
 }
@@ -250,15 +254,17 @@ fn a_misrouted_event_is_settled_with_full_custody_and_the_actor_continues() {
 #[test]
 fn initialization_runs_only_the_live_branch() {
     let mut sum = Sum::Left(Counter { total: 11 });
+    let left_init = initialize(&mut sum);
     assert_eq!(
-        initialize(&mut sum),
+        left_init,
         Ok(branch_actions(vec![Note(11)], vec![], Step::Continue))
     );
     let mut sum = Sum::Right(Ledger {
         entries: Vec::new(),
     });
+    let right_init = initialize(&mut sum);
     assert_eq!(
-        initialize(&mut sum),
+        right_init,
         Ok(branch_actions(vec![], vec![], Step::Continue))
     );
 }
@@ -291,9 +297,11 @@ fn a_non_user_event_of_either_branch_returns_whole_from_the_user_lane() {
 fn initialization_keeps_the_side_that_failed_and_the_right_opening_effects() {
     type Accounts = SumBehavior<Account, Account>;
     let mut sum = Accounts::Left(Account { opening: None });
-    assert_eq!(initialize(&mut sum), Err(SumError::Left(Unfunded)));
+    let left_err = initialize(&mut sum);
+    assert_eq!(left_err, Err(SumError::Left(Unfunded)));
     let mut sum = Accounts::Right(Account { opening: None });
-    assert_eq!(initialize(&mut sum), Err(SumError::Right(Unfunded)));
+    let right_err = initialize(&mut sum);
+    assert_eq!(right_err, Err(SumError::Right(Unfunded)));
 
     let mut sum = Accounts::Right(Account { opening: Some(13) });
     let opened = initialize(&mut sum).expect("a funded account initializes");
