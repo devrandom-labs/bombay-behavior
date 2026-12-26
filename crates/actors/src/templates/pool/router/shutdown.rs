@@ -15,7 +15,6 @@ use super::{
     KeyedQueuedReturnReason, protocol,
 };
 use crate::templates::drain::{ForcedRetirementCause, ShutdownDeadline};
-use crate::templates::pool::Assignment;
 use crate::templates::pool::assignment::AssignmentShutdown;
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
@@ -23,12 +22,13 @@ use crate::templates::pool::worker::{
     WorkerCustody, WorkerDeparture, WorkerPreparationError, WorkerPreparationStartFault,
     WorkerRecoveryPreparation, WorkerReplacementError, WorkerStartupCustody,
 };
+use crate::templates::pool::{Assignment, PoolLifecycleRoute};
 use crate::templates::worker::WorkerCreationSettlement;
 use crate::worker::WorkerSource;
 use crate::worker::{StartupPlan, WorkerCreationRejection};
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
@@ -38,6 +38,7 @@ where
     Selector: Fn(&Key) -> Role,
     Diagnostics:
         DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
+    Lifecycle: PoolLifecycleRoute<Role, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
@@ -51,10 +52,20 @@ where
     pub(super) fn begin_retirement(
         &mut self,
         operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
-        mut actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        mut actions: KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let KeyedOperating {
             roles,
@@ -179,7 +190,17 @@ where
     fn retain_retired_worker(
         &self,
         worker: WorkerDeparture<Role, W, P>,
-        actions: &mut KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
     ) {
         let WorkerDeparture {
             role,
@@ -232,7 +253,17 @@ where
         &mut self,
         custody: WorkerCustody<Role, W, P>,
         workers: &mut Vec<RetiringWorker<Role, W, P>>,
-        actions: &mut KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
     ) -> Option<ForcedRetirementCause> {
         match custody {
             WorkerCustody::Running {
@@ -307,7 +338,7 @@ where
         creations: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match creations.into_settlement() {
             CreationSettlement::Settled(settlements) => {
@@ -417,11 +448,10 @@ where
         mut received: BTreeMap<usize, WorkerCreationSettlement<W>>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut remaining = Vec::with_capacity(workers.len());
-        let mut actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult> =
-            Actions::cont();
+        let mut actions = Self::no_effects();
         let mut forced = None;
         for (position, worker) in workers.into_iter().enumerate() {
             let Some(settlement) = received.remove(&position) else {
@@ -478,11 +508,10 @@ where
         >,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut remaining = Vec::with_capacity(workers.len());
-        let mut actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult> =
-            Actions::cont();
+        let mut actions = Self::no_effects();
         let mut forced = None;
         for (position, worker) in workers.into_iter().enumerate() {
             let Some((id, kind, rejection)) = returned.remove(&position) else {
@@ -528,10 +557,20 @@ where
         workers: Vec<RetiringWorker<Role, W, P>>,
         deadline: ShutdownDeadline,
         schedule: Option<crate::ScheduleAfter>,
-        mut actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        mut actions: KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         if let Some(schedule) = schedule {
             actions.sends.restart_schedules.send(schedule);
@@ -578,7 +617,7 @@ where
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_exit(workers, stopped) {
             Ok(ControlFlow::Continue(workers)) => (
@@ -604,7 +643,7 @@ where
         settlement: EstablishedShutdownResolved<W::Protocol>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_shutdown(workers, settlement) {
             Ok(ControlFlow::Continue(workers)) => (
@@ -630,7 +669,7 @@ where
         input: crate::worker::WorkerInitializationReport<W, P>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_initialization(workers, input) {
             RetiringWorkerInitialization::Returned { workers, report } => self.diagnose(
@@ -643,16 +682,7 @@ where
                 role,
                 startup,
             } => {
-                let mut actions: KeyedActions<
-                    Role,
-                    W,
-                    P,
-                    Source,
-                    Diagnostics,
-                    Key,
-                    Job,
-                    WorkerResult,
-                > = Actions::cont();
+                let mut actions = Self::no_effects();
                 actions.sends.diagnostics.append(InterpreterRequests::one(
                     self.diagnostics.action(KeyedDiagnostic::from(
                         protocol::KeyedDiagnosticCause::UnusedStartup {
@@ -677,7 +707,7 @@ where
         input: crate::worker::WorkerStartup<W, P>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_startup(workers, input) {
             RetiringWorkerStartup::Started { workers } => {
@@ -690,16 +720,7 @@ where
                 startup,
                 outcome,
             } => {
-                let mut actions: KeyedActions<
-                    Role,
-                    W,
-                    P,
-                    Source,
-                    Diagnostics,
-                    Key,
-                    Job,
-                    WorkerResult,
-                > = Actions::cont();
+                let mut actions = Self::no_effects();
                 actions.sends.diagnostics.append(InterpreterRequests::one(
                     self.diagnostics.action(KeyedDiagnostic::from(
                         protocol::KeyedDiagnosticCause::WorkerStartupReturned {
@@ -726,7 +747,7 @@ where
         input: behavior::ActionItemResult<crate::worker::PrepareWorkers<Source, Role, W, P>>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_retiring_worker_preparation_start(workers, input) {
             Ok(ControlFlow::Continue(workers)) => {
@@ -745,16 +766,7 @@ where
                     Ok(()) => (None, error),
                     Err(source) => (Some(source), WorkerPreparationError::SourceStateCorrupt),
                 };
-                let mut actions: KeyedActions<
-                    Role,
-                    W,
-                    P,
-                    Source,
-                    Diagnostics,
-                    Key,
-                    Job,
-                    WorkerResult,
-                > = Actions::cont();
+                let mut actions = Self::no_effects();
                 actions.sends.diagnostics.append(InterpreterRequests::one(
                     self.diagnostics.action(KeyedDiagnostic::from(
                         protocol::KeyedDiagnosticCause::WorkerPreparationFailed {
@@ -782,7 +794,7 @@ where
         input: crate::worker::WorkerPreparation<Source, Role, W, P>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (workers, returned) =
             match direct_worker::accept_retiring_worker_preparation_return(workers, input) {
@@ -837,8 +849,7 @@ where
                 }
             }
         };
-        let mut actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult> =
-            Actions::cont();
+        let mut actions = Self::no_effects();
         actions.sends.diagnostics.append(InterpreterRequests::one(
             self.diagnostics.action(KeyedDiagnostic::from(diagnostic)),
         ));
@@ -852,7 +863,7 @@ where
         settlement: behavior::ActionItemResult<crate::ScheduleAfter>,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let replacement = workers.iter().position(|worker| match &worker.state {
             direct_worker::RetirementStatus::AwaitingRestartSchedule { timer, .. } => {
@@ -888,8 +899,7 @@ where
                     state: direct_worker::RetirementStatus::Drained,
                 },
             );
-            let mut actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult> =
-                Actions::cont();
+            let mut actions = Self::no_effects();
             actions
                 .sends
                 .diagnostics
@@ -923,7 +933,7 @@ where
         elapsed: crate::TimerElapsed,
     ) -> (
         KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match deadline.accept_elapsed(elapsed) {
             Ok(()) => self.continue_retirement(workers, deadline, None, Actions::cont()),

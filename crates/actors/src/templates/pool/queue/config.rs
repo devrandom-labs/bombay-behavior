@@ -1,5 +1,6 @@
 //! Complete construction inputs and rejection for a FIFO worker pool.
 
+use core::convert::Infallible;
 use core::marker::PhantomData;
 
 use crate::composition::replies::{ExactReplies, MixedReplies, ReplyRoutes};
@@ -60,11 +61,14 @@ pub struct FifoConstructionRejected<
     Source,
     DiagnosticRoute,
     Replies,
+    Lifecycle = Infallible,
 > {
     /// Complete initial-worker rejection.
     pub workers: InitialWorkerRejection<Factory, Role, W, P, Rejection>,
     /// Complete named choices, unchanged from construction.
     pub config: Config<Source, DiagnosticRoute>,
+    /// Lifecycle route given to [`FifoBuilder::publish_lifecycle`], if any.
+    pub lifecycle: Option<Lifecycle>,
     replies: PhantomData<fn() -> Replies>,
 }
 
@@ -72,10 +76,11 @@ pub struct FifoConstructionRejected<
 ///
 /// Construction performs no work. The selected reply family fixes the eventual
 /// command and send capabilities without a caller-supplied route marker.
-pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies> {
+pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycle = Infallible> {
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute>,
+    lifecycle: Option<Lifecycle>,
     replies: PhantomData<fn() -> Replies>,
 }
 
@@ -96,12 +101,35 @@ where
         factory,
         roles,
         config,
+        lifecycle: None,
         replies: PhantomData,
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies>
+impl<Factory, Role, Source, DiagnosticRoute, Replies>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies>
+{
+    /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
+    /// one typed route.
+    ///
+    /// Without this choice the pool has no lifecycle lane and sends nothing.
+    #[must_use]
+    pub fn publish_lifecycle<Route>(
+        self,
+        route: Route,
+    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Route> {
+        FifoBuilder {
+            factory: self.factory,
+            roles: self.roles,
+            config: self.config,
+            lifecycle: Some(route),
+            replies: PhantomData,
+        }
+    }
+}
+
+impl<Factory, Role, Source, DiagnosticRoute, Lifecycle>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies, Lifecycle>
 {
     /// Accept actor addresses as well as direct recipients for customer replies.
     ///
@@ -110,18 +138,19 @@ impl<Factory, Role, Source, DiagnosticRoute>
     #[must_use]
     pub fn replies_by_address(
         self,
-    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, MixedReplies> {
+    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, MixedReplies, Lifecycle> {
         FifoBuilder {
             factory: self.factory,
             roles: self.roles,
             config: self.config,
+            lifecycle: self.lifecycle,
             replies: PhantomData,
         }
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies>
+impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycle>
 {
     /// Prepare every worker in declaration order or return complete custody.
     ///
@@ -135,7 +164,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes>
     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
         self,
     ) -> Result<
-        FifoPool<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Replies>,
+        FifoPool<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Replies, Lifecycle>,
         FifoConstructionRejected<
             Factory,
             Role,
@@ -145,6 +174,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes>
             Source,
             DiagnosticRoute,
             Replies,
+            Lifecycle,
         >,
     >
     where
@@ -162,6 +192,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes>
             factory,
             roles,
             config,
+            lifecycle,
             replies: _,
         } = self;
         let prepared = match prepare_initial_workers(factory, roles) {
@@ -170,6 +201,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes>
                 return Err(FifoConstructionRejected {
                     workers,
                     config,
+                    lifecycle,
                     replies: PhantomData,
                 });
             }
@@ -191,6 +223,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes>
             interruption,
             actor_drain,
             diagnostics,
+            lifecycle,
             creations: behavior::CreationSequence::new(),
             jobs: AcceptedJobSequence::new(),
             assignments: AssignmentSequence::new(),

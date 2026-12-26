@@ -2,6 +2,7 @@
 
 pub(in crate::templates) mod assignment;
 mod customer;
+mod lifecycle;
 mod policy;
 pub mod queue;
 pub mod router;
@@ -12,10 +13,16 @@ pub use assignment::{AssignWorker, AssignmentReceipt};
 pub use assignment::{Assignment, Completion, JobId, SubmissionId};
 #[doc(hidden)]
 pub use customer::CustomerDelivery;
+#[doc(hidden)]
+pub use lifecycle::PoolLifecycleRoute;
+pub use lifecycle::{PoolLifecycle, PoolLifecycleEvent};
+pub(in crate::templates) use lifecycle::{PoolLifecycleChange, publish};
 pub use policy::{
     BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
 };
-pub(in crate::templates) use policy::{PoolRecoveryState, WorkerRecoveryDecision};
+pub(in crate::templates) use policy::{
+    PoolRecoveryState, RecoveryEligibility, WorkerRecoveryDecision,
+};
 pub(in crate::templates) use shutdown::ShutdownSequence;
 
 /// Derive the one ordinary [`Behavior`](behavior::Behavior) implementation for a

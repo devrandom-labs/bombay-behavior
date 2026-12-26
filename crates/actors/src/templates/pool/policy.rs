@@ -145,6 +145,13 @@ pub(in crate::templates) enum WorkerRecoveryDecision<Source> {
     StopPool,
 }
 
+/// Whether a role gets a replacement after one worker stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::templates) enum RecoveryEligibility {
+    Recoverable,
+    Ineligible,
+}
+
 pub(in crate::templates) enum PoolRecoveryState<Source> {
     Permanent {
         source: WorkerRecoverySource<Source>,
@@ -194,6 +201,17 @@ impl<Source> From<PoolRecovery<Source>> for PoolRecoveryState<Source> {
 }
 
 impl<Source> PoolRecoveryState<Source> {
+    pub(in crate::templates) const fn eligibility(&self, stop: StopKind) -> RecoveryEligibility {
+        match (self, stop) {
+            (Self::Permanent { .. }, _) | (Self::Transient { .. }, StopKind::Abnormal) => {
+                RecoveryEligibility::Recoverable
+            }
+            (Self::Transient { .. }, StopKind::Normal) | (Self::Temporary { .. }, _) => {
+                RecoveryEligibility::Ineligible
+            }
+        }
+    }
+
     pub(in crate::templates) fn decide(
         &mut self,
         stop: StopKind,

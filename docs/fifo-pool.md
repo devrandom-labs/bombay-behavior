@@ -20,9 +20,10 @@ Generated operating and FIFO-only fuzz evidence now exist. The canonical
 worker and direct-construction compile contract, two actual timer-wrapper
 orders, six focused compile denials, and result-type inversion are retained.
 The warning-custody audit, complete viable mutation audit, and replacement
-performance baseline are retained. The complete FIFO suite passes 90/90 in
-debug and optimized modes. Its 305-candidate mutation run has 118 caught, 187
-unviable, zero surviving, and zero timed-out candidates without exclusions.
+performance baseline are retained. The complete FIFO suite passes in debug
+and optimized modes. The `fifo_pool` mutation campaign covers every source
+file under `pool/queue` without a surviving or timed-out candidate; its reviewed
+floors are in `mutants/actors/fifo_pool.json`.
 The optimized canonical fixture sustains a median 2,732,844 complete assignment
 cycles/s across five 100,000-cycle runs; this is pure aggregate throughput, not
 mailbox or Engine throughput.
@@ -135,6 +136,31 @@ ordered backlog, and returns the remaining backlog only when no serviceable or
 recoverable role remains. `StopPool` enters the ordinary pool shutdown path and
 requests shutdown only from workers that have not already stopped. A temporary
 worker never occupies recovery state.
+
+`publish_lifecycle(route)` adds one optional lifecycle lane. Its
+`PoolLifecycle<Role>` message exposes a borrowed `PoolLifecycleEvent`:
+
+- `RestartAdmitted { role, recovery }`: the restart limit accepted one prepared
+  replacement. A refused restart does not publish it. A delayed replacement
+  publishes it when it is accepted, not when its timer fires.
+- `Restarted { role, recovery }`: that replacement finished startup. An initial
+  worker does not publish it, and neither does a worker that finishes a job.
+- `RoleRetired { role }`: the pool permanently gave up on the role while it was
+  operating. The failed role publishes it under both `RetireRole` and
+  `StopPool`. When one creation result fails several roles under `StopPool`,
+  only the first of them in declaration order publishes it. Its failure starts
+  pool shutdown, which settles the rest.
+
+`recovery` counts the replacements admitted for that role, starting at one. It
+keeps counting when the restart window moves. Pool shutdown retires every
+remaining role without publishing anything, whether shutdown was requested or
+`StopPool` caused it. `FixedSupervisor` is silent on requested shutdown too, but
+unlike the pools it also publishes no retirement when its own stop reaction
+applies. Without `publish_lifecycle` the route type is `Infallible`, the lane is
+`NoSends`, and the pool clones and sends nothing.
+
+A replacement that stops before it is ready does not publish `Restarted`. The
+role recovers again, which is a new admission, or retires.
 
 An exact initialization or activation failure without a prior stop does not
 retire an installed worker by assertion. The pool transfers the complete

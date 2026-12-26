@@ -13,6 +13,7 @@ pub struct KeyedRequests<
     WorkerPreparations,
     RestartSchedules,
     WorkerShutdowns,
+    Lifecycle,
     Diagnostics,
 > {
     pub worker_observations: WorkerObservations,
@@ -24,5 +25,6 @@ pub struct KeyedRequests<
     pub worker_preparations: WorkerPreparations,
     pub restart_schedules: RestartSchedules,
     pub worker_shutdowns: WorkerShutdowns,
+    pub lifecycle: Lifecycle,
     pub diagnostics: Diagnostics,
 }

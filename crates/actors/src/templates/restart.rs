@@ -152,6 +152,15 @@ impl RecoveryCount {
         }
     }
 
+    /// Name the newest admitted recovery, or nothing before the first one.
+    ///
+    /// Acceptance alone advances this count, and each acceptance leads to one
+    /// replacement. A worker that is starting while this is present is therefore
+    /// that replacement, and an initial worker starts while it is absent.
+    pub(in crate::templates) fn latest(self) -> Option<RecoveryOrdinal> {
+        NonZeroU32::new(self.admitted).map(RecoveryOrdinal)
+    }
+
     #[cfg(test)]
     const fn from_admitted(admitted: u32) -> Self {
         Self { admitted }
@@ -166,6 +175,12 @@ impl RecoveryCount {
 impl RecoveryOrdinal {
     pub(in crate::templates) const fn get(self) -> u32 {
         self.0.get()
+    }
+}
+
+impl From<RecoveryOrdinal> for NonZeroU32 {
+    fn from(ordinal: RecoveryOrdinal) -> Self {
+        ordinal.0
     }
 }
 
@@ -272,7 +287,6 @@ impl RestartBudget {
 }
 
 impl RestartProposal<'_> {
-    #[cfg(test)]
     pub(in crate::templates) const fn ordinal(&self) -> RecoveryOrdinal {
         self.recovery.ordinal()
     }
@@ -431,6 +445,52 @@ mod tests {
 
     fn charge(count: u32) -> NonZeroU32 {
         NonZeroU32::new(count).expect("test charge is positive")
+    }
+
+    /// Release delays of the first `recoveries` admitted restarts.
+    fn delays(release: RestartRelease, recoveries: usize) -> Vec<Duration> {
+        let observed = Instant::now();
+        let mut count = RecoveryCount::new();
+        (0..recoveries)
+            .map(|_| {
+                let RestartAdmission::Proposed(proposal) = admit_restart(
+                    &mut count,
+                    RestartBudget::empty(),
+                    RestartLimit::new(1, Duration::from_secs(10)),
+                    release,
+                    observed,
+                    workers(1),
+                ) else {
+                    panic!("a restart within an empty budget is proposed")
+                };
+                let RecoveryRelease::Delayed(delay) = proposal.release() else {
+                    panic!("a growing schedule delays every restart")
+                };
+                proposal.accept();
+                delay
+            })
+            .collect()
+    }
+
+    #[test]
+    fn linear_release_adds_the_initial_delay_until_the_maximum() {
+        let release = RestartRelease::linear(Duration::from_millis(750), Duration::from_secs(3))
+            .expect("valid release policy");
+        assert_eq!(
+            delays(release, 5),
+            [750, 1_500, 2_250, 3_000, 3_000].map(Duration::from_millis)
+        );
+    }
+
+    #[test]
+    fn exponential_release_doubles_the_initial_delay_until_the_maximum() {
+        let release =
+            RestartRelease::exponential(Duration::from_millis(750), Duration::from_secs(5))
+                .expect("valid release policy");
+        assert_eq!(
+            delays(release, 5),
+            [750, 1_500, 3_000, 5_000, 5_000].map(Duration::from_millis)
+        );
     }
 
     #[test]

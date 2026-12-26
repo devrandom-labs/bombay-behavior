@@ -9,10 +9,14 @@ mod customer;
 mod direct_pool_customer;
 #[path = "keyed_pool/domain.rs"]
 mod domain;
+#[path = "keyed_pool/early_stop.rs"]
+mod early_stop;
 #[path = "installed_control/mod.rs"]
 mod installed_control;
 #[path = "keyed_pool/lifecycle.rs"]
 mod lifecycle;
+#[path = "keyed_pool/retention.rs"]
+mod retention;
 
 fn keyed_pool_requires_its_customer_and_management_hosts<B>(_: &B)
 where
