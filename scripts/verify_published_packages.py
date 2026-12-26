@@ -127,6 +127,51 @@ def check_published_product(temporary: pathlib.Path, macros: pathlib.Path) -> No
     )
 
 
+def check_packaged_sends(
+    temporary: pathlib.Path,
+    extracted: dict[str, pathlib.Path],
+    versions: dict[str, str],
+) -> None:
+    """Exercise #[derive(Sends)] directly from the packaged candidate archives."""
+    consumer = temporary / "packaged-sends"
+    environment = {**os.environ, "CARGO_TARGET_DIR": str(consumer / "target")}
+    (consumer / "src").mkdir(parents=True)
+    (consumer / "src/main.rs").write_text(
+        "use behavior::SendEffects;\n\n"
+        "#[derive(behavior_macros::Sends)]\n"
+        "struct Notices<Invoices, Receipts> {\n"
+        "    invoices: Invoices,\n"
+        "    receipts: Receipts,\n"
+        "}\n\n"
+        "fn main() {\n"
+        "    let mut notices = Notices {\n"
+        "        invoices: vec![7_u8],\n"
+        "        receipts: vec![19_u32],\n"
+        "    };\n"
+        "    notices.send(13_u8);\n"
+        "    notices.send(23_u32);\n"
+        "    assert_eq!(notices.invoices, [7, 13]);\n"
+        "    assert_eq!(notices.receipts, [19, 23]);\n"
+        "}\n"
+    )
+    manifest = consumer / "Cargo.toml"
+    manifest.write_text(
+        '[package]\nname = "packaged-sends"\nversion = "0.0.0"\n'
+        'edition = "2024"\n\n[dependencies]\n'
+        f'behavior = {{ package = "bombay-behavior", version = "={versions["bombay-behavior"]}" }}\n'
+        f'behavior-macros = {{ package = "bombay-behavior-macros", version = "={versions["bombay-behavior-macros"]}" }}\n'
+        '\n[patch.crates-io]\n'
+        f'bombay-behavior = {{ path = "{extracted["bombay-behavior"]}" }}\n'
+        f'bombay-behavior-macros = {{ path = "{extracted["bombay-behavior-macros"]}" }}\n'
+    )
+    subprocess.run(
+        ["cargo", "run", "--manifest-path", str(manifest)],
+        cwd=temporary,
+        env=environment,
+        check=True,
+    )
+
+
 def main() -> None:
     metadata = json.loads(
         subprocess.check_output(
@@ -190,6 +235,7 @@ def main() -> None:
         )
         check_published_worker(temporary, extracted["bombay-behavior-macros"])
         check_published_product(temporary, extracted["bombay-behavior-macros"])
+        check_packaged_sends(temporary, extracted, versions)
 
 
 if __name__ == "__main__":
