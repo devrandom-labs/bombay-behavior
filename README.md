@@ -1,9 +1,9 @@
 # Bombay Behavior
 
-> Actors `0.35` adds `KeyRetentionPolicy::EvictIdleLru` to `KeyedPool` and
-> settles replacement startup/proxy drains cleanly. Exhaustive matches on
-> `ReplacementOutcome` need a `RetainedByProxy` arm. Core and Actors `0.35`
-> use Macros `0.16.1`.
+> Core `0.36` adds `SumBehavior` with `EventPath::Then` / `Routed` routing,
+> Actors `0.36` adds `roster::deferred` (`EstablishedRoster`) and
+> `PoolLifecycle` on `FifoPool` and `KeyedPool`, and Macros `0.17` renames
+> `#[derive(SendProduct)]` to `#[derive(Sends)]`.
 > See the [stable proxy contract](docs/stable-proxy.md).
 
 Bombay Behavior is the statically typed functional core of the Bombay actor
@@ -143,8 +143,8 @@ See [Nominal Behavior attribute](docs/behavior-attribute.md).
 
 ```toml
 [dependencies]
-bombay-behavior = "0.35"
-bombay-behavior-actors = "0.35"
+bombay-behavior = "0.36"
+bombay-behavior-actors = "0.36"
 ```
 
 Composition has two axes. `Behavior::layer` invokes a statically typed
