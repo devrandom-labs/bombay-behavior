@@ -302,7 +302,7 @@ template. Both projections perform no interpretation and change no custody.
 
 Named products interpret their fields in declared order. A corrupt earlier
 field retains the untouched later fields as unattempted; a lawful rejection
-does not stop independent later fields. The `SendProduct` derive and the
+does not stop independent later fields. The `Sends` derive and the
 `#[behavior]` generated products share the ordered traversal and source-custody
 generator while preserving their domain field names. The unused two-product
 tuple helper and the private Actors declarative macro were removed. Named

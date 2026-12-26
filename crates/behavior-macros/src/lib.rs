@@ -619,7 +619,7 @@ fn named_settlement_contract(
     // receives the same source prefix as the product.
     custody_generics
         .params
-        .push(parse_quote!(#settlement_prefix: #behavior::SourcePrefix));
+        .push(parse_quote!(#settlement_prefix: #behavior::EventPath));
     custody_generics
         .make_where_clause()
         .predicates
@@ -951,7 +951,7 @@ fn named_send_contract(
     clippy::too_many_lines,
     reason = "each generated contract is one facet of the same named send product"
 )]
-fn derive_send_product_contract(input: DeriveInput) -> Result<TokenStream2> {
+fn derive_sends_contract(input: DeriveInput) -> Result<TokenStream2> {
     let behavior = behavior_crate()?;
     let mut uses = GenericUses::default();
     uses.visit_derive_input(&input);
@@ -1090,9 +1090,9 @@ fn derive_send_product_contract(input: DeriveInput) -> Result<TokenStream2> {
 /// names, including raw identifiers, need no reserved implementation prefix;
 /// generated private parameters avoid declarations and referenced type names.
 #[proc_macro_derive(Sends)]
-pub fn derive_send_product(input: TokenStream) -> TokenStream {
+pub fn derive_sends(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derive_send_product_contract(input)
+    derive_sends_contract(input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }

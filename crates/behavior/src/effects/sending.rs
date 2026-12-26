@@ -3,7 +3,7 @@
 use crate::{
     Behavior, BirthProtocol, BirthProtocolProduct, ChildDelivery, ChildInput, ComposedEvent,
     Delivery, EstablishedDelivery, EventPath, Here, InLeft, InRight, InjectEvent, Inside,
-    NoBirthProtocols, Protocol, RecipientAddress, SourcePrefix, SumEvent,
+    NoBirthProtocols, Protocol, RecipientAddress, SumEvent,
 };
 use core::future::{self, Future};
 use std::vec;
@@ -881,7 +881,7 @@ pub enum SourceProgress<Settlement, Custody> {
 /// `Prefix::Then<Inside<Here>>` to its inner effects, and [`SumSends`] passes
 /// `Prefix::Then<InLeft<Here>>` and `Prefix::Then<InRight<Here>>` to its
 /// branches. The default [`Here`] is the root position.
-pub trait SourceSettlementCustody<Host, RootEvent, Prefix: SourcePrefix = Here>: Sized {
+pub trait SourceSettlementCustody<Host, RootEvent, Prefix: EventPath = Here>: Sized {
     type Custody: Send;
 
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>);
@@ -909,8 +909,8 @@ pub(super) async fn offer_source_in_order<
     host: &mut Host,
 ) where
     Host: Send,
-    EarlierPrefix: SourcePrefix,
-    LaterPrefix: SourcePrefix,
+    EarlierPrefix: EventPath,
+    LaterPrefix: EventPath,
     Earlier: SourceSettlementCustody<Host, RootEvent, EarlierPrefix> + Send,
     Later: SourceSettlementCustody<Host, RootEvent, LaterPrefix> + Send,
 {
@@ -995,7 +995,7 @@ impl<Host, RootEvent, Prefix, Earlier, Later> SourceSettlementCustody<Host, Root
     for (Earlier, Later)
 where
     Host: Send,
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
     Earlier: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Later: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
 {
@@ -1034,7 +1034,7 @@ where
 impl<Host, RootEvent, Prefix, Item> SourceSettlementCustody<Host, RootEvent, Prefix>
     for SourceSettlements<Item>
 where
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
     Host: SourceAdmission<RootEvent, Prefix::Routed<Item::Source>, ActionItemResult<Item>>,
     RootEvent: crate::EventIngress<Prefix::Routed<Item::Source>, ActionItemResult<Item>>,
     Item: SourceAction,
@@ -1103,7 +1103,7 @@ where
     }
 }
 
-impl<Host, RootEvent, Prefix: SourcePrefix> SourceSettlementCustody<Host, RootEvent, Prefix>
+impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent, Prefix>
     for NoSends
 {
     type Custody = Self;
@@ -1134,7 +1134,7 @@ impl<Host, RootEvent, Prefix: SourcePrefix> SourceSettlementCustody<Host, RootEv
 impl<Host, RootEvent, Prefix, Item> SourceSettlementCustody<Host, RootEvent, Prefix>
     for Vec<ActionItemResult<Item>>
 where
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
     Item: ActionItem,
 {
     type Custody = (Self, vec::IntoIter<ActionItemResult<Item>>);
@@ -1187,7 +1187,7 @@ where
     }
 }
 
-impl<Host, RootEvent, Prefix: SourcePrefix> SourceSettlementCustody<Host, RootEvent, Prefix>
+impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent, Prefix>
     for Vec<crate::Never>
 {
     type Custody = Self;
@@ -1219,8 +1219,7 @@ impl<Host, RootEvent, Prefix, Owned, Inner> SourceSettlementCustody<Host, RootEv
     for SendLayer<Owned, Inner>
 where
     Host: Send,
-    Prefix: SourcePrefix,
-    Prefix::Then<Inside<Here>>: SourcePrefix,
+    Prefix: EventPath,
     Owned: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Inner: SourceSettlementCustody<Host, RootEvent, Prefix::Then<Inside<Here>>> + Send,
 {
@@ -1937,9 +1936,7 @@ impl<Host, RootEvent, Prefix, L, R> SourceSettlementCustody<Host, RootEvent, Pre
     for SumSends<L, R>
 where
     Host: Send,
-    Prefix: SourcePrefix,
-    Prefix::Then<InLeft<Here>>: SourcePrefix,
-    Prefix::Then<InRight<Here>>: SourcePrefix,
+    Prefix: EventPath,
     L: SourceSettlementCustody<Host, RootEvent, Prefix::Then<InLeft<Here>>> + Send,
     R: SourceSettlementCustody<Host, RootEvent, Prefix::Then<InRight<Here>>> + Send,
 {

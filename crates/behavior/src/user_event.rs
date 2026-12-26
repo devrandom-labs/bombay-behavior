@@ -57,35 +57,29 @@ pub trait EventPath {
     /// This path followed by `Step`, appended at the innermost leaf.
     type Then<Step: EventPath>: EventPath;
 
+    /// The [`EventIngress`] source selecting `Source` at this path.
+    ///
+    /// [`EventLayer`] forwards source ingress unchanged, so `Inside` steps
+    /// vanish from this projection. A [`SumEvent`] must know which branch owns
+    /// a source, so `InLeft` and `InRight` remain as branch tags around the
+    /// source. Two branches emitting the same source action therefore select
+    /// distinct ingress keys instead of overlapping implementations.
+    type Routed<Source>;
+
     /// Append this path's steps to `steps`, outermost first.
     fn push_steps(steps: &mut Vec<EventPathStep>);
 }
 
-/// Projection of an absolute [`EventPath`] onto the source key used by
-/// [`EventIngress`].
-///
-/// [`EventLayer`] forwards source ingress unchanged, so `Inside` steps vanish
-/// from the projection. A [`SumEvent`] must know which branch owns a source,
-/// so `InLeft` and `InRight` remain as branch tags around the source. Two
-/// branches emitting the same source action therefore select distinct
-/// ingress keys instead of overlapping implementations.
-pub trait SourcePrefix: EventPath {
-    /// The [`EventIngress`] source selecting `Source` at this path.
-    type Routed<Source>;
-}
-
 impl EventPath for Here {
     type Then<Step: EventPath> = Step;
+    type Routed<Source> = Source;
 
     fn push_steps(_: &mut Vec<EventPathStep>) {}
 }
 
-impl SourcePrefix for Here {
-    type Routed<Source> = Source;
-}
-
 impl<Path: EventPath> EventPath for Inside<Path> {
     type Then<Step: EventPath> = Inside<Path::Then<Step>>;
+    type Routed<Source> = Path::Routed<Source>;
 
     fn push_steps(steps: &mut Vec<EventPathStep>) {
         steps.push(EventPathStep::Inside);
@@ -93,12 +87,9 @@ impl<Path: EventPath> EventPath for Inside<Path> {
     }
 }
 
-impl<Path: SourcePrefix> SourcePrefix for Inside<Path> {
-    type Routed<Source> = Path::Routed<Source>;
-}
-
 impl<Path: EventPath> EventPath for InLeft<Path> {
     type Then<Step: EventPath> = InLeft<Path::Then<Step>>;
+    type Routed<Source> = InLeft<Path::Routed<Source>>;
 
     fn push_steps(steps: &mut Vec<EventPathStep>) {
         steps.push(EventPathStep::InLeft);
@@ -106,21 +97,14 @@ impl<Path: EventPath> EventPath for InLeft<Path> {
     }
 }
 
-impl<Path: SourcePrefix> SourcePrefix for InLeft<Path> {
-    type Routed<Source> = InLeft<Path::Routed<Source>>;
-}
-
 impl<Path: EventPath> EventPath for InRight<Path> {
     type Then<Step: EventPath> = InRight<Path::Then<Step>>;
+    type Routed<Source> = InRight<Path::Routed<Source>>;
 
     fn push_steps(steps: &mut Vec<EventPathStep>) {
         steps.push(EventPathStep::InRight);
         Path::push_steps(steps);
     }
-}
-
-impl<Path: SourcePrefix> SourcePrefix for InRight<Path> {
-    type Routed<Source> = InRight<Path::Routed<Source>>;
 }
 
 /// Address-free destination for one interpreter-originated input.
@@ -462,7 +446,7 @@ where
 /// Each event belongs to exactly one branch. `Left` and `Right` are a closed
 /// coproduct, not an erased envelope: paths reach a branch through
 /// [`InLeft`] and [`InRight`], and source ingress is tagged with the same
-/// branch markers through [`SourcePrefix`].
+/// branch markers through [`EventPath::Routed`].
 ///
 /// `SumEvent` deliberately does not implement [`ChildInputIngress`]. A parent
 /// sending private input to a sum child would have to name one branch without

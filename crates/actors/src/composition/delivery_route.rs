@@ -2,9 +2,9 @@
 
 use behavior::{
     ActionItem, ActionItemResult, Delivery, EndpointAddress, EstablishedDelivery,
-    EstablishedRecipient, InterpretItem, InterpretSends, Interpretation, InterpretationProgress,
-    ItemSettlement, Own, Protocol, Recipient, RecipientAddress, SendEffects, SendInput,
-    SendSettlements, SendsFor, SettledItem, SourceCustody, SourcePrefix, SourceProgress,
+    EstablishedRecipient, EventPath, InterpretItem, InterpretSends, Interpretation,
+    InterpretationProgress, ItemSettlement, Own, Protocol, Recipient, RecipientAddress,
+    SendEffects, SendInput, SendSettlements, SendsFor, SettledItem, SourceCustody, SourceProgress,
     SourceSettlementCustody,
 };
 use core::future::Future;
@@ -489,7 +489,7 @@ where
 impl<Host, RootEvent, Prefix, P> SourceSettlementCustody<Host, RootEvent, Prefix>
     for ReplyDeliveries<ActionItemResult<Delivery<P>>, ActionItemResult<EstablishedDelivery<P>>>
 where
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
     P: Protocol,
     P::Addr: EndpointAddress,
     Delivery<P>: ActionItem,

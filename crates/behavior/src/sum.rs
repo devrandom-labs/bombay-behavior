@@ -130,6 +130,7 @@ pub struct SumBehaviorSends<Branches, Misrouted> {
 /// assert_eq!(actions.sends.branches.left, [2]);
 /// assert!(actions.sends.misrouted.is_empty());
 /// ```
+#[derive(Debug)]
 pub enum SumBehavior<L, R> {
     /// The left branch is live.
     Left(L),

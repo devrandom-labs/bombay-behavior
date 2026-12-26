@@ -17,7 +17,7 @@ use crate::actor::{
 };
 use crate::next::{Never, Step, Stopped};
 use crate::transition::{Behavior, BehaviorAddr};
-use crate::user_event::{EventIngress, SourcePrefix, User, UserEvent};
+use crate::user_event::{EventIngress, EventPath, User, UserEvent};
 
 pub type Become<Ph = Never> = Step<Ph, Stopped>;
 
@@ -509,7 +509,7 @@ where
     }
 }
 
-impl<Host, RootEvent, Prefix: SourcePrefix> SourceSettlementCustody<Host, RootEvent, Prefix>
+impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent, Prefix>
     for Creations<Never>
 {
     type Custody = Self;
@@ -557,7 +557,7 @@ where
     A::Nonce: Send,
     C: ChildCreationProduct<A, ChildHead> + Send,
     <C as ChildCreationProduct<A, ChildHead>>::Result: Send,
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
     Host: SourceAdmission<RootEvent, Prefix::Routed<Births<C>>, CreationsSettled<A, C>>,
     RootEvent: crate::EventIngress<Prefix::Routed<Births<C>>, CreationsSettled<A, C>>,
 {
@@ -626,7 +626,7 @@ where
     A::Nonce: Send,
     C: ChildCreationProduct<A, ChildHead> + Send,
     <C as ChildCreationProduct<A, ChildHead>>::Result: Send,
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
 {
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
@@ -1055,7 +1055,7 @@ impl<Host, RootEvent, Prefix, Creations, Sends, Ph> SourceSettlementCustody<Host
     for ActionSettlement<Creations, Sends, Ph>
 where
     Host: Send,
-    Prefix: SourcePrefix,
+    Prefix: EventPath,
     Creations: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Sends: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Ph: Send,

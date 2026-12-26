@@ -71,8 +71,7 @@ pub use transition::{
 };
 pub use user_event::{
     ChildInputIngress, ComposedEvent, EventIngress, EventLayer, EventPath, EventPathStep, Here,
-    InLeft, InRight, Ingress, InjectEvent, Inside, RecoverEvent, SourcePrefix, SumEvent, User,
-    UserEvent,
+    InLeft, InRight, Ingress, InjectEvent, Inside, RecoverEvent, SumEvent, User, UserEvent,
 };
 
 /// Generate the nominal protocol, closed effect products, and exact `Behavior`
