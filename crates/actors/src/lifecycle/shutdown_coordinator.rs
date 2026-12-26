@@ -5,8 +5,8 @@ use behavior::{
     ActionItem, ActionItemResult, Actions, Address, Behavior, BehaviorActed, BirthMode, ChildHead,
     ChildRole, ChildTail, ClassifySettlement, CreationId, EventIngress, Here, InjectEvent, Inside,
     Interpretation, InterpretationProgress, InterpreterRequests, ItemSettlement, SendEffects,
-    SendLayer, SettledItem, SourceCustody, SourceProgress, SourceSettlementCustody, finish_item,
-    prepare_item,
+    SendLayer, SettledItem, SourceCustody, SourcePrefix, SourceProgress, SourceSettlementCustody,
+    finish_item, prepare_item,
 };
 use behavior::{User, UserEvent};
 
@@ -775,8 +775,10 @@ where
     }
 }
 
-impl<Host, RootEvent, T> SourceSettlementCustody<Host, RootEvent> for HeterogeneousShutdownSends<T>
+impl<Host, RootEvent, Prefix, T> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for HeterogeneousShutdownSends<T>
 where
+    Prefix: SourcePrefix,
     T: Send,
 {
     type Custody = Self;

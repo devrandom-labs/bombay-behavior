@@ -4,7 +4,8 @@ use behavior::{
     ActionItem, ActionItemResult, Delivery, EndpointAddress, EstablishedDelivery,
     EstablishedRecipient, InterpretItem, InterpretSends, Interpretation, InterpretationProgress,
     ItemSettlement, Own, Protocol, Recipient, RecipientAddress, SendEffects, SendInput,
-    SendSettlements, SendsFor, SettledItem, SourceCustody, SourceProgress, SourceSettlementCustody,
+    SendSettlements, SendsFor, SettledItem, SourceCustody, SourcePrefix, SourceProgress,
+    SourceSettlementCustody,
 };
 use core::future::Future;
 
@@ -485,9 +486,10 @@ where
     }
 }
 
-impl<Host, RootEvent, P> SourceSettlementCustody<Host, RootEvent>
+impl<Host, RootEvent, Prefix, P> SourceSettlementCustody<Host, RootEvent, Prefix>
     for ReplyDeliveries<ActionItemResult<Delivery<P>>, ActionItemResult<EstablishedDelivery<P>>>
 where
+    Prefix: SourcePrefix,
     P: Protocol,
     P::Addr: EndpointAddress,
     Delivery<P>: ActionItem,
@@ -545,7 +547,7 @@ where
     }
 
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        <Self as SourceSettlementCustody<Host, RootEvent>>::prepare_source(progress);
+        <Self as SourceSettlementCustody<Host, RootEvent, Prefix>>::prepare_source(progress);
     }
 }
 

@@ -608,12 +608,18 @@ fn named_settlement_contract(
     }
     let settlement_host = uses.fresh("__BombaySettlementHost");
     let settlement_event = uses.fresh("__BombaySettlementEvent");
+    let settlement_prefix = uses.fresh("__BombaySettlementPrefix");
     let mut classification_generics = generics.clone();
     let mut custody_generics = generics.clone();
     custody_generics.params.push(parse_quote!(#settlement_host));
     custody_generics
         .params
         .push(parse_quote!(#settlement_event));
+    // Every named lane shares the product's own event position, so each field
+    // receives the same source prefix as the product.
+    custody_generics
+        .params
+        .push(parse_quote!(#settlement_prefix: #behavior::SourcePrefix));
     custody_generics
         .make_where_clause()
         .predicates
@@ -631,6 +637,7 @@ fn named_settlement_contract(
                 #field_ty: #behavior::SourceSettlementCustody<
                     #settlement_host,
                     #settlement_event,
+                    #settlement_prefix,
                 > + ::core::marker::Send
             ));
         combined_status = quote! {
@@ -642,7 +649,7 @@ fn named_settlement_contract(
     let (classification_impl, _, classification_where) = classification_generics.split_for_impl();
     let (custody_impl, _, custody_where) = custody_generics.split_for_impl();
     let source_settlements = field_types.iter().map(|ty| quote!(#ty)).collect::<Vec<_>>();
-    let source_custody = field_types.iter().map(|ty| quote!(<#ty as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event>>::Custody)).collect::<Vec<_>>();
+    let source_custody = field_types.iter().map(|ty| quote!(<#ty as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::Custody)).collect::<Vec<_>>();
     let (source_product, source_owner) =
         source_product_custody(&source_settlements, &source_custody, behavior);
     let source_input = fields.iter().rev().fold(
@@ -663,7 +670,7 @@ fn named_settlement_contract(
             }
         }
 
-        impl #custody_impl #behavior::SourceSettlementCustody<#settlement_host, #settlement_event> for #settlement_type #custody_where {
+        impl #custody_impl #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix> for #settlement_type #custody_where {
             type Custody = #source_owner;
             fn prepare_source(progress: &mut ::core::option::Option<#behavior::SourceProgress<Self, Self::Custody>>) {
                 let original = match progress.take() {
@@ -672,7 +679,7 @@ fn named_settlement_contract(
                 };
                 // The concrete Core tuple prepare only decomposes; it calls no child method.
                 let mut product = ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_input));
-                <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event>>::prepare_source(&mut product);
+                <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::prepare_source(&mut product);
                 *progress = match product {
                     ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_output)) => ::core::option::Option::Some(#behavior::SourceProgress::Original(#name { #(#fields,)* })),
                     ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)) => ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)),
@@ -681,7 +688,7 @@ fn named_settlement_contract(
                 };
             }
             fn offer_next_to_source(custody: &mut Self::Custody, host: &mut #settlement_host) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send {
-                <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event>>::offer_next_to_source(custody, host)
+                <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::offer_next_to_source(custody, host)
             }
             fn finish_source(progress: &mut ::core::option::Option<#behavior::SourceProgress<Self, Self::Custody>>) {
                 let custody = match progress.take() {
@@ -689,7 +696,7 @@ fn named_settlement_contract(
                     retained => { *progress = retained; return; }
                 };
                 let mut product = ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody));
-                <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event>>::finish_source(&mut product);
+                <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::finish_source(&mut product);
                 *progress = match product {
                     ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_output)) => ::core::option::Option::Some(#behavior::SourceProgress::Original(#name { #(#fields,)* })),
                     ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)) => ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)),

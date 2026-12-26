@@ -8,7 +8,7 @@ use super::sending::{
     ClassifySettlement, InterpretItem, InterpretSends, Interpretation, InterpretationProgress,
     InterpreterFault, ItemSettlement, SendEffects, SendInput, SendSettlements, SettledItem,
     SettlementStatus, SourceAdmission, SourceCustody, SourceProgress, SourceSettlementCustody,
-    offer_source_in_order,
+    finish_source_in_order, offer_source_in_order,
 };
 use crate::actor::{
     Address, BirthMode, Births, ChildCreationProduct, ChildHead, ChildNamespaceExhausted,
@@ -17,7 +17,7 @@ use crate::actor::{
 };
 use crate::next::{Never, Step, Stopped};
 use crate::transition::{Behavior, BehaviorAddr};
-use crate::user_event::{EventIngress, User, UserEvent};
+use crate::user_event::{EventIngress, SourcePrefix, User, UserEvent};
 
 pub type Become<Ph = Never> = Step<Ph, Stopped>;
 
@@ -509,7 +509,9 @@ where
     }
 }
 
-impl<Host, RootEvent> SourceSettlementCustody<Host, RootEvent> for Creations<Never> {
+impl<Host, RootEvent, Prefix: SourcePrefix> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for Creations<Never>
+{
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         *progress = match progress.take() {
@@ -535,7 +537,7 @@ impl<Host, RootEvent> SourceSettlementCustody<Host, RootEvent> for Creations<Nev
     }
 }
 
-impl<A, C, Host, RootEvent> SourceSettlementCustody<Host, RootEvent>
+impl<A, C, Host, RootEvent, Prefix> SourceSettlementCustody<Host, RootEvent, Prefix>
     for CreationSettlement<
         Creations<CreateChild<A, C>>,
         Creations<
@@ -555,8 +557,9 @@ where
     A::Nonce: Send,
     C: ChildCreationProduct<A, ChildHead> + Send,
     <C as ChildCreationProduct<A, ChildHead>>::Result: Send,
-    Host: SourceAdmission<RootEvent, Births<C>, CreationsSettled<A, C>>,
-    RootEvent: crate::EventIngress<Births<C>, CreationsSettled<A, C>>,
+    Prefix: SourcePrefix,
+    Host: SourceAdmission<RootEvent, Prefix::Routed<Births<C>>, CreationsSettled<A, C>>,
+    RootEvent: crate::EventIngress<Prefix::Routed<Births<C>>, CreationsSettled<A, C>>,
 {
     type Custody = (
         Option<CreationsSettled<A, C>>,
@@ -601,7 +604,7 @@ where
     }
 }
 
-impl<A, C, Host, RootEvent> SourceSettlementCustody<Host, RootEvent>
+impl<A, C, Host, RootEvent, Prefix> SourceSettlementCustody<Host, RootEvent, Prefix>
     for RetirementCreationSettlement<
         CreationSettlement<
             Creations<CreateChild<A, C>>,
@@ -623,6 +626,7 @@ where
     A::Nonce: Send,
     C: ChildCreationProduct<A, ChildHead> + Send,
     <C as ChildCreationProduct<A, ChildHead>>::Result: Send,
+    Prefix: SourcePrefix,
 {
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
@@ -1047,16 +1051,17 @@ where
     }
 }
 
-impl<Host, RootEvent, Creations, Sends, Ph> SourceSettlementCustody<Host, RootEvent>
+impl<Host, RootEvent, Prefix, Creations, Sends, Ph> SourceSettlementCustody<Host, RootEvent, Prefix>
     for ActionSettlement<Creations, Sends, Ph>
 where
     Host: Send,
-    Creations: SourceSettlementCustody<Host, RootEvent> + Send,
-    Sends: SourceSettlementCustody<Host, RootEvent> + Send,
+    Prefix: SourcePrefix,
+    Creations: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
+    Sends: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Ph: Send,
 {
     type Custody = (
-        <(Creations, Sends) as SourceSettlementCustody<Host, RootEvent>>::Custody,
+        <(Creations, Sends) as SourceSettlementCustody<Host, RootEvent, Prefix>>::Custody,
         Become<Ph>,
     );
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
@@ -1075,7 +1080,10 @@ where
         custody: &mut Self::Custody,
         host: &mut Host,
     ) -> impl Future<Output = ()> + Send {
-        offer_source_in_order::<Host, RootEvent, Creations, Sends>(&mut custody.0, host)
+        offer_source_in_order::<Host, RootEvent, Prefix, Prefix, Creations, Sends>(
+            &mut custody.0,
+            host,
+        )
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         let (custody, become_) = match progress.take() {
@@ -1086,9 +1094,7 @@ where
             }
         };
         let mut product = Some(SourceProgress::Offering(custody));
-        <(Creations, Sends) as SourceSettlementCustody<Host, RootEvent>>::finish_source(
-            &mut product,
-        );
+        finish_source_in_order(&mut product);
         *progress = match product {
             Some(SourceProgress::Original((creations, sends))) => {
                 Some(SourceProgress::Original(Self {
