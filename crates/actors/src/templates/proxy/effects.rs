@@ -2,7 +2,7 @@
 
 /// Named worker lifecycle, delivery, owner-outcome, and diagnostic lanes.
 #[doc(hidden)]
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct ProxyEffects<
     WorkerObservations,
     WorkerInitializations,

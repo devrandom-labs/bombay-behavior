@@ -180,7 +180,7 @@ pub enum PresenceMessage<K, Route> {
 }
 
 /// Named effect lanes emitted by [`Presence`].
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct PresenceSends<ReplySends, Schedules> {
     /// Transition and query facts.
     pub replies: ReplySends,

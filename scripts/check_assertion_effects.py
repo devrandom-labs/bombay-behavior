@@ -14,7 +14,7 @@ CONSUMING_METHOD = re.compile(
     r"interpret|settle)\s*\("
 )
 MUTATING_HELPER = re.compile(
-    r"\b(?:query|put|acquire|release|hold|offer|deliver|dispatch|"
+    r"\b(?:delegate_transition|initialize|query|put|acquire|release|hold|offer|deliver|dispatch|"
     r"search_capability)\s*\([^;]*?&mut\b",
     re.DOTALL,
 )

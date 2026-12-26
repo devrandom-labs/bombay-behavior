@@ -28,6 +28,7 @@ extern crate self as behavior;
 mod actor;
 mod effects;
 mod next;
+mod sum;
 mod transition;
 mod user_event;
 
@@ -57,17 +58,20 @@ pub use effects::{
     OwnedItem, ParentReportReason, ReportToParent, RetirementCreationSettlement, ReturnsToEmitter,
     SendEffects, SendInput, SendLayer, SendSettlements, SendsFor, SettledItem, SettlementStatus,
     SourceAction, SourceActions, SourceAdmission, SourceCustody, SourceProgress,
-    SourceSettlementCustody, SourceSettlements, finish_item, prepare_item, settle_item,
+    SourceSettlementCustody, SourceSettlements, SumSends, finish_item, prepare_item, settle_item,
 };
 pub use next::{Never, Step, Stopped};
+pub use sum::{
+    MisroutedSumEvent, SumBehavior, SumBehaviorSends, SumError, SumMessage, SumProtocol,
+};
 pub use transition::{
     ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, BehaviorBase, BehaviorLayer,
     BehaviorMessage, InitializationTurn, LogicalHostRequirements, MessageProtocol, Protocol,
     delegate_transition, initialize,
 };
 pub use user_event::{
-    ChildInputIngress, ComposedEvent, EventIngress, EventLayer, Here, Ingress, InjectEvent, Inside,
-    RecoverEvent, User, UserEvent,
+    ChildInputIngress, ComposedEvent, EventIngress, EventLayer, EventPath, EventPathStep, Here,
+    InLeft, InRight, Ingress, InjectEvent, Inside, RecoverEvent, SumEvent, User, UserEvent,
 };
 
 /// Generate the nominal protocol, closed effect products, and exact `Behavior`

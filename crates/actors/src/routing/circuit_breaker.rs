@@ -132,7 +132,7 @@ pub enum BreakerMessage<Route> {
 }
 
 /// Named output lanes for circuit facts and reset scheduling.
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct BreakerSends<ReplySends, Schedules> {
     /// Admission and completion facts.
     pub replies: ReplySends,

@@ -13,5 +13,5 @@ pub use sending::{
     OwnedItem, ParentReportReason, ReportToParent, ReturnsToEmitter, SendEffects, SendInput,
     SendLayer, SendSettlements, SendsFor, SettledItem, SettlementStatus, SourceAction,
     SourceActions, SourceAdmission, SourceCustody, SourceProgress, SourceSettlementCustody,
-    SourceSettlements, finish_item, prepare_item, settle_item,
+    SourceSettlements, SumSends, finish_item, prepare_item, settle_item,
 };

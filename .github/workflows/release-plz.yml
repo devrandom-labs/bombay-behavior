@@ -43,7 +43,7 @@ jobs:
           git branch --set-upstream-to=origin/main main
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.95.0
+        uses: dtolnay/rust-toolchain@1.99.0
 
       - name: Install Nix for the API audit tool
         uses: nixbuild/nix-quick-install-action@v30

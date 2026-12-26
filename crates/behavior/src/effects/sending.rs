@@ -2,8 +2,8 @@
 
 use crate::{
     Behavior, BirthProtocol, BirthProtocolProduct, ChildDelivery, ChildInput, ComposedEvent,
-    Delivery, EstablishedDelivery, InjectEvent, Inside, NoBirthProtocols, Protocol,
-    RecipientAddress,
+    Delivery, EstablishedDelivery, EventPath, Here, InLeft, InRight, InjectEvent, Inside,
+    NoBirthProtocols, Protocol, RecipientAddress, SumEvent,
 };
 use core::future::{self, Future};
 use std::vec;
@@ -871,7 +871,17 @@ pub enum SourceProgress<Settlement, Custody> {
     Completed(SourceCustody<Settlement>),
 }
 
-pub trait SourceSettlementCustody<Host, RootEvent>: Sized {
+/// Ordered, one-at-a-time return of a settlement product's source inputs.
+///
+/// `Prefix` is the absolute [`EventPath`] of the send owner whose settlement
+/// this is. A source settlement admits its input through
+/// `Prefix::Routed<Source>`, so equal source actions emitted by distinct
+/// [`SumEvent`] branches remain distinct ingress capabilities. Products pass
+/// their own prefix to same-position members, [`SendLayer`] passes
+/// `Prefix::Then<Inside<Here>>` to its inner effects, and [`SumSends`] passes
+/// `Prefix::Then<InLeft<Here>>` and `Prefix::Then<InRight<Here>>` to its
+/// branches. The default [`Here`] is the root position.
+pub trait SourceSettlementCustody<Host, RootEvent, Prefix: EventPath = Here>: Sized {
     type Custody: Send;
 
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>);
@@ -884,7 +894,14 @@ pub trait SourceSettlementCustody<Host, RootEvent>: Sized {
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>);
 }
 
-pub(super) async fn offer_source_in_order<Host, RootEvent, Earlier, Later>(
+pub(super) async fn offer_source_in_order<
+    Host,
+    RootEvent,
+    EarlierPrefix,
+    LaterPrefix,
+    Earlier,
+    Later,
+>(
     custody: &mut (
         Option<SourceProgress<Earlier, Earlier::Custody>>,
         Option<SourceProgress<Later, Later::Custody>>,
@@ -892,8 +909,10 @@ pub(super) async fn offer_source_in_order<Host, RootEvent, Earlier, Later>(
     host: &mut Host,
 ) where
     Host: Send,
-    Earlier: SourceSettlementCustody<Host, RootEvent> + Send,
-    Later: SourceSettlementCustody<Host, RootEvent> + Send,
+    EarlierPrefix: EventPath,
+    LaterPrefix: EventPath,
+    Earlier: SourceSettlementCustody<Host, RootEvent, EarlierPrefix> + Send,
+    Later: SourceSettlementCustody<Host, RootEvent, LaterPrefix> + Send,
 {
     match &custody.0 {
         Some(SourceProgress::Original(_)) => Earlier::prepare_source(&mut custody.0),
@@ -925,11 +944,60 @@ pub(super) async fn offer_source_in_order<Host, RootEvent, Earlier, Later>(
     }
 }
 
-impl<Host, RootEvent, Earlier, Later> SourceSettlementCustody<Host, RootEvent> for (Earlier, Later)
+/// Combine two separately finished child slots into their ordered product.
+///
+/// This total structural combination calls no child or host method; each
+/// child finalization has already borrowed its own slot. Children may sit at
+/// different source prefixes, so the combination is independent of `Prefix`.
+pub(super) fn finish_source_in_order<Earlier, EarlierCustody, Later, LaterCustody>(
+    progress: &mut Option<
+        SourceProgress<
+            (Earlier, Later),
+            (
+                Option<SourceProgress<Earlier, EarlierCustody>>,
+                Option<SourceProgress<Later, LaterCustody>>,
+            ),
+        >,
+    >,
+) {
+    let completed = match progress.take() {
+        Some(SourceProgress::Offering((
+            Some(SourceProgress::Completed(SourceCustody::Admitted(earlier))),
+            Some(SourceProgress::Original(later)),
+        ))) => SourceCustody::Admitted((earlier, later)),
+        Some(SourceProgress::Offering((
+            Some(SourceProgress::Completed(SourceCustody::Closed(earlier))),
+            Some(SourceProgress::Original(later)),
+        ))) => SourceCustody::Closed((earlier, later)),
+        Some(SourceProgress::Offering((
+            Some(SourceProgress::Completed(SourceCustody::Exhausted(earlier))),
+            Some(SourceProgress::Completed(later)),
+        ))) => later.map(|later| (earlier, later)),
+        Some(SourceProgress::Offering((
+            Some(SourceProgress::Completed(SourceCustody::Retained(earlier))),
+            Some(SourceProgress::Completed(later)),
+        ))) => match later {
+            SourceCustody::Exhausted(later) | SourceCustody::Retained(later) => {
+                SourceCustody::Retained((earlier, later))
+            }
+            SourceCustody::Admitted(later) => SourceCustody::Admitted((earlier, later)),
+            SourceCustody::Closed(later) => SourceCustody::Closed((earlier, later)),
+        },
+        progress_ => {
+            *progress = progress_;
+            return;
+        }
+    };
+    *progress = Some(SourceProgress::Completed(completed));
+}
+
+impl<Host, RootEvent, Prefix, Earlier, Later> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for (Earlier, Later)
 where
     Host: Send,
-    Earlier: SourceSettlementCustody<Host, RootEvent> + Send,
-    Later: SourceSettlementCustody<Host, RootEvent> + Send,
+    Prefix: EventPath,
+    Earlier: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
+    Later: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
 {
     type Custody = (
         Option<SourceProgress<Earlier, Earlier::Custody>>,
@@ -955,48 +1023,20 @@ where
         custody: &mut Self::Custody,
         host: &mut Host,
     ) -> impl Future<Output = ()> + Send {
-        offer_source_in_order::<Host, RootEvent, Earlier, Later>(custody, host)
+        offer_source_in_order::<Host, RootEvent, Prefix, Prefix, Earlier, Later>(custody, host)
     }
 
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        // Child finalization has already borrowed each child slot separately.
-        // This total structural combination calls no child or host method.
-        let completed = match progress.take() {
-            Some(SourceProgress::Offering((
-                Some(SourceProgress::Completed(SourceCustody::Admitted(earlier))),
-                Some(SourceProgress::Original(later)),
-            ))) => SourceCustody::Admitted((earlier, later)),
-            Some(SourceProgress::Offering((
-                Some(SourceProgress::Completed(SourceCustody::Closed(earlier))),
-                Some(SourceProgress::Original(later)),
-            ))) => SourceCustody::Closed((earlier, later)),
-            Some(SourceProgress::Offering((
-                Some(SourceProgress::Completed(SourceCustody::Exhausted(earlier))),
-                Some(SourceProgress::Completed(later)),
-            ))) => later.map(|later| (earlier, later)),
-            Some(SourceProgress::Offering((
-                Some(SourceProgress::Completed(SourceCustody::Retained(earlier))),
-                Some(SourceProgress::Completed(later)),
-            ))) => match later {
-                SourceCustody::Exhausted(later) | SourceCustody::Retained(later) => {
-                    SourceCustody::Retained((earlier, later))
-                }
-                SourceCustody::Admitted(later) => SourceCustody::Admitted((earlier, later)),
-                SourceCustody::Closed(later) => SourceCustody::Closed((earlier, later)),
-            },
-            progress_ => {
-                *progress = progress_;
-                return;
-            }
-        };
-        *progress = Some(SourceProgress::Completed(completed));
+        finish_source_in_order(progress);
     }
 }
 
-impl<Host, RootEvent, Item> SourceSettlementCustody<Host, RootEvent> for SourceSettlements<Item>
+impl<Host, RootEvent, Prefix, Item> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for SourceSettlements<Item>
 where
-    Host: SourceAdmission<RootEvent, Item::Source, ActionItemResult<Item>>,
-    RootEvent: crate::EventIngress<Item::Source, ActionItemResult<Item>>,
+    Prefix: EventPath,
+    Host: SourceAdmission<RootEvent, Prefix::Routed<Item::Source>, ActionItemResult<Item>>,
+    RootEvent: crate::EventIngress<Prefix::Routed<Item::Source>, ActionItemResult<Item>>,
     Item: SourceAction,
 {
     type Custody = (
@@ -1063,7 +1103,9 @@ where
     }
 }
 
-impl<Host, RootEvent> SourceSettlementCustody<Host, RootEvent> for NoSends {
+impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for NoSends
+{
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         *progress = match progress.take() {
@@ -1089,8 +1131,10 @@ impl<Host, RootEvent> SourceSettlementCustody<Host, RootEvent> for NoSends {
     }
 }
 
-impl<Host, RootEvent, Item> SourceSettlementCustody<Host, RootEvent> for Vec<ActionItemResult<Item>>
+impl<Host, RootEvent, Prefix, Item> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for Vec<ActionItemResult<Item>>
 where
+    Prefix: EventPath,
     Item: ActionItem,
 {
     type Custody = (Self, vec::IntoIter<ActionItemResult<Item>>);
@@ -1143,7 +1187,9 @@ where
     }
 }
 
-impl<Host, RootEvent> SourceSettlementCustody<Host, RootEvent> for Vec<crate::Never> {
+impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for Vec<crate::Never>
+{
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         *progress = match progress.take() {
@@ -1169,14 +1215,18 @@ impl<Host, RootEvent> SourceSettlementCustody<Host, RootEvent> for Vec<crate::Ne
     }
 }
 
-impl<Host, RootEvent, Owned, Inner> SourceSettlementCustody<Host, RootEvent>
+impl<Host, RootEvent, Prefix, Owned, Inner> SourceSettlementCustody<Host, RootEvent, Prefix>
     for SendLayer<Owned, Inner>
 where
     Host: Send,
-    Owned: SourceSettlementCustody<Host, RootEvent> + Send,
-    Inner: SourceSettlementCustody<Host, RootEvent> + Send,
+    Prefix: EventPath,
+    Owned: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
+    Inner: SourceSettlementCustody<Host, RootEvent, Prefix::Then<Inside<Here>>> + Send,
 {
-    type Custody = <(Inner, Owned) as SourceSettlementCustody<Host, RootEvent>>::Custody;
+    type Custody = (
+        Option<SourceProgress<Inner, Inner::Custody>>,
+        Option<SourceProgress<Owned, Owned::Custody>>,
+    );
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         *progress = match progress.take() {
             Some(SourceProgress::Original(original)) => Some(SourceProgress::Offering((
@@ -1190,7 +1240,9 @@ where
         custody: &mut Self::Custody,
         host: &mut Host,
     ) -> impl Future<Output = ()> + Send {
-        offer_source_in_order::<Host, RootEvent, Inner, Owned>(custody, host)
+        offer_source_in_order::<Host, RootEvent, Prefix::Then<Inside<Here>>, Prefix, Inner, Owned>(
+            custody, host,
+        )
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         let custody = match progress.take() {
@@ -1200,9 +1252,9 @@ where
                 return;
             }
         };
-        // The concrete Core tuple finish is total and calls no child methods.
+        // The structural ordered finish is total and calls no child methods.
         let mut product = Some(SourceProgress::Offering(custody));
-        <(Inner, Owned) as SourceSettlementCustody<Host, RootEvent>>::finish_source(&mut product);
+        finish_source_in_order(&mut product);
         *progress = match product {
             Some(SourceProgress::Original((inner, owned))) => {
                 Some(SourceProgress::Original(Self::new(owned, inner)))
@@ -1413,6 +1465,9 @@ impl<Interpreter, RootEvent, Path> InterpretSends<Interpreter, RootEvent, Path> 
 /// `InnerEvent` and are therefore lifted through the same `Inner` injection.
 /// Established actor, child, and ancestor destinations are unaffected because
 /// they are not return to the emitters.
+///
+/// At send-owner path `Path`, the owned effects are interpreted at `Path` and
+/// the inner effects at `Path::Then<Inside<Here>>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendLayer<Owned, Inner> {
     pub owned: Owned,
@@ -1592,8 +1647,9 @@ impl<Interpreter, RootEvent, Path, Owned, Inner> InterpretSends<Interpreter, Roo
     for SendLayer<Owned, Inner>
 where
     Interpreter: Send,
+    Path: EventPath,
     Owned: InterpretSends<Interpreter, RootEvent, Path> + Send,
-    Inner: InterpretSends<Interpreter, RootEvent, Inside<Path>> + Send,
+    Inner: InterpretSends<Interpreter, RootEvent, Path::Then<Inside<Here>>> + Send,
     Owned::InterpretationCustody: Send,
     Inner::InterpretationCustody: Send,
 {
@@ -1608,7 +1664,7 @@ where
             let Some(InterpretationProgress::Interpreting(layer)) = progress else {
                 return;
             };
-            <Inner as InterpretSends<Interpreter, RootEvent, Inside<Path>>>::interpret(
+            <Inner as InterpretSends<Interpreter, RootEvent, Path::Then<Inside<Here>>>>::interpret(
                 &mut layer.inner,
                 interpreter,
             )
@@ -1630,6 +1686,309 @@ where
             }
             Self::finish_interpretation(progress);
         }
+    }
+}
+
+/// Send effects of a binary behavior sum: one complete product per branch.
+///
+/// `left` holds the effects emitted by the left branch and `right` those of
+/// the right branch. The structural [`SendsFor`] implementation is the
+/// composition law:
+///
+/// ```text
+/// Event'   = LeftEvent + RightEvent
+/// Effects' = LeftEffects × RightEffects
+/// ```
+///
+/// Each branch's return-to-emitter requests target that branch's own event
+/// algebra and are lifted through the matching [`SumEvent`] injection.
+/// Interpretation visits `left` before `right`; the left branch runs at
+/// `Path::Then<InLeft<Here>>` and the right branch at
+/// `Path::Then<InRight<Here>>`. A corrupt left settlement leaves every right
+/// item [`SettledItem::Unattempted`].
+///
+/// ```
+/// let sends = behavior::SumSends::new(vec![1_u8], Vec::<u16>::new());
+/// let actions: behavior::Actions<behavior::MailAddr, behavior::Never, _, behavior::NoBirths> =
+///     behavior::Actions::send(sends).with_send(2_u8).with_send(3_u16);
+/// assert_eq!(actions.sends.left, [1, 2]);
+/// assert_eq!(actions.sends.right, [3]);
+/// ```
+///
+/// A request type emitted by both branches has no inferred lane:
+///
+/// ```compile_fail,E0283
+/// let mut sends = behavior::SumSends::new(Vec::<u8>::new(), Vec::<u8>::new());
+/// behavior::SendEffects::send(&mut sends, 7_u8);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SumSends<L, R> {
+    pub left: L,
+    pub right: R,
+}
+
+impl<L, R> SumSends<L, R> {
+    /// Pair the complete effects of both branches.
+    #[must_use]
+    pub const fn new(left: L, right: R) -> Self {
+        Self { left, right }
+    }
+
+    /// Effects emitted only by the left branch.
+    #[must_use]
+    pub fn left(left: L) -> Self
+    where
+        R: SendEffects,
+    {
+        Self::new(left, R::empty())
+    }
+
+    /// Effects emitted only by the right branch.
+    #[must_use]
+    pub fn right(right: R) -> Self
+    where
+        L: SendEffects,
+    {
+        Self::new(L::empty(), right)
+    }
+}
+
+impl<L: SendEffects, R: SendEffects> SendEffects for SumSends<L, R> {
+    fn empty() -> Self {
+        Self::new(L::empty(), R::empty())
+    }
+
+    fn append(&mut self, other: Self) {
+        self.left.append(other.left);
+        self.right.append(other.right);
+    }
+}
+
+impl<L, R> LogicalDeliveryProtocols for SumSends<L, R>
+where
+    L: LogicalDeliveryProtocols,
+    R: LogicalDeliveryProtocols,
+{
+    // Interpretation visits the left branch before the right branch.
+    type Protocols = <L::Protocols as BirthProtocolProduct>::Append<R::Protocols>;
+}
+
+impl<LeftEvent, RightEvent, L, R> SendsFor<SumEvent<LeftEvent, RightEvent>> for SumSends<L, R>
+where
+    L: SendsFor<LeftEvent>,
+    R: SendsFor<RightEvent>,
+{
+}
+
+impl<Input, Path, L, R> SendInput<Input, InLeft<Path>> for SumSends<L, R>
+where
+    L: SendInput<Input, Path>,
+{
+    fn emit(&mut self, input: Input) {
+        self.left.emit(input);
+    }
+}
+
+impl<Input, Path, L, R> SendInput<Input, InRight<Path>> for SumSends<L, R>
+where
+    R: SendInput<Input, Path>,
+{
+    fn emit(&mut self, input: Input) {
+        self.right.emit(input);
+    }
+}
+
+impl<L, R> ClassifySettlement for SumSends<L, R>
+where
+    L: ClassifySettlement,
+    R: ClassifySettlement,
+{
+    fn settlement_status(&self) -> SettlementStatus {
+        self.left
+            .settlement_status()
+            .combine(self.right.settlement_status())
+    }
+}
+
+impl<L, R> SendSettlements for SumSends<L, R>
+where
+    L: SendSettlements,
+    R: SendSettlements,
+{
+    type Settlements = SumSends<L::Settlements, R::Settlements>;
+    type SourceCustody = (
+        Option<SourceProgress<L::Settlements, L::SourceCustody>>,
+        Option<SourceProgress<R::Settlements, R::SourceCustody>>,
+    );
+    type InterpretationCustody = SumSends<
+        Option<InterpretationProgress<L, L::InterpretationCustody, L::Settlements>>,
+        Option<InterpretationProgress<R, R::InterpretationCustody, R::Settlements>>,
+    >;
+
+    fn prepare_interpretation(
+        progress: &mut Option<
+            InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
+        >,
+    ) {
+        // Both originals are installed. Each actual interpret operation
+        // prepares only its own branch; an untouched branch stays Original.
+        *progress = match progress.take() {
+            Some(InterpretationProgress::Original(sends)) => {
+                Some(InterpretationProgress::Interpreting(SumSends::new(
+                    Some(InterpretationProgress::Original(sends.left)),
+                    Some(InterpretationProgress::Original(sends.right)),
+                )))
+            }
+            retained => retained,
+        };
+    }
+
+    fn finish_interpretation(
+        progress: &mut Option<
+            InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
+        >,
+    ) {
+        // Total structural extraction only; each branch finalizer has already
+        // borrowed its own outside slot.
+        *progress = match progress.take() {
+            Some(InterpretationProgress::Interpreting(SumSends {
+                left: Some(InterpretationProgress::Completed(left)),
+                right: Some(InterpretationProgress::Completed(right)),
+            })) => Some(InterpretationProgress::Completed(match (left, right) {
+                (Interpretation::Complete(left), Interpretation::Complete(right)) => {
+                    Interpretation::Complete(SumSends::new(left, right))
+                }
+                (
+                    Interpretation::Complete(left) | Interpretation::Corrupt(left),
+                    Interpretation::Corrupt(right),
+                )
+                | (Interpretation::Corrupt(left), Interpretation::Complete(right)) => {
+                    Interpretation::Corrupt(SumSends::new(left, right))
+                }
+            })),
+            retained => retained,
+        };
+    }
+
+    fn unattempted(
+        progress: &mut Option<
+            InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
+        >,
+    ) {
+        // Installing originals runs no branch preparation: both branches are
+        // untouched after another owner's actual corrupt settlement.
+        Self::prepare_interpretation(progress);
+        if let Some(InterpretationProgress::Interpreting(branches)) = progress {
+            L::unattempted(&mut branches.left);
+            R::unattempted(&mut branches.right);
+        }
+        Self::finish_interpretation(progress);
+    }
+}
+
+impl<Interpreter, RootEvent, Path, L, R> InterpretSends<Interpreter, RootEvent, Path>
+    for SumSends<L, R>
+where
+    Interpreter: Send,
+    Path: EventPath,
+    L: InterpretSends<Interpreter, RootEvent, Path::Then<InLeft<Here>>> + Send,
+    R: InterpretSends<Interpreter, RootEvent, Path::Then<InRight<Here>>> + Send,
+    L::InterpretationCustody: Send,
+    R::InterpretationCustody: Send,
+{
+    fn interpret(
+        progress: &mut Option<
+            InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
+        >,
+        interpreter: &mut Interpreter,
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            Self::prepare_interpretation(progress);
+            let Some(InterpretationProgress::Interpreting(branches)) = progress else {
+                return;
+            };
+            <L as InterpretSends<Interpreter, RootEvent, Path::Then<InLeft<Here>>>>::interpret(
+                &mut branches.left,
+                interpreter,
+            )
+            .await;
+            L::finish_interpretation(&mut branches.left);
+            match &branches.left {
+                Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {
+                    <R as InterpretSends<Interpreter, RootEvent, Path::Then<InRight<Here>>>>::interpret(
+                        &mut branches.right,
+                        interpreter,
+                    )
+                    .await;
+                    R::finish_interpretation(&mut branches.right);
+                }
+                Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => {
+                    R::unattempted(&mut branches.right);
+                }
+                _ => return,
+            }
+            Self::finish_interpretation(progress);
+        }
+    }
+}
+
+impl<Host, RootEvent, Prefix, L, R> SourceSettlementCustody<Host, RootEvent, Prefix>
+    for SumSends<L, R>
+where
+    Host: Send,
+    Prefix: EventPath,
+    L: SourceSettlementCustody<Host, RootEvent, Prefix::Then<InLeft<Here>>> + Send,
+    R: SourceSettlementCustody<Host, RootEvent, Prefix::Then<InRight<Here>>> + Send,
+{
+    type Custody = (
+        Option<SourceProgress<L, L::Custody>>,
+        Option<SourceProgress<R, R::Custody>>,
+    );
+
+    fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
+        *progress = match progress.take() {
+            Some(SourceProgress::Original(original)) => Some(SourceProgress::Offering((
+                Some(SourceProgress::Original(original.left)),
+                Some(SourceProgress::Original(original.right)),
+            ))),
+            progress => progress,
+        };
+    }
+
+    fn offer_next_to_source(
+        custody: &mut Self::Custody,
+        host: &mut Host,
+    ) -> impl Future<Output = ()> + Send {
+        offer_source_in_order::<
+            Host,
+            RootEvent,
+            Prefix::Then<InLeft<Here>>,
+            Prefix::Then<InRight<Here>>,
+            L,
+            R,
+        >(custody, host)
+    }
+
+    fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
+        let custody = match progress.take() {
+            Some(SourceProgress::Offering(custody)) => custody,
+            retained => {
+                *progress = retained;
+                return;
+            }
+        };
+        let mut product = Some(SourceProgress::Offering(custody));
+        finish_source_in_order(&mut product);
+        *progress = match product {
+            Some(SourceProgress::Original((left, right))) => {
+                Some(SourceProgress::Original(Self::new(left, right)))
+            }
+            Some(SourceProgress::Offering(custody)) => Some(SourceProgress::Offering(custody)),
+            Some(SourceProgress::Completed(reply)) => Some(SourceProgress::Completed(
+                reply.map(|(left, right)| Self::new(left, right)),
+            )),
+            None => None,
+        };
     }
 }
 

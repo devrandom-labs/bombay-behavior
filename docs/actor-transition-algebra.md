@@ -154,7 +154,7 @@ prefix. Private generated parameters avoid those names, including raw spellings;
 public actor product and lane names stay unchanged. No migration is needed for
 this naming repair.
 
-Generic `SendProduct` derives forward each field's existing `SendInput`
+Generic `Sends` derives forward each field's existing `SendInput`
 capability, including nested nominal actor lanes. Ordinary callers continue to
 write `Actions::cont().with_send(request)` when exactly one lane accepts that
 request. For explicit duplicate selection, field zero uses `(Own, Path)` and

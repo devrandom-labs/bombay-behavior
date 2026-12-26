@@ -1,6 +1,7 @@
 //! The user-message lane and its composition contracts.
 
 use crate::actor::Address;
+use crate::sum::SumMessage;
 
 /// The current layer of a structurally composed event algebra owns an input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +10,102 @@ pub struct Here;
 /// An inner event algebra owns an input at `Path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inside<Path>(core::marker::PhantomData<fn() -> Path>);
+
+/// The left branch of a [`SumEvent`] owns an input at `Path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InLeft<Path>(core::marker::PhantomData<fn() -> Path>);
+
+/// The right branch of a [`SumEvent`] owns an input at `Path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InRight<Path>(core::marker::PhantomData<fn() -> Path>);
+
+/// One structural step of an [`EventPath`], listed outermost first.
+///
+/// The runtime value mirrors the static path exactly. It lets an interpreter
+/// key per-occurrence state, such as timers, by the owning lane's position
+/// without `TypeId`, type names, or another erased identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EventPathStep {
+    /// Descend from an [`EventLayer`] into its inner algebra.
+    Inside,
+    /// Descend into the left branch of a [`SumEvent`].
+    InLeft,
+    /// Descend into the right branch of a [`SumEvent`].
+    InRight,
+}
+
+/// Absolute position of one owner inside a structurally composed event type.
+///
+/// A path is read outermost first: `Inside<InLeft<Here>>` names the left
+/// branch of the sum held inside the outermost [`EventLayer`].
+///
+/// Two extension directions exist and they are deliberately different:
+///
+/// - [`EventPath::Then`] appends `Step` at the innermost [`Here`] leaf. Effect
+///   interpretation uses it while descending from an outer send owner to an
+///   inner one, so the outer position stays outermost.
+/// - [`Ingress::inside`], [`Ingress::in_left`], [`Ingress::in_right`] and
+///   [`SendInput`](crate::SendInput) selections prepend one step at the
+///   outermost layer, because they lift an inner capability through one more
+///   enclosing layer.
+///
+/// Appending does not commute: `Inside<Here>` followed by `InLeft<Here>` is
+/// `Inside<InLeft<Here>>`, never `InLeft<Inside<Here>>`.
+///
+/// This is a derived Bombay composition contract, not an actor-model law.
+pub trait EventPath {
+    /// This path followed by `Step`, appended at the innermost leaf.
+    type Then<Step: EventPath>: EventPath;
+
+    /// The [`EventIngress`] source selecting `Source` at this path.
+    ///
+    /// [`EventLayer`] forwards source ingress unchanged, so `Inside` steps
+    /// vanish from this projection. A [`SumEvent`] must know which branch owns
+    /// a source, so `InLeft` and `InRight` remain as branch tags around the
+    /// source. Two branches emitting the same source action therefore select
+    /// distinct ingress keys instead of overlapping implementations.
+    type Routed<Source>;
+
+    /// Append this path's steps to `steps`, outermost first.
+    fn push_steps(steps: &mut Vec<EventPathStep>);
+}
+
+impl EventPath for Here {
+    type Then<Step: EventPath> = Step;
+    type Routed<Source> = Source;
+
+    fn push_steps(_: &mut Vec<EventPathStep>) {}
+}
+
+impl<Path: EventPath> EventPath for Inside<Path> {
+    type Then<Step: EventPath> = Inside<Path::Then<Step>>;
+    type Routed<Source> = Path::Routed<Source>;
+
+    fn push_steps(steps: &mut Vec<EventPathStep>) {
+        steps.push(EventPathStep::Inside);
+        Path::push_steps(steps);
+    }
+}
+
+impl<Path: EventPath> EventPath for InLeft<Path> {
+    type Then<Step: EventPath> = InLeft<Path::Then<Step>>;
+    type Routed<Source> = InLeft<Path::Routed<Source>>;
+
+    fn push_steps(steps: &mut Vec<EventPathStep>) {
+        steps.push(EventPathStep::InLeft);
+        Path::push_steps(steps);
+    }
+}
+
+impl<Path: EventPath> EventPath for InRight<Path> {
+    type Then<Step: EventPath> = InRight<Path::Then<Step>>;
+    type Routed<Source> = InRight<Path::Routed<Source>>;
+
+    fn push_steps(steps: &mut Vec<EventPathStep>) {
+        steps.push(EventPathStep::InRight);
+        Path::push_steps(steps);
+    }
+}
 
 /// Address-free destination for one interpreter-originated input.
 ///
@@ -48,8 +145,28 @@ impl<Input, Path> Ingress<Input, Path> {
     }
 
     /// Lift this destination through one outer structural event layer.
+    ///
+    /// The step is prepended at the outermost layer; see [`EventPath`].
     #[must_use]
     pub const fn inside(self) -> Ingress<Input, Inside<Path>> {
+        Ingress {
+            marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Lift this destination into the left branch of an enclosing
+    /// [`SumEvent`], prepending the step at the outermost layer.
+    #[must_use]
+    pub const fn in_left(self) -> Ingress<Input, InLeft<Path>> {
+        Ingress {
+            marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Lift this destination into the right branch of an enclosing
+    /// [`SumEvent`], prepending the step at the outermost layer.
+    #[must_use]
+    pub const fn in_right(self) -> Ingress<Input, InRight<Path>> {
         Ingress {
             marker: core::marker::PhantomData,
         }
@@ -321,6 +438,115 @@ where
             Self::Inner(inner) => inner.into_user().map_err(Self::Inner),
             owned @ Self::Owned(_) => Err(owned),
         }
+    }
+}
+
+/// Complete event algebra of a binary behavior sum.
+///
+/// Each event belongs to exactly one branch. `Left` and `Right` are a closed
+/// coproduct, not an erased envelope: paths reach a branch through
+/// [`InLeft`] and [`InRight`], and source ingress is tagged with the same
+/// branch markers through [`EventPath::Routed`].
+///
+/// `SumEvent` deliberately does not implement [`ChildInputIngress`]. A parent
+/// sending private input to a sum child would have to name one branch without
+/// any capability that proves which branch is live. This is a Bombay policy
+/// choice, not an actor-model law; it is withheld until a branch-selecting
+/// child-input law exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SumEvent<L, R> {
+    /// An event owned by the left branch.
+    Left(L),
+    /// An event owned by the right branch.
+    Right(R),
+}
+
+impl<L, R> UserEvent for SumEvent<L, R>
+where
+    L: UserEvent,
+    R: UserEvent<Addr = L::Addr>,
+{
+    type Addr = L::Addr;
+    type Message = SumMessage<L::Message, R::Message>;
+
+    fn user(from: Self::Addr, message: Self::Message) -> Self {
+        match message {
+            SumMessage::Left(message) => Self::Left(L::user(from, message)),
+            SumMessage::Right(message) => Self::Right(R::user(from, message)),
+        }
+    }
+
+    fn into_user(self) -> Result<User<Self::Addr, Self::Message>, Self> {
+        match self {
+            Self::Left(event) => event
+                .into_user()
+                .map(|User { from, message }| User::new(from, SumMessage::Left(message)))
+                .map_err(Self::Left),
+            Self::Right(event) => event
+                .into_user()
+                .map(|User { from, message }| User::new(from, SumMessage::Right(message)))
+                .map_err(Self::Right),
+        }
+    }
+}
+
+impl<L, R, Input, Path> InjectEvent<Input, InLeft<Path>> for SumEvent<L, R>
+where
+    L: InjectEvent<Input, Path>,
+{
+    fn inject_at(input: Input) -> Self {
+        Self::Left(L::inject_at(input))
+    }
+}
+
+impl<L, R, Input, Path> InjectEvent<Input, InRight<Path>> for SumEvent<L, R>
+where
+    R: InjectEvent<Input, Path>,
+{
+    fn inject_at(input: Input) -> Self {
+        Self::Right(R::inject_at(input))
+    }
+}
+
+impl<L, R, Input, Path> RecoverEvent<Input, InLeft<Path>> for SumEvent<L, R>
+where
+    L: RecoverEvent<Input, Path>,
+{
+    fn recover(event: Self) -> Result<Input, Self> {
+        match event {
+            Self::Left(event) => L::recover(event).map_err(Self::Left),
+            right @ Self::Right(_) => Err(right),
+        }
+    }
+}
+
+impl<L, R, Input, Path> RecoverEvent<Input, InRight<Path>> for SumEvent<L, R>
+where
+    R: RecoverEvent<Input, Path>,
+{
+    fn recover(event: Self) -> Result<Input, Self> {
+        match event {
+            Self::Right(event) => R::recover(event).map_err(Self::Right),
+            left @ Self::Left(_) => Err(left),
+        }
+    }
+}
+
+impl<L, R, Source, Input> EventIngress<InLeft<Source>, Input> for SumEvent<L, R>
+where
+    L: EventIngress<Source, Input>,
+{
+    fn ingress(input: Input) -> Self {
+        Self::Left(L::ingress(input))
+    }
+}
+
+impl<L, R, Source, Input> EventIngress<InRight<Source>, Input> for SumEvent<L, R>
+where
+    R: EventIngress<Source, Input>,
+{
+    fn ingress(input: Input) -> Self {
+        Self::Right(R::ingress(input))
     }
 }
 

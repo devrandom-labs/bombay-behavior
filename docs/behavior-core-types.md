@@ -188,7 +188,7 @@ receive interpreter meaning.
 | `BehaviorSettlements` | Trait | Blanket projection from a concrete behavior to that exact action-settlement type without restating internal birth or send bounds. |
 | `InterpretItem<Item, RootEvent, Path>` | Trait | Lets one concrete runtime attempt exactly one statically selected action item. |
 | `InterpretSends<Interpreter, RootEvent, Path>` | Trait | Exhaustively interprets one complete send product in structural order. |
-| `SourceSettlementCustody<Host, RootEvent>` | Trait | Offers at most one emitter-return settlement input in declared order while retaining the exact residual product. |
+| `SourceSettlementCustody<Host, RootEvent, Prefix = Here>` | Trait | Offers at most one emitter-return settlement input in declared order while retaining the exact residual product. `Prefix` is the settlement owner's absolute `EventPath`. |
 | `SourceCustody<Residual>` | Enum | Distinguishes an exhausted product, exactly one admitted input, and closed admission with complete residual ownership. |
 
 These are statically dispatched interpreter obligations. A composite send
