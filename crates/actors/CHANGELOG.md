@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.35.0...bombay-behavior-actors-v0.36.0) - 2026-12-26
+
+### Added
+
+- *(actors)* [**breaking**] publish pool restart and role-retirement lifecycle events ([#148](https://github.com/devrandom-labs/bombay-behavior/pull/148))
+- *(actors)* [**breaking**] prepare a fixed roster after its proxies exist ([#147](https://github.com/devrandom-labs/bombay-behavior/pull/147))
+- *(behavior,macros)* [**breaking**] add SumBehavior, EventPath::Then/Routed, rename #[derive(Sends)], and bump Rust 1.99.0 ([#146](https://github.com/devrandom-labs/bombay-behavior/pull/146))
+
 ## [0.35.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-actors-v0.34.0...bombay-behavior-actors-v0.35.0) - 2026-12-20
 
 ### Added

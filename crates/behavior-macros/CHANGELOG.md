@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-macros-v0.16.1...bombay-behavior-macros-v0.17.0) - 2026-12-26
+
+### Added
+
+- *(behavior,macros)* [**breaking**] add SumBehavior, EventPath::Then/Routed, rename #[derive(Sends)], and bump Rust 1.99.0 ([#146](https://github.com/devrandom-labs/bombay-behavior/pull/146))
+
+### Other
+
+- *(release)* preserve historical 0.15 SendProduct fixture and verify packaged Sends archive ([#149](https://github.com/devrandom-labs/bombay-behavior/pull/149))
+
 ## [0.16.1](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-macros-v0.16.0...bombay-behavior-macros-v0.16.1) - 2026-12-04
 
 ### Fixed
