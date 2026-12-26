@@ -186,7 +186,7 @@ impl<E: core::fmt::Debug, Report> core::fmt::Debug for TerminationPropagationErr
 }
 
 /// Named effects owned by [`PropagateTermination`].
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct TerminalPropagationSends<Observations, Reports> {
     pub observations: Observations,
     pub reports: Reports,

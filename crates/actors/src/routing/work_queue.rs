@@ -82,7 +82,7 @@ pub enum WorkQueueMessage<T, WorkerRoute, ReplyRoute> {
 }
 
 /// Named effect lanes emitted by [`WorkQueue`].
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct WorkQueueSends<Assignments, OutcomeSends> {
     /// Work assigned to workers.
     pub assignments: Assignments,

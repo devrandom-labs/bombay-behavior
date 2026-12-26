@@ -168,7 +168,7 @@ pub enum LeaseMessage<K, Route> {
 }
 
 /// Named effect lanes emitted by [`Lease`].
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct LeaseSends<OutcomeSends, Schedules> {
     /// Lease facts.
     pub outcomes: OutcomeSends,

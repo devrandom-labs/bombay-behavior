@@ -315,7 +315,7 @@ impl Behavior for Requester {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, behavior_macros::SendProduct)]
+#[derive(Debug, PartialEq, Eq, behavior_macros::Sends)]
 struct BatchSends<Lookups, Audits> {
     lookups: Lookups,
     audits: Audits,

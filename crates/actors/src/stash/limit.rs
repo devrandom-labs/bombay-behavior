@@ -14,7 +14,7 @@ use super::{StashRoute, StashStatus, StaticallyInfallible, UnlimitedStash};
 ///
 /// Both lanes retain the actor's existing event algebra. Interpretation exhausts
 /// `actor` before `refusals`, preserving each lane's order and terminal custody.
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct StashSends<ActorSends, Refusals> {
     pub actor: ActorSends,
     pub refusals: Refusals,

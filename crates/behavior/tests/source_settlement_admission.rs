@@ -141,7 +141,7 @@ impl EventIngress<PoolOwner, ActionItemResult<AssignmentDelivery>> for SystemEve
 #[allow(dead_code, reason = "compile-only generated source-admission contract")]
 struct Generated;
 
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 struct SourceAdmissionSends<ProxySends, AssignmentSends> {
     proxy: ProxySends,
     assignment: AssignmentSends,

@@ -44,7 +44,7 @@
 /// };
 /// behavior::SendEffects::send(&mut sends, 7_u8);
 /// ```
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct DeliveryOutcomes<Deliveries, OutcomeSends> {
     pub deliveries: Deliveries,
     pub outcomes: OutcomeSends,

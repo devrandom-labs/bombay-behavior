@@ -275,7 +275,7 @@ macro_rules! send_names {
         mod $module {
             use super::*;
 
-            #[derive(behavior_macros::SendProduct)]
+            #[derive(behavior_macros::Sends)]
             struct Notices<$parameter, Receipts> {
                 invoices: $parameter,
                 receipts: Receipts,
@@ -423,7 +423,7 @@ mod aliases {
 mod suffixes {
     use super::*;
 
-    #[derive(behavior_macros::SendProduct)]
+    #[derive(behavior_macros::Sends)]
     struct Notices<
         r#__BombayInput,
         __BombayInput_,
@@ -467,7 +467,7 @@ mod bounds {
     use super::*;
     use core::marker::Sized as __BombayInput;
 
-    #[derive(behavior_macros::SendProduct)]
+    #[derive(behavior_macros::Sends)]
     struct Notices<Invoices, Receipts>
     where
         Invoices: __BombayInput,
@@ -555,7 +555,7 @@ macro_rules! product_names {
         mod $module {
             use super::*;
 
-            #[derive(behavior_macros::SendProduct)]
+            #[derive(behavior_macros::Sends)]
             struct $name<Invoices, Receipts> {
                 invoices: Invoices,
                 receipts: Receipts,

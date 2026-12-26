@@ -89,7 +89,7 @@ impl<L: Send, R: Send> OwnedItem for MisroutedSumEvent<L, R> {
 /// `branches` first. A sum has no enclosing [`EventLayer`](crate::EventLayer),
 /// so its own lane cannot use [`SendLayer`](crate::SendLayer), which descends
 /// one `Inside` step to its inner effects.
-#[derive(Debug, Clone, PartialEq, Eq, behavior_macros::SendProduct)]
+#[derive(Debug, Clone, PartialEq, Eq, behavior_macros::Sends)]
 pub struct SumBehaviorSends<Branches, Misrouted> {
     pub branches: Branches,
     pub misrouted: Misrouted,

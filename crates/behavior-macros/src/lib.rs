@@ -1089,7 +1089,7 @@ fn derive_send_product_contract(input: DeriveInput) -> Result<TokenStream2> {
 /// keep their separately generated semantic lane contracts. Caller parameter
 /// names, including raw identifiers, need no reserved implementation prefix;
 /// generated private parameters avoid declarations and referenced type names.
-#[proc_macro_derive(SendProduct)]
+#[proc_macro_derive(Sends)]
 pub fn derive_send_product(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     derive_send_product_contract(input)

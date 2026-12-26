@@ -2,7 +2,7 @@
 
 /// Named keyed-pool request lanes in their declared interpretation order.
 #[doc(hidden)]
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 pub struct KeyedRequests<
     WorkerObservations,
     WorkerInitializations,
