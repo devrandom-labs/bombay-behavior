@@ -1,6 +1,6 @@
 use behavior::{Own, SendEffects, SendInput};
 
-#[derive(behavior_macros::Sends)]
+#[derive(behavior_macros::SendProduct)]
 struct Notices<Invoices, Receipts> {
     invoices: Invoices,
     receipts: Receipts,
