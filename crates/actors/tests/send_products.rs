@@ -352,6 +352,7 @@ send_names!(
     path: __BombayPath,
     host: __BombaySettlementHost,
     settlement: __BombaySettlementEvent,
+    prefix: __BombaySettlementPrefix,
     input: __BombayInput,
     route: __BombaySendPath,
     address: __BombayAddress,

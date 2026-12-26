@@ -16,6 +16,6 @@ exclude_re = [
     # presence guard broadens, but exhaustive row extraction returns unchanged
     # typed custody for both-present/both-absent rows. No source effect changes.
     # Independent proof4825764b; these two spans only. Re-review after source moves.
-    '^crates/behavior/src/effects/actions\.rs:897:29: replace && with \|\| in finish_creations$',
-    '^crates/behavior/src/effects/actions\.rs:899:29: replace && with \|\| in finish_creations$',
+    '^crates/behavior/src/effects/actions\.rs:901:29: replace && with \|\| in finish_creations$',
+    '^crates/behavior/src/effects/actions\.rs:903:29: replace && with \|\| in finish_creations$',
 ]

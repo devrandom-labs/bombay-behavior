@@ -5,14 +5,14 @@ use core::marker::PhantomData;
 
 use behavior::{
     ActionItemResult, ActionSettlement, Actions, ActiveTurn, Behavior, BehaviorActed,
-    ClassifySettlement, Creations, EventIngress, EventLayer, EventPath, EventPathStep, Here,
-    InLeft, InRight, Ingress, InjectEvent, Inside, InterpretItem, InterpretSends, Interpretation,
-    InterpretationProgress, InterpreterFault, InterpreterRequest, InterpreterRequests,
-    ItemSettlement, MailAddr, MessageProtocol, MisroutedSumEvent, Never, NoBirthProtocols,
-    NoBirths, NoReturnToEmitter, OwnedItem, RecoverEvent, SendEffects, SettledItem,
-    SettlementStatus, SourceAction, SourceActions, SourceAdmission, SourceCustody, SourcePrefix,
-    SourceProgress, SourceSettlementCustody, SourceSettlements, Step, SumBehavior,
-    SumBehaviorSends, SumError, SumEvent, SumMessage, SumSends, User, UserEvent,
+    BirthProtocol, ClassifySettlement, Creations, Delivery, EventIngress, EventLayer, EventPath,
+    EventPathStep, Here, InLeft, InRight, Ingress, InjectEvent, Inside, InterpretItem,
+    InterpretSends, Interpretation, InterpretationProgress, InterpreterFault, InterpreterRequest,
+    InterpreterRequests, ItemSettlement, LogicalDeliveryProtocols, MailAddr, MessageProtocol,
+    MisroutedSumEvent, Never, NoBirthProtocols, NoBirths, NoReturnToEmitter, OwnedItem,
+    RecoverEvent, SendEffects, SettledItem, SettlementStatus, SourceAction, SourceActions,
+    SourceAdmission, SourceCustody, SourceProgress, SourceSettlementCustody, SourceSettlements,
+    Step, SumBehavior, SumBehaviorSends, SumError, SumEvent, SumMessage, SumSends, User, UserEvent,
     delegate_transition, initialize,
 };
 
@@ -100,9 +100,43 @@ impl Behavior for Ledger {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unfunded;
+
+/// Announces its opening balance, or fails initialization without one.
+struct Account {
+    opening: Option<u32>,
+}
+
+impl Behavior for Account {
+    type Protocol = MessageProtocol<MailAddr, u16>;
+    type Event = User<MailAddr, u16>;
+    type Sends = InterpreterRequests<Note>;
+    type Ph = Never;
+    type Error = Unfunded;
+    type Birth = NoBirths;
+
+    fn init(&mut self, _: behavior::InitializationTurn) -> BehaviorActed<Self> {
+        self.opening
+            .map(|balance| Actions::send(InterpreterRequests::one(Note(balance))))
+            .ok_or(Unfunded)
+    }
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        Ok(Actions::send(InterpreterRequests::one(Note(u32::from(
+            event.message,
+        )))))
+    }
+}
+
 type Sum = SumBehavior<Counter, Ledger>;
 type SumSendsOf = <Sum as Behavior>::Sends;
 type Misrouted = MisroutedSumEvent<User<MailAddr, u8>, User<MailAddr, String>>;
+
+/// A sum whose left branch is itself a sum.
+type Nested = SumBehavior<Sum, Account>;
+type NestedMessage = SumMessage<SumMessage<u8, String>, u16>;
+type OuterMisrouted = MisroutedSumEvent<<Sum as Behavior>::Event, User<MailAddr, u16>>;
 
 fn left(increment: u8) -> SumEvent<User<MailAddr, u8>, User<MailAddr, String>> {
     UserEvent::user(SENDER, SumMessage::Left(increment))
@@ -232,13 +266,157 @@ fn initialization_runs_only_the_live_branch() {
 #[test]
 fn the_user_lane_round_trips_through_the_message_sum() {
     assert_eq!(left(3), SumEvent::Left(User::new(SENDER, 3)));
+    let from_left = left(3).into_user();
+    assert_eq!(from_left, Ok(User::new(SENDER, SumMessage::Left(3))));
+    let from_right = right("x").into_user();
     assert_eq!(
-        right("x").into_user(),
+        from_right,
         Ok(User::new(SENDER, SumMessage::Right("x".to_owned())))
     );
-    type Layered = SumEvent<EventLayer<u16, User<MailAddr, u8>>, User<MailAddr, String>>;
-    let owned: Layered = SumEvent::Left(EventLayer::Owned(4));
-    assert_eq!(owned.into_user(), Err(SumEvent::Left(EventLayer::Owned(4))));
+}
+
+#[test]
+fn a_non_user_event_of_either_branch_returns_whole_from_the_user_lane() {
+    type Branch = EventLayer<u16, User<MailAddr, u8>>;
+    type Pair = SumEvent<Branch, Branch>;
+    let left_owned: Pair = SumEvent::Left(EventLayer::Owned(4));
+    let from_left = left_owned.into_user();
+    assert_eq!(from_left, Err(SumEvent::Left(EventLayer::Owned(4))));
+    let right_owned: Pair = SumEvent::Right(EventLayer::Owned(5));
+    let from_right = right_owned.into_user();
+    assert_eq!(from_right, Err(SumEvent::Right(EventLayer::Owned(5))));
+}
+
+#[test]
+fn initialization_keeps_the_side_that_failed_and_the_right_opening_effects() {
+    type Accounts = SumBehavior<Account, Account>;
+    let mut sum = Accounts::Left(Account { opening: None });
+    assert_eq!(initialize(&mut sum), Err(SumError::Left(Unfunded)));
+    let mut sum = Accounts::Right(Account { opening: None });
+    assert_eq!(initialize(&mut sum), Err(SumError::Right(Unfunded)));
+
+    let mut sum = Accounts::Right(Account { opening: Some(13) });
+    let opened = initialize(&mut sum).expect("a funded account initializes");
+    assert_eq!(opened.become_, Step::Continue);
+    assert_eq!(
+        opened.sends,
+        SumBehaviorSends {
+            branches: SumSends::new(
+                InterpreterRequests::empty(),
+                InterpreterRequests::one(Note(13))
+            ),
+            misrouted: InterpreterRequests::empty(),
+        }
+    );
+}
+
+#[test]
+fn a_sum_shows_which_branch_is_live() {
+    assert_eq!(format!("{:?}", SumBehavior::<u8, u16>::Left(3)), "Left(3)");
+    assert_eq!(
+        format!("{:?}", SumBehavior::<u8, u16>::Right(5)),
+        "Right(5)"
+    );
+}
+
+/// A payload with one owner: it can be moved but never duplicated.
+#[derive(Debug, PartialEq, Eq)]
+struct Parcel(Box<str>);
+
+/// Keeps the parcels it receives.
+struct Depot {
+    parcels: Vec<Parcel>,
+}
+
+impl Behavior for Depot {
+    type Protocol = MessageProtocol<MailAddr, Parcel>;
+    type Event = User<MailAddr, Parcel>;
+    type Sends = InterpreterRequests<Note>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        self.parcels.push(event.message);
+        Ok(Actions::cont())
+    }
+}
+
+type MisroutedParcel = MisroutedSumEvent<User<MailAddr, u8>, User<MailAddr, Parcel>>;
+
+/// Local interpreter that keeps every misrouted parcel event it accepts.
+struct LostProperty {
+    events: Vec<MisroutedParcel>,
+}
+
+impl<RootEvent> InterpretItem<MisroutedParcel, RootEvent, Here> for LostProperty {
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: &'a mut Option<MisroutedParcel>,
+        received: &'a mut Option<<MisroutedParcel as behavior::ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        MisroutedParcel: 'a,
+    {
+        async move {
+            if received.is_none()
+                && let Some(event) = input.take()
+            {
+                self.events.push(event);
+                *received = Some(ItemSettlement::Accepted(()));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_misrouted_affine_payload_reaches_the_interpreter_as_the_original_allocation() {
+    let parcel = Parcel(Box::from("fragile"));
+    let allocation = parcel.0.as_ptr();
+    let mut sum = SumBehavior::<Counter, Depot>::Left(Counter { total: 0 });
+    let actions = delegate_transition(&mut sum, UserEvent::user(SENDER, SumMessage::Right(parcel)))
+        .expect("misrouting never fails");
+    assert_eq!(actions.become_, Step::Continue);
+    assert_eq!(actions.sends.branches, SumSends::empty());
+
+    let mut lost = LostProperty { events: Vec::new() };
+    let mut progress = Some(InterpretationProgress::Original(actions.sends.misrouted));
+    <InterpreterRequests<MisroutedParcel> as InterpretSends<LostProperty, (), Here>>::interpret(
+        &mut progress,
+        &mut lost,
+    )
+    .await;
+    let Some(InterpretationProgress::Completed(Interpretation::Complete(settled))) = progress
+    else {
+        panic!("the interpreter accepts the misrouted parcel");
+    };
+    assert_eq!(
+        settled,
+        [SettledItem::Attempted(ItemSettlement::Accepted(()))]
+    );
+    let [MisroutedSumEvent::Right(User { from, message })] = lost.events.as_slice() else {
+        panic!("exactly one right-branch parcel was misrouted");
+    };
+    assert_eq!(*from, SENDER);
+    assert_eq!(&*message.0, "fragile");
+    assert_eq!(message.0.as_ptr(), allocation);
+}
+
+#[test]
+fn appending_sum_sends_extends_each_branch_after_its_own_prefix() {
+    let mut sends = SumSends::new(vec![1_u8], vec![2_u16, 3]);
+    sends.append(SumSends::new(vec![4, 5], vec![6]));
+    assert_eq!(sends, SumSends::new(vec![1, 4, 5], vec![2, 3, 6]));
+}
+
+#[test]
+fn logical_delivery_protocols_list_the_left_branch_before_the_right() {
+    type LeftProtocol = MessageProtocol<MailAddr, u8>;
+    type RightProtocol = MessageProtocol<MailAddr, String>;
+    type Deliveries = SumSends<Vec<Delivery<LeftProtocol>>, Vec<Delivery<RightProtocol>>>;
+    let _: PhantomData<
+        BirthProtocol<LeftProtocol, BirthProtocol<RightProtocol, NoBirthProtocols>>,
+    > = PhantomData::<<Deliveries as LogicalDeliveryProtocols>::Protocols>;
 }
 
 fn steps<Path: EventPath>() -> Vec<EventPathStep> {
@@ -272,10 +450,9 @@ fn appended_paths_do_not_commute_and_branches_never_collide() {
 #[test]
 fn source_routing_keeps_branch_tags_and_erases_layers() {
     struct Owner;
-    let _: PhantomData<Owner> =
-        PhantomData::<<Inside<Inside<Here>> as SourcePrefix>::Routed<Owner>>;
+    let _: PhantomData<Owner> = PhantomData::<<Inside<Inside<Here>> as EventPath>::Routed<Owner>>;
     let _: PhantomData<InLeft<InRight<Owner>>> =
-        PhantomData::<<Inside<InLeft<Inside<InRight<Here>>>> as SourcePrefix>::Routed<Owner>>;
+        PhantomData::<<Inside<InLeft<Inside<InRight<Here>>>> as EventPath>::Routed<Owner>>;
 }
 
 #[test]
@@ -308,6 +485,21 @@ fn branch_ingress_prepends_and_recovery_returns_foreign_events_unchanged() {
         Err(SumEvent::Right(EventLayer::Owned(6)))
     );
     assert_eq!(
+        <Pair as RecoverEvent<u16, InRight<Here>>>::recover(SumEvent::Right(EventLayer::Owned(6))),
+        Ok(6)
+    );
+    assert_eq!(
+        <Pair as RecoverEvent<u16, InRight<Here>>>::recover(SumEvent::Left(EventLayer::Owned(5))),
+        Err(SumEvent::Left(EventLayer::Owned(5)))
+    );
+    // The addressed branch may still own the event in another of its lanes.
+    assert_eq!(
+        <Pair as RecoverEvent<u16, InRight<Here>>>::recover(SumEvent::Right(EventLayer::Inner(
+            User::new(SENDER, 7)
+        ))),
+        Err(SumEvent::Right(EventLayer::Inner(User::new(SENDER, 7))))
+    );
+    assert_eq!(
         <Pair as InjectEvent<u16, InRight<Here>>>::inject_at(8),
         SumEvent::Right(EventLayer::Owned(8))
     );
@@ -317,7 +509,8 @@ fn branch_ingress_prepends_and_recovery_returns_foreign_events_unchanged() {
 struct Journal {
     notes: Vec<(Vec<EventPathStep>, u32)>,
     corrupt_note: Option<u32>,
-    misrouted: Vec<Misrouted>,
+    misrouted: Vec<(Vec<EventPathStep>, Misrouted)>,
+    outer_misrouted: Vec<(Vec<EventPathStep>, OuterMisrouted)>,
 }
 
 impl Journal {
@@ -326,6 +519,7 @@ impl Journal {
             notes: Vec::new(),
             corrupt_note,
             misrouted: Vec::new(),
+            outer_misrouted: Vec::new(),
         }
     }
 }
@@ -359,7 +553,7 @@ impl<RootEvent, Path: EventPath> InterpretItem<Note, RootEvent, Path> for Journa
     }
 }
 
-impl<RootEvent> InterpretItem<Misrouted, RootEvent, Here> for Journal {
+impl<RootEvent, Path: EventPath> InterpretItem<Misrouted, RootEvent, Path> for Journal {
     fn interpret_item<'a>(
         &'a mut self,
         input: &'a mut Option<Misrouted>,
@@ -375,7 +569,29 @@ impl<RootEvent> InterpretItem<Misrouted, RootEvent, Here> for Journal {
             let Some(event) = input.take() else {
                 return;
             };
-            self.misrouted.push(event);
+            self.misrouted.push((steps::<Path>(), event));
+            *received = Some(ItemSettlement::Accepted(()));
+        }
+    }
+}
+
+impl<RootEvent, Path: EventPath> InterpretItem<OuterMisrouted, RootEvent, Path> for Journal {
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: &'a mut Option<OuterMisrouted>,
+        received: &'a mut Option<<OuterMisrouted as behavior::ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        OuterMisrouted: 'a,
+    {
+        async move {
+            if received.is_some() {
+                return;
+            }
+            let Some(event) = input.take() else {
+                return;
+            };
+            self.outer_misrouted.push((steps::<Path>(), event));
             *received = Some(ItemSettlement::Accepted(()));
         }
     }
@@ -469,6 +685,44 @@ async fn left_corruption_leaves_every_right_item_unattempted() {
 }
 
 #[tokio::test]
+async fn corruption_before_a_whole_sum_leaves_both_of_its_branches_unattempted() {
+    let sends = SumSends::new(
+        InterpreterRequests::one(Note(1)),
+        SumSends::new(
+            InterpreterRequests::new(vec![Note(2), Note(3)]),
+            InterpreterRequests::one(Note(4)),
+        ),
+    );
+    let mut journal = Journal::new(Some(1));
+    let mut progress = Some(InterpretationProgress::Original(sends));
+    <SumSends<InterpreterRequests<Note>, NoteSums> as InterpretSends<Journal, (), Here>>::interpret(
+        &mut progress,
+        &mut journal,
+    )
+    .await;
+    let Some(InterpretationProgress::Completed(interpretation)) = progress else {
+        panic!("a corrupt earlier owner must still settle the later sum");
+    };
+    assert_eq!(journal.notes, [(vec![EventPathStep::InLeft], 1)]);
+    assert_eq!(
+        interpretation,
+        Interpretation::Corrupt(SumSends::new(
+            vec![SettledItem::Attempted(ItemSettlement::Corrupt {
+                item: Note(1),
+                fault: InterpreterFault::CorruptTraversal,
+            })],
+            SumSends::new(
+                vec![
+                    SettledItem::Unattempted(Note(2)),
+                    SettledItem::Unattempted(Note(3)),
+                ],
+                vec![SettledItem::Unattempted(Note(4))],
+            ),
+        ))
+    );
+}
+
+#[tokio::test]
 async fn right_corruption_retains_the_completed_left_prefix() {
     let mut journal = Journal::new(Some(3));
     let interpretation = interpret_at::<Here>(
@@ -517,12 +771,94 @@ async fn the_interpreter_receives_the_complete_misrouted_event() {
     );
     assert_eq!(
         journal.misrouted,
-        [MisroutedSumEvent::Right(User::new(
-            SENDER,
-            "orphan".to_owned()
-        ))]
+        [(
+            vec![],
+            MisroutedSumEvent::Right(User::new(SENDER, "orphan".to_owned()))
+        )]
     );
     assert!(journal.notes.is_empty());
+}
+
+/// Interpret the complete actions of one nested step against `journal`.
+async fn settle_nested(actions: BehaviorActed<Nested>, journal: &mut Journal) -> behavior::Become {
+    let actions = actions.expect("the nested step is lawful");
+    let mut progress = Some(InterpretationProgress::Original(actions));
+    Actions::interpret::<Journal, <Nested as Behavior>::Event, Here>(&mut progress, journal).await;
+    let Some(InterpretationProgress::Completed(Interpretation::Complete(settlement))) = progress
+    else {
+        panic!("every nested effect must be accepted");
+    };
+    settlement.become_
+}
+
+#[tokio::test]
+async fn a_nested_sum_runs_its_live_leaf_and_settles_each_level_at_its_own_path() {
+    let user = |message: NestedMessage| UserEvent::user(SENDER, message);
+    let left_right = vec![EventPathStep::InLeft, EventPathStep::InRight];
+    let mut journal = Journal::new(None);
+    let mut sum = Nested::Left(Sum::Right(Ledger {
+        entries: Vec::new(),
+    }));
+
+    let started = initialize(&mut sum);
+    assert_eq!(settle_nested(started, &mut journal).await, Step::Continue);
+    assert_eq!(journal.notes, []);
+
+    let recorded = delegate_transition(
+        &mut sum,
+        user(SumMessage::Left(SumMessage::Right("a".to_owned()))),
+    );
+    assert_eq!(settle_nested(recorded, &mut journal).await, Step::Continue);
+    assert_eq!(journal.notes, [(left_right.clone(), 1)]);
+
+    // The inner sum is live, but its left leaf is not.
+    let inner = delegate_transition(&mut sum, user(SumMessage::Left(SumMessage::Left(9))));
+    assert_eq!(settle_nested(inner, &mut journal).await, Step::Continue);
+    // The outer right branch is not live.
+    let outer = delegate_transition(&mut sum, user(SumMessage::Right(21)));
+    assert_eq!(settle_nested(outer, &mut journal).await, Step::Continue);
+    assert_eq!(
+        journal.misrouted,
+        [(
+            vec![EventPathStep::InLeft],
+            MisroutedSumEvent::Left(User::new(SENDER, 9))
+        )]
+    );
+    assert_eq!(
+        journal.outer_misrouted,
+        [(vec![], MisroutedSumEvent::Right(User::new(SENDER, 21)))]
+    );
+
+    let failed = delegate_transition(
+        &mut sum,
+        user(SumMessage::Left(SumMessage::Right(String::new()))),
+    );
+    assert_eq!(failed, Err(SumError::Left(SumError::Right(EmptyEntry))));
+
+    // Neither misrouted event nor the failure changed the live ledger.
+    let stopped = delegate_transition(
+        &mut sum,
+        user(SumMessage::Left(SumMessage::Right("stop".to_owned()))),
+    );
+    assert_eq!(
+        settle_nested(stopped, &mut journal).await,
+        Step::Stop(behavior::Stopped)
+    );
+    assert_eq!(journal.notes, [(left_right.clone(), 1), (left_right, 2)]);
+
+    let mut journal = Journal::new(None);
+    let mut sum = Nested::Right(Account { opening: Some(34) });
+    let opened = initialize(&mut sum);
+    assert_eq!(settle_nested(opened, &mut journal).await, Step::Continue);
+    let paid = delegate_transition(&mut sum, user(SumMessage::Right(55)));
+    assert_eq!(settle_nested(paid, &mut journal).await, Step::Continue);
+    assert_eq!(
+        journal.notes,
+        [
+            (vec![EventPathStep::InRight], 34),
+            (vec![EventPathStep::InRight], 55)
+        ]
+    );
 }
 
 /// A source action whose result returns to its emitting owner.
@@ -581,18 +917,95 @@ where
     }
 }
 
+/// Refuses every offered source input and returns it unchanged.
+struct ClosedMailbox;
+
+impl<Source> SourceAdmission<LookupRoot, Source, ActionItemResult<Lookup>> for ClosedMailbox
+where
+    LookupRoot: EventIngress<Source, ActionItemResult<Lookup>>,
+{
+    fn admit_source(
+        &mut self,
+        input: &mut Option<ActionItemResult<Lookup>>,
+        reply: &mut Option<Result<(), ActionItemResult<Lookup>>>,
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            if reply.is_none()
+                && let Some(input) = input.take()
+            {
+                *reply = Some(Err(input));
+            }
+        }
+    }
+}
+
+/// Answers every lookup with ten times its key.
+struct Lookups;
+
+impl<RootEvent, Path> InterpretItem<Lookup, RootEvent, Path> for Lookups {
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: &'a mut Option<Lookup>,
+        received: &'a mut Option<<Lookup as behavior::ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        Lookup: 'a,
+    {
+        async move {
+            if received.is_none()
+                && let Some(lookup) = input.take()
+            {
+                *received = Some(ItemSettlement::Accepted(lookup.0 * 10));
+            }
+        }
+    }
+}
+
+type LookupSends = SumSends<SourceActions<Lookup>, SourceActions<Lookup>>;
 type LookupSettlements = SumSends<SourceSettlements<Lookup>, SourceSettlements<Lookup>>;
 
-async fn offer_once(
-    settlements: LookupSettlements,
-    mailbox: &mut Mailbox,
-) -> SourceCustody<LookupSettlements> {
-    let mut progress = Some(SourceProgress::Original(settlements));
-    <LookupSettlements as SourceSettlementCustody<Mailbox, LookupRoot, Inside<Here>>>::prepare_source(&mut progress);
-    if let Some(SourceProgress::Offering(custody)) = &mut progress {
-        <LookupSettlements as SourceSettlementCustody<Mailbox, LookupRoot, Inside<Here>>>::offer_next_to_source(custody, mailbox).await;
+/// Interpret the lookups emitted by both branches.
+async fn settle_lookups(
+    left: impl IntoIterator<Item = u8>,
+    right: impl IntoIterator<Item = u8>,
+) -> LookupSettlements {
+    let mut sends = LookupSends::empty();
+    for key in left {
+        sends.send::<_, InLeft<behavior::Own>>(Lookup(key));
     }
-    <LookupSettlements as SourceSettlementCustody<Mailbox, LookupRoot, Inside<Here>>>::finish_source(&mut progress);
+    for key in right {
+        sends.send::<_, InRight<behavior::Own>>(Lookup(key));
+    }
+    let mut progress = Some(InterpretationProgress::Original(sends));
+    <LookupSends as InterpretSends<Lookups, LookupRoot, Inside<Here>>>::interpret(
+        &mut progress,
+        &mut Lookups,
+    )
+    .await;
+    let Some(InterpretationProgress::Completed(Interpretation::Complete(settlements))) = progress
+    else {
+        panic!("every lookup must settle");
+    };
+    settlements
+}
+
+fn found(value: u8) -> ActionItemResult<Lookup> {
+    SettledItem::Attempted(ItemSettlement::Accepted(value))
+}
+
+async fn offer_once<Settlements, Host>(
+    settlements: Settlements,
+    host: &mut Host,
+) -> SourceCustody<Settlements>
+where
+    Settlements: SourceSettlementCustody<Host, LookupRoot, Inside<Here>>,
+{
+    let mut progress = Some(SourceProgress::Original(settlements));
+    Settlements::prepare_source(&mut progress);
+    if let Some(SourceProgress::Offering(custody)) = &mut progress {
+        Settlements::offer_next_to_source(custody, host).await;
+    }
+    Settlements::finish_source(&mut progress);
     let Some(SourceProgress::Completed(custody)) = progress else {
         panic!("one source offer must complete");
     };
@@ -601,42 +1014,7 @@ async fn offer_once(
 
 #[tokio::test]
 async fn identical_branch_source_actions_return_to_their_own_branch() {
-    struct Lookups;
-    impl<RootEvent, Path> InterpretItem<Lookup, RootEvent, Path> for Lookups {
-        fn interpret_item<'a>(
-            &'a mut self,
-            input: &'a mut Option<Lookup>,
-            received: &'a mut Option<<Lookup as behavior::ActionItem>::Reply>,
-        ) -> impl Future<Output = ()> + Send + 'a
-        where
-            Lookup: 'a,
-        {
-            async move {
-                if received.is_none()
-                    && let Some(lookup) = input.take()
-                {
-                    *received = Some(ItemSettlement::Accepted(lookup.0 * 10));
-                }
-            }
-        }
-    }
-
-    let mut sends =
-        <SumSends<SourceActions<Lookup>, SourceActions<Lookup>> as SendEffects>::empty();
-    sends.send::<_, InLeft<behavior::Own>>(Lookup(1));
-    sends.send::<_, InRight<behavior::Own>>(Lookup(2));
-    let mut progress = Some(InterpretationProgress::Original(sends));
-    <SumSends<SourceActions<Lookup>, SourceActions<Lookup>> as InterpretSends<
-        Lookups,
-        LookupRoot,
-        Inside<Here>,
-    >>::interpret(&mut progress, &mut Lookups)
-    .await;
-    let Some(InterpretationProgress::Completed(Interpretation::Complete(settlements))) = progress
-    else {
-        panic!("both lookups must settle");
-    };
-
+    let settlements = settle_lookups([1], [2]).await;
     let mut mailbox = Mailbox {
         admitted: Vec::new(),
     };
@@ -649,19 +1027,81 @@ async fn identical_branch_source_actions_return_to_their_own_branch() {
     let SourceCustody::Exhausted(residual) = offer_once(residual, &mut mailbox).await else {
         panic!("no source result remains");
     };
-    assert!(residual.left.into_inputs().is_empty());
-    assert!(residual.right.into_inputs().is_empty());
+    let left_inputs = residual.left.into_inputs();
+    let right_inputs = residual.right.into_inputs();
+    assert_eq!(left_inputs, []);
+    assert_eq!(right_inputs, []);
     assert_eq!(
         mailbox.admitted,
         [
-            EventLayer::Inner(SumEvent::Left(LookupEvent::Returned(
-                SettledItem::Attempted(ItemSettlement::Accepted(10))
-            ))),
-            EventLayer::Inner(SumEvent::Right(LookupEvent::Returned(
-                SettledItem::Attempted(ItemSettlement::Accepted(20))
-            ))),
+            EventLayer::Inner(SumEvent::Left(LookupEvent::Returned(found(10)))),
+            EventLayer::Inner(SumEvent::Right(LookupEvent::Returned(found(20)))),
         ]
     );
+}
+
+#[tokio::test]
+async fn closed_admission_returns_every_source_input_in_its_own_branch() {
+    let settlements = settle_lookups([1, 2], [3]).await;
+    let SourceCustody::Closed(residual) = offer_once(settlements, &mut ClosedMailbox).await else {
+        panic!("the left branch meets closed admission");
+    };
+    let left_inputs = residual.left.into_inputs();
+    let right_inputs = residual.right.into_inputs();
+    assert_eq!(left_inputs, [found(10), found(20)]);
+    assert_eq!(right_inputs, [found(30)]);
+
+    let settlements = settle_lookups([], [4, 5]).await;
+    let SourceCustody::Closed(residual) = offer_once(settlements, &mut ClosedMailbox).await else {
+        panic!("the right branch meets closed admission after an exhausted left");
+    };
+    let left_inputs = residual.left.into_inputs();
+    let right_inputs = residual.right.into_inputs();
+    assert_eq!(left_inputs, []);
+    assert_eq!(right_inputs, [found(40), found(50)]);
+}
+
+#[tokio::test]
+async fn settlements_without_a_live_source_are_retained_in_their_own_branch() {
+    let results: SumSends<NoteResults, NoteResults> = SumSends::new(
+        vec![accepted(), SettledItem::Unattempted(Note(2))],
+        vec![SettledItem::Unattempted(Note(3)), accepted()],
+    );
+    let SourceCustody::Retained(residual) = offer_once(results, &mut ClosedMailbox).await else {
+        panic!("unattempted notes require terminal custody");
+    };
+    assert_eq!(
+        residual,
+        SumSends::new(
+            vec![SettledItem::Unattempted(Note(2))],
+            vec![SettledItem::Unattempted(Note(3))],
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_retained_left_branch_does_not_withhold_the_right_source_input() {
+    let lookups = settle_lookups([], [6]).await.right;
+    let settlements = SumSends::new(vec![SettledItem::Unattempted(Note(1))], lookups);
+    let mut mailbox = Mailbox {
+        admitted: Vec::new(),
+    };
+    let SourceCustody::Admitted(residual) = offer_once(settlements, &mut mailbox).await else {
+        panic!("the right result is admitted past the retained left branch");
+    };
+    assert_eq!(residual.left, [SettledItem::Unattempted(Note(1))]);
+    assert_eq!(
+        mailbox.admitted,
+        [EventLayer::Inner(SumEvent::Right(LookupEvent::Returned(
+            found(60)
+        )))]
+    );
+    let SourceCustody::Retained(residual) = offer_once(residual, &mut mailbox).await else {
+        panic!("only the retained left branch remains");
+    };
+    let right_inputs = residual.right.into_inputs();
+    assert_eq!(residual.left, [SettledItem::Unattempted(Note(1))]);
+    assert_eq!(right_inputs, []);
 }
 
 #[tokio::test]
