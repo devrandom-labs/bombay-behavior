@@ -1,9 +1,12 @@
 //! Owned operational diagnostics emitted by one fixed supervisor.
 
+use std::sync::Arc;
+
 use crate::composition::replies::ReplyRoutes;
 
 use behavior::{
-    ActionItemResult, Behavior, BehaviorAddr, EndpointAddress, InterpreterFault, Protocol,
+    ActionItemResult, Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient,
+    InterpreterFault, Protocol,
 };
 
 use crate::{
@@ -14,7 +17,7 @@ use crate::{
 use behavior::ChildInputReason;
 
 use super::restart::RecoveryDenialReason;
-use super::{FixedSupervisorEvent, PrepareWorkers, WorkerPreparation};
+use super::{FixedSupervisorEvent, RosterPreparation, WorkerPreparation};
 use crate::templates::roster::RoleName;
 use crate::worker::PreparedWorker;
 use crate::worker::WorkerSource;
@@ -34,12 +37,14 @@ pub enum FixedDiagnostic<
     Source: WorkerSource<Role, Worker, Plan>,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedRecipient<Worker::Protocol>: Send,
 {
     /// The exact initial StableProxy operation could not make its worker ready.
     ProxyOutcomeFailed(ProxyOutcomeFailure<Role, Worker, Plan>),
     /// An exact replacement input was rejected and returned complete.
     ProxyInputRejected(ProxyInputFailure<Role, Worker, Plan>),
-    /// An operating recovery could not prepare every selected worker.
+    /// Initial or recovery preparation left a selected role without its worker,
+    /// or left a prepared worker without its role.
     WorkerPreparationFailed(
         WorkerPreparationFailure<
             Role,
@@ -62,7 +67,7 @@ pub enum FixedDiagnostic<
             Role,
             Worker,
             Plan,
-            ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+            ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
             WorkerPreparation<Source, Role, Worker, Plan>,
             StatusReplies,
             CapabilityReplies,
@@ -75,10 +80,25 @@ pub struct WorkerUnavailable<Role, Worker>
 where
     Worker: Behavior,
 {
-    role: RoleName<Role>,
-    sender: BehaviorAddr<Worker>,
-    phase: ProxyPhase,
-    command: <Worker::Protocol as Protocol>::Msg,
+    pub(super) role: RoleName<Role>,
+    pub(super) sender: BehaviorAddr<Worker>,
+    pub(super) phase: ProxyPhase,
+    pub(super) command: <Worker::Protocol as Protocol>::Msg,
+}
+
+/// Owned parts of one [`WorkerUnavailable`] command.
+pub struct WorkerUnavailableParts<Role, Worker>
+where
+    Worker: Behavior,
+{
+    /// Semantic role shared with the supervisor that still declares it.
+    pub role: Arc<Role>,
+    /// Original command sender.
+    pub sender: BehaviorAddr<Worker>,
+    /// Exact StableProxy phase that rejected the command.
+    pub phase: ProxyPhase,
+    /// Complete undelivered service command.
+    pub command: <Worker::Protocol as Protocol>::Msg,
 }
 
 impl<Role, Worker> WorkerUnavailable<Role, Worker>
@@ -99,15 +119,21 @@ where
         }
     }
 
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        RoleName<Role>,
-        BehaviorAddr<Worker>,
-        ProxyPhase,
-        <Worker::Protocol as Protocol>::Msg,
-    ) {
-        (self.role, self.sender, self.phase, self.command)
+    /// Transfer every part of the undelivered command to its new owner.
+    #[must_use]
+    pub fn into_parts(self) -> WorkerUnavailableParts<Role, Worker> {
+        WorkerUnavailableParts {
+            role: self.role.into_role(),
+            sender: self.sender,
+            phase: self.phase,
+            command: self.command,
+        }
+    }
+
+    /// Transfer only the complete undelivered service command.
+    #[must_use]
+    pub fn into_command(self) -> <Worker::Protocol as Protocol>::Msg {
+        self.command
     }
 
     /// Inspect the semantic role whose worker was unavailable.
@@ -274,9 +300,8 @@ where
     }
 }
 
-enum PreparationFailureState<Role, Worker, Plan, WorkerRejection, SourceRejection> {
+enum PreparationFailureState<Role, WorkerRejection, SourceRejection> {
     WorkerRejected {
-        prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
         failed_role: RoleName<Role>,
         reason: WorkerRejection,
         remaining: Vec<RoleName<Role>>,
@@ -290,19 +315,22 @@ enum PreparationFailureState<Role, Worker, Plan, WorkerRejection, SourceRejectio
         remaining: Vec<RoleName<Role>>,
     },
     Unattempted(Vec<RoleName<Role>>),
+    ProxyStopped,
 }
 
-/// Complete operating worker-preparation failure emitted by a fixed supervisor.
+/// Complete worker-preparation failure emitted by a fixed supervisor.
 ///
 /// The worker source is not stored here. It returns separately to the
 /// supervisor's recovery policy. Semantic roles are exposed by reference so
 /// they need not implement `Clone`.
 pub struct WorkerPreparationFailure<Role, Worker, Plan, WorkerRejection, SourceRejection> {
     trigger: RoleName<Role>,
-    state: PreparationFailureState<Role, Worker, Plan, WorkerRejection, SourceRejection>,
+    /// Workers that no stable proxy received, in selection order.
+    pub(super) prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+    state: PreparationFailureState<Role, WorkerRejection, SourceRejection>,
 }
 
-/// Exact borrowed reason for one operating worker-preparation failure.
+/// Exact borrowed reason for one initial or recovery preparation failure.
 pub enum WorkerPreparationFailureReason<'a, Role, WorkerRejection, SourceRejection> {
     /// The source accepted the request but rejected one selected worker.
     WorkerRejected {
@@ -317,6 +345,13 @@ pub enum WorkerPreparationFailureReason<'a, Role, WorkerRejection, SourceRejecti
     InterpreterFault(InterpreterFault),
     /// Product interpretation stopped before attempting the request.
     Unattempted,
+    /// The source prepared every selected worker, but the stable proxy of at
+    /// least one selected role had already stopped.
+    ///
+    /// [`WorkerPreparationFailure::prepared`] keeps each worker left unused. In
+    /// an initial roster those are the workers of the stopped proxies only; a
+    /// recovery is refused whole, so all of its workers remain.
+    ProxyStopped,
 }
 
 impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
@@ -331,8 +366,8 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
     ) -> Self {
         Self {
             trigger,
+            prepared,
             state: PreparationFailureState::WorkerRejected {
-                prepared,
                 failed_role,
                 reason,
                 remaining,
@@ -347,6 +382,7 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
     ) -> Self {
         Self {
             trigger,
+            prepared: Vec::new(),
             state: PreparationFailureState::SourceRejected { reason, remaining },
         }
     }
@@ -358,6 +394,7 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
     ) -> Self {
         Self {
             trigger,
+            prepared: Vec::new(),
             state: PreparationFailureState::InterpreterFault { fault, remaining },
         }
     }
@@ -365,11 +402,24 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
     pub(super) fn unattempted(trigger: RoleName<Role>, remaining: Vec<RoleName<Role>>) -> Self {
         Self {
             trigger,
+            prepared: Vec::new(),
             state: PreparationFailureState::Unattempted(remaining),
         }
     }
 
-    /// Inspect the recovery-triggering semantic role.
+    pub(super) const fn proxy_stopped(
+        trigger: RoleName<Role>,
+        prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+    ) -> Self {
+        Self {
+            trigger,
+            prepared,
+            state: PreparationFailureState::ProxyStopped,
+        }
+    }
+
+    /// Inspect the recovery trigger, or the first initial role that the failure
+    /// left without a started worker.
     #[must_use]
     pub fn role(&self) -> &Role {
         self.trigger.role()
@@ -396,22 +446,30 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
                 WorkerPreparationFailureReason::InterpreterFault(*fault)
             }
             PreparationFailureState::Unattempted(_) => WorkerPreparationFailureReason::Unattempted,
+            PreparationFailureState::ProxyStopped => WorkerPreparationFailureReason::ProxyStopped,
         }
     }
 
-    /// Inspect every worker prepared before the failure in selection order.
+    /// Inspect every prepared worker that was not started, in selection order.
+    ///
+    /// A deferred roster that retires only its failed members still starts each
+    /// prepared worker whose dormant proxy is live. The worker of a role whose
+    /// proxy already stopped remains here.
     pub fn prepared(
         &self,
     ) -> impl ExactSizeIterator<Item = (&Role, &WorkerSubmission<Worker, Plan>)> {
-        let prepared = match &self.state {
-            PreparationFailureState::WorkerRejected { prepared, .. } => prepared.as_slice(),
-            PreparationFailureState::SourceRejected { .. }
-            | PreparationFailureState::InterpreterFault { .. }
-            | PreparationFailureState::Unattempted(_) => &[],
-        };
-        prepared
+        self.prepared
             .iter()
             .map(|prepared| (prepared.role.role(), &prepared.submission))
+    }
+
+    /// Transfer every worker inspected by [`Self::prepared`] to its new owner.
+    pub fn into_prepared(
+        self,
+    ) -> impl ExactSizeIterator<Item = (Arc<Role>, WorkerSubmission<Worker, Plan>)> {
+        self.prepared
+            .into_iter()
+            .map(|prepared| (prepared.role.into_role(), prepared.submission))
     }
 
     /// Inspect every selected role left untouched after the failure.
@@ -419,8 +477,9 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
         let remaining = match &self.state {
             PreparationFailureState::WorkerRejected { remaining, .. }
             | PreparationFailureState::SourceRejected { remaining, .. }
-            | PreparationFailureState::InterpreterFault { remaining, .. } => remaining,
-            PreparationFailureState::Unattempted(remaining) => remaining,
+            | PreparationFailureState::InterpreterFault { remaining, .. }
+            | PreparationFailureState::Unattempted(remaining) => remaining.as_slice(),
+            PreparationFailureState::ProxyStopped => &[],
         };
         remaining.iter().map(RoleName::role)
     }

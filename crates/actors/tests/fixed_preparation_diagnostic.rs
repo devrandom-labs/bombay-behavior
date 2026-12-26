@@ -112,7 +112,8 @@ fn inspect_failure(
         WorkerPreparationFailureReason::InterpreterFault(
             InterpreterFault::MissingCapability | InterpreterFault::CorruptTraversal,
         )
-        | WorkerPreparationFailureReason::Unattempted => {}
+        | WorkerPreparationFailureReason::Unattempted
+        | WorkerPreparationFailureReason::ProxyStopped => {}
     }
 }
 

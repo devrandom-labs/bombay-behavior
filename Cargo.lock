@@ -54,6 +54,8 @@ dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",
  "proptest",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

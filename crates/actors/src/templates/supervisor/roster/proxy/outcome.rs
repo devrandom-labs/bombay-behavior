@@ -1,5 +1,7 @@
 //! Exact StableProxy outcome correlation for fixed-roster members.
 
+use core::mem;
+
 use behavior::{Behavior, BehaviorAddr, ChildReport, CreationId, EndpointAddress};
 
 use crate::templates::proxy::InitialProxyReport;
@@ -11,6 +13,7 @@ use crate::{
 
 use super::super::StartupPlan;
 use super::super::member::{OnlineMember, RosterOwner};
+use super::super::shutdown::FixedProxyOwnership;
 use super::FixedRoster;
 use super::start::ProxyStartingMember;
 use super::stop::ProxyStoppingMember;
@@ -67,6 +70,35 @@ where
         pending
             .retain_report(report.report)
             .map_err(|outcome| ChildReport::new(report.child, outcome))
+    }
+
+    /// Accept the report a proxy still owed when it left the operating roster.
+    pub(in super::super) fn accept_retired_report(
+        &mut self,
+        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+    ) -> Result<(), ChildReport<ProxyOutcome<Worker, Plan>>> {
+        let Self::Operating(members) = self else {
+            return Err(report);
+        };
+        let Some(retained) = members.iter_mut().find_map(|member| match member {
+            RosterOwner::Retired { proxy, ownership } if proxy.accepts_child(report.child) => {
+                Some(ownership)
+            }
+            _ => None,
+        }) else {
+            return Err(report);
+        };
+        let ownership = mem::replace(retained, FixedProxyOwnership::Unavailable);
+        match ownership.accept_outcome(report.report) {
+            Ok(ownership) => {
+                *retained = ownership;
+                Ok(())
+            }
+            Err((ownership, outcome)) => {
+                *retained = ownership;
+                Err(ChildReport::new(report.child, outcome))
+            }
+        }
     }
 
     pub(in super::super) fn take_initial_outcome(

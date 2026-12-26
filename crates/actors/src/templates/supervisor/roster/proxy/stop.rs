@@ -1,7 +1,5 @@
 //! Exact fixed-member join for StableProxy shutdown settlement and proxy exit.
 
-use crate::composition::replies::ReplyRoutes;
-
 use core::ops::ControlFlow;
 
 use behavior::{
@@ -13,9 +11,10 @@ use crate::templates::proxy::ProxyOperationWitness;
 use crate::templates::roster::RoleName;
 use crate::{ChildStopped, ProxyInputResult, ProxyOperation, ProxyOperationId, StableProxy};
 
+use super::super::StartupPlan;
 use super::super::member::RosterOwner;
 use super::super::role::{MemberRole, RosterPosition};
-use super::super::{FixedSupervisorError, FixedSupervisorEvent, StartupPlan};
+use super::super::shutdown::FixedProxyOwnership;
 use super::FixedRoster;
 
 enum ProxyShutdown<Worker, Plan>
@@ -28,6 +27,51 @@ where
     Dispatched(ProxyOperationWitness),
     Accepted(ProxyOperationId),
     Rejected(ProxyInputResult<behavior::Here, Worker, Plan>),
+}
+
+/// What one exact proxy exit meant to the roster.
+pub(in super::super) enum ProxyExit<Role> {
+    /// The exit still waits for the proxy's birth or shutdown settlement.
+    Retained,
+    /// The exit completed a retirement the supervisor requested.
+    Retired(RoleName<Role>),
+    /// A live proxy stopped although nobody asked it to.
+    Unrequested(RoleName<Role>),
+}
+
+/// One live proxy and everything its roster member still owns.
+pub(in super::super) struct ProxyCustody<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(in super::super) role: MemberRole<Role>,
+    pub(in super::super) creation: CreationId,
+    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+    pub(in super::super) ownership: FixedProxyOwnership<Worker, Plan>,
+}
+
+impl<Role, Worker, Plan> ProxyCustody<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    /// Retire a proxy that is already gone; it receives no shutdown request.
+    ///
+    /// Its member keeps settling the input the proxy left behind.
+    fn retire(
+        self,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    ) -> RosterOwner<Role, Worker, Plan> {
+        RosterOwner::Retired {
+            proxy: RetiredProxyMember::departed(self.role, stopped),
+            ownership: self.ownership,
+        }
+    }
 }
 
 pub(in super::super) struct RetiredProxyMember<Role, Worker, Plan>
@@ -255,6 +299,18 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
+    /// A proxy that stopped on its own.
+    pub(in super::super) const fn departed(
+        role: MemberRole<Role>,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+    ) -> Self {
+        Self {
+            role,
+            stopped,
+            rejected: None,
+        }
+    }
+
     pub(in super::super) fn role_name(&self) -> RoleName<Role> {
         self.role.name()
     }
@@ -283,97 +339,61 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(in super::super) fn accept_proxy_stop<
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies: ReplyRoutes,
-        CapabilityReplies: ReplyRoutes,
-    >(
-        self,
+    /// Apply one exact proxy exit, or leave the roster unchanged.
+    pub(in super::super) fn accept_proxy_stop(
+        &mut self,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
-    ) -> Result<
-        (Self, Option<RoleName<Role>>),
-        (
-            Self,
-            FixedSupervisorError<
-                Role,
-                Worker,
-                Plan,
-                PreparationStart,
-                PreparationReturn,
-                StatusReplies,
-                CapabilityReplies,
-            >,
-        ),
-    > {
-        match self {
-            Self::Operating(mut members) => {
-                let declaration = members.iter().position(|member| match member {
-                    RosterOwner::Stopping(stopping) => stopping.accepts_stop(&stopped),
-                    RosterOwner::Unrecovered(member) => member.accepts_stop(&stopped),
-                    RosterOwner::Starting(_)
-                    | RosterOwner::Online(_)
-                    | RosterOwner::Empty(_)
-                    | RosterOwner::Recovery(_)
-                    | RosterOwner::Retired(_) => false,
-                });
-                let declaration = match declaration {
-                    Some(declaration) => declaration,
-                    None => {
-                        let roster = Self::Operating(members);
-                        let input = FixedSupervisorEvent::ProxyStopped(stopped);
-                        return Err((roster, FixedSupervisorError::InputRejected { input }));
-                    }
-                };
-                let member = members.remove(declaration);
-                match member {
-                    RosterOwner::Stopping(stopping) => match stopping.accept_stop(stopped) {
-                        Ok(ControlFlow::Continue(stopping)) => {
-                            members.insert(declaration, RosterOwner::Stopping(stopping));
-                            Ok((Self::Operating(members), None))
-                        }
-                        Ok(ControlFlow::Break(retired)) => {
-                            let role = retired.role_name();
-                            members.insert(declaration, RosterOwner::Retired(retired));
-                            Ok((Self::Operating(members), Some(role)))
-                        }
-                        Err((stopping, stopped)) => {
-                            members.insert(declaration, RosterOwner::Stopping(stopping));
-                            let roster = Self::Operating(members);
-                            let input = FixedSupervisorEvent::ProxyStopped(stopped);
-                            Err((roster, FixedSupervisorError::InputRejected { input }))
-                        }
-                    },
-                    RosterOwner::Unrecovered(member) => match member.accept_stop(stopped) {
-                        Ok(ControlFlow::Continue(member)) => {
-                            members.insert(declaration, RosterOwner::Unrecovered(member));
-                            Ok((Self::Operating(members), None))
-                        }
-                        Ok(ControlFlow::Break(retired)) => {
-                            let role = retired.role_name();
-                            members.insert(declaration, RosterOwner::Retired(retired));
-                            Ok((Self::Operating(members), Some(role)))
-                        }
-                        Err((member, stopped)) => {
-                            members.insert(declaration, RosterOwner::Unrecovered(member));
-                            let roster = Self::Operating(members);
-                            let input = FixedSupervisorEvent::ProxyStopped(stopped);
-                            Err((roster, FixedSupervisorError::InputRejected { input }))
-                        }
-                    },
-                    member => {
-                        members.insert(declaration, member);
-                        let roster = Self::Operating(members);
-                        let input = FixedSupervisorEvent::ProxyStopped(stopped);
-                        Err((roster, FixedSupervisorError::InputRejected { input }))
-                    }
+    ) -> Option<ProxyExit<Role>> {
+        let (Self::Operating(owners)
+        | Self::CreatingInitialProxies(owners)
+        | Self::PreparingInitialWorkers { owners, .. }) = self
+        else {
+            return None;
+        };
+        let live = owners.iter().enumerate().find_map(|(declaration, owner)| {
+            let role = owner.live_proxy_role(stopped.child)?;
+            Some((declaration, role))
+        });
+        let Some((declaration, role)) = live else {
+            return owners.iter_mut().find_map(|owner| match owner {
+                RosterOwner::Starting(member) => member.retain_early_exit(stopped),
+                _ => None,
+            });
+        };
+        let (owner, exit) = match owners.remove(declaration) {
+            RosterOwner::Stopping(member) => match member.accept_stop(stopped) {
+                Ok(ControlFlow::Continue(member)) => {
+                    (RosterOwner::Stopping(member), Some(ProxyExit::Retained))
                 }
+                Ok(ControlFlow::Break(retired)) => (
+                    RosterOwner::retired(retired),
+                    Some(ProxyExit::Retired(role)),
+                ),
+                Err((member, _)) => (RosterOwner::Stopping(member), None),
+            },
+            RosterOwner::Unrecovered(member) => match member.accept_stop(stopped) {
+                Ok(ControlFlow::Continue(member)) => {
+                    (RosterOwner::Unrecovered(member), Some(ProxyExit::Retained))
+                }
+                Ok(ControlFlow::Break(retired)) => (
+                    RosterOwner::retired(retired),
+                    Some(ProxyExit::Retired(role)),
+                ),
+                Err((member, _)) => (RosterOwner::Unrecovered(member), None),
+            },
+            RosterOwner::Recovery(mut recovery) => {
+                let departed = recovery.release_participant(stopped.child);
+                owners.insert(declaration, RosterOwner::Recovery(recovery));
+                let custody = departed?;
+                (custody.retire(stopped), Some(ProxyExit::Unrequested(role)))
             }
-            roster => {
-                let input = FixedSupervisorEvent::ProxyStopped(stopped);
-                Err((roster, FixedSupervisorError::InputRejected { input }))
-            }
-        }
+            owner => match owner.into_custody() {
+                Ok(custody) => (custody.retire(stopped), Some(ProxyExit::Unrequested(role))),
+                Err(owner) => (owner, None),
+            },
+        };
+        owners.insert(declaration, owner);
+        exit
     }
 }
 

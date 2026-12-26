@@ -2,22 +2,19 @@
 
 use core::ops::ControlFlow;
 
-use behavior::{
-    ActionItemResult, Behavior, BehaviorAddr, ChildReport, CreationId, CreationKind,
-    EndpointAddress, ItemSettlement, SettledItem,
-};
+use behavior::{Behavior, BehaviorAddr, ChildReport, CreationId, CreationKind, EndpointAddress};
 
 use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::templates::roster::RoleName;
-use crate::templates::worker::WorkerPreparationExpectation;
-use crate::worker::{PrepareWorkers, WorkerSource};
 use crate::{
     ChildStopped, ProxyInputResult, ProxyOperation, ProxyOutcome, StableProxy, WorkerAttempt,
 };
 
 use super::super::StartupPlan;
 use super::super::protocol::{MemberStatus, UnavailablePhase};
-use super::super::proxy::{ProxyCreationSettlement, ProxyStoppingMember, RetiredProxyMember};
+use super::super::proxy::{
+    ProxyBirthResolution, ProxyCreationSettlement, ProxyStoppingMember, RetiredProxyMember,
+};
 use super::super::recovery::{ReplacementResponse, WorkerReplacement};
 use super::super::role::{MemberRole, RosterPosition};
 
@@ -30,8 +27,9 @@ where
 {
     AwaitingProxyBirth {
         role: MemberRole<Role>,
-        witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        creation: CreationId,
+        ownership: FixedProxyOwnership<Worker, Plan>,
+        exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
     Proxy {
         proxy: ControlFlow<
@@ -39,14 +37,13 @@ where
             ProxyStoppingMember<Role, Worker, Plan>,
         >,
         ownership: FixedProxyOwnership<Worker, Plan>,
-        preparation: Option<WorkerPreparationExpectation>,
     },
     #[expect(dead_code, reason = "retained until supervisor retirement")]
     AbsentProxy {
         role: MemberRole<Role>,
-        witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        ownership: FixedProxyOwnership<Worker, Plan>,
         settlement: Option<ProxyCreationSettlement<Worker, Plan>>,
+        exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
 }
 
@@ -186,18 +183,11 @@ where
                 ..
             } => !proxy.crashed(),
             Self::Proxy {
-                proxy: ControlFlow::Break(_),
-                preparation: Some(_),
-                ..
-            } => true,
-            Self::Proxy {
                 proxy: ControlFlow::Break(proxy),
                 ownership: FixedProxyOwnership::Initial { pending, .. },
-                preparation: None,
             } => pending.awaits_settlement() || (!proxy.crashed() && pending.awaits_return()),
             Self::Proxy {
                 proxy: ControlFlow::Break(_),
-                preparation: None,
                 ..
             }
             | Self::AbsentProxy { .. } => false,
@@ -211,28 +201,73 @@ where
     ) -> bool {
         matches!(
             self,
-            Self::AwaitingProxyBirth { operation, .. }
-                if operation.creation() == creation && kind == CreationKind::Birth
+            Self::AwaitingProxyBirth { creation: pending, .. }
+                if *pending == creation && kind == CreationKind::Birth
         )
     }
 
-    pub(in super::super) fn into_awaiting_proxy(
+    /// Settle the one birth this member awaits, or leave any other member alone.
+    ///
+    /// A proxy that stopped before its birth committed is already gone, so it
+    /// retires here and receives no shutdown request.
+    pub(in super::super) fn settle_birth(
         self,
-    ) -> Result<
-        (
-            MemberRole<Role>,
-            ProxyOperationWitness,
-            ProxyOperation<behavior::Here, Worker, Plan>,
-        ),
-        Self,
-    > {
+        birth: ProxyBirthResolution<Worker, Plan>,
+    ) -> (Self, Option<ProxyOperation<behavior::Here, Worker, Plan>>) {
+        let Self::AwaitingProxyBirth {
+            role,
+            creation,
+            ownership,
+            exit,
+        } = self
+        else {
+            return (self, None);
+        };
+        match (birth, exit) {
+            (ProxyBirthResolution::Committed(_), Some(stopped)) => (
+                Self::Proxy {
+                    proxy: ControlFlow::Break(RetiredProxyMember::departed(role, stopped)),
+                    ownership,
+                },
+                None,
+            ),
+            (ProxyBirthResolution::Committed(proxy), None) => {
+                let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
+                (
+                    Self::Proxy {
+                        proxy: ControlFlow::Continue(proxy),
+                        ownership,
+                    },
+                    Some(shutdown),
+                )
+            }
+            (ProxyBirthResolution::Rejected(settlement), exit) => (
+                Self::AbsentProxy {
+                    role,
+                    ownership,
+                    settlement: Some(settlement),
+                    exit,
+                },
+                None,
+            ),
+        }
+    }
+
+    /// End the wait for a birth that Bombay returned with its complete batch.
+    pub(in super::super) fn abandon_birth(self) -> Self {
         match self {
             Self::AwaitingProxyBirth {
                 role,
-                witness,
-                operation,
-            } => Ok((role, witness, operation)),
-            member => Err(member),
+                ownership,
+                exit,
+                ..
+            } => Self::AbsentProxy {
+                role,
+                ownership,
+                settlement: None,
+                exit,
+            },
+            member => member,
         }
     }
 
@@ -241,38 +276,21 @@ where
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
         match self {
-            Self::Proxy {
-                proxy,
-                ownership,
-                preparation,
-            } => {
+            Self::Proxy { proxy, ownership } => {
                 let (proxy, settlement) = match proxy {
                     ControlFlow::Continue(proxy) => match proxy.accept_operation(settlement) {
                         Ok(proxy) => {
-                            return Ok(Self::Proxy {
-                                proxy,
-                                ownership,
-                                preparation,
-                            });
+                            return Ok(Self::Proxy { proxy, ownership });
                         }
                         Err((proxy, settlement)) => (ControlFlow::Continue(proxy), settlement),
                     },
                     proxy @ ControlFlow::Break(_) => (proxy, settlement),
                 };
                 match ownership.accept_input(settlement) {
-                    Ok(ownership) => Ok(Self::Proxy {
-                        proxy,
-                        ownership,
-                        preparation,
-                    }),
-                    Err((ownership, settlement)) => Err((
-                        Self::Proxy {
-                            proxy,
-                            ownership,
-                            preparation,
-                        },
-                        settlement,
-                    )),
+                    Ok(ownership) => Ok(Self::Proxy { proxy, ownership }),
+                    Err((ownership, settlement)) => {
+                        Err((Self::Proxy { proxy, ownership }, settlement))
+                    }
                 }
             }
             member => Err((member, settlement)),
@@ -298,22 +316,10 @@ where
         report: ChildReport<ProxyOutcome<Worker, Plan>>,
     ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker, Plan>>)> {
         match self {
-            Self::Proxy {
-                proxy,
-                ownership,
-                preparation,
-            } => match ownership.accept_outcome(report.report) {
-                Ok(ownership) => Ok(Self::Proxy {
-                    proxy,
-                    ownership,
-                    preparation,
-                }),
+            Self::Proxy { proxy, ownership } => match ownership.accept_outcome(report.report) {
+                Ok(ownership) => Ok(Self::Proxy { proxy, ownership }),
                 Err((ownership, outcome)) => Err((
-                    Self::Proxy {
-                        proxy,
-                        ownership,
-                        preparation,
-                    },
+                    Self::Proxy { proxy, ownership },
                     ChildReport::new(report.child, outcome),
                 )),
             },
@@ -325,13 +331,20 @@ where
         &self,
         stopped: &ChildStopped<BehaviorAddr<Worker>>,
     ) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::AwaitingProxyBirth {
+                creation,
+                exit: None,
+                ..
+            } => *creation == stopped.child,
             Self::Proxy {
                 proxy: ControlFlow::Continue(proxy),
                 ..
-            } if proxy.accepts_stop(stopped)
-        )
+            } => proxy.accepts_stop(stopped),
+            Self::AwaitingProxyBirth { .. } | Self::Proxy { .. } | Self::AbsentProxy { .. } => {
+                false
+            }
+        }
     }
 
     pub(in super::super) fn accept_stop(
@@ -339,21 +352,26 @@ where
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Result<Self, (Self, ChildStopped<BehaviorAddr<Worker>>)> {
         match self {
+            Self::AwaitingProxyBirth {
+                role,
+                creation,
+                ownership,
+                exit: None,
+            } => Ok(Self::AwaitingProxyBirth {
+                role,
+                creation,
+                ownership,
+                exit: Some(stopped),
+            }),
             Self::Proxy {
                 proxy: ControlFlow::Continue(proxy),
                 ownership,
-                preparation,
             } => match proxy.accept_stop(stopped) {
-                Ok(proxy) => Ok(Self::Proxy {
-                    proxy,
-                    ownership,
-                    preparation,
-                }),
+                Ok(proxy) => Ok(Self::Proxy { proxy, ownership }),
                 Err((proxy, stopped)) => Err((
                     Self::Proxy {
                         proxy: ControlFlow::Continue(proxy),
                         ownership,
-                        preparation,
                     },
                     stopped,
                 )),
@@ -361,112 +379,14 @@ where
             Self::Proxy {
                 proxy: ControlFlow::Break(proxy),
                 ownership,
-                preparation,
             } => Err((
                 Self::Proxy {
                     proxy: ControlFlow::Break(proxy),
                     ownership,
-                    preparation,
                 },
                 stopped,
             )),
             member => Err((member, stopped)),
-        }
-    }
-
-    pub(in super::super) fn accept_preparation_start<Source>(
-        self,
-        result: ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
-    ) -> Result<
-        ControlFlow<
-            (
-                Self,
-                ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
-            ),
-            Self,
-        >,
-        (
-            Self,
-            ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
-        ),
-    >
-    where
-        Source: WorkerSource<Role, Worker, Plan>,
-        Role: Send + Sync,
-        Worker: Send,
-    {
-        match self {
-            Self::Proxy {
-                proxy,
-                ownership,
-                preparation: Some(expected),
-            } if expected.accepts_issued(&result) => match result {
-                SettledItem::Attempted(ItemSettlement::Accepted(started)) => {
-                    match expected.accept_start(&started) {
-                        Ok(expected) => Ok(ControlFlow::Continue(Self::Proxy {
-                            proxy,
-                            ownership,
-                            preparation: Some(expected),
-                        })),
-                        Err(expected) => Err((
-                            Self::Proxy {
-                                proxy,
-                                ownership,
-                                preparation: Some(expected),
-                            },
-                            SettledItem::Attempted(ItemSettlement::Accepted(started)),
-                        )),
-                    }
-                }
-                result @ (SettledItem::Attempted(ItemSettlement::Corrupt { .. })
-                | SettledItem::Unattempted(_)) => Ok(ControlFlow::Break((
-                    Self::Proxy {
-                        proxy,
-                        ownership,
-                        preparation: None,
-                    },
-                    result,
-                ))),
-                SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => match reason {},
-                SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
-                    match prerequisite {}
-                }
-            },
-            member => Err((member, result)),
-        }
-    }
-
-    pub(in super::super) fn accept_preparation_return<Source>(
-        self,
-        returned: super::super::WorkerPreparation<Source, Role, Worker, Plan>,
-    ) -> Result<
-        (
-            Self,
-            super::super::WorkerPreparation<Source, Role, Worker, Plan>,
-        ),
-        (
-            Self,
-            super::super::WorkerPreparation<Source, Role, Worker, Plan>,
-        ),
-    >
-    where
-        Source: WorkerSource<Role, Worker, Plan>,
-        Worker: Send,
-    {
-        match self {
-            Self::Proxy {
-                proxy,
-                ownership,
-                preparation: Some(expected),
-            } if expected.accepts_return(&returned) => Ok((
-                Self::Proxy {
-                    proxy,
-                    ownership,
-                    preparation: None,
-                },
-                returned,
-            )),
-            member => Err((member, returned)),
         }
     }
 }
@@ -478,7 +398,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn accept_input(
+    pub(in super::super) fn accept_input(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
@@ -502,7 +422,7 @@ where
         }
     }
 
-    fn accept_outcome(
+    pub(in super::super) fn accept_outcome(
         self,
         outcome: ProxyOutcome<Worker, Plan>,
     ) -> Result<Self, (Self, ProxyOutcome<Worker, Plan>)> {

@@ -21,7 +21,7 @@ use behavior_actors::proxy::{
     ProxyPhase, ReplacementOutcome, StableProxy, WorkerStartResult,
 };
 use behavior_actors::supervisor::directory::DynamicSupervisorEvent;
-use behavior_actors::supervisor::roster::FixedSupervisorEvent;
+use behavior_actors::supervisor::roster::{EstablishedRoster, FixedSupervisorEvent};
 use behavior_actors::worker::{
     ImmediateStartup, InitializeWorker, StartWorker, StartupPlan, StartupRejection, WorkerAttempt,
     WorkerCreationRejection, WorkerInitializationFailure, WorkerInitializationOutcome,
@@ -125,7 +125,15 @@ fn supervisors_accept_their_stable_proxy_diagnostic_report() {
             (),
             Worker,
             Hydrate,
-            ActionItemResult<PrepareWorkers<Never, (), Worker, Hydrate>>,
+            ActionItemResult<
+                PrepareWorkers<
+                    Never,
+                    (),
+                    Worker,
+                    Hydrate,
+                    EstablishedRoster<(), <Worker as Behavior>::Protocol>,
+                >,
+            >,
             WorkerPreparation<Never, (), Worker, Hydrate>,
             ExactReplies,
             ExactReplies,

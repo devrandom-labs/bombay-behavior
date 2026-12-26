@@ -154,7 +154,12 @@ where
     }
 
     pub(super) fn unavailable(unavailable: WorkerUnavailable<Role, Worker>) -> Self {
-        let (role, sender, phase, command) = unavailable.into_parts();
+        let WorkerUnavailable {
+            role,
+            sender,
+            phase,
+            command,
+        } = unavailable;
         Self {
             role,
             change: FixedLifecycleChange::Unavailable {
@@ -169,6 +174,21 @@ where
         Self {
             role,
             change: FixedLifecycleChange::MemberRetired,
+        }
+    }
+
+    /// Take the undelivered service command, or return any other message whole.
+    pub fn into_unavailable(self) -> Result<WorkerUnavailable<Role, Worker>, Self> {
+        match self.change {
+            FixedLifecycleChange::Unavailable {
+                sender,
+                phase,
+                command,
+            } => Ok(WorkerUnavailable::new(self.role, sender, phase, command)),
+            change => Err(Self {
+                role: self.role,
+                change,
+            }),
         }
     }
 

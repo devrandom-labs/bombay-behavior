@@ -8,13 +8,13 @@ use behavior::{
 
 use crate::templates::roster::RoleName;
 use crate::templates::worker::{StopKind, stop_kind};
-use crate::worker::{PrepareWorkers, WorkerSource};
+use crate::worker::WorkerSource;
 use crate::{ChildStopped, ProxyOutcome, StableProxy, WorkerAttempt};
 
 use super::super::member::{OnlineMember, RosterOwner};
 use super::super::proxy::FixedRoster;
 use super::super::role::MemberRole;
-use super::super::{StartupPlan, Strategy};
+use super::super::{EstablishedRoster, RosterPreparation, StartupPlan, Strategy};
 use super::{
     PreparingRecovery, RecoveryParticipant, RecoveryPreparation, RecoveryRosterOwner,
     SupervisorRecovery,
@@ -380,7 +380,7 @@ where
         (
             SupervisorRecovery<Source, PreparationReturn>,
             FixedRoster<Role, Worker, Plan>,
-            PrepareWorkers<Source, Role, Worker, Plan>,
+            RosterPreparation<Source, Role, Worker, Plan>,
         ),
         (Self, RecoveryPreparation<Source>),
     >
@@ -391,6 +391,12 @@ where
     {
         let strategy = preparation.strategy();
         let Self { mut owners, member } = self;
+        let established = EstablishedRoster::from_live_proxies(
+            owners
+                .iter()
+                .flat_map(RosterOwner::live_proxies)
+                .chain([(&member.role, &member.proxy)]),
+        );
         let trigger = member.role.position();
         owners.sort_by_key(RosterOwner::last_roster_position);
         let (mut owners, before_trigger, after_trigger) = match strategy {
@@ -440,8 +446,13 @@ where
                 (before_trigger, Vec::new(), after_trigger)
             }
         };
-        let (recovery, selected, request) =
-            PreparingRecovery::begin(preparation, before_trigger, member, after_trigger);
+        let (recovery, selected, request) = PreparingRecovery::begin(
+            preparation,
+            before_trigger,
+            member,
+            after_trigger,
+            established,
+        );
         owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
             selected,
         )));

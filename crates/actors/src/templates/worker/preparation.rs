@@ -59,15 +59,16 @@ impl WorkerPreparationExpectation {
         }
     }
 
-    pub(in super::super) fn accepts_issued<Source, Role, Worker, Plan>(
+    pub(in super::super) fn accepts_issued<Source, Role, Worker, Plan, Context>(
         &self,
-        input: &ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        input: &ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan, Context>>,
     ) -> bool
     where
         Source: WorkerSource<Role, Worker, Plan>,
         Role: Send + Sync,
         Worker: Behavior + Send,
         Plan: StartupPlan,
+        Context: Send,
     {
         match self {
             Self::Issued(ticket) => preparation_start_accepts(input, ticket),
@@ -152,7 +153,10 @@ where
     type SourceRejection = Never;
 }
 
-/// One non-empty ordered request for replacement worker submissions.
+/// One non-empty ordered request for worker submissions.
+///
+/// `Context` is the evidence the issuing actor gives its source. It is `()`
+/// when the source needs only the selected roles.
 ///
 /// The request cannot report a prepared worker before its exact start is
 /// committed:
@@ -171,7 +175,7 @@ where
 /// }
 /// ```
 #[must_use = "worker preparation must settle or transfer outward"]
-pub struct PrepareWorkers<Source, Role, Worker, Plan>
+pub struct PrepareWorkers<Source, Role, Worker, Plan, Context = ()>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
@@ -179,6 +183,7 @@ where
 {
     ticket: PreparationTicket,
     source: Source,
+    context: Context,
     first: RoleName<Role>,
     remaining: Vec<RoleName<Role>>,
     worker: PhantomData<fn() -> Worker>,
@@ -207,7 +212,7 @@ impl WorkerPreparationStarted {
 /// submission, the returned pending request has a nonempty prepared prefix
 /// and can report only worker-specific rejection for later roles.
 #[must_use = "started worker preparation must settle or transfer outward"]
-pub struct StartingWorkerPreparation<Source, Role, Worker, Plan>
+pub struct StartingWorkerPreparation<Source, Role, Worker, Plan, Context = ()>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
@@ -215,13 +220,15 @@ where
 {
     ticket: PreparationTicket,
     source: Source,
+    context: Context,
     first: RoleName<Role>,
     remaining: Vec<RoleName<Role>>,
     worker: PhantomData<fn() -> Worker>,
     plan: PhantomData<fn() -> Plan>,
 }
 
-impl<Source, Role, Worker, Plan> StartingWorkerPreparation<Source, Role, Worker, Plan>
+impl<Source, Role, Worker, Plan, Context>
+    StartingWorkerPreparation<Source, Role, Worker, Plan, Context>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
@@ -233,6 +240,18 @@ where
         (&mut self.source, self.first.role())
     }
 
+    /// Borrow what the issuing actor knew when it requested this preparation.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Borrow the source and selected role together with the issuing actor's context.
+    #[must_use]
+    pub fn source_role_and_context(&mut self) -> (&mut Source, &Role, &Context) {
+        (&mut self.source, self.first.role(), &self.context)
+    }
+
     /// Accept the first submission and advance or complete the ordered group.
     #[must_use]
     pub fn accept(
@@ -240,11 +259,12 @@ where
         submission: WorkerSubmission<Worker, Plan>,
     ) -> ControlFlow<
         WorkerPreparation<Source, Role, Worker, Plan>,
-        PendingWorkerPreparation<Source, Role, Worker, Plan>,
+        PendingWorkerPreparation<Source, Role, Worker, Plan, Context>,
     > {
         advance_preparation(
             self.ticket,
             self.source,
+            self.context,
             Vec::new(),
             self.first,
             self.remaining,
@@ -297,12 +317,29 @@ where
         first: RoleName<Role>,
         remaining: Vec<RoleName<Role>>,
     ) -> (PreparationTicket, Self) {
+        Self::with_context(source, first, remaining, ())
+    }
+}
+
+impl<Source, Role, Worker, Plan, Context> PrepareWorkers<Source, Role, Worker, Plan, Context>
+where
+    Source: WorkerSource<Role, Worker, Plan>,
+    Worker: Behavior + Send,
+    Plan: StartupPlan,
+{
+    pub(in super::super) fn with_context(
+        source: Source,
+        first: RoleName<Role>,
+        remaining: Vec<RoleName<Role>>,
+        context: Context,
+    ) -> (PreparationTicket, Self) {
         let (expected, ticket) = PreparationTicket::reserve();
         (
             expected,
             Self {
                 ticket,
                 source,
+                context,
                 first,
                 remaining,
                 worker: PhantomData,
@@ -321,6 +358,18 @@ where
         (&mut self.source, self.first.role())
     }
 
+    /// Borrow what the issuing actor knew when it requested this preparation.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Borrow the source and selected role together with the issuing actor's context.
+    #[must_use]
+    pub fn source_role_and_context(&mut self) -> (&mut Source, &Role, &Context) {
+        (&mut self.source, self.first.role(), &self.context)
+    }
+
     pub(in super::super) fn into_parts(self) -> (Source, RoleName<Role>, Vec<RoleName<Role>>) {
         (self.source, self.first, self.remaining)
     }
@@ -334,7 +383,7 @@ where
         self,
     ) -> (
         WorkerPreparationStarted,
-        StartingWorkerPreparation<Source, Role, Worker, Plan>,
+        StartingWorkerPreparation<Source, Role, Worker, Plan, Context>,
     ) {
         let started = WorkerPreparationStarted {
             ticket: PreparationTicket {
@@ -344,6 +393,7 @@ where
         let starting = StartingWorkerPreparation {
             ticket: self.ticket,
             source: self.source,
+            context: self.context,
             first: self.first,
             remaining: self.remaining,
             worker: PhantomData,
@@ -353,8 +403,8 @@ where
     }
 }
 
-pub(in super::super) fn preparation_start_accepts<Source, Role, Worker, Plan>(
-    result: &ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+pub(in super::super) fn preparation_start_accepts<Source, Role, Worker, Plan, Context>(
+    result: &ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan, Context>>,
     expected: &PreparationTicket,
 ) -> bool
 where
@@ -362,6 +412,7 @@ where
     Role: Send + Sync,
     Worker: Behavior + Send,
     Plan: StartupPlan,
+    Context: Send,
 {
     match result {
         SettledItem::Attempted(ItemSettlement::Accepted(started)) => started.accepts(expected),
@@ -418,7 +469,7 @@ pub(in super::super) enum WorkerPreparationOutcome<
 /// }
 /// ```
 #[must_use = "worker preparation must advance, reject, or transfer outward"]
-pub struct PendingWorkerPreparation<Source, Role, Worker, Plan>
+pub struct PendingWorkerPreparation<Source, Role, Worker, Plan, Context = ()>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
@@ -426,12 +477,14 @@ where
 {
     ticket: PreparationTicket,
     source: Source,
+    context: Context,
     prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
     current: RoleName<Role>,
     remaining: Vec<RoleName<Role>>,
 }
 
-impl<Source, Role, Worker, Plan> PendingWorkerPreparation<Source, Role, Worker, Plan>
+impl<Source, Role, Worker, Plan, Context>
+    PendingWorkerPreparation<Source, Role, Worker, Plan, Context>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
@@ -442,6 +495,18 @@ where
     #[must_use]
     pub fn source_and_role(&mut self) -> (&mut Source, &Role) {
         (&mut self.source, self.current.role())
+    }
+
+    /// Borrow what the issuing actor knew when it requested this preparation.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Borrow the source and selected role together with the issuing actor's context.
+    #[must_use]
+    pub fn source_role_and_context(&mut self) -> (&mut Source, &Role, &Context) {
+        (&mut self.source, self.current.role(), &self.context)
     }
 
     /// Borrow each accepted role, original worker, and startup plan in order.
@@ -474,11 +539,12 @@ where
         submission: WorkerSubmission<Worker, Plan>,
     ) -> ControlFlow<
         WorkerPreparation<Source, Role, Worker, Plan>,
-        PendingWorkerPreparation<Source, Role, Worker, Plan>,
+        PendingWorkerPreparation<Source, Role, Worker, Plan, Context>,
     > {
         advance_preparation(
             self.ticket,
             self.source,
+            self.context,
             self.prepared,
             self.current,
             self.remaining,
@@ -563,16 +629,17 @@ where
     }
 }
 
-fn advance_preparation<Source, Role, Worker, Plan>(
+fn advance_preparation<Source, Role, Worker, Plan, Context>(
     ticket: PreparationTicket,
     source: Source,
+    context: Context,
     mut prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
     current: RoleName<Role>,
     remaining: Vec<RoleName<Role>>,
     submission: WorkerSubmission<Worker, Plan>,
 ) -> ControlFlow<
     WorkerPreparation<Source, Role, Worker, Plan>,
-    PendingWorkerPreparation<Source, Role, Worker, Plan>,
+    PendingWorkerPreparation<Source, Role, Worker, Plan, Context>,
 >
 where
     Source: WorkerSource<Role, Worker, Plan>,
@@ -595,6 +662,7 @@ where
         Some(current) => ControlFlow::Continue(PendingWorkerPreparation {
             ticket,
             source,
+            context,
             prepared,
             current,
             remaining: remaining.collect(),
@@ -627,12 +695,14 @@ where
     }
 }
 
-impl<Source, Role, Worker, Plan> ActionItem for PrepareWorkers<Source, Role, Worker, Plan>
+impl<Source, Role, Worker, Plan, Context> ActionItem
+    for PrepareWorkers<Source, Role, Worker, Plan, Context>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Role: Send + Sync,
     Worker: Behavior + Send,
     Plan: StartupPlan,
+    Context: Send,
 {
     type Custody = (Option<Self>, Option<Self::Reply>);
     type Input<'a>
@@ -670,12 +740,14 @@ where
     type Prerequisite = Never;
 }
 
-impl<Source, Role, Worker, Plan> SourceAction for PrepareWorkers<Source, Role, Worker, Plan>
+impl<Source, Role, Worker, Plan, Context> SourceAction
+    for PrepareWorkers<Source, Role, Worker, Plan, Context>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Role: Send + Sync,
     Worker: Behavior + Send,
     Plan: StartupPlan,
+    Context: Send,
 {
     type Source = Self;
 }
@@ -687,11 +759,13 @@ mod tests {
     use std::sync::Arc;
 
     use behavior::{
-        ActionItemResult, ActiveTurn, Behavior, BehaviorActed, MailAddr, MessageProtocol, Never,
-        NoBirths, NoSends, SettledItem, User,
+        ActionItem, ActionItemResult, ActiveTurn, Behavior, BehaviorActed, InterpretationProgress,
+        ItemSettlement, MailAddr, MessageProtocol, Never, NoBirths, NoSends, SettledItem, User,
     };
 
-    use super::{PrepareWorkers, WorkerPreparationOutcome, WorkerSource};
+    use super::{
+        PrepareWorkers, WorkerPreparationExpectation, WorkerPreparationOutcome, WorkerSource,
+    };
     use crate::StartupPlan;
     use crate::WorkerSubmission;
     use crate::templates::roster::RoleName;
@@ -859,6 +933,52 @@ mod tests {
         assert_eq!(source, Source(23));
         assert!(core::ptr::eq(role.role(), storage.role()));
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn only_the_exact_receipt_starts_an_issued_preparation() {
+        let (issued, request) = Request::new(Source(37), RoleName::new(Role::Api), Vec::new());
+        let (_, foreign) = Request::new(Source(41), RoleName::new(Role::Api), Vec::new());
+        let (receipt, starting) = request.start();
+        let (foreign_receipt, _) = foreign.start();
+
+        let expected = WorkerPreparationExpectation::issued(issued);
+        let Err(expected) = expected.accept_start(&foreign_receipt) else {
+            panic!("a foreign receipt leaves the preparation issued")
+        };
+        let returned = starting.reject_source(SourceRejection::Unavailable);
+        assert!(!expected.accepts_return(&returned));
+        let Ok(expected) = expected.accept_start(&receipt) else {
+            panic!("the exact receipt starts the preparation")
+        };
+        assert!(expected.accepts_return(&returned));
+    }
+
+    #[test]
+    fn interpretation_moves_the_request_into_its_exact_receipt() {
+        let (issued, request) = Request::new(Source(43), RoleName::new(Role::Search), Vec::new());
+        let mut progress = Some(InterpretationProgress::Original(request));
+        <Request as ActionItem>::prepare_interpretation(&mut progress);
+        let Some(InterpretationProgress::Interpreting(custody)) = &mut progress else {
+            panic!("interpretation owns the complete request")
+        };
+        let Some((input, reply)) = <Request as ActionItem>::interpretation_input(custody) else {
+            panic!("the request waits for its interpreter")
+        };
+        let (receipt, starting) = input.take().expect("the request is present").start();
+        *reply = Some(ItemSettlement::Accepted(receipt));
+        assert!(<Request as ActionItem>::interpretation_input(custody).is_none());
+
+        <Request as ActionItem>::finish_interpretation(&mut progress);
+        let Some(InterpretationProgress::Completed(interpretation)) = progress else {
+            panic!("the acquired reply completes interpretation")
+        };
+        let ItemSettlement::Accepted(receipt) = interpretation.into_settlement() else {
+            panic!("the interpreter accepted the request")
+        };
+        assert!(receipt.accepts(&issued));
+        let returned = starting.reject_source(SourceRejection::Unavailable);
+        assert!(returned.accepts(&issued));
     }
 
     #[test]

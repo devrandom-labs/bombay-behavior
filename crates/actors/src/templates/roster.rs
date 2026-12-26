@@ -20,6 +20,11 @@ impl<Role> RoleName<Role> {
     pub(crate) fn role(&self) -> &Role {
         self.role.as_ref()
     }
+
+    /// Whether both names share one declared role.
+    pub(crate) fn names_same_role(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.role, &other.role)
+    }
 }
 
 impl<Role> Clone for RoleName<Role> {

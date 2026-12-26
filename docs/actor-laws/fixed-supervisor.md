@@ -224,6 +224,38 @@ Every selected route retains its concrete logical, established, or mixed
 capability form and its corresponding static hosting obligations. The model
 does not normalize those routes into one runtime-selected envelope.
 
+### Deferred initial preparation
+
+A roster has two constructions. The one above prepares every initial worker
+before the supervisor exists. The deferred one is a Bombay policy: it creates
+every dormant stable proxy first, then prepares all initial workers through the
+same typed batch action, whose context lists the live proxies.
+
+```text
+DeferredDefinition = {
+    source: WorkerSource,
+    recovery: Temporary | Automatic { worker_source: InitialSource, .. },
+    ..FixedDefinition without initial_factory
+}
+
+DeferredStartup =
+    CreatingInitialProxies { members: CreatingDormantProxy | CreatingDormantProxyAfterExit }
+  | PreparingInitialWorkers { expected, members: DormantProxy | Retired }
+```
+
+- There is one source authority. `InitialSource` states that recovery reuses the
+  initial source; it owns no value. A deferred roster cannot be given a second
+  source: the accepted recovery choices are a sealed set.
+- `CreatingInitialProxies` ends only with a complete batch. A refused batch, or
+  one missing proxy, returns the whole batch before any preparation action.
+- `PreparingInitialWorkers` owns one source expectation for the whole roster. No
+  member owns it, so shutdown transfers it to the drain itself.
+- Each prepared worker is paired with its dormant proxy by role, never by
+  position. A worker whose role has no live proxy returns in
+  `WorkerPreparationFailed`; it is never dropped or given to another role.
+- The initial preparation has no triggering worker stop, so its failure names the
+  first role that the failure left without a started worker.
+
 AA-10 deliberately selects no builder, typestate marker, callback, trait, or
 finished behavior spelling.
 
@@ -285,6 +317,12 @@ Member =
         initial: OperationInput,
         exit,
     }
+
+  | CreatingDormantProxy { role, reservation: ProxyReservation }
+
+  | CreatingDormantProxyAfterExit { role, reservation: ProxyReservation, exit }
+
+  | DormantProxy { role, proxy: ProxyIncarnation }
 
   | Starting {
         role,
@@ -359,7 +397,7 @@ same roles, never another topology authority:
 ```text
 RecoveryBatch = {
     ticket: RecoveryTicket,
-    trigger: RosterPosition,
+    trigger: RoleName,
     release: RestartReleaseState,
     members: Vec<RecoveryMember>,
 }
@@ -389,12 +427,13 @@ ReplacementResponse =
 
 `RosterPosition` is assigned once at roster construction and moves with the
 unique member authority. Admission proves that `members` is non-empty, contains
-each selected position once, and contains `trigger`. `OneForOne` selects one
+each selected position once, and contains the role named by `trigger`. `OneForOne` selects one
 position, `OneForAll` selects every eligible position, and `RestForOne` selects
 the trigger position and its eligible suffix. Physical collection placement is
 not declaration order.
 
-The trigger position remains after that participant returns independently. A
+The trigger name remains after that participant returns independently or loses
+its proxy. A
 return removes exactly one position from `members` and restores one independent
 roster owner; the recovery retires only when `members` becomes empty. This is
 the same one-collection ownership equation as H32/H32r. It needs neither a
@@ -433,7 +472,7 @@ published until both reports have been admitted. The supervisor never repeats
 StableProxy's worker-control sequence.
 
 The triggering worker's stop classification is consumed when recovery
-disposition is chosen; its immutable roster position remains as the recovery's
+disposition is chosen; its immutable role name remains as the recovery's
 trigger identity.
 `RecoveryOrdinal` is consumed when the release is calculated. The committed
 budget charge remains solely in `BudgetState`, where the next admission needs
@@ -656,9 +695,11 @@ OperationalDiagnostic =
 
 `FactoryRejected` is construction custody, not an operational diagnostic: the
 construction-only callable is consumed before a successful Behavior exists.
-`WorkerPreparationFailed` is emitted only after an operating recovery action
-returns its source. It retains the prepared prefix and untouched roles but not
-the reusable source authority.
+`WorkerPreparationFailed` is emitted only after an initial or recovery
+preparation action returns its source. It retains every prepared worker that no
+proxy received and the untouched roles, but not the reusable source authority.
+Its reason is a worker rejection, a source rejection, a start that never
+succeeded, or a stable proxy that stopped before its worker arrived.
 
 `Started` and `Restarted` exist only after the exact atomic proxy-ready
 outcome. They expose the stable proxy capability and no worker recipient or
@@ -820,6 +861,9 @@ not five separately stored Rust alternatives.
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `CreatingProxy` | PB | PE | F- | F- | F- | F- | F- |
 | `CreatingProxyAfterExit` | PB | F- | F- | F- | F- | F- | F- |
+| `CreatingDormantProxy` | PB | PE | F- | F- | F- | F- | F- |
+| `CreatingDormantProxyAfterExit` | PB | F- | F- | F- | F- | F- | F- |
+| `DormantProxy` | F- | PE | F- | F- | F- | F- | PR |
 | `Starting` | F- | PE | IS | PR | F- | F- | PR |
 | `Online` | F- | PE | F- | F- | F- | PR | PR |
 | `Empty` | F- | PE | F- | F- | F- | F- | PR |
@@ -886,6 +930,26 @@ An exact `ProxyExit::BeforeBirth` changes `CreatingProxy` to
 handled by the stable-proxy-death reaction. `RetireMember` preserves the exact
 cause and removes only that role from live topology; `StopSupervisor` begins
 global drain. No worker failure is inferred from proxy death.
+
+The production realization diagnoses that exit as the complete
+`UnexpectedInput { ProxyStopped }` and retires the member without a shutdown
+request, because no live proxy remains to receive one. A birth and its earlier
+exit are joined in the one transition that settles the birth, so a dead proxy is
+never offered in an `EstablishedRoster`. During drain the same join retires the
+member and lets `WaitForActorGraph` finish.
+
+If an exit removes a participant whose recovery is still preparing workers, the
+returned batch is refused whole and every prepared worker leaves in
+`WorkerPreparationFailed`, because admission never shrinks the selected set. If
+the recovery was already admitted, its remaining participants continue. A
+rejected restart schedule then retires the trigger only while it still owns a
+live proxy. A batch without participants keeps only its timer correlation. The
+exact schedule result or elapsed timer settles it without a diagnostic, and drain
+receives an unsettled schedule as a cancelled timer settlement.
+
+A retired member keeps the input ticket and report position of the operation its
+proxy left behind. `Operating` and drain settle both by the same equation, so
+settlement before drain and settlement during drain reach the same state.
 
 If proxy exit races an emitted initial or replacement operation, the exit
 atomically transfers that operation's input/report settlement to the surviving
