@@ -79,7 +79,7 @@ jobs:
           # breaking batch is explicit in review, while main must admit that
           # batch long enough for release-plz to create its version-bump PR.
           release-type: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'semver-breaking') && 'minor' || 'major' }}
-          rust-toolchain: 1.95.0
+          rust-toolchain: 1.99.0
 
   checks:
     name: Nix Flake Check

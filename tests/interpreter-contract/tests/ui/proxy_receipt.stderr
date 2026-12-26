@@ -1,5 +1,5 @@
-error[E0599]: no function or associated item named `new` found for struct `ProxyInputReceipt<Worker, Plan>` in the current scope
+error[E0599]: no associated function or constant named `new` found for struct `ProxyInputReceipt<Worker, Plan>` in the current scope
  --> tests/ui/proxy_receipt.rs:9:72
   |
 9 |     let _ = behavior_actors::proxy::ProxyInputReceipt::<Worker, Plan>::new;
-  |                                                                        ^^^ function or associated item not found in `ProxyInputReceipt<Worker, Plan>`
+  |                                                                        ^^^ associated function or constant not found in `ProxyInputReceipt<Worker, Plan>`
