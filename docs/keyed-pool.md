@@ -2,19 +2,13 @@
 
 Status: `feature-complete` locally. The aggregate implementation and both bounded independent
 models are executable. Separate retained stateful targets isolate binding
-management from assignment/retirement custody. The assignment/quarantine
-partition has all 18 viable candidates caught, including exact nonzero-role
-completion selection; the binding value/table partition has all 22 viable
-candidates caught, including public evidence privacy and exact caller request
-identity. The recovery partition has all 13 viable candidates caught, including
-exact delayed recovery of a nonzero role through preparation, scheduling, and
-timer release. The binding and recovery partitions retain 49 and twelve
-compiler-unviable substitutions as inventory only. The shutdown partition has
-both viable candidates caught; thirteen compiler-unviable defaults remain
-inventory only. The complete fresh 232-candidate owner inventory is classified:
-all 72 executable candidates are caught and 160 compiler-unviable substitutions
-remain inventory only. Final campaign audits and Bombay root custody remain
-open.
+management from assignment/retirement custody. The `keyed_pool` mutation
+campaign covers every source file under `pool/router`, and `pool_worker` covers
+the worker and restart code both pools share. Neither has a surviving or
+timed-out candidate. Their reviewed floors in
+`mutants/actors` record the caught candidates of each
+function and the functions whose candidates do not compile. Final campaign
+audits and Bombay root custody remain open.
 
 Production includes canonical construction, pre-ready admission,
 generation-exact binding management, exact successful direct-worker startup,
@@ -60,7 +54,9 @@ The binding table solely owns each retained key. Accepted work retains only
 opaque generation/role evidence and its immutable admitted role. Unbind or
 rebalance affects future admission; it cannot retarget queued, assigned, or
 retried work. Permanent role unavailability removes every binding and returns
-all role-owned work in one transition. Temporary recovery retains bindings.
+all role-owned work in one transition. Temporary recovery retains bindings. A
+role that cannot recover becomes unavailable when its worker stops or fails
+before it is ready, even if the pool still waits for that worker.
 
 Construction keeps the factory, ordered roster and key selector separate from
 simultaneous policy choices:
@@ -163,11 +159,69 @@ input; a valid sibling can progress after another role retires. If policy stops
 the pool, its existing retirement path settles the remaining batch and preserves
 effects already emitted.
 
+`publish_lifecycle(route)` adds one optional lifecycle lane. Its
+`PoolLifecycle<Role>` message exposes a borrowed `PoolLifecycleEvent`:
+
+- `RestartAdmitted { role, recovery }`: the restart limit accepted one prepared
+  replacement. A refused restart does not publish it. A delayed replacement
+  publishes it when it is accepted, not when its timer fires.
+- `Restarted { role, recovery }`: that replacement finished startup. An initial
+  worker does not publish it, and neither does a worker that finishes a job.
+- `RoleRetired { role }`: the pool permanently gave up on the role while it was
+  operating. The failed role publishes it under both `RetireRole` and
+  `StopPool`. When one creation result fails several roles under `StopPool`,
+  only the first of them in declaration order publishes it. Its failure starts
+  pool shutdown, which settles the rest.
+
+`recovery` counts the replacements admitted for that role, starting at one. It
+keeps counting when the restart window moves. Pool shutdown retires every
+remaining role without publishing anything, whether shutdown was requested or
+`StopPool` caused it. `FixedSupervisor` is silent on requested shutdown too, but
+unlike the pools it also publishes no retirement when its own stop reaction
+applies. Without `publish_lifecycle` the route type is `Infallible`, the lane is
+`NoSends`, and the pool clones and sends nothing.
+
+`KeyedPool` has no builder, so `publish_lifecycle` is called on the pool that
+`router::new` returns, before initialization.
+
+A replacement that stops before it is ready does not publish `Restarted`. While
+the pool still waits for that worker's creation, initialization or startup
+report, it keeps the stop and emits nothing. When the report returns, its owned
+values go to diagnostics and the role recovers or retires as it does after any
+other stop. A readiness report that arrives after the stop does not make the
+role ready. A worker waiting for a startup slot owes no report, so its stop
+starts recovery at once.
+
+During that wait the role accepts queued jobs and new bindings only if the
+recovery policy will replace the worker. Otherwise the stop closes the role in
+the same transition: every queued job returns with `RolePermanentlyUnavailable`,
+every binding is removed with its own diagnostic, later submissions are rejected
+with `RoleUnavailable` and rebalances with `TargetUnavailable`. The role
+publishes `RoleRetired` when the report returns, and has nothing left to return
+then.
+
+A failed start without a prior stop does not retire an installed worker by
+assertion. When initialization effects, the startup request or the startup
+itself are rejected, the pool sends the returned values to diagnostics, frees
+the startup slot for the next waiting role, and requests exact worker shutdown.
+Recovery or retirement begins only after both the shutdown settlement and the
+exact worker exit arrive.
+
+That drain keeps the role open as long as recovery may still replace the
+worker, and the replacement serves the jobs accepted meanwhile. The exact exit
+decides, as for any other stop:
+
+- Permanent recovery replaces the worker, so the role stays open.
+- Temporary recovery does not, so the failed start closes the role at once.
+- Transient recovery replaces a crashed worker but not one that exits normally.
+  The role stays open until the exit arrives, and a normal exit closes it.
+
 Rejected delivery returns the complete assignment to the shared authority
 reunion. An exact return restores the existing customer obligation to its
 original role queue at its immutable admission order, then quarantines that
-worker. The role remains unavailable until both the shutdown response and the
-exact worker exit arrive in either order. Only then may recovery or permanent
+worker. This worker was ready, so the drain above does not apply. The role keeps
+its jobs and bindings but remains unavailable until both the shutdown response
+and the exact worker exit arrive in either order. Only then may recovery or permanent
 role retirement begin. A returned assignment that contradicts an already
 received completion returns the customer obligation once, preserves both
 contradictory inputs in diagnostics, and drains the pool.

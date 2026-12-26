@@ -48,6 +48,43 @@ pub struct KeyedConstructionRejected<Factory, Selector, Role, W, P, Rejection, S
     pub config: Config<Source, Diagnostics>,
 }
 
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>
+where
+    W: Behavior,
+    BehaviorAddr<W>: EndpointAddress,
+{
+    /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
+    /// one typed route.
+    ///
+    /// Without this choice the pool has no lifecycle lane and sends nothing.
+    /// Choose the route before the pool is initialized.
+    #[must_use]
+    pub fn publish_lifecycle<Route>(
+        self,
+        route: Route,
+    ) -> KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Route> {
+        KeyedPool {
+            state: self.state,
+            selector: self.selector,
+            startup: self.startup,
+            recovery: self.recovery,
+            restarts: self.restarts,
+            backlog: self.backlog,
+            binding_capacity: self.binding_capacity,
+            interruption: self.interruption,
+            actor_drain: self.actor_drain,
+            diagnostics: self.diagnostics,
+            lifecycle: Some(route),
+            creations: self.creations,
+            jobs: self.jobs,
+            assignments: self.assignments,
+            shutdowns: self.shutdowns,
+            next_restart_timer: self.next_restart_timer,
+        }
+    }
+}
+
 /// Construct one keyed pool after preparing every declared worker in order.
 ///
 /// Workers may emit ordinary business sends alongside assignment completion.
@@ -129,6 +166,7 @@ where
         interruption,
         actor_drain,
         diagnostics,
+        lifecycle: None,
         creations: CreationSequence::new(),
         jobs: AcceptedJobSequence::new(),
         assignments: AssignmentSequence::new(),

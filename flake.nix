@@ -311,6 +311,15 @@
               run_actor_campaign fixed_roster \
                 'crates/actors/src/templates/supervisor/roster/**/*.rs' \
                 '.'
+              run_actor_campaign fifo_pool \
+                'crates/actors/src/templates/pool/queue/**/*.rs' \
+                '.'
+              run_actor_campaign keyed_pool \
+                'crates/actors/src/templates/pool/router/**/*.rs' \
+                '.'
+              run_actor_campaign pool_worker \
+                'crates/actors/src/templates/{pool/lifecycle,pool/worker,restart}.rs' \
+                '.'
             '';
             doInstallCargoArtifacts = false;
             doCheck = false;

@@ -20,12 +20,12 @@ note: required for `ClerkSends` to implement `SendInput<ReportToParent<Completio
    | |___^ unsatisfied trait bound introduced here
 29 |   impl Clerk {
    |        ^^^^^
-note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Replies>::build`
+note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycle>::build`
   --> $BEHAVIOR_ACTORS/src/templates/pool/queue/config.rs
    |
    |     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
    |            ----- required by a bound in this associated function
 ...
    |             behavior::SendInput<behavior::ReportToParent<super::Completion<WorkerResult>>, Path>,
-   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Replies>::build`
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycle>::build`
    = note: this error originates in the attribute macro `behavior::behavior` (in Nightly builds, run with -Z macro-backtrace for more info)

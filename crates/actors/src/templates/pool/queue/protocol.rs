@@ -678,6 +678,7 @@ mod live_startup_correlation {
             interruption: Interruption::Retry,
             actor_drain: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
+            lifecycle: None,
             creations,
             jobs: AcceptedJobSequence::new(),
             assignments: AssignmentSequence::with_one_remaining(),
@@ -825,6 +826,7 @@ mod live_startup_correlation {
                 interruption: Interruption::Fail,
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
@@ -854,6 +856,7 @@ mod live_startup_correlation {
                     worker_preparations,
                     restart_schedules,
                     worker_shutdowns,
+                    lifecycle: behavior::NoSends,
                     diagnostics,
                 } = sends;
                 assert!(worker_observations.is_empty());
@@ -977,6 +980,7 @@ mod live_startup_correlation {
                 interruption: Interruption::Fail,
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
@@ -1006,6 +1010,7 @@ mod live_startup_correlation {
                     worker_preparations,
                     restart_schedules,
                     worker_shutdowns,
+                    lifecycle: behavior::NoSends,
                     diagnostics,
                 } = sends;
                 assert!(worker_observations.is_empty());
@@ -1133,6 +1138,7 @@ mod live_startup_correlation {
                 interruption: Interruption::Fail,
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
@@ -1162,6 +1168,7 @@ mod live_startup_correlation {
                     worker_preparations,
                     restart_schedules,
                     worker_shutdowns,
+                    lifecycle: behavior::NoSends,
                     diagnostics,
                 } = sends;
                 assert!(worker_observations.is_empty());
@@ -1285,6 +1292,7 @@ mod live_startup_correlation {
                 interruption: Interruption::Fail,
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
@@ -1314,6 +1322,7 @@ mod live_startup_correlation {
                     worker_preparations,
                     restart_schedules,
                     worker_shutdowns,
+                    lifecycle: behavior::NoSends,
                     diagnostics,
                 } = sends;
                 assert!(worker_observations.is_empty());
@@ -1428,6 +1437,7 @@ mod live_startup_correlation {
             interruption: Interruption::Fail,
             actor_drain: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
+            lifecycle: None,
             creations: CreationSequence::new(),
             jobs: AcceptedJobSequence::new(),
             assignments: AssignmentSequence::new(),
@@ -1467,6 +1477,7 @@ mod live_startup_correlation {
                 worker_preparations,
                 restart_schedules,
                 worker_shutdowns,
+                lifecycle: behavior::NoSends,
                 diagnostics,
             } = sends;
             assert!(worker_observations.is_empty());
