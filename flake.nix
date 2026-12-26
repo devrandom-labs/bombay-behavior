@@ -146,11 +146,11 @@
           });
           bombay-behavior-nextest = craneLib.cargoNextest (commonArgs // {
             inherit cargoArtifacts;
-            cargoNextestExtraArgs = "--workspace";
+            cargoNextestExtraArgs = "--workspace --all-features";
           });
           bombay-behavior-clippy = craneLib.cargoClippy (commonArgs // {
             inherit cargoArtifacts;
-            cargoClippyExtraArgs = "--workspace --all-targets";
+            cargoClippyExtraArgs = "--workspace --all-targets --all-features";
           });
           bombay-behavior-doc = craneLib.mkCargoDerivation (commonArgs // {
             inherit cargoArtifacts;
@@ -305,6 +305,12 @@
               run_actor_campaign pub_sub_publish \
                 crates/actors/src/discovery/pub_sub.rs \
                 '<impl Behavior for PubSub<A, K, P, Route>>::transition'
+              run_actor_campaign worker_preparation \
+                crates/actors/src/templates/worker/preparation.rs \
+                '.'
+              run_actor_campaign fixed_roster \
+                'crates/actors/src/templates/supervisor/roster/**/*.rs' \
+                '.'
             '';
             doInstallCargoArtifacts = false;
             doCheck = false;

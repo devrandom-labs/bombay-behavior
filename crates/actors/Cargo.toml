@@ -16,13 +16,18 @@ categories = ["asynchronous", "concurrency"]
 [lib]
 name = "behavior_actors"
 
+[features]
+serde = ["dep:serde"]
+
 [dependencies]
 behavior.workspace = true
 behavior-macros.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
 
 [[bench]]

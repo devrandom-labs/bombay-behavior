@@ -736,7 +736,8 @@ proptest! {
         prop_assert_eq!(router.recipients(), recipients.as_slice());
         prop_assert_eq!(router.member_token_evidence(&recipients[3]), Some(MemberTokenEvidence::Unknown));
         for ((index, key), owner) in keys.iter().copied().enumerate().zip(before.iter().copied()) {
-            prop_assert_eq!(route_keyed(&mut router, key, u8::try_from(index).unwrap())?, owner);
+            let routed = route_keyed(&mut router, key, u8::try_from(index).unwrap())?;
+            prop_assert_eq!(routed, owner);
         }
 
         let observed = router.receive(MailAddr(9), RouterMessage::Observe(MemberTokenObservation {
@@ -811,7 +812,8 @@ proptest! {
         prop_assert_eq!(router.recipients(), recipients.as_slice());
         prop_assert_eq!(router.member_token_evidence(&recipients[3]), Some(MemberTokenEvidence::Unknown));
         for ((index, key), owner) in keys.iter().copied().enumerate().zip(before.iter().copied()) {
-            prop_assert_eq!(route_keyed(&mut router, key, u8::try_from(index).unwrap())?, owner);
+            let routed = route_keyed(&mut router, key, u8::try_from(index).unwrap())?;
+            prop_assert_eq!(routed, owner);
         }
 
         let observed = router.receive(MailAddr(9), RouterMessage::Observe(MemberTokenObservation {
@@ -842,7 +844,8 @@ proptest! {
             prop_assert_eq!(actions.become_, Step::Continue);
         }
         for ((index, key), owner) in keys.iter().copied().enumerate().zip(after_addition.iter().copied()) {
-            prop_assert_eq!(route_keyed(&mut reversed, key, u8::try_from(index).unwrap())?, owner);
+            let routed = route_keyed(&mut reversed, key, u8::try_from(index).unwrap())?;
+            prop_assert_eq!(routed, owner);
         }
 
         let removed = router.receive(MailAddr(9), RouterMessage::Remove(recipients[1])).unwrap();

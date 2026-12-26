@@ -10,8 +10,8 @@ use crate::{DeliveryRoute, DiagnosticAction, DiagnosticDisposition, ObserveChild
 use behavior::{
     ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorAddr,
     BehaviorBase, Births, ChildHead, CreationId, CreationSequence, Creations, CreationsSettled,
-    EndpointAddress, EstablishedActor, InitializationTurn, InterpreterRequests, MessageProtocol,
-    Never, SendEffects, SourceActions, Step, User,
+    EndpointAddress, EstablishedActor, EstablishedRecipient, InitializationTurn,
+    InterpreterRequests, MessageProtocol, Never, SendEffects, SourceActions, Step, User,
 };
 
 use crate::lifecycle::ActorDrainPolicy;
@@ -32,32 +32,47 @@ mod restart;
 mod role;
 mod shutdown;
 
-pub use config::{Config, FixedBuilder, FixedConstructionRejected, new};
+pub use config::{
+    Config, DeferredRecovery, FixedBuilder, FixedConstructionRejected, InitialSource, deferred, new,
+};
 
-use crate::templates::worker::{PrepareWorkers, WorkerPreparation, WorkerSource};
+use crate::templates::worker::{
+    PrepareWorkers, WorkerPreparation, WorkerPreparationExpectation, WorkerSource,
+};
 pub use diagnostic::{
     FixedDiagnostic, ProxyInputFailure, ProxyOutcomeFailure, RecoveryDenied,
     RestartScheduleFailure, WorkerPreparationFailure, WorkerPreparationFailureReason,
-    WorkerUnavailable,
+    WorkerUnavailable, WorkerUnavailableParts,
 };
 pub use event::FixedSupervisorEvent;
 pub use lifecycle::{FixedLifecycle, FixedLifecycleEvent, FixedLifecycleRoute};
+pub use member::EstablishedRoster;
 pub use protocol::{CapabilityResult, FixedCommand, FixedSnapshot, MemberStatus, UnavailablePhase};
 pub use requests::FixedSupervisorRequests;
 pub use restart::RecoveryDenialReason;
 
 use member::{OnlineMember, RosterOwner};
-use proxy::{FixedRoster, InitialProxyDecision};
+use proxy::{FixedRoster, InitialProxyDecision, ProxyExit, start_prepared_workers};
 use recovery::{
-    AcceptedWorkerStop, PreparationAcceptance, PreparedRecoveryDecision, ReadinessPublication,
-    RecoveryChoice, RecoveryFailure, RecoveryTicket, ReplacementCompletion,
+    AcceptedWorkerStop, InitialPreparation, PreparationAcceptance, PreparedRecoveryDecision,
+    ReadinessPublication, RecoveryChoice, RecoveryFailure, RecoveryTicket, ReplacementCompletion,
     RestartScheduleAdmission, SupervisorRecovery, UnrecoveredMember, WorkerPreparationRetirement,
-    WorkerStopDecision,
+    WorkerSourceCustody, WorkerStopDecision, accept_initial_preparation,
 };
 use shutdown::FixedShutdown;
 
+/// One preparation request that carries the live proxies of its roster.
+type RosterPreparation<Source, Role, Worker, Plan> = PrepareWorkers<
+    Source,
+    Role,
+    Worker,
+    Plan,
+    EstablishedRoster<Role, <Worker as Behavior>::Protocol>,
+>;
+
 /// Ordered member selection for one coordinated automatic recovery.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Strategy {
     /// Recover only the role whose worker stopped.
     OneForOne,
@@ -134,12 +149,18 @@ impl Recovery<behavior::Never> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureReaction {
     /// Retire only the unavailable roster member.
+    ///
+    /// Coordinated recovery never shrinks its selection. After a member
+    /// retires, [`Strategy::OneForAll`] refuses every later recovery, and
+    /// [`Strategy::RestForOne`] refuses each one whose trigger is declared
+    /// before the retired role. [`Strategy::OneForOne`] is unaffected.
     RetireMember,
     /// Stop the complete supervisor.
     StopSupervisor,
 }
 
-/// A fixed supervisor whose complete initial roster has been prepared.
+/// A fixed supervisor whose initial roster is prepared at construction, or by
+/// its worker source once every stable proxy exists.
 pub struct FixedSupervisor<
     Role,
     Worker,
@@ -156,6 +177,7 @@ pub struct FixedSupervisor<
     Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedRecipient<Worker::Protocol>: Send,
 {
     roster: FixedRoster<Role, Worker, Plan>,
     creations: CreationSequence,
@@ -264,6 +286,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedRecipient<Worker::Protocol>: Send,
 {
     type Base = Self;
 
@@ -283,6 +306,7 @@ where
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
     EstablishedActor<StableProxy<Worker, Plan>>: Clone + Send,
+    EstablishedRecipient<Worker::Protocol>: Send,
     DiagnosticRoute: crate::DiagnosticRoute<FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>> + Clone,
     LifecycleRoute: FixedLifecycleRoute<Role, Worker, Plan> + Clone,
     LifecycleRoute::Sends: behavior::SendsFor<
@@ -290,17 +314,17 @@ where
                 Role,
                 Worker,
                 Plan,
-                ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+                ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
                 WorkerPreparation<Source, Role, Worker, Plan>,
              StatusReplies, CapabilityReplies>,
         >,
     <StatusReplies::Route<MessageProtocol<BehaviorAddr<Worker>, FixedSnapshot<Worker::Protocol>>> as DeliveryRoute>::Sends:
         behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
     <CapabilityReplies::Route<MessageProtocol<BehaviorAddr<Worker>, CapabilityResult<Role, Worker::Protocol>>> as DeliveryRoute>::Sends:
         behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
 {
     fn authorize_roster(
@@ -317,7 +341,7 @@ where
                 Role,
                 Worker,
                 Plan,
-                ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+                ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
                 WorkerPreparation<Source, Role, Worker, Plan>,
              StatusReplies, CapabilityReplies>,
         ),
@@ -481,7 +505,9 @@ where
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 let (roster, operation) = failed.retire_member();
                 let mut actions = self.authorize_waiting(roster)?;
-                actions.sends.proxy_operations.send(operation);
+                if let Some(operation) = operation {
+                    actions.sends.proxy_operations.send(operation);
+                }
                 actions.sends.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(diagnostic)));
                 Ok(actions)
             }
@@ -569,16 +595,135 @@ where
                 }
             },
             roster => {
-                let next = match roster.accept_births(proxies) {
+                let exits = roster.early_exits();
+                let mut next = match roster.accept_births(proxies) {
                     Ok(next) => next,
                     Err((next, rejection)) => {
                         self.roster = next;
                         return Err(rejection);
                     }
                 };
-                self.authorize_waiting(next)
+                // A proxy that stopped before its birth settled leaves in this
+                // same transition, so no later request can name it.
+                let mut lost = Vec::new();
+                for stopped in &exits {
+                    if let Some(ProxyExit::Unrequested(role)) = next.accept_proxy_stop(*stopped) {
+                        lost.push(role);
+                    }
+                }
+                self.accept_lost_proxies(next, lost, exits)
             }
         }
+    }
+
+    fn prepare_initial_workers(
+        &mut self,
+        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+    ) -> BehaviorActed<Self> {
+        let established = EstablishedRoster::from_live_proxies(
+            owners.iter().flat_map(RosterOwner::live_proxies),
+        );
+        let mut roles = established.role_names();
+        let Some((first, source)) = roles
+            .next()
+            .and_then(|first| Some((first, self.recovery.take_initial_source()?)))
+        else {
+            return self.authorize_waiting(FixedRoster::Operating(owners));
+        };
+        let remaining = roles.collect();
+        let (expected, request) =
+            PrepareWorkers::with_context(source, first, remaining, established);
+        self.roster = FixedRoster::PreparingInitialWorkers {
+            expected: WorkerPreparationExpectation::issued(expected),
+            owners,
+        };
+        let mut requests = <Self as Behavior>::Sends::empty();
+        requests.worker_preparations.send(request);
+        Ok(Actions::send(requests))
+    }
+
+    /// Continue after the initial births, or after a proxy left the roster.
+    fn continue_roster(
+        &mut self,
+        roster: FixedRoster<Role, Worker, Plan>,
+    ) -> BehaviorActed<Self> {
+        match roster {
+            FixedRoster::CreatingInitialProxies(owners) => self.prepare_initial_workers(owners),
+            roster => self.authorize_waiting(roster),
+        }
+    }
+
+    /// Diagnose each exit nobody asked for and apply the failure reaction.
+    ///
+    /// `lost` names the roles these exits retired. An exit can be reported
+    /// without a lost role when its proxy was never established.
+    fn accept_lost_proxies(
+        &mut self,
+        roster: FixedRoster<Role, Worker, Plan>,
+        lost: Vec<RoleName<Role>>,
+        exits: Vec<crate::ChildStopped<BehaviorAddr<Worker>>>,
+    ) -> BehaviorActed<Self> {
+        let diagnosed = InterpreterRequests::new(
+            exits
+                .into_iter()
+                .map(|stopped| {
+                    self.diagnostics.action(FixedDiagnostic::UnexpectedInput {
+                        input: FixedSupervisorEvent::ProxyStopped(stopped),
+                    })
+                })
+                .collect(),
+        );
+        let mut actions = match (&self.diagnostics, self.failure_reaction) {
+            (DiagnosticDisposition::Terminate, _) if !diagnosed.is_empty() => {
+                self.roster = roster;
+                Actions::new(
+                    <Self as Behavior>::Sends::empty(),
+                    Creations::empty(),
+                    Step::Stop(behavior::Stopped),
+                )
+            }
+            (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor)
+                if !lost.is_empty() =>
+            {
+                match self.begin_shutdown(roster) {
+                    Ok(acted) => acted?,
+                    Err(roster) => {
+                        self.roster = roster;
+                        Actions::cont()
+                    }
+                }
+            }
+            _ => {
+                let mut actions = self.continue_roster(roster)?;
+                if let Some(route) = &self.lifecycle {
+                    for role in lost {
+                        actions
+                            .sends
+                            .lifecycle
+                            .append(route.clone().deliver(FixedLifecycle::member_retired(role)));
+                    }
+                }
+                actions
+            }
+        };
+        actions.sends.diagnostics.append(diagnosed);
+        Ok(actions)
+    }
+
+    /// Begin orderly shutdown, or return a roster that has nothing to stop.
+    fn begin_shutdown(
+        &mut self,
+        roster: FixedRoster<Role, Worker, Plan>,
+    ) -> Result<BehaviorActed<Self>, FixedRoster<Role, Worker, Plan>> {
+        let (shutdown, operations, schedule) = roster.begin_shutdown(self.actor_drain)?;
+        Ok(self
+            .retain_shutdown(shutdown, operations)
+            .map(|mut actions| {
+                if let Some(schedule) = schedule {
+                    actions.sends.restart_schedules.send(schedule);
+                }
+                actions
+            }))
     }
 
     fn accept_proxy_operation(
@@ -649,7 +794,10 @@ where
                 }
             },
             mut roster => {
-                let report = match roster.retain_initial_report(report) {
+                let retained = roster
+                    .retain_initial_report(report)
+                    .or_else(|report| roster.accept_retired_report(report));
+                let report = match retained {
                     Ok(()) => {
                         return self.authorize_waiting(roster);
                     }
@@ -898,7 +1046,7 @@ where
             (DiagnosticDisposition::Terminate, _) => {
                 self.roster = FixedRoster::Terminating {
                     owners,
-                    prepared: Vec::new(),
+                    unissued: None,
                 };
                 let mut proxy_operations = SourceActions::empty();
                 proxy_operations.send(operation);
@@ -926,7 +1074,7 @@ where
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
                 let (shutdown, mut operations, schedule) =
-                    FixedShutdown::begin(owners, self.actor_drain);
+                    FixedShutdown::begin(owners, None, self.actor_drain);
                 operations.push((position, operation));
                 operations.sort_by_key(|(position, _)| *position);
                 self.roster = FixedRoster::ShuttingDown(shutdown);
@@ -1016,13 +1164,13 @@ where
 
     fn apply_failed_preparation(
         &mut self,
-        awaiting: recovery::AwaitingWorkerSource,
         failed: recovery::FailedPreparation<Role, Worker, Plan, Source>,
     ) -> BehaviorActed<Self> {
         match (&self.diagnostics, self.failure_reaction) {
             (DiagnosticDisposition::Terminate, _) => {
                 let (roster, source, failure) = failed.terminate();
-                self.recovery = awaiting.restore(source);
+                self.recovery
+                    .hold_source(WorkerSourceCustody::Available(source));
                 self.roster = roster;
                 let mut requests = FixedSupervisorRequests::empty();
                 requests.diagnostics = InterpreterRequests::one(DiagnosticAction::terminal(
@@ -1035,10 +1183,13 @@ where
                 ))
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
-                let (roster, source, failure, operation) = failed.retire_member();
-                self.recovery = awaiting.restore(source);
+                let (roster, source, failure, operations) = failed.retire_member();
+                self.recovery
+                    .hold_source(WorkerSourceCustody::Available(source));
                 let mut actions = self.authorize_waiting(roster)?;
-                actions.sends.proxy_operations.send(operation);
+                for operation in operations {
+                    actions.sends.proxy_operations.send(operation);
+                }
                 actions.sends.diagnostics.append(InterpreterRequests::one(
                     self.diagnostics.action(FixedDiagnostic::WorkerPreparationFailed(failure)),
                 ));
@@ -1047,7 +1198,8 @@ where
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
                 let (shutdown, source, failure, operations, schedule) =
                     failed.stop_supervisor(self.actor_drain);
-                self.recovery = awaiting.restore(source);
+                self.recovery
+                    .hold_source(WorkerSourceCustody::Available(source));
                 self.roster = FixedRoster::ShuttingDown(shutdown);
                 let mut proxy_operations = SourceActions::empty();
                 for operation in operations {
@@ -1073,57 +1225,34 @@ where
     fn accept_worker_preparation_start(
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
-        input: ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        input: ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
     ) -> BehaviorActed<Self> {
-        let recovery = mem::replace(&mut self.recovery, SupervisorRecovery::temporary());
-        let awaiting = match recovery.expect_source() {
-            Ok(awaiting) => awaiting,
-            Err(recovery) => {
-                self.recovery = recovery;
-                self.roster = roster;
-                return Err(FixedSupervisorError::InputRejected {
-                    input: FixedSupervisorEvent::WorkerPreparationStarted(input),
-                });
-            }
+        let (roster, input) = match roster {
+            FixedRoster::ShuttingDown(shutdown) => match shutdown.accept_preparation_start(input) {
+                Ok(ControlFlow::Continue(shutdown)) => {
+                    return self.retain_shutdown(shutdown, Vec::new());
+                }
+                Ok(ControlFlow::Break((shutdown, returned))) => {
+                    self.recovery.hold_source(WorkerSourceCustody::Retirement(
+                        WorkerPreparationRetirement::Start(returned),
+                    ));
+                    return self.retain_shutdown(shutdown, Vec::new());
+                }
+                Err((shutdown, input)) => (FixedRoster::ShuttingDown(shutdown), input),
+            },
+            roster => match roster.accept_preparation_start(input) {
+                Ok(ControlFlow::Continue(roster)) => {
+                    self.roster = roster;
+                    return Ok(Actions::cont());
+                }
+                Ok(ControlFlow::Break(failed)) => return self.apply_failed_preparation(failed),
+                Err(returned) => returned,
+            },
         };
-        let roster = match roster {
-            FixedRoster::ShuttingDown(shutdown) => {
-                return match shutdown.accept_preparation_start(input) {
-                    Ok(ControlFlow::Continue(shutdown)) => {
-                        self.recovery = awaiting.waiting();
-                        self.retain_shutdown(shutdown, Vec::new())
-                    }
-                    Ok(ControlFlow::Break((shutdown, returned))) => {
-                        self.recovery = awaiting
-                            .retain_for_retirement(WorkerPreparationRetirement::Start(returned));
-                        self.retain_shutdown(shutdown, Vec::new())
-                    }
-                    Err((shutdown, input)) => {
-                        self.recovery = awaiting.waiting();
-                        self.roster = FixedRoster::ShuttingDown(shutdown);
-                        Err(FixedSupervisorError::InputRejected {
-                            input: FixedSupervisorEvent::WorkerPreparationStarted(input),
-                        })
-                    }
-                };
-            }
-            roster => roster,
-        };
-        match roster.accept_preparation_start(input) {
-            Ok(ControlFlow::Continue(roster)) => {
-                self.recovery = awaiting.waiting();
-                self.roster = roster;
-                Ok(Actions::cont())
-            }
-            Ok(ControlFlow::Break(failed)) => self.apply_failed_preparation(awaiting, failed),
-            Err((roster, input)) => {
-                self.recovery = awaiting.waiting();
-                self.roster = roster;
-                Err(FixedSupervisorError::InputRejected {
-                    input: FixedSupervisorEvent::WorkerPreparationStarted(input),
-                })
-            }
-        }
+        self.roster = roster;
+        Err(FixedSupervisorError::InputRejected {
+            input: FixedSupervisorEvent::WorkerPreparationStarted(input),
+        })
     }
 
     fn accept_worker_preparation_return(
@@ -1131,6 +1260,55 @@ where
         roster: FixedRoster<Role, Worker, Plan>,
         returned: WorkerPreparation<Source, Role, Worker, Plan>,
     ) -> BehaviorActed<Self> {
+        let roster = match roster {
+            FixedRoster::ShuttingDown(shutdown) => {
+                return match shutdown.accept_preparation_return(returned) {
+                    Ok((shutdown, returned)) => {
+                        self.recovery.hold_source(WorkerSourceCustody::Retirement(
+                            WorkerPreparationRetirement::Returned(returned),
+                        ));
+                        self.retain_shutdown(shutdown, Vec::new())
+                    }
+                    Err((shutdown, returned)) => {
+                        self.roster = FixedRoster::ShuttingDown(shutdown);
+                        Err(FixedSupervisorError::InputRejected {
+                            input: FixedSupervisorEvent::WorkerPreparationReturned(returned),
+                        })
+                    }
+                };
+            }
+            FixedRoster::PreparingInitialWorkers { expected, owners }
+                if expected.accepts_return(&returned) =>
+            {
+                return match accept_initial_preparation(owners, returned) {
+                    InitialPreparation::Prepared {
+                        owners,
+                        prepared,
+                        source,
+                    } => {
+                        self.recovery
+                            .hold_source(WorkerSourceCustody::Available(source));
+                        let mut unused = prepared;
+                        let (owners, retirements) = start_prepared_workers(owners, &mut unused);
+                        let mut actions = self.authorize_waiting(FixedRoster::Operating(owners))?;
+                        for retirement in retirements {
+                            actions.sends.proxy_operations.send(retirement);
+                        }
+                        if let Some(first) = unused.first() {
+                            let role = first.role.clone();
+                            actions.sends.diagnostics.append(InterpreterRequests::one(
+                                self.diagnostics.action(FixedDiagnostic::WorkerPreparationFailed(
+                                    WorkerPreparationFailure::proxy_stopped(role, unused),
+                                )),
+                            ));
+                        }
+                        Ok(actions)
+                    }
+                    InitialPreparation::Failed(failed) => self.apply_failed_preparation(failed),
+                };
+            }
+            roster => roster,
+        };
         let recovery = mem::replace(&mut self.recovery, SupervisorRecovery::temporary());
         let awaiting = match recovery.expect_source() {
             Ok(awaiting) => awaiting,
@@ -1141,25 +1319,6 @@ where
                     input: FixedSupervisorEvent::WorkerPreparationReturned(returned),
                 });
             }
-        };
-        let roster = match roster {
-            FixedRoster::ShuttingDown(shutdown) => {
-                return match shutdown.accept_preparation_return(returned) {
-                    Ok((shutdown, returned)) => {
-                        self.recovery = awaiting
-                            .retain_for_retirement(WorkerPreparationRetirement::Returned(returned));
-                        self.retain_shutdown(shutdown, Vec::new())
-                    }
-                    Err((shutdown, returned)) => {
-                        self.recovery = awaiting.waiting();
-                        self.roster = FixedRoster::ShuttingDown(shutdown);
-                        Err(FixedSupervisorError::InputRejected {
-                            input: FixedSupervisorEvent::WorkerPreparationReturned(returned),
-                        })
-                    }
-                };
-            }
-            roster => roster,
         };
         match roster.accept_preparation_return(returned) {
             Ok(PreparationAcceptance::Prepared {
@@ -1183,7 +1342,8 @@ where
                 }
             },
             Ok(PreparationAcceptance::Failed(failed)) => {
-                self.apply_failed_preparation(awaiting, failed)
+                self.recovery = awaiting.waiting();
+                self.apply_failed_preparation(failed)
             }
             Err((roster, returned)) => {
                 self.recovery = awaiting.waiting();
@@ -1206,7 +1366,7 @@ where
             (DiagnosticDisposition::Terminate, _) => {
                 self.roster = FixedRoster::Terminating {
                     owners,
-                    prepared: Vec::new(),
+                    unissued: None,
                 };
                 let diagnostic =
                     FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome));
@@ -1243,9 +1403,8 @@ where
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
                 let roster = FixedRoster::Operating(owners);
-                let (shutdown, operations, schedule) = match roster.begin_shutdown(self.actor_drain)
-                {
-                    Ok(started) => started,
+                let acted = match self.begin_shutdown(roster) {
+                    Ok(acted) => acted,
                     Err(roster) => {
                         self.roster = roster;
                         return Err(FixedSupervisorError::InitialOutcomeContradiction {
@@ -1255,14 +1414,7 @@ where
                 };
                 let diagnostic =
                     FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome));
-                let mut actions = match self.retain_shutdown(shutdown, operations) {
-                    Ok(actions) => actions,
-                    Err(rejection) => return Err(rejection),
-                };
-                match schedule {
-                    Some(schedule) => actions.sends.restart_schedules.send(schedule),
-                    None => {}
-                }
+                let mut actions = acted?;
                 actions.sends.diagnostics =
                     InterpreterRequests::one(self.diagnostics.action(diagnostic));
                 Ok(actions)
@@ -1285,19 +1437,19 @@ where
                     })
                 }
             },
-            roster => {
-                let (next, retired) = match roster.accept_proxy_stop(stopped) {
-                    Ok(next) => next,
-                    Err((next, rejection)) => {
-                        self.roster = next;
-                        return Err(rejection);
-                    }
-                };
-                match retired {
-                    Some(role) => self.member_retired(next, role),
-                    None => self.authorize_waiting(next),
+            mut roster => match roster.accept_proxy_stop(stopped) {
+                Some(ProxyExit::Unrequested(role)) => {
+                    self.accept_lost_proxies(roster, vec![role], vec![stopped])
                 }
-            }
+                Some(ProxyExit::Retired(role)) => self.member_retired(roster, role),
+                Some(ProxyExit::Retained) => self.authorize_waiting(roster),
+                None => {
+                    self.roster = roster;
+                    Err(FixedSupervisorError::InputRejected {
+                        input: FixedSupervisorEvent::ProxyStopped(stopped),
+                    })
+                }
+            },
         }
     }
 
@@ -1308,18 +1460,8 @@ where
         message: FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol, StatusReplies, CapabilityReplies>,
     ) -> BehaviorActed<Self> {
         match message {
-            FixedCommand::Shutdown => match roster.begin_shutdown(self.actor_drain) {
-                Ok((shutdown, operations, schedule)) => {
-                    let mut actions = match self.retain_shutdown(shutdown, operations) {
-                        Ok(actions) => actions,
-                        Err(rejection) => return Err(rejection),
-                    };
-                    match schedule {
-                        Some(schedule) => actions.sends.restart_schedules.send(schedule),
-                        None => {}
-                    }
-                    Ok(actions)
-                }
+            FixedCommand::Shutdown => match self.begin_shutdown(roster) {
+                Ok(acted) => acted,
                 Err(roster) => {
                     self.roster = roster;
                     Err(FixedSupervisorError::InputRejected {
@@ -1373,7 +1515,7 @@ where
             Role,
             Worker,
             Plan,
-            ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+            ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
             WorkerPreparation<Source, Role, Worker, Plan>,
          StatusReplies, CapabilityReplies>,
     ) -> BehaviorActed<Self> {
@@ -1401,6 +1543,7 @@ where
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
     EstablishedActor<StableProxy<Worker, Plan>>: Clone + Send,
+    EstablishedRecipient<Worker::Protocol>: Send,
     DiagnosticRoute: crate::DiagnosticRoute<FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>> + Clone,
     LifecycleRoute: FixedLifecycleRoute<Role, Worker, Plan> + Clone,
     LifecycleRoute::Sends: behavior::SendsFor<
@@ -1408,17 +1551,17 @@ where
                 Role,
                 Worker,
                 Plan,
-                ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+                ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
                 WorkerPreparation<Source, Role, Worker, Plan>,
              StatusReplies, CapabilityReplies>,
         >,
     <StatusReplies::Route<MessageProtocol<BehaviorAddr<Worker>, FixedSnapshot<Worker::Protocol>>> as DeliveryRoute>::Sends:
         behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
     <CapabilityReplies::Route<MessageProtocol<BehaviorAddr<Worker>, CapabilityResult<Role, Worker::Protocol>>> as DeliveryRoute>::Sends:
         behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
 {
     type Protocol = MessageProtocol<
@@ -1429,12 +1572,12 @@ where
         Role,
         Worker,
         Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
      StatusReplies, CapabilityReplies>;
     type Sends = FixedSupervisorRequests<
         InterpreterRequests<ObserveChild<Worker::Protocol, ChildHead>>,
-        SourceActions<PrepareWorkers<Source, Role, Worker, Plan>>,
+        SourceActions<RosterPreparation<Source, Role, Worker, Plan>>,
         SourceActions<ProxyOperation<behavior::Here, Worker, Plan>>,
         SourceActions<ScheduleAfter>,
         LifecycleRoute::Sends,
@@ -1456,7 +1599,7 @@ where
         Role,
         Worker,
         Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
      StatusReplies, CapabilityReplies>;
     type Birth = Births<StableProxy<Worker, Plan>>;

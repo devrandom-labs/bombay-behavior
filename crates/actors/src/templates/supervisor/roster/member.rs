@@ -2,16 +2,106 @@
 
 use behavior::{
     Behavior, BehaviorAddr, CreationId, EndpointAddress, EstablishedActor, EstablishedRecipient,
+    Protocol,
 };
 
 use crate::templates::roster::RoleName;
-use crate::{StableProxy, WorkerAttempt};
+use crate::{StableProxy, WorkerAttempt, WorkerSubmission};
 
 use super::StartupPlan;
 use super::protocol::{MemberStatus, UnavailablePhase};
-use super::proxy::{ProxyStartingMember, ProxyStoppingMember, RetiredProxyMember};
+use super::proxy::{ProxyCustody, ProxyStartingMember, ProxyStoppingMember, RetiredProxyMember};
 use super::recovery::{EmptyMember, RecoveryRosterOwner, UnrecoveredMember};
 use super::role::{MemberRole, RosterPosition};
+use super::shutdown::FixedProxyOwnership;
+
+/// Exact live stable proxies of one fixed roster, in declaration order.
+///
+/// The supervisor derives this value from its current owners each time it asks
+/// a source to prepare workers. A role whose proxy is retiring or retired is
+/// absent, so a later request never names a proxy that already left the roster.
+pub struct EstablishedRoster<Role, Service>
+where
+    Service: Protocol,
+    Service::Addr: EndpointAddress,
+{
+    members: Vec<(RoleName<Role>, EstablishedRecipient<Service>)>,
+}
+
+impl<Role, Service> Clone for EstablishedRoster<Role, Service>
+where
+    Service: Protocol,
+    Service::Addr: EndpointAddress,
+{
+    fn clone(&self) -> Self {
+        Self {
+            members: self.members.clone(),
+        }
+    }
+}
+
+impl<Role, Service> EstablishedRoster<Role, Service>
+where
+    Service: Protocol,
+    Service::Addr: EndpointAddress,
+{
+    pub(super) fn from_live_proxies<'a, Worker, Plan>(
+        proxies: impl IntoIterator<Item = LiveProxy<'a, Role, Worker, Plan>>,
+    ) -> Self
+    where
+        Role: 'a,
+        Worker: Behavior<Protocol = Service> + 'a,
+        Plan: StartupPlan + 'a,
+        StableProxy<Worker, Plan>: Behavior<Protocol = Service>,
+    {
+        let mut proxies: Vec<_> = proxies.into_iter().collect();
+        proxies.sort_by_key(|(role, _)| role.position());
+        Self {
+            members: proxies
+                .into_iter()
+                .map(|(role, proxy)| (role.name(), proxy.recipient()))
+                .collect(),
+        }
+    }
+
+    pub(super) fn role_names(&self) -> impl Iterator<Item = RoleName<Role>> {
+        self.members.iter().map(|(role, _)| role.clone())
+    }
+
+    /// Count the roles that own a live stable proxy.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Whether no role owns a live stable proxy.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// Borrow every role and its exact stable proxy in declaration order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&Role, &EstablishedRecipient<Service>)> {
+        self.members
+            .iter()
+            .map(|(role, proxy)| (role.role(), proxy))
+    }
+
+    /// Borrow the exact stable proxy of one role that still owns one.
+    #[must_use]
+    pub fn get(&self, expected: &Role) -> Option<&EstablishedRecipient<Service>>
+    where
+        Role: Eq,
+    {
+        self.iter()
+            .find_map(|(role, proxy)| (role == expected).then_some(proxy))
+    }
+}
+
+pub(super) type LiveProxy<'a, Role, Worker, Plan> = (
+    &'a MemberRole<Role>,
+    &'a EstablishedActor<StableProxy<Worker, Plan>>,
+);
 
 pub(super) struct OnlineMember<Role, Worker, Plan>
 where
@@ -27,6 +117,30 @@ where
     pub(super) readiness: Plan::Ready,
 }
 
+impl<Role, Worker, Plan> OnlineMember<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(super) fn into_custody(
+        self,
+        prepared: Option<WorkerSubmission<Worker, Plan>>,
+    ) -> ProxyCustody<Role, Worker, Plan> {
+        ProxyCustody {
+            role: self.role,
+            creation: self.creation,
+            proxy: self.proxy,
+            ownership: FixedProxyOwnership::Ready {
+                worker: self.worker,
+                readiness: self.readiness,
+                prepared,
+            },
+        }
+    }
+}
+
 pub(super) enum RosterOwner<Role, Worker, Plan>
 where
     Worker: Behavior,
@@ -40,7 +154,11 @@ where
     Empty(EmptyMember<Role, Worker, Plan>),
     Recovery(RecoveryRosterOwner<Role, Worker, Plan>),
     Unrecovered(UnrecoveredMember<Role, Worker, Plan>),
-    Retired(RetiredProxyMember<Role, Worker, Plan>),
+    /// The proxy is gone; `ownership` still settles the input it left behind.
+    Retired {
+        proxy: RetiredProxyMember<Role, Worker, Plan>,
+        ownership: FixedProxyOwnership<Worker, Plan>,
+    },
 }
 
 impl<Role, Worker, Plan> RosterOwner<Role, Worker, Plan>
@@ -72,8 +190,8 @@ where
             Self::Unrecovered(member) => {
                 members.push((member.position(), UnavailablePhase::Stopping.status()))
             }
-            Self::Retired(member) => {
-                members.push((member.position(), UnavailablePhase::Retired.status()))
+            Self::Retired { proxy, .. } => {
+                members.push((proxy.position(), UnavailablePhase::Retired.status()))
             }
         }
     }
@@ -99,7 +217,7 @@ where
                     .map(|_| Err(UnavailablePhase::Recovering));
             }
             Self::Unrecovered(member) => (member.role(), Err(UnavailablePhase::Stopping)),
-            Self::Retired(member) => (member.role(), Err(UnavailablePhase::Retired)),
+            Self::Retired { proxy, .. } => (proxy.role(), Err(UnavailablePhase::Retired)),
         };
         (role == expected).then_some(current)
     }
@@ -112,7 +230,17 @@ where
             Self::Empty(member) => member.live_proxy_role(child),
             Self::Recovery(recovery) => recovery.live_proxy_role(child),
             Self::Unrecovered(member) => member.live_proxy_role(child),
-            Self::Online(_) | Self::Retired(_) => None,
+            Self::Online(_) | Self::Retired { .. } => None,
+        }
+    }
+
+    pub(super) fn live_proxies(&self) -> Vec<LiveProxy<'_, Role, Worker, Plan>> {
+        match self {
+            Self::Starting(member) => member.live_proxy().into_iter().collect(),
+            Self::Online(member) => vec![(&member.role, &member.proxy)],
+            Self::Empty(member) => vec![(&member.role, &member.proxy)],
+            Self::Recovery(recovery) => recovery.live_proxies(),
+            Self::Stopping(_) | Self::Unrecovered(_) | Self::Retired { .. } => Vec::new(),
         }
     }
 
@@ -124,7 +252,7 @@ where
             Self::Empty(member) => Some(member.role.position()),
             Self::Recovery(recovery) => recovery.first_roster_position(),
             Self::Unrecovered(member) => Some(member.position()),
-            Self::Retired(member) => Some(member.position()),
+            Self::Retired { proxy, .. } => Some(proxy.position()),
         }
     }
 
@@ -136,11 +264,91 @@ where
             Self::Empty(member) => Some(member.role.position()),
             Self::Recovery(recovery) => recovery.last_roster_position(),
             Self::Unrecovered(member) => Some(member.position()),
-            Self::Retired(member) => Some(member.position()),
+            Self::Retired { proxy, .. } => Some(proxy.position()),
+        }
+    }
+
+    /// Take the live proxy of an independent member, or return the owner.
+    pub(super) fn into_custody(self) -> Result<ProxyCustody<Role, Worker, Plan>, Self> {
+        match self {
+            Self::Starting(ProxyStartingMember::WaitingForAuthorization {
+                role,
+                proxy,
+                witness,
+                operation,
+            }) => Ok(ProxyCustody {
+                role,
+                creation: operation.creation(),
+                proxy,
+                ownership: FixedProxyOwnership::InitialInputCancelled { witness, operation },
+            }),
+            Self::Starting(ProxyStartingMember::Initial {
+                role,
+                creation,
+                proxy,
+                pending,
+            }) => Ok(ProxyCustody {
+                role,
+                creation,
+                proxy,
+                ownership: FixedProxyOwnership::Initial {
+                    pending,
+                    prepared: None,
+                },
+            }),
+            Self::Starting(ProxyStartingMember::DormantProxy {
+                role,
+                creation,
+                proxy,
+            }) => Ok(ProxyCustody {
+                role,
+                creation,
+                proxy,
+                ownership: FixedProxyOwnership::Unavailable,
+            }),
+            Self::Online(member) => Ok(member.into_custody(None)),
+            Self::Empty(member) => Ok(member.into_custody(None)),
+            owner @ (Self::Starting(
+                ProxyStartingMember::CreatingProxy { .. }
+                | ProxyStartingMember::CreatingDormantProxy { .. }
+                | ProxyStartingMember::ProxyBirthRejected { .. },
+            )
+            | Self::Stopping(_)
+            | Self::Recovery(_)
+            | Self::Unrecovered(_)
+            | Self::Retired { .. }) => Err(owner),
         }
     }
 
     pub(super) const fn starting(member: ProxyStartingMember<Role, Worker, Plan>) -> Self {
         Self::Starting(member)
+    }
+
+    /// A member whose requested proxy shutdown left no input to settle.
+    pub(super) const fn retired(proxy: RetiredProxyMember<Role, Worker, Plan>) -> Self {
+        Self::Retired {
+            proxy,
+            ownership: FixedProxyOwnership::Unavailable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use behavior::{MessageProtocol, Never};
+
+    use crate::templates::pool::worker::startup_pool_correlation::StartupAddress;
+
+    use super::EstablishedRoster;
+
+    #[test]
+    fn a_roster_without_live_proxies_is_empty() {
+        let roster = EstablishedRoster::<&str, MessageProtocol<StartupAddress, Never>> {
+            members: Vec::new(),
+        };
+        assert!(roster.is_empty());
+        assert_eq!(roster.len(), 0);
+        assert_eq!(roster.iter().len(), 0);
+        assert!(roster.get(&"gateway").is_none());
     }
 }

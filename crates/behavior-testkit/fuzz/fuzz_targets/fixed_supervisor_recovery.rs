@@ -5,13 +5,13 @@ use core::convert::Infallible;
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
 use behavior_actors::supervisor::roster::{
-    CapabilityResult, FixedCommand, FixedSupervisor, Recovery,
+    CapabilityResult, EstablishedRoster, FixedCommand, FixedSupervisor, Recovery,
 };
 use behavior_actors::worker::{ImmediateStartup, WorkerAttempt};
 use behavior_actors::worker::{PrepareWorkers, WorkerSource};
 use behavior_actors::{Active, ReplyDelivery};
 use behavior_core::{
-    ActionItemResult, ChildReport, MessageProtocol, NoSends, Recipient, SettledItem, Step,
+    ActionItemResult, Behavior, ChildReport, MessageProtocol, NoSends, Recipient, SettledItem, Step,
 };
 
 use crate::fixed_supervisor::{Role, ready_supervisor};
@@ -26,7 +26,13 @@ where
     pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
     pub(crate) proxy_id: behavior_core::CreationId,
     pub(crate) previous: WorkerAttempt,
-    pub(crate) preparation: PrepareWorkers<Source, Role, Worker, ImmediateStartup>,
+    pub(crate) preparation: PrepareWorkers<
+        Source,
+        Role,
+        Worker,
+        ImmediateStartup,
+        EstablishedRoster<Role, <Worker as Behavior>::Protocol>,
+    >,
 }
 
 pub(crate) fn search_recovery<Source>(recovery: Recovery<Source>) -> SearchRecovery<Source>

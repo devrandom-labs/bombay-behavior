@@ -149,8 +149,9 @@ async fn periodic_branches_schedule_at_distinct_paths_inside_the_shutdown_layer(
             vec![]
         )
     );
+    let scheduled = schedule(initialized).await;
     assert_eq!(
-        schedule(initialized).await,
+        scheduled,
         [(
             vec![EventPathStep::Inside, EventPathStep::InLeft],
             OwnedScheduleAfter::new(TimerGeneration(0), EVERY)
@@ -159,8 +160,9 @@ async fn periodic_branches_schedule_at_distinct_paths_inside_the_shutdown_layer(
 
     let mut right_live = Clocks::new(SumBehavior::Right(periodic()));
     let initialized = initialize(&mut right_live).expect("ticks never fail");
+    let scheduled = schedule(initialized).await;
     assert_eq!(
-        schedule(initialized).await,
+        scheduled,
         [(
             vec![EventPathStep::Inside, EventPathStep::InRight],
             OwnedScheduleAfter::new(TimerGeneration(0), EVERY)

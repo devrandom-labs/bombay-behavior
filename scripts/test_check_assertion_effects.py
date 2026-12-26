@@ -22,6 +22,78 @@ class AssertionEffectsTests(unittest.TestCase):
         source = "assert_eq!(source, &mut Source(3));"
         self.assertEqual(list(violations(source)), [])
 
+    def test_mutable_argument_of_any_call_is_rejected(self):
+        for source in (
+            "assert_eq!(advance(&mut actor), 1);",
+            "assert!(advance(first, (1, 2), &mut actor).is_ok());",
+            "assert_eq!(actor.poll(&mut context), Ready(1));",
+            "assert_eq!(advance([&mut actor]), 1);",
+            "assert_eq!(advance::<Route>(& mut actor), 1);",
+        ):
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [1])
+
+    def test_mutable_pattern_is_accepted(self):
+        source = "assert!(matches!(source, &mut Source(3)));"
+        self.assertEqual(list(violations(source)), [])
+
+    def test_mutable_operand_after_a_finished_call_is_accepted(self):
+        source = "assert_eq!(starting.source(), &mut Source(3));"
+        self.assertEqual(list(violations(source)), [])
+
+    def test_owning_helper_is_rejected(self):
+        for helper in (
+            "status",
+            "replies",
+            "operations",
+            "delivered",
+            "terminal",
+            "unexpected",
+            "diagnosed_exits",
+            "phases",
+            "delivered::<Route>",
+        ):
+            source = f"assert_eq!({helper}(actions), expected);"
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [1])
+
+    def test_local_helper_taking_an_owned_value_is_rejected(self):
+        for signature in (
+            "fn exits(actions: Acted<Route>) -> usize",
+            "fn exits(mut actions: Actions<A, B>) -> usize",
+            "fn exits<Route: Into<Vec<u8>>, F: Fn(u8) -> u8>(first: F, acted: Acted<Route>,)",
+            "pub(crate) fn exits(\n    snapshot: roster::FixedSnapshot<Service>,\n) -> usize",
+            "fn exits(Actions { sends, .. }: Actions<A, B>) -> usize",
+            "type Step = behavior::Actions<A>;\nfn exits(step: Step) -> usize",
+            "type Step = Acted<A>;\ntype Next<R> = Step;\nfn exits(step: Next<u8>) -> usize",
+        ):
+            for call in ("exits(value)", "exits::<Route>(value)"):
+                source = f"{signature} {{ 0 }}\nassert_eq!({call}, 1);"
+                with self.subTest(source):
+                    lines = [source.count("\n") + 1]
+                    self.assertEqual(list(violations(source)), lines)
+
+    def test_local_helper_without_an_owned_parameter_is_accepted(self):
+        for signature in (
+            "fn exits(actions: &Acted<Route>) -> usize",
+            "fn exits(actions: &'a Actions<A, B>) -> usize",
+            "fn exits(actions: Vec<Acted<Route>>) -> usize",
+            "fn exits(count: usize) -> Actions<A, B>",
+            "fn exits(convert: fn(u8) -> Acted<Route>) -> usize",
+            "fn other(actions: Acted<Route>) -> usize",
+        ):
+            source = f"{signature} {{ 0 }}\nassert_eq!(exits(value), 1);"
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [])
+
+    def test_method_with_the_name_of_a_local_helper_is_accepted(self):
+        source = "fn exits(actions: Acted<Route>) {}\nassert_eq!(value.exits(), 1);"
+        self.assertEqual(list(violations(source)), [])
+
+    def test_method_or_path_with_a_helper_name_is_accepted(self):
+        source = "assert_eq!(snapshot.status(), Snapshot::status(&snapshot));"
+        self.assertEqual(list(violations(source)), [])
+
     def test_parenthesis_character_does_not_hide_a_later_call(self):
         source = "assert_eq!('(', items.into_iter().next().unwrap());"
         self.assertEqual(list(violations(source)), [1])

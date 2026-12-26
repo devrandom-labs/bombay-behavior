@@ -921,9 +921,13 @@ and does not require Bombay to know `PreparationExpectation`.
 The FixedSupervisor's concrete internal event includes the typed start
 settlement and separate late preparation result but does not constrain the
 worker source in its
-unrelated proxy variants. `PrepareWorkers<Source, Role, Worker, Plan>` is the
-static source selector because that action type uniquely identifies its
-associated result. The named sends product includes one `worker_preparations`
+unrelated proxy variants. `PrepareWorkers<Source, Role, Worker, Plan, Context>`
+is the static source selector because that action type uniquely identifies its
+associated result. A fixed supervisor sets `Context` to
+`EstablishedRoster<Role, Worker::Protocol>`, the live stable proxies at the
+moment of the request. A direct pool keeps the default `Context = ()`. The
+interpreter passes the context to the source unchanged; it neither selects the
+source nor takes part in result correlation. The named sends product includes one `worker_preparations`
 source-action lane. The generic source-admission operation injects the start settlement through
 `EventIngress` and the later result through `InjectEvent`; the Driver must not pattern-match
 FixedSupervisor, special-case the lane, or add a callback. The declared fixed-supervisor lane

@@ -38,9 +38,12 @@ mode flag shared with another aggregate.
 
 ## Construction
 
-`roster::new(factory, roles, config)` is the sole construction path. The factory
-prepares an initial `WorkerSubmission` for each role, and `OrderedRoles` owns the
-validated roster. `roster::Config` names the remaining choices: `startup`,
+Two constructors choose when the initial workers are prepared.
+`roster::new(factory, roles, config)` prepares an initial `WorkerSubmission` for
+each role before the supervisor exists. `roster::deferred(source, roles, config)`
+prepares them after every stable proxy exists, so a worker can be built with
+exact capabilities for its peers. In both, `OrderedRoles` owns the validated
+roster. `roster::Config` names the remaining choices: `startup`,
 `recovery`, `failure`, `shutdown`, and `diagnostics`.
 
 Lifecycle publication and logical reply capabilities are optional builder
@@ -61,6 +64,64 @@ and reason, and unexamined suffix. The shared representation is owned by
 [`atomic-actor-architecture.md`](engineering/atomic-actor-architecture.md); this document
 owns only fixed-supervisor construction policy. A duplicate role is rejected by
 `OrderedRoles` before the supervisor exists.
+
+### Deferred initial workers
+
+This construction is a Bombay policy, not an actor-model guarantee. A deferred
+supervisor creates every dormant stable proxy first. It then emits one
+`PrepareWorkers` action for the complete roster. The action's context is
+`EstablishedRoster`, which lists each live proxy with its role in declaration
+order.
+
+Every later recovery request carries the same context, computed from the proxies
+that are live at that moment. A stopping or retired role is absent from it.
+
+- The source is supplied once. `Recovery::temporary` uses it only for the initial
+  roster; `InitialSource` also recovers through it.
+- `StartupLimit` bounds worker starts, not proxy creation.
+- Preparation starts only from a complete proxy batch. If Bombay refuses the
+  batch or any one proxy, the transition fails with
+  `FixedSupervisorError::ProxyCreationRejected`, which returns the whole batch.
+  `FailureReaction` does not apply, and the source is never asked.
+- A rejected worker or source applies `FailureReaction`. `RetireMember` keeps the
+  accepted prefix and stops the proxies of the remaining roles.
+- Shutdown during preparation waits for both the source and every proxy exit.
+
+A proxy can stop although nobody asked it to. The supervisor then diagnoses the
+exact exit and applies `FailureReaction`, in every phase:
+
+- An exit that arrives before the proxy's birth settles is kept and joined with
+  that birth. The dead proxy never enters the roster, and shutdown sends it no
+  request and does not wait for it.
+- `RetireMember` retires only that role, so no later `EstablishedRoster` lists it.
+- A worker prepared during initial or recovery worker preparation, before it is
+  paired with a proxy, is never dropped if its role's proxy exited. It returns in
+  `WorkerPreparationFailed`: with the reason `ProxyStopped` when the source
+  prepared every worker, or beside the rejected worker otherwise.
+  `WorkerPreparationFailure::into_prepared` transfers it to a new owner. A worker
+  already paired with a proxy stays with the retired role until the supervisor
+  retires.
+- A recovery whose workers are still being prepared is refused whole and returns
+  every worker. An admitted recovery continues with its remaining roles.
+- A retired role still settles the one input its proxy left behind, before or
+  during shutdown. `WaitForActorGraph` waits for that settlement and, unless the
+  proxy crashed, for the report the proxy owes.
+- A delayed recovery that loses its last role starts no worker, but keeps its
+  timer until the schedule is refused or the timer elapses. Shutdown waits for an
+  unsettled schedule, not for an armed timer.
+
+An established roster does not relax coordinated selection, so `RetireMember`
+limits later coordinated recovery:
+
+| Strategy | After a role retired |
+|---|---|
+| `OneForOne` | Every remaining role still recovers. |
+| `RestForOne` | A trigger declared after the retired role still recovers. An earlier trigger is refused. |
+| `OneForAll` | Every recovery is refused. |
+
+A refused recovery leaves the stopped role unchanged. The exact worker stop
+returns as a diagnostic and the source stays available. Choose `StopSupervisor`
+when a coordinated roster must not continue without one of its roles.
 
 ## Roster ownership
 

@@ -1,0 +1,42 @@
+{
+  "floors": {
+    "crates/actors/src/templates/worker/preparation.rs::<impl ActionItem for PrepareWorkers<Source, Role, Worker, Plan, Context>>::finish_interpretation": 1,
+    "crates/actors/src/templates/worker/preparation.rs::<impl ActionItem for PrepareWorkers<Source, Role, Worker, Plan, Context>>::interpretation_input": 2,
+    "crates/actors/src/templates/worker/preparation.rs::<impl ActionItem for PrepareWorkers<Source, Role, Worker, Plan, Context>>::prepare_interpretation": 1,
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::prepared_workers": 1,
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::remaining_roles": 1,
+    "crates/actors/src/templates/worker/preparation.rs::PreparationTicket::matches": 2,
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::accepts": 2,
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparation<Source, Role, Worker, Plan>::accepts": 2,
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparationExpectation::accept_start": 2,
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparationExpectation::accepts_issued": 2,
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparationExpectation::accepts_return": 2,
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparationStarted::accepts": 2,
+    "crates/actors/src/templates/worker/preparation.rs::preparation_start_accepts": 2
+  },
+  "known_zero_viable": [
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::accept",
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::context",
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::reject",
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::source_and_role",
+    "crates/actors/src/templates/worker/preparation.rs::PendingWorkerPreparation<Source, Role, Worker, Plan, Context>::source_role_and_context",
+    "crates/actors/src/templates/worker/preparation.rs::PreparationTicket::reserve",
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::context",
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::into_parts",
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::source_and_role",
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::source_role_and_context",
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::start",
+    "crates/actors/src/templates/worker/preparation.rs::PrepareWorkers<Source, Role, Worker, Plan, Context>::with_context",
+    "crates/actors/src/templates/worker/preparation.rs::StartingWorkerPreparation<Source, Role, Worker, Plan, Context>::accept",
+    "crates/actors/src/templates/worker/preparation.rs::StartingWorkerPreparation<Source, Role, Worker, Plan, Context>::context",
+    "crates/actors/src/templates/worker/preparation.rs::StartingWorkerPreparation<Source, Role, Worker, Plan, Context>::reject",
+    "crates/actors/src/templates/worker/preparation.rs::StartingWorkerPreparation<Source, Role, Worker, Plan, Context>::reject_source",
+    "crates/actors/src/templates/worker/preparation.rs::StartingWorkerPreparation<Source, Role, Worker, Plan, Context>::source_and_role",
+    "crates/actors/src/templates/worker/preparation.rs::StartingWorkerPreparation<Source, Role, Worker, Plan, Context>::source_role_and_context",
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparation<Source, Role, Worker, Plan>::from_parts",
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparation<Source, Role, Worker, Plan>::into_parts",
+    "crates/actors/src/templates/worker/preparation.rs::WorkerPreparationExpectation::issued",
+    "crates/actors/src/templates/worker/preparation.rs::advance_preparation",
+    "crates/actors/src/templates/worker/preparation.rs::rejected_preparation"
+  ]
+}

@@ -4,7 +4,8 @@ use crate::composition::replies::ReplyRoutes;
 
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, Births, ChildReport, CreationsSettled,
-    EndpointAddress, EventIngress, InjectEvent, RecoverEvent, User, UserEvent,
+    EndpointAddress, EstablishedRecipient, EventIngress, InjectEvent, RecoverEvent, User,
+    UserEvent,
 };
 
 use crate::proxy::ProxyDiagnostic;
@@ -12,7 +13,7 @@ use crate::{
     ChildStopped, ProxyInputResult, ProxyOutcome, ScheduleAfter, StableProxy, TimerElapsed,
 };
 
-use super::{FixedCommand, PrepareWorkers, StartupPlan, WorkerPreparation, WorkerSource};
+use super::{FixedCommand, RosterPreparation, StartupPlan, WorkerPreparation, WorkerSource};
 
 /// Closed application and child-runtime input sum for one fixed supervisor.
 #[doc(hidden)]
@@ -383,14 +384,14 @@ where
 
 impl<Role, Worker, Plan, Source, StatusReplies: ReplyRoutes, CapabilityReplies: ReplyRoutes>
     EventIngress<
-        PrepareWorkers<Source, Role, Worker, Plan>,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        RosterPreparation<Source, Role, Worker, Plan>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
     >
     for FixedSupervisorEvent<
         Role,
         Worker,
         Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
         StatusReplies,
         CapabilityReplies,
@@ -402,8 +403,9 @@ where
     Source: WorkerSource<Role, Worker, Plan>,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedRecipient<Worker::Protocol>: Send,
 {
-    fn ingress(input: ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>) -> Self {
+    fn ingress(input: ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>) -> Self {
         Self::WorkerPreparationStarted(input)
     }
 }
@@ -414,7 +416,7 @@ impl<Role, Worker, Plan, Source, StatusReplies: ReplyRoutes, CapabilityReplies: 
         Role,
         Worker,
         Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
         StatusReplies,
         CapabilityReplies,
@@ -426,6 +428,7 @@ where
     Source: WorkerSource<Role, Worker, Plan>,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedRecipient<Worker::Protocol>: Send,
 {
     fn inject_at(returned: WorkerPreparation<Source, Role, Worker, Plan>) -> Self {
         Self::WorkerPreparationReturned(returned)
@@ -438,7 +441,7 @@ impl<Role, Worker, Plan, Source, StatusReplies: ReplyRoutes, CapabilityReplies: 
         Role,
         Worker,
         Plan,
-        ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
         StatusReplies,
         CapabilityReplies,
@@ -450,6 +453,7 @@ where
     Source: WorkerSource<Role, Worker, Plan>,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedRecipient<Worker::Protocol>: Send,
 {
     fn recover(event: Self) -> Result<WorkerPreparation<Source, Role, Worker, Plan>, Self> {
         match event {

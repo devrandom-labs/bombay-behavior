@@ -144,8 +144,10 @@ fn one_runtime_issued_value_retains_endpoint_and_exact_behavior_control() {
         controlled.recipient(),
         EstablishedRecipient::issued(Endpoint(4))
     );
-    assert_eq!(plain.interpret_actor(&mut Runtime), (Endpoint(4), 19));
-    assert_eq!(controlled.interpret_actor(&mut Runtime), (Endpoint(4), 23));
+    let plain = plain.interpret_actor(&mut Runtime);
+    assert_eq!(plain, (Endpoint(4), 19));
+    let controlled = controlled.interpret_actor(&mut Runtime);
+    assert_eq!(controlled, (Endpoint(4), 23));
 }
 
 #[test]

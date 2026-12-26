@@ -3,15 +3,15 @@
 mod member;
 
 use core::ops::ControlFlow;
-use std::collections::VecDeque;
 
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, ChildReport, CreationId, CreationSettlement,
-    CreationsSettled, EndpointAddress, EstablishedRecipient, Step,
+    CreationsSettled, EndpointAddress, EstablishedRecipient, ItemSettlement, SettledItem, Step,
 };
 
 use crate::templates::roster::RoleName;
-use crate::worker::{PrepareWorkers, WorkerSource};
+use crate::templates::worker::WorkerPreparationExpectation;
+use crate::worker::WorkerSource;
 use crate::{
     ChildStopped, ProxyInputResult, ProxyOperation, ProxyOutcome, ScheduleAfter, StableProxy,
 };
@@ -19,16 +19,15 @@ use crate::{
 use super::member::RosterOwner;
 use super::protocol::{MemberStatus, UnavailablePhase};
 use super::proxy::{
-    FixedRoster, ProxyBirthResolution, ProxyStartingMember, ProxyStoppingMember,
-    proxy_settlement_identity, resolve_proxy_creation,
+    FixedRoster, ProxyCustody, ProxyStartingMember, ProxyStoppingMember, proxy_settlement_identity,
+    resolve_proxy_creation,
 };
-use super::recovery::{EmptyMember, StoppedMember, UnissuedReplacements};
 use super::recovery::{
-    PreparedParticipant, RecoveryBatch, RecoveryMember, RecoveryParticipant, RecoveryRetirement,
-    RecoveryRosterOwner, RestartReleaseState,
+    PreparedParticipant, RecoveryBatch, RecoveryMember, RecoveryRetirement, RecoveryRosterOwner,
+    RestartReleaseState, UnissuedReplacements,
 };
 use super::role::RosterPosition;
-use super::{ActorDrainPolicy, StartupPlan};
+use super::{ActorDrainPolicy, RosterPreparation, StartupPlan};
 use crate::templates::drain::ShutdownDeadline;
 use crate::templates::schedule::ScheduleKey;
 pub(super) use member::{FixedProxyOwnership, FixedShutdownMember};
@@ -43,6 +42,8 @@ where
     members: Vec<FixedShutdownMember<Role, Worker, Plan>>,
     unrouted_proxies: Option<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>>,
     cancelled_recoveries: Vec<CancelledRecovery>,
+    /// The one source request still outstanding when shutdown began.
+    preparation: Option<WorkerPreparationExpectation>,
     deadline: ShutdownDeadline,
 }
 
@@ -136,7 +137,7 @@ impl CancelledRecovery {
     }
 }
 
-impl<Role, Worker, Plan> RecoveryParticipant<Role, Worker, Plan>
+impl<Role, Worker, Plan> ProxyCustody<Role, Worker, Plan>
 where
     Worker: Behavior,
     Plan: StartupPlan,
@@ -145,102 +146,18 @@ where
 {
     fn begin_shutdown(
         self,
-        prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
     ) -> (
         FixedShutdownMember<Role, Worker, Plan>,
         ProxyOperation<behavior::Here, Worker, Plan>,
     ) {
-        let (role, creation, proxy, ownership) = match self {
-            Self::Stopped(StoppedMember {
-                role,
-                creation,
-                proxy,
-                worker,
-                readiness,
-                stopped,
-            }) => (
-                role,
-                creation,
-                proxy,
-                FixedProxyOwnership::WorkerStopped {
-                    worker,
-                    readiness,
-                    stopped: Some(stopped),
-                    prepared,
-                },
-            ),
-            Self::Initial {
-                role,
-                creation,
-                proxy,
-                pending,
-            } => (
-                role,
-                creation,
-                proxy,
-                FixedProxyOwnership::Initial { pending, prepared },
-            ),
-            Self::Online(super::member::OnlineMember {
-                role,
-                creation,
-                proxy,
-                worker,
-                readiness,
-            }) => (
-                role,
-                creation,
-                proxy,
-                FixedProxyOwnership::Ready {
-                    worker,
-                    readiness,
-                    prepared,
-                },
-            ),
-        };
-        let (proxy, operation) = ProxyStoppingMember::begin(role, creation, proxy);
+        let (proxy, operation) = ProxyStoppingMember::begin(self.role, self.creation, self.proxy);
         (
             FixedShutdownMember::Proxy {
                 proxy: ControlFlow::Continue(proxy),
-                ownership,
-                preparation: None,
+                ownership: self.ownership,
             },
             operation,
         )
-    }
-}
-
-impl<Role, Worker, Plan> RecoveryMember<Role, Worker, Plan>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-{
-    fn begin_shutdown(
-        self,
-    ) -> (
-        FixedShutdownMember<Role, Worker, Plan>,
-        ProxyOperation<behavior::Here, Worker, Plan>,
-    ) {
-        match self {
-            Self::Waiting { member, submission } => member.begin_shutdown(Some(submission)),
-            Self::Replacing {
-                role,
-                creation,
-                proxy,
-                replacement,
-            } => {
-                let (proxy, operation) = ProxyStoppingMember::begin(role, creation, proxy);
-                (
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::Replacement(replacement),
-                        preparation: None,
-                    },
-                    operation,
-                )
-            }
-        }
     }
 }
 
@@ -254,46 +171,18 @@ where
     fn begin_shutdown(
         self,
     ) -> (
-        Vec<FixedShutdownMember<Role, Worker, Plan>>,
-        Vec<ProxyOperation<behavior::Here, Worker, Plan>>,
+        impl Iterator<Item = ProxyCustody<Role, Worker, Plan>>,
         Option<CancelledRecovery>,
     ) {
-        let Self {
-            ticket: _,
-            trigger: _,
-            release,
-            members: participants,
-        } = self;
-        let cancelled = match release {
+        let cancelled = match self.release {
             RestartReleaseState::Scheduling { timer } => Some(CancelledRecovery::Awaiting(timer)),
             RestartReleaseState::Waiting { timer } => Some(CancelledRecovery::Waiting(timer)),
             RestartReleaseState::Ready => None,
         };
-        let mut members = Vec::new();
-        let mut operations = Vec::new();
-        for participant in participants {
-            let (member, operation) = participant.begin_shutdown();
-            members.push(member);
-            operations.push(operation);
-        }
-        (members, operations, cancelled)
-    }
-}
-
-impl<Role, Worker, Plan> PreparedParticipant<Role, Worker, Plan>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-{
-    fn begin_shutdown(
-        self,
-    ) -> (
-        FixedShutdownMember<Role, Worker, Plan>,
-        ProxyOperation<behavior::Here, Worker, Plan>,
-    ) {
-        self.member.begin_shutdown(Some(self.submission))
+        (
+            self.members.into_iter().map(RecoveryMember::into_custody),
+            cancelled,
+        )
     }
 }
 
@@ -313,25 +202,17 @@ where
         Vec<(RosterPosition, ProxyOperation<behavior::Here, Worker, Plan>)>,
         Option<ScheduleAfter>,
     ) {
-        let (mut shutdown, mut operations, schedule) = Self::begin(owners, actor_drain);
-        let UnissuedReplacements {
-            peers,
-            trigger,
-            trigger_submission,
-        } = replacements;
-        for participant in peers {
-            let (member, operation) = participant.begin_shutdown();
+        let (mut shutdown, mut operations, schedule) = Self::begin(owners, None, actor_drain);
+        let UnissuedReplacements { peers, trigger } = replacements;
+        let unissued = peers
+            .into_iter()
+            .map(|PreparedParticipant { member, submission }| member.into_custody(Some(submission)))
+            .chain(trigger);
+        for custody in unissued {
+            let (member, operation) = custody.begin_shutdown();
             operations.push((member.position(), operation));
             shutdown.members.push(member);
         }
-        let (proxy, ownership, operation) = trigger.retire_prepared_worker(trigger_submission);
-        let member = FixedShutdownMember::Proxy {
-            proxy: ControlFlow::Continue(proxy),
-            ownership,
-            preparation: None,
-        };
-        operations.push((member.position(), operation));
-        shutdown.members.push(member);
         shutdown.members.sort_by_key(FixedShutdownMember::position);
         operations.sort_by_key(|(position, _)| *position);
         (shutdown, operations, schedule)
@@ -344,7 +225,8 @@ where
     }
 
     pub(super) fn begin(
-        members: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        mut preparation: Option<WorkerPreparationExpectation>,
         actor_drain: ActorDrainPolicy,
     ) -> (
         Self,
@@ -352,153 +234,79 @@ where
         Option<ScheduleAfter>,
     ) {
         let mut operations = Vec::new();
-        let mut remaining = members
-            .into_iter()
-            .map(|member| (member, None))
-            .collect::<VecDeque<_>>();
         let mut members = Vec::new();
+        let mut live = Vec::new();
         let mut cancelled_recoveries = Vec::new();
-        while let Some((member, preparation)) = remaining.pop_front() {
-            let member = match member {
-                RosterOwner::Starting(ProxyStartingMember::WaitingForAuthorization {
+        for owner in owners {
+            match owner {
+                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) => {
+                    let (expected, participants) = recovery.into_shutdown();
+                    preparation = Some(expected);
+                    live.extend(participants);
+                }
+                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
+                    let (participants, cancelled) = recovery.begin_shutdown();
+                    live.extend(participants);
+                    cancelled_recoveries.extend(cancelled);
+                }
+                RosterOwner::Starting(ProxyStartingMember::CreatingProxy {
                     role,
-                    proxy,
                     witness,
                     operation,
-                }) => {
-                    let creation = operation.creation();
-                    let position = role.position();
-                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                    operations.push((position, shutdown));
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::InitialInputCancelled {
-                            witness,
-                            operation,
-                        },
-                        preparation,
-                    }
-                }
-                RosterOwner::Starting(ProxyStartingMember::Initial {
+                    exit,
+                }) => members.push(FixedShutdownMember::AwaitingProxyBirth {
+                    role,
+                    creation: operation.creation(),
+                    ownership: FixedProxyOwnership::InitialInputCancelled { witness, operation },
+                    exit,
+                }),
+                RosterOwner::Starting(ProxyStartingMember::CreatingDormantProxy {
                     role,
                     creation,
-                    proxy,
-                    pending,
-                }) => {
-                    let position = role.position();
-                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                    operations.push((position, shutdown));
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::Initial {
-                            pending,
-                            prepared: None,
-                        },
-                        preparation,
-                    }
-                }
+                    exit,
+                }) => members.push(FixedShutdownMember::AwaitingProxyBirth {
+                    role,
+                    creation,
+                    ownership: FixedProxyOwnership::Unavailable,
+                    exit,
+                }),
                 RosterOwner::Starting(ProxyStartingMember::ProxyBirthRejected {
                     role,
                     witness,
                     operation,
                     settlement,
-                }) => FixedShutdownMember::AbsentProxy {
+                }) => members.push(FixedShutdownMember::AbsentProxy {
                     role,
-                    witness,
-                    operation,
+                    ownership: FixedProxyOwnership::InitialInputCancelled { witness, operation },
                     settlement: Some(settlement),
-                },
-                RosterOwner::Online(super::member::OnlineMember {
-                    role,
-                    creation,
-                    proxy,
-                    worker,
-                    readiness,
-                }) => {
-                    let position = role.position();
-                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                    operations.push((position, shutdown));
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::Ready {
-                            worker,
-                            readiness,
-                            prepared: None,
-                        },
-                        preparation,
-                    }
-                }
-                RosterOwner::Empty(EmptyMember {
-                    role,
-                    creation,
-                    proxy,
-                    worker,
-                    readiness,
-                    stopped,
-                }) => {
-                    let position = role.position();
-                    let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
-                    operations.push((position, shutdown));
-                    FixedShutdownMember::Proxy {
-                        proxy: ControlFlow::Continue(proxy),
-                        ownership: FixedProxyOwnership::WorkerStopped {
-                            worker,
-                            readiness,
-                            stopped,
-                            prepared: None,
-                        },
-                        preparation,
-                    }
-                }
-                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) => {
-                    let (expected, before_trigger, trigger, after_trigger) =
-                        recovery.into_shutdown();
-                    for participant in after_trigger.into_iter().rev() {
-                        remaining.push_front((participant.release(), None));
-                    }
-                    remaining
-                        .push_front((RosterOwner::Empty(trigger.retain_stop()), Some(expected)));
-                    for participant in before_trigger.into_iter().rev() {
-                        remaining.push_front((participant.release(), None));
-                    }
-                    continue;
-                }
-                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
-                    let (recovery_members, recovery_operations, cancelled) =
-                        recovery.begin_shutdown();
-                    for (member, operation) in recovery_members.into_iter().zip(recovery_operations)
-                    {
-                        let position = member.position();
-                        members.push(member);
-                        operations.push((position, operation));
-                    }
-                    match cancelled {
-                        Some(cancelled) => cancelled_recoveries.push(cancelled),
-                        None => {}
-                    }
-                    continue;
-                }
-                RosterOwner::Unrecovered(member) => member.into_shutdown(),
-                RosterOwner::Stopping(proxy) => FixedShutdownMember::Proxy {
+                    exit: None,
+                }),
+                RosterOwner::Unrecovered(member) => members.push(member.into_shutdown()),
+                RosterOwner::Stopping(proxy) => members.push(FixedShutdownMember::Proxy {
                     proxy: ControlFlow::Continue(proxy),
                     ownership: FixedProxyOwnership::Unavailable,
-                    preparation,
+                }),
+                RosterOwner::Retired { proxy, ownership } => {
+                    members.push(FixedShutdownMember::Proxy {
+                        proxy: ControlFlow::Break(proxy),
+                        ownership,
+                    })
+                }
+                owner @ (RosterOwner::Starting(
+                    ProxyStartingMember::WaitingForAuthorization { .. }
+                    | ProxyStartingMember::Initial { .. }
+                    | ProxyStartingMember::DormantProxy { .. },
+                )
+                | RosterOwner::Online(_)
+                | RosterOwner::Empty(_)) => match owner.into_custody() {
+                    Ok(custody) => live.push(custody),
+                    Err(_) => unreachable!("every independent member owns a live proxy"),
                 },
-                RosterOwner::Retired(proxy) => FixedShutdownMember::Proxy {
-                    proxy: ControlFlow::Break(proxy),
-                    ownership: FixedProxyOwnership::Unavailable,
-                    preparation,
-                },
-                RosterOwner::Starting(ProxyStartingMember::CreatingProxy {
-                    role,
-                    witness,
-                    operation,
-                }) => FixedShutdownMember::AwaitingProxyBirth {
-                    role,
-                    witness,
-                    operation,
-                },
-            };
+            }
+        }
+        for custody in live {
+            let (member, operation) = custody.begin_shutdown();
+            operations.push((member.position(), operation));
             members.push(member);
         }
         members.sort_by_key(FixedShutdownMember::position);
@@ -509,6 +317,7 @@ where
                 members,
                 unrouted_proxies: None,
                 cancelled_recoveries,
+                preparation,
                 deadline,
             },
             operations,
@@ -551,6 +360,7 @@ where
             members,
             unrouted_proxies,
             cancelled_recoveries,
+            preparation,
             mut deadline,
         } = self;
         let mut remaining_recoveries = cancelled_recoveries.into_iter();
@@ -565,6 +375,7 @@ where
                         members,
                         unrouted_proxies,
                         cancelled_recoveries,
+                        preparation,
                         deadline,
                     });
                 }
@@ -579,6 +390,7 @@ where
                 members,
                 unrouted_proxies,
                 cancelled_recoveries,
+                preparation,
                 deadline,
             }),
             Err(input) => Err((
@@ -586,6 +398,7 @@ where
                     members,
                     unrouted_proxies,
                     cancelled_recoveries,
+                    preparation,
                     deadline,
                 },
                 input,
@@ -601,6 +414,7 @@ where
             members,
             unrouted_proxies,
             cancelled_recoveries,
+            preparation,
             mut deadline,
         } = self;
         let mut remaining_recoveries = cancelled_recoveries.into_iter();
@@ -615,6 +429,7 @@ where
                         members,
                         unrouted_proxies,
                         cancelled_recoveries,
+                        preparation,
                         deadline,
                     });
                 }
@@ -629,6 +444,7 @@ where
                 members,
                 unrouted_proxies,
                 cancelled_recoveries,
+                preparation,
                 deadline,
             }),
             Err(elapsed) => Err((
@@ -636,6 +452,7 @@ where
                     members,
                     unrouted_proxies,
                     cancelled_recoveries,
+                    preparation,
                     deadline,
                 },
                 elapsed,
@@ -644,79 +461,60 @@ where
     }
 
     pub(super) fn accept_preparation_start<Source>(
-        self,
-        result: ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+        mut self,
+        result: ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
     ) -> Result<
         ControlFlow<
             (
                 Self,
-                ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+                ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
             ),
             Self,
         >,
         (
             Self,
-            ActionItemResult<PrepareWorkers<Source, Role, Worker, Plan>>,
+            ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         ),
     >
     where
         Source: WorkerSource<Role, Worker, Plan>,
         Role: Send + Sync,
+        EstablishedRecipient<Worker::Protocol>: Send,
         Worker: Send,
     {
-        let Self {
-            members,
-            unrouted_proxies,
-            cancelled_recoveries,
-            deadline,
-        } = self;
-        let mut remaining_members = members.into_iter();
-        let mut members = Vec::with_capacity(remaining_members.len());
-        let mut result = result;
-        while let Some(member) = remaining_members.next() {
-            match member.accept_preparation_start(result) {
-                Ok(ControlFlow::Continue(member)) => {
-                    members.push(member);
-                    members.extend(remaining_members);
-                    return Ok(ControlFlow::Continue(Self {
-                        members,
-                        unrouted_proxies,
-                        cancelled_recoveries,
-                        deadline,
-                    }));
-                }
-                Ok(ControlFlow::Break((member, returned))) => {
-                    members.push(member);
-                    members.extend(remaining_members);
-                    return Ok(ControlFlow::Break((
-                        Self {
-                            members,
-                            unrouted_proxies,
-                            cancelled_recoveries,
-                            deadline,
-                        },
-                        returned,
-                    )));
-                }
-                Err((member, returned)) => {
-                    members.push(member);
-                    result = returned;
+        let Some(expected) = self
+            .preparation
+            .take_if(|expected| expected.accepts_issued(&result))
+        else {
+            return Err((self, result));
+        };
+        match result {
+            SettledItem::Attempted(ItemSettlement::Accepted(started)) => {
+                match expected.accept_start(&started) {
+                    Ok(expected) => {
+                        self.preparation = Some(expected);
+                        Ok(ControlFlow::Continue(self))
+                    }
+                    Err(expected) => {
+                        self.preparation = Some(expected);
+                        Err((
+                            self,
+                            SettledItem::Attempted(ItemSettlement::Accepted(started)),
+                        ))
+                    }
                 }
             }
+            result @ (SettledItem::Attempted(ItemSettlement::Corrupt { .. })
+            | SettledItem::Unattempted(_)) => Ok(ControlFlow::Break((self, result))),
+            SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => match reason {},
+            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
+                match prerequisite {}
+            }
         }
-        Err((
-            Self {
-                members,
-                unrouted_proxies,
-                cancelled_recoveries,
-                deadline,
-            },
-            result,
-        ))
     }
 
     pub(super) fn accept_preparation_return<Source>(
-        self,
+        mut self,
         returned: super::WorkerPreparation<Source, Role, Worker, Plan>,
     ) -> Result<
         (Self, super::WorkerPreparation<Source, Role, Worker, Plan>),
@@ -726,45 +524,13 @@ where
         Source: WorkerSource<Role, Worker, Plan>,
         Worker: Send,
     {
-        let Self {
-            members,
-            unrouted_proxies,
-            cancelled_recoveries,
-            deadline,
-        } = self;
-        let mut remaining_members = members.into_iter();
-        let mut members = Vec::with_capacity(remaining_members.len());
-        let mut returned = returned;
-        while let Some(member) = remaining_members.next() {
-            match member.accept_preparation_return(returned) {
-                Ok((member, returned)) => {
-                    members.push(member);
-                    members.extend(remaining_members);
-                    return Ok((
-                        Self {
-                            members,
-                            unrouted_proxies,
-                            cancelled_recoveries,
-                            deadline,
-                        },
-                        returned,
-                    ));
-                }
-                Err((member, next)) => {
-                    members.push(member);
-                    returned = next;
-                }
-            }
+        match self
+            .preparation
+            .take_if(|expected| expected.accepts_return(&returned))
+        {
+            Some(_) => Ok((self, returned)),
+            None => Err((self, returned)),
         }
-        Err((
-            Self {
-                members,
-                unrouted_proxies,
-                cancelled_recoveries,
-                deadline,
-            },
-            returned,
-        ))
     }
 
     pub(super) fn accept_births(
@@ -781,6 +547,7 @@ where
             members,
             unrouted_proxies,
             cancelled_recoveries,
+            preparation,
             deadline,
         } = self;
         if unrouted_proxies.is_some() {
@@ -789,6 +556,7 @@ where
                     members,
                     unrouted_proxies,
                     cancelled_recoveries,
+                    preparation,
                     deadline,
                 },
                 proxies,
@@ -818,6 +586,7 @@ where
                         members,
                         unrouted_proxies: None,
                         cancelled_recoveries,
+                        preparation,
                         deadline,
                     },
                     CreationsSettled::new(settlement),
@@ -825,105 +594,36 @@ where
             }
         }
 
-        let mut remaining = members.into_iter();
-        let mut awaiting = Vec::new();
-        while let Some(member) = remaining.next() {
-            match member.into_awaiting_proxy() {
-                Ok(member) => awaiting.push(member),
-                Err(member) => {
-                    let mut members = awaiting
-                        .into_iter()
-                        .map(
-                            |(role, witness, operation)| FixedShutdownMember::AwaitingProxyBirth {
-                                role,
-                                witness,
-                                operation,
-                            },
-                        )
-                        .collect::<Vec<_>>();
-                    members.push(member);
-                    members.extend(remaining);
-                    return Err((
-                        Self {
-                            members,
-                            unrouted_proxies: None,
-                            cancelled_recoveries,
-                            deadline,
-                        },
-                        CreationsSettled::new(settlement),
-                    ));
-                }
-            }
-        }
-
-        let mut members = Vec::with_capacity(awaiting.len());
         let mut operations = Vec::new();
-        let unrouted_proxies = match settlement {
+        let (members, unrouted_proxies) = match settlement {
             CreationSettlement::Settled(settlements) => {
-                for ((role, witness, operation), settlement) in
-                    awaiting.into_iter().zip(settlements)
-                {
-                    match resolve_proxy_creation(settlement) {
-                        ProxyBirthResolution::Committed(proxy) => {
-                            let creation = operation.creation();
-                            let (proxy, shutdown) =
-                                ProxyStoppingMember::begin(role, creation, proxy);
-                            members.push(FixedShutdownMember::Proxy {
-                                proxy: ControlFlow::Continue(proxy),
-                                ownership: FixedProxyOwnership::InitialInputCancelled {
-                                    witness,
-                                    operation,
-                                },
-                                preparation: None,
-                            });
-                            operations.push(shutdown);
-                        }
-                        ProxyBirthResolution::Rejected(settlement) => {
-                            members.push(FixedShutdownMember::AbsentProxy {
-                                role,
-                                witness,
-                                operation,
-                                settlement: Some(settlement),
-                            });
-                        }
-                    }
-                }
-                None
+                let members = members
+                    .into_iter()
+                    .zip(settlements)
+                    .map(|(member, settlement)| {
+                        let (member, shutdown) =
+                            member.settle_birth(resolve_proxy_creation(settlement));
+                        operations.extend(shutdown);
+                        member
+                    })
+                    .collect();
+                (members, None)
             }
-            CreationSettlement::Rejected { creations, reason } => {
-                for (role, witness, operation) in awaiting {
-                    members.push(FixedShutdownMember::AbsentProxy {
-                        role,
-                        witness,
-                        operation,
-                        settlement: None,
-                    });
-                }
-                Some(CreationsSettled::new(CreationSettlement::Rejected {
-                    creations,
-                    reason,
-                }))
-            }
-            CreationSettlement::Corrupt { creations, fault } => {
-                for (role, witness, operation) in awaiting {
-                    members.push(FixedShutdownMember::AbsentProxy {
-                        role,
-                        witness,
-                        operation,
-                        settlement: None,
-                    });
-                }
-                Some(CreationsSettled::new(CreationSettlement::Corrupt {
-                    creations,
-                    fault,
-                }))
-            }
+            settlement @ (CreationSettlement::Rejected { .. }
+            | CreationSettlement::Corrupt { .. }) => (
+                members
+                    .into_iter()
+                    .map(FixedShutdownMember::abandon_birth)
+                    .collect(),
+                Some(CreationsSettled::new(settlement)),
+            ),
         };
         Ok((
             Self {
                 members,
                 unrouted_proxies,
                 cancelled_recoveries,
+                preparation,
                 deadline,
             },
             operations,
@@ -938,6 +638,7 @@ where
             members,
             unrouted_proxies,
             cancelled_recoveries,
+            preparation,
             deadline,
         } = self;
         let mut remaining_members = members.into_iter();
@@ -952,6 +653,7 @@ where
                         members,
                         unrouted_proxies,
                         cancelled_recoveries,
+                        preparation,
                         deadline,
                     });
                 }
@@ -966,6 +668,7 @@ where
                 members,
                 unrouted_proxies,
                 cancelled_recoveries,
+                preparation,
                 deadline,
             },
             settlement,
@@ -1041,20 +744,21 @@ where
         ),
         Self,
     > {
-        match self {
-            Self::Operating(members) => {
-                let (shutdown, operations, schedule) = FixedShutdown::begin(members, actor_drain);
-                Ok((
-                    shutdown,
-                    operations
-                        .into_iter()
-                        .map(|(_, operation)| operation)
-                        .collect(),
-                    schedule,
-                ))
-            }
-            Self::ShuttingDown(shutdown) => Ok((shutdown, Vec::new(), None)),
-            roster => Err(roster),
-        }
+        let (members, preparation) = match self {
+            Self::Operating(members) | Self::CreatingInitialProxies(members) => (members, None),
+            Self::PreparingInitialWorkers { expected, owners } => (owners, Some(expected)),
+            Self::ShuttingDown(shutdown) => return Ok((shutdown, Vec::new(), None)),
+            roster => return Err(roster),
+        };
+        let (shutdown, operations, schedule) =
+            FixedShutdown::begin(members, preparation, actor_drain);
+        Ok((
+            shutdown,
+            operations
+                .into_iter()
+                .map(|(_, operation)| operation)
+                .collect(),
+            schedule,
+        ))
     }
 }

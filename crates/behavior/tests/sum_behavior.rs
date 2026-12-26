@@ -809,22 +809,26 @@ async fn a_nested_sum_runs_its_live_leaf_and_settles_each_level_at_its_own_path(
     }));
 
     let started = initialize(&mut sum);
-    assert_eq!(settle_nested(started, &mut journal).await, Step::Continue);
+    let next = settle_nested(started, &mut journal).await;
+    assert_eq!(next, Step::Continue);
     assert_eq!(journal.notes, []);
 
     let recorded = delegate_transition(
         &mut sum,
         user(SumMessage::Left(SumMessage::Right("a".to_owned()))),
     );
-    assert_eq!(settle_nested(recorded, &mut journal).await, Step::Continue);
+    let next = settle_nested(recorded, &mut journal).await;
+    assert_eq!(next, Step::Continue);
     assert_eq!(journal.notes, [(left_right.clone(), 1)]);
 
     // The inner sum is live, but its left leaf is not.
     let inner = delegate_transition(&mut sum, user(SumMessage::Left(SumMessage::Left(9))));
-    assert_eq!(settle_nested(inner, &mut journal).await, Step::Continue);
+    let next = settle_nested(inner, &mut journal).await;
+    assert_eq!(next, Step::Continue);
     // The outer right branch is not live.
     let outer = delegate_transition(&mut sum, user(SumMessage::Right(21)));
-    assert_eq!(settle_nested(outer, &mut journal).await, Step::Continue);
+    let next = settle_nested(outer, &mut journal).await;
+    assert_eq!(next, Step::Continue);
     assert_eq!(
         journal.misrouted,
         [(
@@ -848,18 +852,18 @@ async fn a_nested_sum_runs_its_live_leaf_and_settles_each_level_at_its_own_path(
         &mut sum,
         user(SumMessage::Left(SumMessage::Right("stop".to_owned()))),
     );
-    assert_eq!(
-        settle_nested(stopped, &mut journal).await,
-        Step::Stop(behavior::Stopped)
-    );
+    let next = settle_nested(stopped, &mut journal).await;
+    assert_eq!(next, Step::Stop(behavior::Stopped));
     assert_eq!(journal.notes, [(left_right.clone(), 1), (left_right, 2)]);
 
     let mut journal = Journal::new(None);
     let mut sum = Nested::Right(Account { opening: Some(34) });
     let opened = initialize(&mut sum);
-    assert_eq!(settle_nested(opened, &mut journal).await, Step::Continue);
+    let next = settle_nested(opened, &mut journal).await;
+    assert_eq!(next, Step::Continue);
     let paid = delegate_transition(&mut sum, user(SumMessage::Right(55)));
-    assert_eq!(settle_nested(paid, &mut journal).await, Step::Continue);
+    let next = settle_nested(paid, &mut journal).await;
+    assert_eq!(next, Step::Continue);
     assert_eq!(
         journal.notes,
         [

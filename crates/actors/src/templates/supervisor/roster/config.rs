@@ -5,9 +5,11 @@ use core::marker::PhantomData;
 
 use crate::composition::replies::{ExactReplies, MixedReplies, ReplyRoutes};
 
-use behavior::{Behavior, BehaviorAddr, CreationSequence, EndpointAddress};
+use behavior::{
+    Behavior, BehaviorAddr, CreationSequence, EndpointAddress, EstablishedRecipient, Never,
+};
 
-use super::{FailureReaction, FixedRoster, FixedSupervisor, Recovery};
+use super::{FailureReaction, FixedRoster, FixedSupervisor, Recovery, SupervisorRecovery};
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::StableProxy;
@@ -46,7 +48,39 @@ pub struct Config<Source, DiagnosticRoute> {
     pub diagnostics: DiagnosticDisposition<DiagnosticRoute>,
 }
 
+/// Recover through the same worker source that prepares a [`deferred`] roster.
+///
+/// That source is affine and is supplied once, to [`deferred`]. This value
+/// names it in [`Recovery::permanent`] or [`Recovery::transient`], where a
+/// second source would otherwise go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitialSource;
+
+mod sealed {
+    pub trait DeferredRecovery {}
+}
+
+/// Recovery choice that names no second worker source.
+///
+/// Only [`InitialSource`] and the [`Never`] of [`Recovery::temporary`]
+/// implement this sealed trait, so a [`deferred`] roster cannot be given
+/// another source that it would have to discard:
+///
+/// ```compile_fail,E0277
+/// struct Source;
+/// impl behavior_actors::supervisor::roster::DeferredRecovery for Source {}
+/// ```
+pub trait DeferredRecovery: sealed::DeferredRecovery {}
+
+impl sealed::DeferredRecovery for InitialSource {}
+impl DeferredRecovery for InitialSource {}
+impl sealed::DeferredRecovery for Never {}
+impl DeferredRecovery for Never {}
+
 /// Inferred construction value that owns every required supervisor input.
+///
+/// `Factory` supplies the initial workers: the worker function given to
+/// [`new`], or the worker source given to [`deferred`].
 pub struct FixedBuilder<
     Factory,
     Role,
@@ -85,7 +119,7 @@ pub struct FixedConstructionRejected<
     replies: PhantomData<fn() -> (StatusReplies, CapabilityReplies)>,
 }
 
-/// Begin the sole fixed-supervisor construction path with every required policy.
+/// Begin a fixed supervisor whose initial workers are prepared before it exists.
 ///
 /// The factory accepts a borrowed role. Its parameter and return types are
 /// inferred here; preparation runs only when [`FixedBuilder::build`] is called.
@@ -100,6 +134,47 @@ where
 {
     FixedBuilder {
         factory,
+        roles,
+        config,
+        lifecycle: None,
+        replies: PhantomData,
+    }
+}
+
+/// Begin a fixed supervisor whose source prepares workers after every proxy exists.
+///
+/// The supervisor first creates one stable proxy per role. It then asks
+/// `source` for every initial worker in one ordered request whose context is
+/// the complete [`EstablishedRoster`](super::EstablishedRoster), so a worker
+/// can be built with exact capabilities for its peers.
+///
+/// `source` is supplied once. [`Recovery::temporary`] uses it only for the
+/// initial roster; [`InitialSource`] also recovers through it. A second worker
+/// source is rejected at compile time:
+///
+/// ```compile_fail,E0277
+/// struct Source;
+/// fn two_sources(
+///     config: behavior_actors::supervisor::roster::Config<Source, core::convert::Infallible>,
+/// ) {
+///     let _ = behavior_actors::supervisor::roster::deferred(
+///         Source,
+///         behavior_actors::worker::OrderedRoles::single("search"),
+///         config,
+///     );
+/// }
+/// ```
+#[must_use]
+pub fn deferred<Source, Role, Recurrent, DiagnosticRoute>(
+    source: Source,
+    roles: OrderedRoles<Role>,
+    config: Config<Recurrent, DiagnosticRoute>,
+) -> FixedBuilder<Source, Role, Recurrent, DiagnosticRoute, Infallible, ExactReplies, ExactReplies>
+where
+    Recurrent: DeferredRecovery,
+{
+    FixedBuilder {
+        factory: source,
         roles,
         config,
         lifecycle: None,
@@ -200,6 +275,7 @@ impl<
         Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
         StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        EstablishedRecipient<Worker::Protocol>: Send,
     {
         let Self {
             factory,
@@ -237,6 +313,45 @@ impl<
             lifecycle,
             replies,
         })
+    }
+
+    /// Build a [`deferred`] supervisor.
+    ///
+    /// Nothing is prepared here, so construction cannot be rejected.
+    #[must_use]
+    pub fn build_deferred<Worker, Plan>(
+        self,
+    ) -> FixedSupervisor<
+        Role,
+        Worker,
+        Plan,
+        Factory,
+        DiagnosticRoute,
+        LifecycleRoute,
+        StatusReplies,
+        CapabilityReplies,
+    >
+    where
+        Factory: WorkerSource<Role, Worker, Plan>,
+        Source: DeferredRecovery,
+        Role: Send + Sync,
+        Worker: behavior::Behavior + Send,
+        Plan: StartupPlan,
+        BehaviorAddr<Worker>: EndpointAddress,
+        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        EstablishedRecipient<Worker::Protocol>: Send,
+    {
+        FixedSupervisor {
+            roster: FixedRoster::Deferred(self.roles.into_roles()),
+            creations: CreationSequence::new(),
+            startup: self.config.startup,
+            recovery: SupervisorRecovery::deferred(self.factory, self.config.recovery),
+            failure_reaction: self.config.failure,
+            actor_drain: self.config.shutdown,
+            diagnostics: self.config.diagnostics,
+            lifecycle: self.lifecycle,
+            replies: self.replies,
+        }
     }
 }
 

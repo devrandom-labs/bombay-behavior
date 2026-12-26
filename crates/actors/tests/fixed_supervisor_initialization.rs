@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use behavior::{
     ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome,
     ChildInputReason, ChildNamespaceExhausted, ChildReport, CreateChild, CreationId, CreationKind,
-    CreationSequence, CreationSettlement, Creations, CreationsSettled, Delivery, EndpointAddress,
-    EstablishedActor, EstablishedDelivery, EstablishedRecipient, EventIngress, Here, InjectEvent,
-    InterpreterFault, ItemSettlement, MessageProtocol, Never, NoBirths, NoSends, Protocol,
-    Recipient, RecoverEvent, SettledItem, Step, User, UserEvent,
+    CreationRejection, CreationSequence, CreationSettlement, Creations, CreationsSettled, Delivery,
+    EndpointAddress, EstablishedActor, EstablishedDelivery, EstablishedRecipient, EventIngress,
+    Here, InjectEvent, InterpreterFault, ItemSettlement, MessageProtocol, Never, NoBirths, NoSends,
+    Protocol, Recipient, RecoverEvent, RoutedCreation, SettledItem, Step, User, UserEvent,
 };
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
@@ -32,9 +32,9 @@ use behavior_actors::proxy::{
 };
 use behavior_actors::supervisor::roster;
 use behavior_actors::supervisor::roster::{
-    CapabilityResult, FailureReaction, FixedCommand, FixedDiagnostic, FixedLifecycle,
-    FixedLifecycleEvent, FixedSupervisor, FixedSupervisorEvent, MemberStatus, Recovery,
-    RecoveryDenialReason, RecoveryPolicy, Strategy, WorkerPreparationFailureReason,
+    CapabilityResult, EstablishedRoster, FailureReaction, FixedCommand, FixedDiagnostic,
+    FixedLifecycle, FixedLifecycleEvent, FixedSupervisor, FixedSupervisorEvent, MemberStatus,
+    Recovery, RecoveryDenialReason, RecoveryPolicy, Strategy, WorkerPreparationFailureReason,
 };
 use behavior_actors::worker::{
     OrderedRoles, RestartLimit, RestartRelease, StartWorker, StartingWorkerPreparation,
@@ -56,6 +56,10 @@ use proxy_control::{admit_proxy_operation, refuse_proxy_operation};
 
 const ONE_WORKER: NonZeroUsize = NonZeroUsize::new(1).expect("one is positive");
 const THREE_WORKERS: NonZeroUsize = NonZeroUsize::new(3).expect("three is positive");
+
+type LiveSearchProxies = EstablishedRoster<SearchRole, <SearchWorker as Behavior>::Protocol>;
+type RosterPreparation<Source> =
+    PrepareWorkers<Source, SearchRole, SearchWorker, SearchStartup, LiveSearchProxies>;
 
 macro_rules! start_fixed_preparation {
     ($supervisor:expr, $request:expr) => {{
@@ -106,10 +110,8 @@ fn fixed_runtime_sources_are_distinct<Event>()
 where
     Event: EventIngress<Here, ProxyInputResult<Here, SearchWorker, SearchStartup>>,
     Event: EventIngress<
-            PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
-            ActionItemResult<
-                PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
-            >,
+            RosterPreparation<SearchWorkshop>,
+            ActionItemResult<RosterPreparation<SearchWorkshop>>,
         >,
     Event: InjectEvent<
             WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
@@ -230,7 +232,7 @@ fn terminal_unexpected<Source>(
     SearchRole,
     SearchWorker,
     SearchStartup,
-    ActionItemResult<PrepareWorkers<Source, SearchRole, SearchWorker, SearchStartup>>,
+    ActionItemResult<RosterPreparation<Source>>,
     WorkerPreparation<Source, SearchRole, SearchWorker, SearchStartup>,
     MixedReplies,
     MixedReplies,
@@ -385,7 +387,7 @@ type SearchSupervisorEvent = FixedSupervisorEvent<
     SearchRole,
     SearchWorker,
     SearchStartup,
-    ActionItemResult<PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>>,
+    ActionItemResult<RosterPreparation<SearchWorkshop>>,
     WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
     MixedReplies,
     MixedReplies,
@@ -772,9 +774,7 @@ fn fixed_runtime_inputs_use_their_declared_sources() {
             SearchRole,
             SearchWorker,
             SearchStartup,
-            ActionItemResult<
-                PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
-            >,
+            ActionItemResult<RosterPreparation<SearchWorkshop>>,
             WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
             MixedReplies,
             MixedReplies,
@@ -1091,6 +1091,57 @@ fn proxy_birth_batch_requires_each_roles_creation_and_birth_kind() {
     assert_eq!(returned[0].1, CreationKind::replacement(returned[0].0));
     assert_eq!(returned[1].1, CreationKind::Birth);
     assert_eq!(returned[2].1, CreationKind::Birth);
+}
+
+/// Workers prepared before construction need no complete proxy roster.
+#[test]
+fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
+    let initialized = roster::new(
+        initial_worker,
+        roles(),
+        roster::Config {
+            startup: StartupLimit::new(3).expect("three proxies may start together"),
+            recovery: Recovery::temporary(),
+            failure: FailureReaction::StopSupervisor,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::terminate(),
+        },
+    )
+    .status_by_address()
+    .capabilities_by_address()
+    .build()
+    .unwrap_or_else(|_| panic!("every initial worker prepares"))
+    .initialize()
+    .unwrap_or_else(|_| panic!("fixed initialization emits three proxy births"));
+    let mut fixed = initialized.behavior;
+    let mut births: Vec<_> = initialized.actions.creates.into_iter().collect();
+    let refused = births.remove(2);
+    let refused_route = refused.id().get();
+    let survivors: Vec<_> = births.iter().map(CreateChild::id).collect();
+    let CreationSettlement::Settled(committed) =
+        commit_proxy_births(births.into_iter().collect(), 501).into_settlement()
+    else {
+        panic!("both surviving proxies are committed")
+    };
+    let mut settlements: Vec<_> = committed.into_iter().collect();
+    settlements.push(SettledItem::Attempted(ItemSettlement::Rejected {
+        item: RoutedCreation::new(refused, refused_route),
+        reason: CreationRejection::EnvironmentFailed,
+    }));
+
+    let committed = fixed
+        .on(CreationsSettled::new(CreationSettlement::Settled(
+            settlements.into_iter().collect(),
+        )))
+        .unwrap_or_else(|_| panic!("the settled batch is accepted"));
+    let started: Vec<_> = committed
+        .sends
+        .proxy_operations
+        .into_items()
+        .into_iter()
+        .map(|operation| operation.creation())
+        .collect();
+    assert_eq!(started, survivors);
 }
 
 #[test]
@@ -3063,7 +3114,7 @@ async fn coordinated_preparation(
             MixedReplies,
         >,
     >,
-    PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    RosterPreparation<SearchWorkshop>,
     Vec<ReadyMember>,
 ) {
     let (mut fixed, members) = ready_three_role_roster(strategy, maximum).await;
@@ -3098,13 +3149,25 @@ async fn coordinated_preparation(
 }
 
 fn complete_coordinated_preparation(
-    request: StartingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    request: StartingWorkerPreparation<
+        SearchWorkshop,
+        SearchRole,
+        SearchWorker,
+        SearchStartup,
+        LiveSearchProxies,
+    >,
 ) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
     prepare_selected_workers(request, &SEARCH_ROLES)
 }
 
 fn prepare_selected_workers(
-    request: StartingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    request: StartingWorkerPreparation<
+        SearchWorkshop,
+        SearchRole,
+        SearchWorker,
+        SearchStartup,
+        LiveSearchProxies,
+    >,
     selected_roles: &[SearchRole],
 ) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
     let (role, remaining_roles) = selected_roles
@@ -3129,7 +3192,13 @@ fn prepare_selected_workers(
 }
 
 fn prepare_remaining_workers(
-    request: PendingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    request: PendingWorkerPreparation<
+        SearchWorkshop,
+        SearchRole,
+        SearchWorker,
+        SearchStartup,
+        LiveSearchProxies,
+    >,
     selected_roles: &[SearchRole],
 ) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
     let (role, remaining_roles) = selected_roles
@@ -3696,7 +3765,7 @@ async fn one_for_all_with_dispatched_initial_peers() -> (
             MixedReplies,
         >,
     >,
-    PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    RosterPreparation<SearchWorkshop>,
     ReadyMember,
     Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
 ) {
@@ -3749,7 +3818,7 @@ fn begin_recovery<Source, DiagnosticRoute>(
         >,
     >,
     member: &ReadyMember,
-) -> PrepareWorkers<Source, SearchRole, SearchWorker, SearchStartup>
+) -> RosterPreparation<Source>
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
@@ -3828,6 +3897,7 @@ fn reject_selected_worker(
         SearchRole,
         SearchWorker,
         SearchStartup,
+        LiveSearchProxies,
     >,
     selected_roles: &[SearchRole],
     rejected_role: SearchRole,
@@ -3866,7 +3936,13 @@ fn reject_selected_worker(
 }
 
 fn complete_one_for_one_preparation(
-    request: StartingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    request: StartingWorkerPreparation<
+        SearchWorkshop,
+        SearchRole,
+        SearchWorker,
+        SearchStartup,
+        LiveSearchProxies,
+    >,
     role: SearchRole,
 ) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
     prepare_selected_workers(request, core::slice::from_ref(&role))
@@ -6998,6 +7074,54 @@ async fn one_replacement_operation() -> (
 }
 
 #[tokio::test]
+async fn a_replacement_outcome_may_precede_its_input_receipt() {
+    let successor = ready_single_proxy_with_worker().await.1.worker;
+    let (mut fixed, replacement, previous) = one_replacement_operation().await;
+    let (route, control, receipt) = admit_proxy_operation(
+        replacement,
+        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+            installed_control::InstalledControl::new(Endpoint(802)),
+        ),
+    );
+    drop(control);
+
+    let early = fixed
+        .on(ChildReport::new(
+            route,
+            ProxyOutcome::Replacement {
+                outcome: ReplacementOutcome::Resolved {
+                    replaces: previous,
+                    result: WorkerStartResult::Ready {
+                        attempt: successor,
+                        readiness: (),
+                    },
+                },
+            },
+        ))
+        .unwrap_or_else(|_| panic!("the recovery retains its early outcome"));
+    assert!(matches!(early.become_, Step::Continue));
+    assert!(early.sends.lifecycle.is_empty());
+    assert!(early.sends.diagnostics.is_empty());
+
+    let completed = fixed
+        .on(SettledItem::Attempted(ItemSettlement::Accepted(receipt)))
+        .unwrap_or_else(|_| panic!("the exact receipt completes the restart"));
+    assert!(matches!(completed.become_, Step::Continue));
+    assert!(completed.sends.diagnostics.is_empty());
+    assert!(matches!(
+        completed
+            .sends
+            .lifecycle
+            .last()
+            .map(|restarted| restarted.message.event()),
+        Some(FixedLifecycleEvent::Restarted {
+            role: SearchRole::Search,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
 async fn replacement_rejects_an_outcome_for_another_predecessor() {
     let (_, foreign_member) = ready_single_proxy_with_worker().await;
     let foreign = foreign_member.worker;
@@ -9883,7 +10007,7 @@ async fn preparing_one_for_one() -> (
             MixedReplies,
         >,
     >,
-    PrepareWorkers<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    RosterPreparation<SearchWorkshop>,
     CreationId,
 ) {
     let recovery = Recovery::permanent(
@@ -9912,7 +10036,7 @@ async fn preparing_one_for_one_with_recovery<Source>(
             MixedReplies,
         >,
     >,
-    PrepareWorkers<Source, SearchRole, SearchWorker, SearchStartup>,
+    RosterPreparation<Source>,
     CreationId,
 )
 where
@@ -9944,7 +10068,7 @@ async fn preparing_one_for_one_with_policies<Source, DiagnosticRoute>(
             MixedReplies,
         >,
     >,
-    PrepareWorkers<Source, SearchRole, SearchWorker, SearchStartup>,
+    RosterPreparation<Source>,
     CreationId,
     ChildStopped<RuntimeAddr>,
 )
