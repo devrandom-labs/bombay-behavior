@@ -1,6 +1,7 @@
 //! Worker startup authorized by successful initialization.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use core::marker::PhantomData;
 
@@ -70,14 +71,19 @@ where
     /// The independent correlation stays owned, as when started() produces a
     /// correlated input. Acceptance remains the actor's existing policy.
     /// The receiving actor applies its existing correlation policy. Resolving a
-    /// reply does not consume the initialization permit.
+    /// reply does not consume the initialization permit. `at` is the instant
+    /// read when the reply was acquired.
     #[must_use]
-    pub fn resolve(&self, reply: Result<P::Ready, P::Rejection>) -> WorkerStartup<W, P> {
+    pub fn resolve(
+        &self,
+        reply: Result<P::Ready, P::Rejection>,
+        at: Instant,
+    ) -> WorkerStartup<W, P> {
         WorkerStartup {
             worker: self.worker(),
             startup: self.clone(),
             outcome: match reply {
-                Ok(readiness) => WorkerStartupOutcome::Ready(readiness),
+                Ok(readiness) => WorkerStartupOutcome::Ready { readiness, at },
                 Err(rejection) => WorkerStartupOutcome::Rejected(rejection),
             },
             worker_type: PhantomData,
@@ -193,7 +199,9 @@ where
     }
 
     /// Consume the plan and produce its exact ready or rejected input.
-    pub async fn start(self) -> WorkerStartup<W, P> {
+    ///
+    /// `now` reads the monotonic clock once, after the plan becomes ready.
+    pub async fn start(self, now: impl FnOnce() -> Instant + Send) -> WorkerStartup<W, P> {
         let Self {
             startup,
             permit,
@@ -204,7 +212,10 @@ where
             Ok(readiness) => WorkerStartup {
                 worker,
                 startup,
-                outcome: WorkerStartupOutcome::Ready(readiness),
+                outcome: WorkerStartupOutcome::Ready {
+                    readiness,
+                    at: now(),
+                },
                 worker_type: PhantomData,
             },
             Err(rejection) => WorkerStartup {
@@ -281,7 +292,10 @@ where
         request: StartWorker<W, P>,
         reason: StartupRejection,
     },
-    Ready(P::Ready),
+    Ready {
+        readiness: P::Ready,
+        at: Instant,
+    },
     Rejected(P::Rejection),
 }
 
@@ -363,6 +377,17 @@ where
         }
     }
 
+    /// When the worker became ready, if this is the ready alternative.
+    #[must_use]
+    pub const fn ready_at(&self) -> Option<Instant> {
+        match &self.outcome {
+            WorkerStartupOutcome::Ready { at, .. } => Some(*at),
+            WorkerStartupOutcome::Started
+            | WorkerStartupOutcome::StartRejected { .. }
+            | WorkerStartupOutcome::Rejected(_) => None,
+        }
+    }
+
     /// Consume readiness only when this is the ready alternative.
     pub fn into_ready(self) -> Result<P::Ready, Self> {
         let Self {
@@ -372,7 +397,7 @@ where
             worker_type,
         } = self;
         match outcome {
-            WorkerStartupOutcome::Ready(readiness) => Ok(readiness),
+            WorkerStartupOutcome::Ready { readiness, .. } => Ok(readiness),
             outcome => Err(Self {
                 worker,
                 startup,

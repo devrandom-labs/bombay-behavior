@@ -600,6 +600,10 @@ pub trait SendsFor<Event>: SendEffects {}
 pub trait SourceAction: ActionItem {
     /// Actor-owned ingress selection for the result.
     type Source;
+    /// Logical protocols that must be hosted before this action can be
+    /// interpreted. An action that resolves no logical name declares
+    /// [`crate::NoBirthProtocols`].
+    type LogicalProtocols: crate::BirthProtocolProduct;
 }
 
 /// Ordered actions whose normalized results return to their emitting actor.
@@ -646,8 +650,8 @@ impl<Item> SendInput<Item, Own> for SourceActions<Item> {
     }
 }
 
-impl<Item> LogicalDeliveryProtocols for SourceActions<Item> {
-    type Protocols = crate::NoBirthProtocols;
+impl<Item: SourceAction> LogicalDeliveryProtocols for SourceActions<Item> {
+    type Protocols = Item::LogicalProtocols;
 }
 
 impl<Event, Item> SendsFor<Event> for SourceActions<Item> where Item: SourceAction {}

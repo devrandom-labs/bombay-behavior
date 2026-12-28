@@ -29,10 +29,18 @@ impl StaticallyInfallible for Never {}
 impl<A, M> sealed::StaticallyInfallible for crate::MachineError<A, M, Never> {}
 impl<A, M> StaticallyInfallible for crate::MachineError<A, M, Never> {}
 
+/// What a stash does with one arriving message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StashRoute {
+    /// Hold the message behind every message that is already held.
     Stash,
+    /// Hand the message to the inner behavior and hold nothing more or less.
     Deliver,
+    /// Hand the message to the inner behavior first, then replay the held
+    /// messages in arrival order.
+    ///
+    /// Each replayed message is routed again, so it can return to the stash. If
+    /// the inner behavior stops on the releasing message, nothing is replayed.
     Release,
 }
 

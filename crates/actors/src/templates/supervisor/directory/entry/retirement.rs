@@ -112,7 +112,9 @@ where
             Ok((SettledItem::Attempted(ItemSettlement::Accepted(receipt)), initial)) => {
                 let (_, _, operation) = receipt.into_parts();
                 let (input, stopped) = match initial {
-                    Some(InitialProxyReport { outcome, stopped }) => (
+                    Some(InitialProxyReport {
+                        outcome, stopped, ..
+                    }) => (
                         ProxyInputCustody::ProxyReported(ProxyOutcome::Initial { outcome }),
                         stopped,
                     ),

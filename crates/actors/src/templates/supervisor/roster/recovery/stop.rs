@@ -271,6 +271,7 @@ where
                         worker: reported_worker,
                         stopped,
                     },
+                    report.at,
                 ),
             };
         }
@@ -353,12 +354,14 @@ where
     ) {
         let mut owners = self.owners;
         let (member, stopped) = self.member.into_empty();
+        let at = stopped.at;
         let report = ChildReport::new(
             member.creation,
             ProxyOutcome::WorkerStopped {
                 worker: member.worker.clone(),
                 stopped,
             },
+            at,
         );
         owners.push(match publication {
             ReadinessPublication::Pending => RosterOwner::Empty(member),

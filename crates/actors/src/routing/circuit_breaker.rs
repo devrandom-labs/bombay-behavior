@@ -556,7 +556,10 @@ mod tests {
         let actions = subject
             .receive(MailAddr(0), BreakerMessage::Admit { reply_to: reply() })
             .unwrap();
-        assert!(matches!(*subject.phase(), BreakerPhase::Exhausted));
+        assert!(matches!(
+            *subject.definition().phase(),
+            BreakerPhase::Exhausted
+        ));
         assert!(matches!(
             actions.sends.replies[0].message,
             BreakerOutcome::Rejected(BreakerRejection::Exhausted)
@@ -582,7 +585,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(matches!(*subject.phase(), BreakerPhase::Exhausted));
+        assert!(matches!(
+            *subject.definition().phase(),
+            BreakerPhase::Exhausted
+        ));
         assert!(matches!(
             actions.sends.replies[0].message,
             BreakerOutcome::Rejected(BreakerRejection::Exhausted)

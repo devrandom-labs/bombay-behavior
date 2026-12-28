@@ -45,9 +45,10 @@ pub use actor::{
     Delivery, DispatchBirth, EndpointAddress, EstablishChild, EstablishedActor,
     EstablishedCreation, EstablishedDelivery, EstablishedRecipient, ExactDeliveryReason,
     InterpretEstablished, InterpretInstalledActor, LogicalDeliveryReason, MailAddr,
-    NoBirthProtocols, NoBirths, NoChildren, Recipient, RecipientAddress, ResolveChildOccurrence,
-    ResolvedChild, ResolvedChildPosition, RetirementBirths, RoleChild, RoleProtocol,
-    RoutedCreation, StructuralChildOccurrence,
+    NoBirthProtocols, NoBirths, NoChildren, Offer, OfferOutcome, OfferRejection, Offers,
+    OffersSettled, Recipient, RecipientAddress, ReplyRoute, ResolveChildOccurrence, ResolvedChild,
+    ResolvedChildPosition, RetirementBirths, RoleChild, RoleProtocol, RoutedCreation,
+    StructuralChildOccurrence,
 };
 pub use effects::{
     Acted, ActionItem, ActionItemResult, ActionSettlement, ActionSettlements, Actions, AppendSend,

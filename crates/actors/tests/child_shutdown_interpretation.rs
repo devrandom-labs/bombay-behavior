@@ -353,7 +353,7 @@ async fn application_without_children_reports_an_empty_ready_plan() {
     assert!(interpreter.shutdowns.is_empty());
     assert!(installed.creates.is_empty());
     assert!(matches!(installed.become_, Step::Continue));
-    let ShutdownState::Ready { plan } = active.state() else {
+    let ShutdownState::Ready { plan } = active.definition().state() else {
         panic!("the empty plan was not installed as ready");
     };
     assert!(plan.phases().is_empty());

@@ -4,7 +4,8 @@ mod creation;
 pub use addressing::{
     Address, Delivery, EndpointAddress, EstablishedActor, EstablishedDelivery,
     EstablishedRecipient, ExactDeliveryReason, InterpretEstablished, InterpretInstalledActor,
-    LogicalDeliveryReason, MailAddr, Recipient, RecipientAddress,
+    LogicalDeliveryReason, MailAddr, Offer, OfferOutcome, OfferRejection, Offers, OffersSettled,
+    Recipient, RecipientAddress, ReplyRoute,
 };
 pub use creation::{
     AllocationRejection, BirthMode, BirthNodeAppend, BirthNodeAt, BirthNodeLogicalHosts,

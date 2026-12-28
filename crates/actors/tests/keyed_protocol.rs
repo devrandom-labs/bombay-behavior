@@ -1,11 +1,13 @@
 mod installed_control;
 
+use std::time::Instant;
+
 use behavior::{Address, EndpointAddress, MessageProtocol, Protocol, Recipient};
-use behavior_actors::pool::SubmissionId;
 use behavior_actors::pool::router::{
     BindingExpectation, BindingReply, BindingRequestId, KeyedAdmissionRejection, KeyedCommand,
     KeyedOutcome,
 };
+use behavior_actors::pool::{Admission, SubmissionId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RuntimeAddr(u64);
@@ -36,6 +38,13 @@ impl EndpointAddress for RuntimeAddr {
         B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 
@@ -69,6 +78,7 @@ fn commands_use_only_domain_values_and_typed_recipients() {
         Account(42),
         SearchJob(9),
         customer,
+        Admission::at(Instant::now()),
     ));
     accept_command(KeyedCommand::rebalance(
         BindingRequestId::new(2),

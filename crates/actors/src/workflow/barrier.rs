@@ -397,7 +397,7 @@ mod tests {
                 ]
         );
         assert!(matches!(
-            barrier.state(),
+            barrier.definition().state(),
             BarrierState::Gathering {
                 generation: BarrierGeneration(1),
                 arrivals,
@@ -442,7 +442,7 @@ mod tests {
             .unwrap();
         assert_eq!(released.sends.len(), 1);
         assert!(matches!(
-            barrier.state(),
+            barrier.definition().state(),
             BarrierState::Exhausted {
                 generation: BarrierGeneration(u64::MAX),
             }

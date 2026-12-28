@@ -102,6 +102,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.recipient()
     }
+
+    fn address<P>(endpoint: &RuntimeEndpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        endpoint.address()
+    }
 }
 ```
 

@@ -469,6 +469,13 @@ mod tests {
         {
             installed.endpoint
         }
+
+        fn address<P>(_: &TestEndpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            TestAddr
+        }
     }
 
     struct Worker;

@@ -561,7 +561,7 @@ mod tests {
                 step: "left"
             }))
         ));
-        assert!(matches!(subject.state(), WorkflowState::Ready));
+        assert!(matches!(subject.definition().state(), WorkflowState::Ready));
     }
 
     #[test]

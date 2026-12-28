@@ -18,8 +18,8 @@ use behavior_actors::pool::router::{
     KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, CustomerDelivery,
-    Interruption, PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion,
+    CustomerDelivery, FailOnInterruption, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -71,6 +71,14 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &WorkerEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        RuntimeAddress(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,7 +86,7 @@ enum Role {
     Search,
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Account(u8);
 
 #[derive(Debug, Eq, PartialEq)]
@@ -95,6 +103,7 @@ type SearchPool = Active<
         Account,
         u8,
         u16,
+        FailOnInterruption,
     >,
 >;
 
@@ -164,7 +173,8 @@ fn ready_pool() -> (SearchPool, CreationId) {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             bindings: BindingCapacity::new(1).expect("one binding is valid"),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -203,7 +213,7 @@ fn ready_pool() -> (SearchPool, CreationId) {
         .on(startup.started())
         .unwrap_or_else(|_| panic!("worker startup starts"));
     assert!(started.sends.worker_assignments.is_empty());
-    let mut future = core::pin::pin!(startup.start());
+    let mut future = core::pin::pin!(startup.start(Instant::now));
     let mut context = Context::from_waker(Waker::noop());
     let ready = match future.as_mut().poll(&mut context) {
         Poll::Ready(ready) => ready,
@@ -230,7 +240,13 @@ fn submit_work(pool: &mut SearchPool) -> AcceptedWork {
     let acted = pool
         .receive(
             RuntimeAddress(7),
-            KeyedCommand::submit(SubmissionId::new(41), Account(2), 37, customer),
+            KeyedCommand::submit(
+                SubmissionId::new(41),
+                Account(2),
+                37,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|_| panic!("ready worker accepts one keyed job"));
     let accepted = acted
@@ -386,6 +402,7 @@ impl Scenario {
                         pool.on(ChildReport::new(
                             worker,
                             assignment.complete(137).into_inner(),
+                            Instant::now(),
                         )),
                     )),
                 )
@@ -414,6 +431,7 @@ impl Scenario {
                     pool.on(ChildReport::new(
                         worker,
                         assignment.complete(137).into_inner(),
+                        Instant::now(),
                     )),
                 )),
             ),
@@ -447,7 +465,7 @@ impl Scenario {
                     delivery,
                     Some((
                         CustomerEmission::MustWait,
-                        pool.on(ChildReport::new(worker, completion)),
+                        pool.on(ChildReport::new(worker, completion, Instant::now())),
                     )),
                 ),
                 None => (delivery, None),
@@ -597,13 +615,11 @@ impl Scenario {
                     ));
                     job.get()
                 }
-                KeyedOutcome::ReturnedAssigned {
+                KeyedOutcome::AssignedFailed {
                     job,
                     binding,
-                    payload,
                     reason,
                 } => {
-                    assert_eq!(payload, 37);
                     assert_eq!(binding.role(), &Role::Search);
                     assert_eq!(binding.generation(), &generation);
                     assert!(matches!(
@@ -611,11 +627,13 @@ impl Scenario {
                         KeyedAssignedReturnReason::PoolShutdown
                             | KeyedAssignedReturnReason::RolePermanentlyUnavailable
                             | KeyedAssignedReturnReason::WorkerStopped
-                            | KeyedAssignedReturnReason::AssignmentReturned
                             | KeyedAssignedReturnReason::RetryPreparationRejected
                             | KeyedAssignedReturnReason::ContradictoryAssignmentSettlement
                     ));
                     job.get()
+                }
+                KeyedOutcome::ReturnedAssigned { .. } => {
+                    panic!("a pool that fails interrupted jobs retains no assigned payload")
                 }
                 KeyedOutcome::Accepted { .. } | KeyedOutcome::Rejected { .. } => {
                     panic!("no later admission command was sent")

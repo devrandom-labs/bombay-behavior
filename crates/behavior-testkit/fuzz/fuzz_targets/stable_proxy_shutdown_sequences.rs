@@ -78,17 +78,17 @@ fn exercise(inputs: &[u8]) {
 
         match decision {
             WorkerReturnDecision::Waiting => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
             }
             WorkerReturnDecision::InputRejected => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
             }
             WorkerReturnDecision::Returned => {
-                assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
             }

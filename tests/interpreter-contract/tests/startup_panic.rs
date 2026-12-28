@@ -32,6 +32,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(endpoint: &u64) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(*endpoint)
+    }
 }
 
 enum InitializationTrace {

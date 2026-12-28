@@ -30,9 +30,8 @@ where
         Option<ChildStopped<BehaviorAddr<Worker>>>,
     ),
     Failed {
-        child: CreationId,
         role: RoleName<Role>,
-        outcome: ProxyOutcome<Worker, Plan>,
+        report: ChildReport<ProxyOutcome<Worker, Plan>>,
     },
 }
 
@@ -68,8 +67,8 @@ where
             return Err(report);
         };
         pending
-            .retain_report(report.report)
-            .map_err(|outcome| ChildReport::new(report.child, outcome))
+            .retain_report(report.report, report.at)
+            .map_err(|outcome| ChildReport::new(report.child, outcome, report.at))
     }
 
     /// Accept the report a proxy still owed when it left the operating roster.
@@ -89,14 +88,14 @@ where
             return Err(report);
         };
         let ownership = mem::replace(retained, FixedProxyOwnership::Unavailable);
-        match ownership.accept_outcome(report.report) {
+        match ownership.accept_outcome(report.report, report.at) {
             Ok(ownership) => {
                 *retained = ownership;
                 Ok(())
             }
             Err((ownership, outcome)) => {
                 *retained = ownership;
-                Err(ChildReport::new(report.child, outcome))
+                Err(ChildReport::new(report.child, outcome, report.at))
             }
         }
     }
@@ -123,7 +122,11 @@ where
         else {
             unreachable!("the selected member owns its initial startup")
         };
-        let InitialProxyReport { outcome, stopped } = initial;
+        let InitialProxyReport {
+            outcome,
+            at,
+            stopped,
+        } = initial;
         match outcome {
             InitialWorkerOutcome::Resolved {
                 result: WorkerStartResult::Ready { attempt, readiness },
@@ -149,9 +152,8 @@ where
                     }),
                 );
                 Some(InitialProxyDecision::Failed {
-                    child: creation,
                     role: name,
-                    outcome: ProxyOutcome::Initial { outcome },
+                    report: ChildReport::new(creation, ProxyOutcome::Initial { outcome }, at),
                 })
             }
         }

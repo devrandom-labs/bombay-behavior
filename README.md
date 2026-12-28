@@ -1,9 +1,9 @@
 # Bombay Behavior
 
-> Core `0.36` adds `SumBehavior` with `EventPath::Then` / `Routed` routing,
-> Actors `0.36` adds `roster::deferred` (`EstablishedRoster`) and
-> `PoolLifecycle` on `FifoPool` and `KeyedPool`, and Macros `0.17` renames
-> `#[derive(SendProduct)]` to `#[derive(Sends)]`.
+> Core `0.37` adds the non-waiting `Offers` batch and owns `ReplyRoute`.
+> Actors `0.37` keeps `PubSub` alive on every command, adds a queue dwell, fair
+> flows, and clone-free jobs to `FifoPool` and `KeyedPool`, adds `Batcher`, and
+> makes `RateLimiter` a partitioned limiter with an exact retry time.
 > See the [stable proxy contract](docs/stable-proxy.md).
 
 Bombay Behavior is the statically typed functional core of the Bombay actor
@@ -143,8 +143,8 @@ See [Nominal Behavior attribute](docs/behavior-attribute.md).
 
 ```toml
 [dependencies]
-bombay-behavior = "0.36"
-bombay-behavior-actors = "0.36"
+bombay-behavior = "0.37"
+bombay-behavior-actors = "0.37"
 ```
 
 Composition has two axes. `Behavior::layer` invokes a statically typed

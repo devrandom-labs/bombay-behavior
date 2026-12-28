@@ -1,6 +1,7 @@
 //! One fixed member's retained ownership during supervisor shutdown.
 
 use core::ops::ControlFlow;
+use std::time::Instant;
 
 use behavior::{Behavior, BehaviorAddr, ChildReport, CreationId, CreationKind, EndpointAddress};
 
@@ -316,13 +317,15 @@ where
         report: ChildReport<ProxyOutcome<Worker, Plan>>,
     ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker, Plan>>)> {
         match self {
-            Self::Proxy { proxy, ownership } => match ownership.accept_outcome(report.report) {
-                Ok(ownership) => Ok(Self::Proxy { proxy, ownership }),
-                Err((ownership, outcome)) => Err((
-                    Self::Proxy { proxy, ownership },
-                    ChildReport::new(report.child, outcome),
-                )),
-            },
+            Self::Proxy { proxy, ownership } => {
+                match ownership.accept_outcome(report.report, report.at) {
+                    Ok(ownership) => Ok(Self::Proxy { proxy, ownership }),
+                    Err((ownership, outcome)) => Err((
+                        Self::Proxy { proxy, ownership },
+                        ChildReport::new(report.child, outcome, report.at),
+                    )),
+                }
+            }
             member => Err((member, report)),
         }
     }
@@ -425,6 +428,7 @@ where
     pub(in super::super) fn accept_outcome(
         self,
         outcome: ProxyOutcome<Worker, Plan>,
+        at: Instant,
     ) -> Result<Self, (Self, ProxyOutcome<Worker, Plan>)> {
         match (self, outcome) {
             (
@@ -434,7 +438,7 @@ where
                 },
                 outcome,
             ) => {
-                let retained = pending.retain_report(outcome);
+                let retained = pending.retain_report(outcome, at);
                 let ownership = Self::Initial { pending, prepared };
                 match retained {
                     Ok(()) => Ok(ownership),

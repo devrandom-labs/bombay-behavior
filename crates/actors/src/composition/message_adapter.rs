@@ -161,7 +161,10 @@ mod tests {
         assert!(initialized.actions.sends.is_empty());
         assert!(initialized.actions.creates.is_empty());
         assert_eq!(initialized.actions.become_, behavior::Step::Continue);
-        assert_eq!(*initialized.behavior.destination(), destination);
+        assert_eq!(
+            *initialized.behavior.definition().destination(),
+            destination
+        );
     }
 
     #[test]

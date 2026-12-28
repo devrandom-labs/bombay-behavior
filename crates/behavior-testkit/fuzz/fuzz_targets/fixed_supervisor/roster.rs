@@ -1,6 +1,7 @@
 //! Ready three-role FixedSupervisor setup backed by actual StableProxy actors.
 
 use core::convert::Infallible;
+use std::time::Instant;
 
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
@@ -51,11 +52,20 @@ where
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Source, MixedReplies, MixedReplies>,
+                    FixedDiagnostic<
+                        Role,
+                        Worker,
+                        ImmediateStartup,
+                        Source,
+                        MixedReplies,
+                        MixedReplies,
+                    >,
                 >,
             >,
             Infallible,
-         MixedReplies, MixedReplies>,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
     pub(crate) members: Vec<ReadyMember>,
 }
@@ -111,7 +121,9 @@ where
                 WorkerEndpoint,
             )),
         },
-    ).status_by_address().capabilities_by_address()
+    )
+    .status_by_address()
+    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("each declared role has an initial worker"))
     .initialize()
@@ -164,7 +176,7 @@ where
             .unwrap_or_else(|_| panic!("the exact initial proxy input is accepted"));
         assert!(matches!(accepted.become_, Step::Continue));
         let opened = supervisor
-            .on(ChildReport::new(proxy_id, outcome))
+            .on(ChildReport::new(proxy_id, outcome, Instant::now()))
             .unwrap_or_else(|_| panic!("the exact proxy outcome opens its role"));
         assert!(matches!(opened.become_, Step::Continue));
         members.push(ReadyMember {

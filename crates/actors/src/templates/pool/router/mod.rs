@@ -1,17 +1,20 @@
 //! Direct workers with per-role queues and generation-exact affinity.
 
 use core::convert::Infallible;
-use std::collections::BTreeMap;
+use core::hash::Hash;
+use core::marker::PhantomData;
 use std::mem;
+use std::time::Instant;
 
 use behavior::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorAddr, BehaviorBase, Births,
-    ChildReport, CreateChild, CreationKind, CreationSequence, Creations, EndpointAddress, Here,
+    CreateChild, CreationKind, CreationSequence, Creations, EndpointAddress, Here,
     InitializationTurn, InjectEvent, InterpreterRequests, ItemSettlement, MessageProtocol, Never,
     Protocol, SendEffects, SettledItem, SourceActions, User,
 };
 use thiserror::Error;
 
+use crate::composition::{LifecycleRoute, publish};
 use crate::{
     DeliveryRoute, DiagnosticAction, DiagnosticDisposition, DiagnosticRoute, ObserveChild,
     ReplyRoute, ScheduleAfter, ShutdownEstablished, ShutdownRequested, StopOnShutdown,
@@ -19,7 +22,8 @@ use crate::{
 
 use crate::lifecycle::ActorDrainPolicy;
 use crate::templates::pool::assignment::{
-    AcceptedJobSequence, AssignedJob, AssignmentSequence, CustomerJob,
+    AcceptedJobSequence, AdmissionOrdinal, AssignedJob, AssignmentSequence, AssignmentSettlement,
+    CustomerAssignment, CustomerJob,
 };
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
@@ -27,8 +31,9 @@ use crate::templates::pool::worker::{
     WorkerStartupAdmission,
 };
 use crate::templates::pool::{
-    AssignWorker, Assignment, BacklogCapacity, CustomerDelivery, Interruption, PoolLifecycleChange,
-    PoolLifecycleRoute, PoolRecoveryState, ShutdownSequence, SubmissionId, publish,
+    Admission, AssignWorker, Assignment, BacklogCapacity, CustomerDelivery, DwellClock, FairQueue,
+    FlowId, InterruptionPolicy, JobId, PoolLifecycle, PoolLifecycleChange, PoolRecoveryState,
+    Queued, RoleChange, ShutdownSequence, SubmissionId,
 };
 use crate::templates::restart::RecoveryCount;
 use crate::templates::roster::RoleName;
@@ -48,6 +53,7 @@ mod protocol;
 mod recovery;
 mod requests;
 mod role;
+mod selection;
 mod shutdown;
 
 pub use binding::{
@@ -62,22 +68,26 @@ pub use protocol::{
     KeyedQueuedReturnReason,
 };
 pub use requests::KeyedRequests;
+pub use selection::SelectRole;
 
-use binding::{BindingReservationRejected, BindingTable, ReservedBinding};
-use job::KeyedCustomer;
+use binding::{
+    AdmissionBinding, BindingEntry, BindingReservationRejected, BindingTable, CommittedBinding,
+};
+use job::{KeyedCustomer, ReleasedCustomer};
 use protocol::{BindingChange, KeyedRequest};
 use role::{AdmissionTarget, ManagementTarget, RoleCell};
 
 type CustomerRoute<A, Key, Role, Job, WorkerResult> =
     ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>;
 
-type KeyedQueue<Role, W, Key, Job, WorkerResult> = BTreeMap<
-    crate::templates::pool::assignment::AdmissionOrdinal,
-    CustomerJob<
-        Job,
-        KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
-    >,
+/// One accepted job, or what the pool retains of it while a worker holds it.
+type KeyedJob<Held, Role, W, Key, Job, WorkerResult> = CustomerJob<
+    Held,
+    KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
 >;
+
+type KeyedQueue<Role, W, Key, Job, WorkerResult> =
+    FairQueue<KeyedJob<Job, Role, W, Key, Job, WorkerResult>>;
 
 type ManagementRoute<A, Key, Role> = ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>;
 
@@ -98,7 +108,7 @@ type KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifec
         SourceActions<PrepareWorkers<Source, Role, W, P>>,
         SourceActions<ScheduleAfter>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
-        <Lifecycle as PoolLifecycleRoute<Role, BehaviorAddr<W>>>::Sends,
+        <Lifecycle as LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>>>::Sends,
         InterpreterRequests<
             DiagnosticAction<
                 Diagnostics,
@@ -109,20 +119,21 @@ type KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifec
     Births<StopOnShutdown<W>>,
 >;
 
-type KeyedRoleCell<Role, W, P, Key, Job, WorkerResult> = RoleCell<
+type KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy> = RoleCell<
     Role,
     W,
     P,
     Job,
     WorkerResult,
     CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
+    Policy,
 >;
 
-type KeyedWorker<Role, W, P, Key, Job, WorkerResult> = Worker<
+type KeyedWorker<Role, W, P, Key, Job, WorkerResult, Policy> = Worker<
     W,
     P,
     AssignedJob<
-        Job,
+        <Policy as InterruptionPolicy<Job>>::Retained,
         KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
         WorkerResult,
         BehaviorAddr<W>,
@@ -136,34 +147,55 @@ enum StartupReport {
     Final,
 }
 
-struct KeyedOperating<Role, W, P, Key, Job, WorkerResult>
+struct KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
-    roles: Vec<KeyedRoleCell<Role, W, P, Key, Job, WorkerResult>>,
+    roles: Vec<KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>>,
     bindings: BindingTable<Key, Role>,
 }
 
-impl<Role, W, P, Key, Job, WorkerResult> KeyedOperating<Role, W, P, Key, Job, WorkerResult>
+impl<Role, W, P, Key, Job, WorkerResult, Policy>
+    KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
 where
     Role: Eq,
     W: Behavior + BehaviorBase,
     P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
-    fn role_position(&self, role: &Role) -> Option<usize> {
-        self.roles.iter().position(|cell| cell.role() == role)
-    }
-
     fn binding_expectation(&self, key: &Key) -> BindingExpectation
     where
-        Key: Ord,
+        Key: Clone + Eq + Hash,
     {
         match self.bindings.binding(key) {
             Some(evidence) => BindingExpectation::Exact(evidence.generation().clone()),
             None => BindingExpectation::Absent,
         }
+    }
+
+    /// The deadline that is reached first in any role's queue.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.roles
+            .iter()
+            .filter_map(|cell| cell.queue.next_deadline())
+            .min()
+    }
+
+    /// Whether some submission would find its role's queue or the binding table
+    /// full.
+    fn is_at_a_bound(&self) -> bool
+    where
+        Key: Clone + Eq + Hash,
+    {
+        self.bindings.vacancies().is_none()
+            || self.roles.iter().any(|cell| cell.queue.room().is_none())
+    }
+
+    fn role_position(&self, role: &Role) -> Option<usize> {
+        self.roles.iter().position(|cell| cell.role() == role)
     }
 
     fn creation_positions(
@@ -185,45 +217,14 @@ where
     }
 }
 
-enum AdmissionBinding<'table, Key, Role> {
-    Retained {
-        table: &'table mut BindingTable<Key, Role>,
-        submitted_key: Key,
-        evidence: BindingEvidence<Role>,
-    },
-    Reserved(ReservedBinding<'table, Key, Role>),
-}
-
-impl<Key: Ord, Role> AdmissionBinding<'_, Key, Role> {
-    fn commit(self) -> BindingEvidence<Role> {
-        match self {
-            Self::Retained {
-                table,
-                submitted_key,
-                evidence,
-            } => {
-                table.touch(&submitted_key);
-                evidence
-            }
-            Self::Reserved(binding) => binding.commit(),
-        }
-    }
-
-    fn reject(self) -> Key {
-        match self {
-            Self::Retained { submitted_key, .. } => submitted_key,
-            Self::Reserved(binding) => binding.reject(),
-        }
-    }
-}
-
-enum KeyedPoolState<Role, W, P, Key, Job, WorkerResult>
+enum KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
     Constructed(Vec<PreparedWorker<Role, W, P>>),
-    Operating(KeyedOperating<Role, W, P, Key, Job, WorkerResult>),
+    Operating(KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>),
     Retiring {
         workers: Vec<RetiringWorker<Role, W, P>>,
         deadline: crate::templates::drain::ShutdownDeadline,
@@ -243,11 +244,13 @@ where
     },
 }
 
-impl<Role, W, P, Key, Job, WorkerResult> KeyedPoolState<Role, W, P, Key, Job, WorkerResult>
+impl<Role, W, P, Key, Job, WorkerResult, Policy>
+    KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>
 where
-    Key: Ord,
+    Key: Clone + Eq + Hash,
     W: Behavior + BehaviorBase,
     P: StartupPlan,
+    Policy: InterruptionPolicy<Job>,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
@@ -326,19 +329,22 @@ pub struct KeyedPool<
     Key,
     Job,
     WorkerResult,
+    Policy,
     Lifecycle = Infallible,
 > where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
-    state: KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+    state: KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
     selector: Selector,
     startup: StartupLimit,
     recovery: PoolRecoveryState<Source>,
     restarts: crate::templates::restart::RestartBudget,
     backlog: BacklogCapacity,
     binding_capacity: BindingCapacity,
-    interruption: Interruption,
+    interruption: PhantomData<fn() -> Policy>,
+    clock: DwellClock,
     actor_drain: ActorDrainPolicy,
     diagnostics: DiagnosticDisposition<Diagnostics>,
     lifecycle: Option<Lifecycle>,
@@ -349,8 +355,21 @@ pub struct KeyedPool<
     next_restart_timer: u64,
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle> BehaviorBase
-    for KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    BehaviorBase
+    for KeyedPool<
+        Role,
+        W,
+        P,
+        Source,
+        Selector,
+        Diagnostics,
+        Key,
+        Job,
+        WorkerResult,
+        Policy,
+        Lifecycle,
+    >
 where
     Role: Send + Sync,
     W: Behavior + Send,
@@ -359,6 +378,7 @@ where
     Source: WorkerSource<Role, W, P>,
     BehaviorAddr<W>: EndpointAddress,
     Job: Send,
+    Policy: InterruptionPolicy<Job>,
 {
     type Base = Self;
 
@@ -367,26 +387,27 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
     P: StartupPlan,
     Source: WorkerSource<Role, W, P>,
-    Selector: Fn(&Key) -> Role,
+    Selector: SelectRole<Key, Role>,
     Diagnostics:
         DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
-    Lifecycle: PoolLifecycleRoute<Role, BehaviorAddr<W>> + Clone,
+    Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
     <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
-    Key: Ord + Send,
-    Job: Clone + Send,
+    Key: Clone + Eq + Hash + Send,
+    Job: Send,
+    Policy: InterruptionPolicy<Job>,
     WorkerResult: Send,
 {
     fn no_effects()
@@ -397,7 +418,7 @@ where
     fn publish(
         &self,
         role: &RoleName<Role>,
-        change: PoolLifecycleChange,
+        change: RoleChange,
         actions: &mut KeyedActions<
             Role,
             W,
@@ -412,24 +433,23 @@ where
     ) {
         publish(
             self.lifecycle.as_ref(),
-            role,
-            change,
+            || {
+                PoolLifecycle::new(PoolLifecycleChange::Role {
+                    role: role.clone(),
+                    change,
+                })
+            },
             &mut actions.sends.lifecycle,
         );
     }
 
     fn reject_submission(
-        &self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
         submission: SubmissionId,
         key: Key,
         payload: Job,
         customer: CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
         reason: KeyedAdmissionRejection,
-    ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-    ) {
+    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let mut actions = Self::no_effects();
         actions.sends.customer_outcomes = InterpreterRequests::one(CustomerDelivery::rejected(
             customer,
@@ -440,244 +460,362 @@ where
                 reason,
             },
         ));
-        (operating, actions)
+        actions
     }
 
     fn accept_submission(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         submission: SubmissionId,
         key: Key,
         payload: Job,
         customer: CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
-    ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-    ) {
-        let (position, proposed) = match operating.bindings.binding(&key).cloned() {
-            Some(evidence) => {
-                let Some(position) = operating.role_position(evidence.role()) else {
-                    return self.reject_submission(
-                        operating,
+        admission: Admission,
+    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+        let KeyedOperating { roles, bindings } = operating;
+        let (position, proposed) = match bindings.entry(key) {
+            BindingEntry::Retained(retained) => {
+                let Some(position) = roles.iter().position(|cell| cell.role() == retained.role())
+                else {
+                    return Self::reject_submission(
                         submission,
-                        key,
+                        retained.into_key(),
                         payload,
                         customer,
                         KeyedAdmissionRejection::RoleUnavailable,
                     );
                 };
-                (
-                    position,
-                    AdmissionBinding::Retained {
-                        table: &mut operating.bindings,
-                        submitted_key: key,
-                        evidence,
-                    },
-                )
+                match retained.reserve() {
+                    Ok(proposed) => (position, proposed),
+                    Err(key) => {
+                        return Self::reject_submission(
+                            submission,
+                            key,
+                            payload,
+                            customer,
+                            KeyedAdmissionRejection::RoleBacklogFull,
+                        );
+                    }
+                }
             }
-            None => {
-                let selected = (self.selector)(&key);
-                let Some(position) = operating.role_position(&selected) else {
-                    return self.reject_submission(
-                        operating,
+            BindingEntry::Vacant(vacant) => {
+                let selected = self.selector.select(vacant.key());
+                let Some(position) = roles.iter().position(|cell| cell.role() == &selected) else {
+                    return Self::reject_submission(
                         submission,
-                        key,
+                        vacant.into_key(),
                         payload,
                         customer,
                         KeyedAdmissionRejection::UnknownSelectedRole,
                     );
                 };
-                let role = operating.roles[position].member.role_name();
-                let roles = &operating.roles;
-                let proposed = match operating.bindings.reserve_for_submission(
-                    key,
-                    role.clone(),
-                    |evidence| {
-                        let Some(role_pos) = roles.iter().position(|cell| cell.role() == evidence.role())
-                        else {
-                            return true;
+                match vacant.reserve(roles[position].member.role_name()) {
+                    Ok(reserved) => (position, AdmissionBinding::Reserved(reserved)),
+                    Err(rejected) => {
+                        let (key, reason) = match rejected {
+                            BindingReservationRejected::CapacityExhausted(key) => {
+                                (key, KeyedAdmissionRejection::BindingCapacityExhausted)
+                            }
+                            BindingReservationRejected::GenerationsExhausted(key) => {
+                                (key, KeyedAdmissionRejection::BindingGenerationExhausted)
+                            }
                         };
-                        let cell = &roles[role_pos];
-                        let busy_match = matches!(
-                            &cell.member.state,
-                            MemberState::Worker(Worker {
-                                phase: WorkerPhase::Busy(assigned),
-                                ..
-                            }) if assigned.customer.customer.binding.generation() == evidence.generation()
-                        );
-                        !busy_match
-                            && !cell
-                                .queue
-                                .values()
-                                .any(|job| job.customer.binding.generation() == evidence.generation())
-                    },
-                ) {
-                    Ok(binding) => AdmissionBinding::Reserved(binding),
-                    Err(BindingReservationRejected::CapacityExhausted(key)) => {
-                        return self.reject_submission(
-                            operating,
-                            submission,
-                            key,
-                            payload,
-                            customer,
-                            KeyedAdmissionRejection::BindingCapacityExhausted,
-                        );
+                        return Self::reject_submission(submission, key, payload, customer, reason);
                     }
-                    Err(BindingReservationRejected::GenerationsExhausted(key)) => {
-                        return self.reject_submission(
-                            operating,
-                            submission,
-                            key,
-                            payload,
-                            customer,
-                            KeyedAdmissionRejection::BindingGenerationExhausted,
-                        );
-                    }
-                    Err(BindingReservationRejected::AlreadyBound(key)) => {
-                        return self.reject_submission(
-                            operating,
-                            submission,
-                            key,
-                            payload,
-                            customer,
-                            KeyedAdmissionRejection::RoleUnavailable,
-                        );
-                    }
-                };
-                (position, proposed)
+                }
             }
         };
 
-        let target = operating.roles[position].admission_target(&self.recovery);
+        let cell = &mut roles[position];
+        let target = cell.admission_target(&self.recovery);
         let rejection = match target {
             AdmissionTarget::QueueFull => Some(KeyedAdmissionRejection::RoleBacklogFull),
             AdmissionTarget::Unavailable => Some(KeyedAdmissionRejection::RoleUnavailable),
             AdmissionTarget::Assign | AdmissionTarget::Queue => None,
         };
         if let Some(reason) = rejection {
-            let key = proposed.reject();
-            return self.reject_submission(operating, submission, key, payload, customer, reason);
+            return Self::reject_submission(
+                submission,
+                proposed.reject(),
+                payload,
+                customer,
+                reason,
+            );
         }
 
         let Some((job, admitted)) = self.jobs.issue() else {
-            let key = proposed.reject();
-            return self.reject_submission(
-                operating,
+            return Self::reject_submission(
                 submission,
-                key,
+                proposed.reject(),
                 payload,
                 customer,
                 KeyedAdmissionRejection::JobCorrelationExhausted,
             );
         };
-        let customer_target = customer.clone();
+        let expires_at = self.clock.deadline(admission.submitted_at);
+        let mut actions = Self::no_effects();
 
-        match target {
-            AdmissionTarget::Assign => {
-                let member = &mut operating.roles[position].member;
-                let crate::templates::pool::worker::MemberState::Worker(Worker { current, phase }) =
-                    &mut member.state
-                else {
-                    let key = proposed.reject();
-                    return self.reject_submission(
-                        operating,
-                        submission,
-                        key,
-                        payload,
-                        customer,
-                        KeyedAdmissionRejection::RoleUnavailable,
-                    );
-                };
-                let WorkerPhase::Idle = phase else {
-                    let key = proposed.reject();
-                    return self.reject_submission(
-                        operating,
-                        submission,
-                        key,
-                        payload,
-                        customer,
-                        KeyedAdmissionRejection::RoleUnavailable,
-                    );
-                };
-                let Some((correlation, assignment)) =
-                    self.assignments.assign(&current.attempt, payload.clone())
-                else {
-                    let key = proposed.reject();
-                    return self.reject_submission(
-                        operating,
-                        submission,
-                        key,
-                        payload,
-                        customer,
-                        KeyedAdmissionRejection::AssignmentCorrelationExhausted,
-                    );
-                };
+        if self.clock.has_reached(expires_at) {
+            let expired = self.accept_job(
+                proposed,
+                submission,
+                job,
+                admitted,
+                expires_at,
+                payload,
+                customer,
+                &mut actions,
+            );
+            Self::return_queued(
+                expired,
+                KeyedQueuedReturnReason::DwellExceeded,
+                bindings,
+                &mut actions,
+            );
+            return actions;
+        }
+
+        match (target, &mut cell.member.state) {
+            (
+                AdmissionTarget::Assign,
+                MemberState::Worker(Worker {
+                    current,
+                    phase: phase @ WorkerPhase::Idle,
+                }),
+            ) => {
+                let retained = Policy::retain(&payload);
+                let (correlation, assignment) =
+                    match self.assignments.assign(&current.attempt, payload) {
+                        Ok(assigned) => assigned,
+                        Err(payload) => {
+                            return Self::reject_submission(
+                                submission,
+                                proposed.reject(),
+                                payload,
+                                customer,
+                                KeyedAdmissionRejection::AssignmentCorrelationExhausted,
+                            );
+                        }
+                    };
                 let request = AssignWorker::new(current.recipient(), &correlation, assignment);
-                let binding = proposed.commit();
-                let obligation = CustomerJob {
-                    id: job.clone(),
-                    admitted,
-                    payload,
-                    customer: KeyedCustomer {
-                        binding: binding.clone(),
-                        route: customer,
-                    },
-                };
-                *phase = WorkerPhase::Busy(AssignedJob::new(obligation, correlation));
-                let mut actions = Self::no_effects();
-                actions.sends.customer_outcomes =
-                    InterpreterRequests::one(CustomerDelivery::outcome(
-                        customer_target,
-                        KeyedOutcome::Accepted {
-                            submission,
-                            job,
-                            binding,
-                        },
-                    ));
-                actions.sends.worker_assignments.send(request);
-                (operating, actions)
-            }
-            AdmissionTarget::Queue => {
-                let binding = proposed.commit();
-                let obligation = CustomerJob {
-                    id: job.clone(),
-                    admitted,
-                    payload,
-                    customer: KeyedCustomer {
-                        binding: binding.clone(),
-                        route: customer,
-                    },
-                };
-                operating.roles[position].queue.insert(admitted, obligation);
-                let mut actions = Self::no_effects();
-                actions.sends.customer_outcomes =
-                    InterpreterRequests::one(CustomerDelivery::outcome(
-                        customer_target,
-                        KeyedOutcome::Accepted {
-                            submission,
-                            job,
-                            binding,
-                        },
-                    ));
-                (operating, actions)
-            }
-            AdmissionTarget::QueueFull | AdmissionTarget::Unavailable => {
-                let key = proposed.reject();
-                self.reject_submission(
-                    operating,
+                let accepted = self.accept_job(
+                    proposed,
                     submission,
-                    key,
+                    job,
+                    admitted,
+                    expires_at,
+                    retained,
+                    customer,
+                    &mut actions,
+                );
+                *phase = WorkerPhase::Busy(AssignedJob::new(accepted, correlation));
+                actions.sends.worker_assignments.send(request);
+            }
+            (AdmissionTarget::Queue, _) => {
+                let Some(vacancy) = cell.queue.vacancy() else {
+                    return Self::reject_submission(
+                        submission,
+                        proposed.reject(),
+                        payload,
+                        customer,
+                        KeyedAdmissionRejection::RoleBacklogFull,
+                    );
+                };
+                let accepted = self.accept_job(
+                    proposed,
+                    submission,
+                    job,
+                    admitted,
+                    expires_at,
+                    payload,
+                    customer,
+                    &mut actions,
+                );
+                vacancy.fill(accepted.in_flow());
+            }
+            (
+                AdmissionTarget::Assign | AdmissionTarget::QueueFull | AdmissionTarget::Unavailable,
+                _,
+            ) => {
+                return Self::reject_submission(
+                    submission,
+                    proposed.reject(),
                     payload,
                     customer,
                     KeyedAdmissionRejection::RoleUnavailable,
-                )
+                );
             }
+        }
+        actions
+    }
+
+    /// Commit the binding of one accepted job, report an eviction made for it,
+    /// and tell its customer. `held` is what the pool keeps of the job.
+    fn accept_job<Held>(
+        &self,
+        proposed: AdmissionBinding<'_, Key, Role>,
+        submission: SubmissionId,
+        id: JobId,
+        admitted: AdmissionOrdinal,
+        expires_at: Option<Instant>,
+        held: Held,
+        route: CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
+    ) -> KeyedJob<Held, Role, W, Key, Job, WorkerResult> {
+        let CommittedBinding { evidence, evicted } = proposed.commit();
+        if let Some(generation) = evicted {
+            publish(
+                self.lifecycle.as_ref(),
+                || PoolLifecycle::new(PoolLifecycleChange::BindingEvicted { generation }),
+                &mut actions.sends.lifecycle,
+            );
+        }
+        actions
+            .sends
+            .customer_outcomes
+            .append(InterpreterRequests::one(CustomerDelivery::outcome(
+                route.clone(),
+                KeyedOutcome::Accepted {
+                    submission,
+                    job: id.clone(),
+                    binding: evidence.clone(),
+                },
+            )));
+        CustomerJob {
+            id,
+            admitted,
+            flow: FlowId::new(evidence.generation().get()),
+            expires_at,
+            payload: held,
+            customer: KeyedCustomer::new(evidence, route),
+        }
+    }
+
+    /// Return one job that no worker holds to its customer.
+    fn return_queued(
+        queued: KeyedJob<Job, Role, W, Key, Job, WorkerResult>,
+        reason: KeyedQueuedReturnReason,
+        bindings: &mut BindingTable<Key, Role>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
+    ) {
+        let CustomerJob {
+            id,
+            payload,
+            customer,
+            ..
+        } = queued;
+        let ReleasedCustomer { binding, route } = customer.release(bindings);
+        actions
+            .sends
+            .customer_outcomes
+            .append(InterpreterRequests::one(CustomerDelivery::outcome(
+                route,
+                KeyedOutcome::ReturnedQueued {
+                    job: id,
+                    binding,
+                    payload,
+                    reason,
+                },
+            )));
+    }
+
+    /// Return every job of one role's queue whose deadline the pool has seen
+    /// pass.
+    fn return_expired(
+        &self,
+        queue: &mut KeyedQueue<Role, W, Key, Job, WorkerResult>,
+        bindings: &mut BindingTable<Key, Role>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
+    ) {
+        if let Some(now) = self.clock.latest() {
+            Self::return_due(queue, bindings, now, actions);
+        }
+    }
+
+    /// Return every job of one role's queue whose deadline is at or before
+    /// `deadline`.
+    fn return_due(
+        queue: &mut KeyedQueue<Role, W, Key, Job, WorkerResult>,
+        bindings: &mut BindingTable<Key, Role>,
+        deadline: Instant,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
+    ) {
+        for expired in queue.expire(deadline) {
+            Self::return_queued(
+                expired,
+                KeyedQueuedReturnReason::DwellExceeded,
+                bindings,
+                actions,
+            );
+        }
+    }
+
+    /// Return every job of any role's queue whose deadline the pool has seen
+    /// pass.
+    fn return_every_expired(
+        &self,
+        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
+    ) {
+        let KeyedOperating { roles, bindings } = operating;
+        for cell in roles {
+            self.return_expired(&mut cell.queue, bindings, actions);
         }
     }
 
     fn fill_role(
         &mut self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         actions: &mut KeyedActions<
             Role,
@@ -691,7 +829,8 @@ where
             Lifecycle,
         >,
     ) {
-        let Some(cell) = operating.roles.get_mut(position) else {
+        let KeyedOperating { roles, bindings } = operating;
+        let Some(cell) = roles.get_mut(position) else {
             return;
         };
         let MemberState::Worker(Worker {
@@ -701,41 +840,35 @@ where
         else {
             return;
         };
-        let Some((_, customer)) = cell.queue.pop_first() else {
+        self.return_expired(&mut cell.queue, bindings, actions);
+        let Some(Queued { item, .. }) = cell.queue.pop() else {
             return;
         };
-        let Some((correlation, assignment)) = self
+        match self
             .assignments
-            .assign(&current.attempt, customer.payload.clone())
-        else {
-            let CustomerJob {
-                id,
-                admitted: _,
-                payload,
-                customer: KeyedCustomer { binding, route },
-            } = customer;
-            actions
-                .sends
-                .customer_outcomes
-                .append(InterpreterRequests::one(CustomerDelivery::outcome(
-                    route,
-                    KeyedOutcome::ReturnedQueued {
-                        job: id,
-                        binding,
-                        payload,
-                        reason: KeyedQueuedReturnReason::AssignmentCorrelationExhausted,
-                    },
-                )));
-            return;
-        };
-        let request = AssignWorker::new(current.recipient(), &correlation, assignment);
-        *phase = WorkerPhase::Busy(AssignedJob::new(customer, correlation));
-        actions.sends.worker_assignments.send(request);
+            .assign_customer::<Policy, _, _>(&current.attempt, item)
+        {
+            Ok(CustomerAssignment {
+                customer,
+                correlation,
+                assignment,
+            }) => {
+                let request = AssignWorker::new(current.recipient(), &correlation, assignment);
+                *phase = WorkerPhase::Busy(AssignedJob::new(customer, correlation));
+                actions.sends.worker_assignments.send(request);
+            }
+            Err(unassigned) => Self::return_queued(
+                unassigned,
+                KeyedQueuedReturnReason::AssignmentCorrelationExhausted,
+                bindings,
+                actions,
+            ),
+        }
     }
 
     fn authorize_waiting(
         &mut self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         actions: &mut KeyedActions<
             Role,
             W,
@@ -781,35 +914,17 @@ where
             let Some(position) = position else {
                 return;
             };
-            let RoleCell {
-                member,
-                queue,
-                capacity,
-            } = operating.roles.remove(position);
+            let RoleCell { member, queue } = operating.roles.remove(position);
             match member.authorize_startup() {
                 Ok((member, request)) => {
-                    operating.roles.insert(
-                        position,
-                        RoleCell {
-                            member,
-                            queue,
-                            capacity,
-                        },
-                    );
+                    operating.roles.insert(position, RoleCell { member, queue });
                     actions
                         .sends
                         .worker_startups
                         .append(InterpreterRequests::one(request));
                 }
                 Err(member) => {
-                    operating.roles.insert(
-                        position,
-                        RoleCell {
-                            member,
-                            queue,
-                            capacity,
-                        },
-                    );
+                    operating.roles.insert(position, RoleCell { member, queue });
                     return;
                 }
             }
@@ -818,36 +933,25 @@ where
 
     fn accept_initialization(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: WorkerInitializationReport<W, P>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             WorkerInitializationReport<W, P>,
         ),
     > {
         let Some(position) = operating.worker_position(input.worker()) else {
             return Err((operating, input));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         match member.admit_initialization(input) {
             Ok(member) => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member,
-                        queue,
-                        capacity,
-                    },
-                );
+                operating.roles.insert(position, RoleCell { member, queue });
                 let mut actions = Actions::cont();
                 self.authorize_waiting(&mut operating, &mut actions);
                 Ok((KeyedPoolState::Operating(operating), actions))
@@ -855,11 +959,7 @@ where
             Err((member, input)) => self.accept_failed_initialization(
                 operating,
                 position,
-                RoleCell {
-                    member,
-                    queue,
-                    capacity,
-                },
+                RoleCell { member, queue },
                 input,
             ),
         }
@@ -869,17 +969,17 @@ where
     /// start, or that returned after the worker had already stopped.
     fn accept_failed_initialization(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
-        cell: KeyedRoleCell<Role, W, P, Key, Job, WorkerResult>,
+        cell: KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: WorkerInitializationReport<W, P>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             WorkerInitializationReport<W, P>,
         ),
     > {
@@ -891,7 +991,6 @@ where
                     state,
                 },
             queue,
-            capacity,
         } = cell;
         let (current, initialization, stopped) = match state {
             MemberState::Worker(Worker {
@@ -912,7 +1011,6 @@ where
                             state,
                         },
                         queue,
-                        capacity,
                     },
                 );
                 return Err((operating, input));
@@ -943,7 +1041,6 @@ where
                     current.attempt,
                     stopped,
                     queue,
-                    capacity,
                     actions,
                 ))
             }
@@ -963,7 +1060,6 @@ where
                     current.attempt,
                     stopped,
                     queue,
-                    capacity,
                     actions,
                 ))
             }
@@ -988,7 +1084,6 @@ where
                         },
                     },
                     queue,
-                    capacity,
                     actions,
                 ))
             }
@@ -1008,12 +1103,18 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Err((operating, input))
             }
         }
+    }
+
+    /// Reserve one shutdown identity for a single worker.
+    fn issue_shutdown(&mut self) -> Option<crate::ShutdownId> {
+        self.shutdowns
+            .reserve(1)
+            .and_then(|reserved| reserved.into_iter().next())
     }
 
     /// Shut down an installed worker whose start failed.
@@ -1023,23 +1124,18 @@ where
     /// bindings now. A startup slot is free at once.
     fn stop_unready_worker(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
-        worker: KeyedWorker<Role, W, P, Key, Job, WorkerResult>,
+        worker: KeyedWorker<Role, W, P, Key, Job, WorkerResult, Policy>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: BacklogCapacity,
         actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
-        let shutdown = self
-            .shutdowns
-            .reserve(1)
-            .and_then(|reserved| reserved.into_iter().next());
-        let Some(shutdown) = shutdown else {
+        let Some(shutdown) = self.issue_shutdown() else {
             operating.roles.insert(
                 position,
                 RoleCell {
@@ -1049,7 +1145,6 @@ where
                         state: MemberState::Worker(worker),
                     },
                     queue,
-                    capacity,
                 },
             );
             return self.begin_retirement(operating, actions);
@@ -1063,7 +1158,6 @@ where
             StoppingWorker::Unready,
             shutdown,
             queue,
-            capacity,
             actions,
         );
         self.close_unrecoverable_role(&mut operating, position, &mut actions);
@@ -1073,26 +1167,22 @@ where
 
     fn accept_startup(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: WorkerStartup<W, P>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             WorkerStartup<W, P>,
         ),
     > {
         let Some(position) = operating.worker_position(&input.worker()) else {
             return Err((operating, input));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         match member.admit_startup(input) {
             Ok(admission) => {
                 let mut actions = Actions::cont();
@@ -1101,44 +1191,23 @@ where
                         if let Some(recovery) = recovery {
                             self.publish(
                                 &member.role,
-                                PoolLifecycleChange::Restarted { recovery },
+                                RoleChange::Restarted { recovery },
                                 &mut actions,
                             );
                         }
-                        operating.roles.insert(
-                            position,
-                            RoleCell {
-                                member,
-                                queue,
-                                capacity,
-                            },
-                        );
+                        operating.roles.insert(position, RoleCell { member, queue });
                         self.fill_role(&mut operating, position, &mut actions);
                     }
                     WorkerStartupAdmission::Starting(member) => {
-                        operating.roles.insert(
-                            position,
-                            RoleCell {
-                                member,
-                                queue,
-                                capacity,
-                            },
-                        );
+                        operating.roles.insert(position, RoleCell { member, queue });
                     }
                 }
                 self.authorize_waiting(&mut operating, &mut actions);
                 Ok((KeyedPoolState::Operating(operating), actions))
             }
-            Err((member, input)) => self.accept_failed_startup(
-                operating,
-                position,
-                RoleCell {
-                    member,
-                    queue,
-                    capacity,
-                },
-                input,
-            ),
+            Err((member, input)) => {
+                self.accept_failed_startup(operating, position, RoleCell { member, queue }, input)
+            }
         }
     }
 
@@ -1146,17 +1215,17 @@ where
     /// returned after the worker had already stopped.
     fn accept_failed_startup(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
-        cell: KeyedRoleCell<Role, W, P, Key, Job, WorkerResult>,
+        cell: KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: WorkerStartup<W, P>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             WorkerStartup<W, P>,
         ),
     > {
@@ -1168,7 +1237,6 @@ where
                     state,
                 },
             queue,
-            capacity,
         } = cell;
         let Worker { current, phase } = match state {
             MemberState::Worker(worker) if worker.startup() == Some(input.attempt()) => worker,
@@ -1182,7 +1250,6 @@ where
                             state,
                         },
                         queue,
-                        capacity,
                     },
                 );
                 return Err((operating, input));
@@ -1192,7 +1259,7 @@ where
         let report = match &outcome {
             WorkerStartupOutcome::Started => StartupReport::Repeated,
             WorkerStartupOutcome::StartRejected { .. }
-            | WorkerStartupOutcome::Ready(_)
+            | WorkerStartupOutcome::Ready { .. }
             | WorkerStartupOutcome::Rejected(_) => StartupReport::Final,
         };
         let mut actions = Self::no_effects();
@@ -1226,7 +1293,6 @@ where
                 current.attempt,
                 stopped,
                 queue,
-                capacity,
                 actions,
             )),
             (StartupReport::Final, phase) => Ok(self.stop_unready_worker(
@@ -1236,7 +1302,6 @@ where
                 recoveries,
                 Worker { current, phase },
                 queue,
-                capacity,
                 actions,
             )),
             (StartupReport::Repeated, phase) => {
@@ -1249,7 +1314,6 @@ where
                             state: MemberState::Worker(Worker { current, phase }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Ok((KeyedPoolState::Operating(operating), actions))
@@ -1258,161 +1322,93 @@ where
     }
 
     fn reject_binding(
-        &self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
         command: BindingCommand<BehaviorAddr<W>, Key, Role>,
         reason: BindingRejection,
-    ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-    ) {
+    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let target = command.reply().clone();
+        Self::reply_to_binding(target, BindingReply::Rejected { command, reason })
+    }
+
+    fn reply_to_binding(
+        reply: ManagementRoute<BehaviorAddr<W>, Key, Role>,
+        settled: BindingReply<BehaviorAddr<W>, Key, Role>,
+    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let mut actions = Self::no_effects();
-        actions.sends.binding_replies = target.deliver(BindingReply::Rejected { command, reason });
-        (operating, actions)
+        actions.sends.binding_replies = reply.deliver(settled);
+        actions
     }
 
     fn accept_binding(
         &self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         command: BindingCommand<BehaviorAddr<W>, Key, Role>,
-    ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-    ) {
+    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let actual = operating.binding_expectation(command.key());
         if command.expectation() != &actual {
-            return self.reject_binding(
-                operating,
-                command,
-                BindingRejection::StaleExpectation { actual },
-            );
+            return Self::reject_binding(command, BindingRejection::StaleExpectation { actual });
         }
 
-        match command.change() {
-            BindingChange::Rebalance(target) => {
-                let Some(position) = operating.role_position(target) else {
-                    return self.reject_binding(
-                        operating,
-                        command,
-                        BindingRejection::UnknownTarget,
-                    );
-                };
-                if let ManagementTarget::Unavailable =
-                    operating.roles[position].management_target(&self.recovery)
-                {
-                    return self.reject_binding(
-                        operating,
-                        command,
-                        BindingRejection::TargetUnavailable,
-                    );
-                }
-                let target = operating.roles[position].member.role_name();
-                match actual {
-                    BindingExpectation::Absent => {
-                        let (request, key, expected, change, reply) = command.into_parts();
-                        match operating.bindings.reserve(key, target) {
-                            Ok(binding) => {
-                                let current = binding.commit();
-                                let mut actions = Self::no_effects();
-                                actions.sends.binding_replies =
-                                    reply.deliver(BindingReply::Bound { request, current });
-                                (operating, actions)
-                            }
-                            Err(rejection) => {
-                                let (key, reason) = match rejection {
-                                    BindingReservationRejected::AlreadyBound(key) => {
-                                        let actual = operating.binding_expectation(&key);
-                                        (key, BindingRejection::StaleExpectation { actual })
-                                    }
-                                    BindingReservationRejected::CapacityExhausted(key) => {
-                                        (key, BindingRejection::BindingCapacityExhausted)
-                                    }
-                                    BindingReservationRejected::GenerationsExhausted(key) => {
-                                        (key, BindingRejection::GenerationExhausted)
-                                    }
-                                };
-                                let command = BindingCommand::from_parts(
-                                    request, key, expected, change, reply,
-                                );
-                                self.reject_binding(operating, command, reason)
-                            }
-                        }
-                    }
-                    BindingExpectation::Exact(_) => {
-                        let Some(current) = operating.bindings.binding(command.key()).cloned()
-                        else {
-                            return self.reject_binding(
-                                operating,
-                                command,
-                                BindingRejection::StaleExpectation {
-                                    actual: BindingExpectation::Absent,
-                                },
-                            );
-                        };
-                        if current.role() == target.role() {
-                            let (request, _, _, _, reply) = command.into_parts();
-                            let mut actions = Self::no_effects();
-                            actions.sends.binding_replies =
-                                reply.deliver(BindingReply::Unchanged { request, current });
-                            return (operating, actions);
-                        }
-                        let Some((prior, current)) = operating
-                            .bindings
-                            .occupied(command.key())
-                            .and_then(|binding| binding.rebind(target))
-                        else {
-                            return self.reject_binding(
-                                operating,
-                                command,
-                                BindingRejection::GenerationExhausted,
-                            );
-                        };
-                        let (request, _, _, _, reply) = command.into_parts();
-                        let mut actions = Self::no_effects();
-                        actions.sends.binding_replies = reply.deliver(BindingReply::Rebalanced {
-                            request,
-                            prior,
-                            current,
-                        });
-                        (operating, actions)
-                    }
-                }
-            }
-            BindingChange::Unbind => match actual {
-                BindingExpectation::Absent => {
-                    let target = command.reply().clone();
-                    let mut actions = Self::no_effects();
-                    actions.sends.binding_replies =
-                        target.deliver(BindingReply::AlreadyUnbound { command });
-                    (operating, actions)
-                }
-                BindingExpectation::Exact(_) => {
-                    let Some((key, removed)) = operating.bindings.remove(command.key()) else {
-                        return self.reject_binding(
-                            operating,
-                            command,
-                            BindingRejection::StaleExpectation {
-                                actual: BindingExpectation::Absent,
-                            },
-                        );
-                    };
-                    let (request, _, _, _, reply) = command.into_parts();
-                    let mut actions = Self::no_effects();
-                    actions.sends.binding_replies = reply.deliver(BindingReply::Unbound {
-                        request,
+        let target = match command.change() {
+            BindingChange::Rebalance(target) => target,
+            BindingChange::Unbind => {
+                let reply = command.reply().clone();
+                let settled = match operating.bindings.remove(command.key()) {
+                    Some((key, removed)) => BindingReply::Unbound {
+                        request: command.request(),
                         key,
                         removed,
-                    });
-                    (operating, actions)
+                    },
+                    None => BindingReply::AlreadyUnbound { command },
+                };
+                return Self::reply_to_binding(reply, settled);
+            }
+        };
+        let Some(position) = operating.role_position(target) else {
+            return Self::reject_binding(command, BindingRejection::UnknownTarget);
+        };
+        let cell = &operating.roles[position];
+        if let ManagementTarget::Unavailable = cell.management_target(&self.recovery) {
+            return Self::reject_binding(command, BindingRejection::TargetUnavailable);
+        }
+        let target = cell.member.role_name();
+        let request = command.request();
+        let settled = match operating.bindings.entry(command.key().clone()) {
+            BindingEntry::Vacant(vacant) => match vacant.reserve_free(target) {
+                Ok(reserved) => Ok(BindingReply::Bound {
+                    request,
+                    current: reserved.commit().evidence,
+                }),
+                Err(BindingReservationRejected::CapacityExhausted(_)) => {
+                    Err(BindingRejection::BindingCapacityExhausted)
+                }
+                Err(BindingReservationRejected::GenerationsExhausted(_)) => {
+                    Err(BindingRejection::GenerationExhausted)
                 }
             },
+            BindingEntry::Retained(retained) if retained.role() == target.role() => {
+                Ok(BindingReply::Unchanged {
+                    request,
+                    current: retained.into_evidence(),
+                })
+            }
+            BindingEntry::Retained(retained) => match retained.rebind(target) {
+                Some((prior, current)) => Ok(BindingReply::Rebalanced {
+                    request,
+                    prior,
+                    current,
+                }),
+                None => Err(BindingRejection::GenerationExhausted),
+            },
+        };
+        match settled {
+            Ok(settled) => Self::reply_to_binding(command.reply().clone(), settled),
+            Err(reason) => Self::reject_binding(command, reason),
         }
     }
 
     fn diagnose(
         &self,
-        state: KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        state: KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: KeyedEvent<
             Role,
             W,
@@ -1424,7 +1420,7 @@ where
             WorkerPreparation<Source, Role, W, P>,
         >,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
@@ -1435,26 +1431,39 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle> Behavior
-    for KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle> Behavior
+    for KeyedPool<
+        Role,
+        W,
+        P,
+        Source,
+        Selector,
+        Diagnostics,
+        Key,
+        Job,
+        WorkerResult,
+        Policy,
+        Lifecycle,
+    >
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
     P: StartupPlan,
     Source: WorkerSource<Role, W, P>,
-    Selector: Fn(&Key) -> Role + Send,
+    Selector: SelectRole<Key, Role> + Send,
     Diagnostics:
         DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
-    Lifecycle: PoolLifecycleRoute<Role, BehaviorAddr<W>> + Clone,
+    Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
     <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
-    Key: Ord + Send,
-    Job: Clone + Send,
+    Key: Clone + Eq + Hash + Send,
+    Job: Send,
+    Policy: InterruptionPolicy<Job>,
     WorkerResult: Send,
     Lifecycle::Sends: behavior::SendsFor<
             KeyedEvent<
@@ -1497,7 +1506,7 @@ where
         SourceActions<PrepareWorkers<Source, Role, W, P>>,
         SourceActions<ScheduleAfter>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
-        <Lifecycle as PoolLifecycleRoute<Role, BehaviorAddr<W>>>::Sends,
+        <Lifecycle as LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>>>::Sends,
         InterpreterRequests<
             DiagnosticAction<
                 Diagnostics,
@@ -1526,25 +1535,45 @@ where
     }
 
     fn transition(&mut self, _: ActiveTurn, input: Self::Event) -> BehaviorActed<Self> {
+        let stamped = input.stamped_at();
+        if let Some(at) = stamped {
+            self.clock.show(at);
+        }
         let state = mem::replace(&mut self.state, KeyedPoolState::Stopped);
-        let (state, actions) = match (state, input) {
+        let (state, mut actions) = match (state, input) {
             (state, KeyedEvent::Command(User { from, message })) => {
                 match (state, message.into_request()) {
                     (
-                        KeyedPoolState::Operating(operating),
+                        KeyedPoolState::Operating(mut operating),
                         KeyedRequest::Submit {
                             submission,
                             key,
                             payload,
                             customer,
+                            admission,
                         },
                     ) => {
-                        let (operating, actions) =
-                            self.accept_submission(operating, submission, key, payload, customer);
+                        // An expired job must not cost this submission its place
+                        // or its binding. With room for both, it leaves at the
+                        // next dequeue or timer.
+                        let mut returned = Self::no_effects();
+                        if operating.is_at_a_bound() {
+                            self.return_every_expired(&mut operating, &mut returned);
+                        }
+                        let mut actions = self.accept_submission(
+                            &mut operating,
+                            submission,
+                            key,
+                            payload,
+                            customer,
+                            admission,
+                        );
+                        returned.sends.append(actions.sends);
+                        actions.sends = returned.sends;
                         (KeyedPoolState::Operating(operating), actions)
                     }
-                    (KeyedPoolState::Operating(operating), KeyedRequest::Binding(command)) => {
-                        let (operating, actions) = self.accept_binding(operating, command);
+                    (KeyedPoolState::Operating(mut operating), KeyedRequest::Binding(command)) => {
+                        let actions = self.accept_binding(&mut operating, command);
                         (KeyedPoolState::Operating(operating), actions)
                     }
                     (KeyedPoolState::Operating(operating), KeyedRequest::Shutdown) => {
@@ -1583,37 +1612,33 @@ where
                     ),
                 }
             }
-            (
-                KeyedPoolState::Operating(operating),
-                KeyedEvent::AssignmentSettled(SettledItem::Attempted(ItemSettlement::Accepted(
-                    receipt,
-                ))),
-            ) => match self.accept_assignment_receipt(operating, receipt) {
-                Ok(result) => result,
-                Err((operating, receipt)) => self.diagnose(
-                    KeyedPoolState::Operating(operating),
-                    KeyedEvent::AssignmentSettled(SettledItem::Attempted(
-                        ItemSettlement::Accepted(receipt),
-                    )),
-                ),
-            },
-            (
-                KeyedPoolState::Operating(operating),
-                KeyedEvent::AssignmentSettled(SettledItem::Attempted(ItemSettlement::Rejected {
-                    item,
-                    reason,
-                })),
-            ) => self.reject_assignment_delivery(operating, item, reason),
-            (
-                KeyedPoolState::Operating(operating),
-                KeyedEvent::WorkerCompleted(ChildReport { child, report }),
-            ) => match self.accept_completion(operating, child, report) {
-                Ok(result) => result,
-                Err((operating, completion)) => self.diagnose(
-                    KeyedPoolState::Operating(operating),
-                    KeyedEvent::WorkerCompleted(completion),
-                ),
-            },
+            (KeyedPoolState::Operating(operating), KeyedEvent::AssignmentSettled(settled)) => {
+                match AssignmentSettlement::from(settled) {
+                    AssignmentSettlement::Delivered(receipt) => {
+                        match self.accept_assignment_receipt(operating, receipt) {
+                            Ok(result) => result,
+                            Err((operating, receipt)) => self.diagnose(
+                                KeyedPoolState::Operating(operating),
+                                KeyedEvent::AssignmentSettled(SettledItem::Attempted(
+                                    ItemSettlement::Accepted(receipt),
+                                )),
+                            ),
+                        }
+                    }
+                    AssignmentSettlement::Refused { item, refusal } => {
+                        self.reject_assignment_delivery(operating, item, refusal)
+                    }
+                }
+            }
+            (KeyedPoolState::Operating(operating), KeyedEvent::WorkerCompleted(completion)) => {
+                match self.accept_completion(operating, completion) {
+                    Ok(result) => result,
+                    Err((operating, completion)) => self.diagnose(
+                        KeyedPoolState::Operating(operating),
+                        KeyedEvent::WorkerCompleted(completion),
+                    ),
+                }
+            }
             (KeyedPoolState::Operating(operating), KeyedEvent::WorkerStopped(stopped)) => {
                 match self.accept_worker_stop(operating, stopped) {
                     Ok(result) => result,
@@ -1652,22 +1677,48 @@ where
                     KeyedEvent::WorkerPreparationReturned(input),
                 ),
             },
-            (KeyedPoolState::Operating(operating), KeyedEvent::RestartScheduleSettled(input)) => {
-                match self.accept_restart_schedule(operating, input) {
-                    Ok(result) => result,
-                    Err((operating, input)) => self.diagnose(
-                        KeyedPoolState::Operating(operating),
-                        KeyedEvent::RestartScheduleSettled(input),
-                    ),
-                }
-            }
-            (KeyedPoolState::Operating(operating), KeyedEvent::RestartElapsed(elapsed)) => {
-                match self.accept_restart_timer(operating, elapsed) {
-                    Ok(result) => result,
-                    Err((operating, elapsed)) => self.diagnose(
-                        KeyedPoolState::Operating(operating),
-                        KeyedEvent::RestartElapsed(elapsed),
-                    ),
+            (
+                KeyedPoolState::Operating(mut operating),
+                KeyedEvent::RestartScheduleSettled(input),
+            ) => match DwellClock::accept_schedule(input) {
+                Ok(()) => (KeyedPoolState::Operating(operating), Actions::cont()),
+                Err(input) => match self.clock.take_refused(&input) {
+                    Some(deadline) => {
+                        let mut returned = Self::no_effects();
+                        let KeyedOperating { roles, bindings } = &mut operating;
+                        for cell in roles {
+                            Self::return_due(&mut cell.queue, bindings, deadline, &mut returned);
+                        }
+                        let (state, mut actions) = self.diagnose(
+                            KeyedPoolState::Operating(operating),
+                            KeyedEvent::RestartScheduleSettled(input),
+                        );
+                        actions.sends.append(returned.sends);
+                        (state, actions)
+                    }
+                    None => match self.accept_restart_schedule(operating, input) {
+                        Ok(result) => result,
+                        Err((operating, input)) => self.diagnose(
+                            KeyedPoolState::Operating(operating),
+                            KeyedEvent::RestartScheduleSettled(input),
+                        ),
+                    },
+                },
+            },
+            (KeyedPoolState::Operating(mut operating), KeyedEvent::RestartElapsed(elapsed)) => {
+                match self.clock.accept_elapsed(elapsed) {
+                    Ok(()) => {
+                        let mut actions = Self::no_effects();
+                        self.return_every_expired(&mut operating, &mut actions);
+                        (KeyedPoolState::Operating(operating), actions)
+                    }
+                    Err(elapsed) => match self.accept_restart_timer(operating, elapsed) {
+                        Ok(result) => result,
+                        Err((operating, elapsed)) => self.diagnose(
+                            KeyedPoolState::Operating(operating),
+                            KeyedEvent::RestartElapsed(elapsed),
+                        ),
+                    },
                 }
             }
             (KeyedPoolState::Operating(operating), KeyedEvent::Shutdown(_)) => {
@@ -1704,13 +1755,30 @@ where
             (
                 KeyedPoolState::Retiring { workers, deadline },
                 KeyedEvent::RestartScheduleSettled(settlement),
-            ) => self.accept_retirement_schedule(workers, deadline, settlement),
+            ) => match DwellClock::accept_schedule(settlement) {
+                Ok(()) => (
+                    KeyedPoolState::Retiring { workers, deadline },
+                    Actions::cont(),
+                ),
+                Err(settlement) => self.accept_retirement_schedule(workers, deadline, settlement),
+            },
             (
                 KeyedPoolState::Retiring { workers, deadline },
                 KeyedEvent::RestartElapsed(elapsed),
-            ) => self.accept_deadline(workers, deadline, elapsed),
+            ) => match self.clock.accept_elapsed(elapsed) {
+                Ok(()) => (
+                    KeyedPoolState::Retiring { workers, deadline },
+                    Actions::cont(),
+                ),
+                Err(elapsed) => self.accept_deadline(workers, deadline, elapsed),
+            },
             (state, input) => self.diagnose(state, input),
         };
+        if let KeyedPoolState::Operating(operating) = &state
+            && let Some(schedule) = self.clock.rearm(stamped, operating.next_deadline())
+        {
+            actions.sends.restart_schedules.send(schedule);
+        }
         self.state = state;
         Ok(actions)
     }

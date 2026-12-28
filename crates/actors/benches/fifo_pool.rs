@@ -12,8 +12,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, SubmissionId,
-    pool_worker,
+    Admission, Assignment, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
+    SubmissionId, pool_worker,
 };
 use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, StopOnShutdown};
@@ -62,6 +62,13 @@ impl EndpointAddress for RuntimeAddr {
         B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 
@@ -144,7 +151,8 @@ async fn measure() -> f64 {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -201,7 +209,7 @@ async fn measure() -> f64 {
         .next()
         .unwrap_or_else(|| panic!("initialized worker requires startup"));
     let started = startup.started();
-    let ready = startup.start().await;
+    let ready = startup.start(Instant::now).await;
     let admitted = pool
         .on(started)
         .unwrap_or_else(|error| panic!("startup admission failed: {error}"));
@@ -240,6 +248,7 @@ async fn measure() -> f64 {
                     SubmissionId::new(ordinal),
                     SearchJob(black_box(ordinal)),
                     customer,
+                    Admission::at(Instant::now()),
                 ),
             )
             .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
@@ -268,6 +277,7 @@ async fn measure() -> f64 {
             .on(ChildReport::new(
                 worker.clone(),
                 assignment.complete(result).into_inner(),
+                Instant::now(),
             ))
             .unwrap_or_else(|error| panic!("worker completion failed: {error}"));
         if completed.sends.customer_outcomes.as_slice().len() != 1 {

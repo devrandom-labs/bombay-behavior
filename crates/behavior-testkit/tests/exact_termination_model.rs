@@ -59,6 +59,14 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &Endpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        RuntimeAddr(0)
+    }
 }
 
 struct Peer;

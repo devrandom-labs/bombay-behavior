@@ -47,7 +47,7 @@ fuzz_target!(|bytes: &[u8]| {
             let id = u64::try_from(index).unwrap();
             // The fresh message is a goto only if its residue is the
             // current phase's goto class (0 in A, 2 in B).
-            let goto_class = match machine.phase() {
+            let goto_class = match machine.definition().phase() {
                 Phase::A => 0,
                 Phase::B => 2,
             };
@@ -57,16 +57,16 @@ fuzz_target!(|bytes: &[u8]| {
             assert!(actions.creates.is_empty());
             assert!(matches!(actions.become_, Step::Continue));
             assert_eq!(
-                machine.state().len() + machine.held() + consumed,
+                machine.definition().state().len() + machine.definition().held() + consumed,
                 index + 1,
                 "drop or duplication at byte {index}"
             );
-            let mut sorted = machine.state().clone();
+            let mut sorted = machine.definition().state().clone();
             sorted.sort_unstable();
             sorted.dedup();
             assert_eq!(
                 sorted.len(),
-                machine.state().len(),
+                machine.definition().state().len(),
                 "duplicate delivery at byte {index}"
             );
         }

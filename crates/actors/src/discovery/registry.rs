@@ -344,7 +344,7 @@ mod tests {
                 current,
             }) if recipient == two && current == one
         ));
-        assert!(registry.bindings() == [(4, one)]);
+        assert!(registry.definition().bindings() == [(4, one)]);
 
         let unbound = registry
             .receive(
@@ -358,7 +358,7 @@ mod tests {
         assert!(unbound.sends.is_empty());
         assert!(unbound.creates.is_empty());
         assert_eq!(unbound.become_, behavior::Step::Continue);
-        assert!(registry.bindings().is_empty());
+        assert!(registry.definition().bindings().is_empty());
     }
 
     #[test]

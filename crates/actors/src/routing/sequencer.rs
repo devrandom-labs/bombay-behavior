@@ -307,7 +307,7 @@ mod tests {
         let future = offer(&mut subject, 4, 40);
         assert!(future.sends.deliveries.is_empty());
         assert_eq!(
-            subject.state(),
+            subject.definition().state(),
             SequencerState::Active {
                 expected: Sequence(3),
                 buffered: 1
@@ -325,7 +325,7 @@ mod tests {
             vec![30, 40]
         );
         assert_eq!(
-            subject.state(),
+            subject.definition().state(),
             SequencerState::Active {
                 expected: Sequence(5),
                 buffered: 0
@@ -380,7 +380,7 @@ mod tests {
         let delivered = offer(&mut subject, u64::MAX, 1);
         assert_eq!(delivered.sends.deliveries.len(), 1);
         assert!(matches!(delivered.become_, Step::Continue));
-        assert_eq!(subject.state(), SequencerState::Exhausted);
+        assert_eq!(subject.definition().state(), SequencerState::Exhausted);
         let rejected = offer(&mut subject, u64::MAX, 2);
         assert!(matches!(
             rejected.sends.outcomes[0].message,

@@ -10,8 +10,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{FifoCommand, FifoOutcome};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId,
 };
 use behavior_actors::proxy::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyOutcome, ProxyPhase, StableProxy,
@@ -50,6 +50,13 @@ impl EndpointAddress for RuntimeAddr {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         *installed.endpoint()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 #[derive(Debug)]
@@ -161,7 +168,7 @@ fn proxy_unavailable_preserves_receipt_activation_prior_stop_and_replays() {
     let rejected = proxy
         .on(unavailable::<StopOnShutdown<SearchWorker>>(foreign, kind))
         .unwrap();
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert!(rejected.sends.owner_outcomes.is_empty());
     let diagnostic = rejected
         .sends
@@ -188,7 +195,7 @@ fn proxy_unavailable_preserves_receipt_activation_prior_stop_and_replays() {
     let returned = proxy
         .on(unavailable::<StopOnShutdown<SearchWorker>>(id, kind))
         .unwrap();
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     assert!(returned.creates.is_empty());
     assert!(returned.sends.worker_initializations.is_empty());
     assert!(returned.sends.worker_startups.is_empty());
@@ -211,7 +218,7 @@ fn proxy_unavailable_preserves_receipt_activation_prior_stop_and_replays() {
     let replay = proxy
         .on(unavailable::<StopOnShutdown<SearchWorker>>(id, kind))
         .unwrap();
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     assert!(replay.sends.owner_outcomes.is_empty());
     assert_eq!(replay.sends.diagnostics.len(), 1);
 }
@@ -265,7 +272,7 @@ fn shutdown_inside_proxy_preserves_unavailable_child_lane() {
             id, kind,
         ))
         .unwrap();
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     assert_eq!(returned.sends.owner_outcomes.len(), 1);
     assert_eq!(retired.load(Ordering::SeqCst), 0);
     drop(returned);
@@ -302,7 +309,8 @@ async fn fifo_unavailable_uses_only_configured_failure_reaction() {
                 startup: StartupLimit::new(2).unwrap(),
                 recovery: PoolRecovery::temporary(reaction),
                 backlog: BacklogCapacity::new(4),
-                interruption: Interruption::Fail,
+                dwell: None,
+                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
@@ -350,7 +358,7 @@ async fn fifo_unavailable_uses_only_configured_failure_reaction() {
             .pop()
             .unwrap();
         let started = pool.on(startup.started()).unwrap();
-        let ready = pool.on(startup.start().await).unwrap();
+        let ready = pool.on(startup.start(Instant::now).await).unwrap();
         for actions in [started, ready] {
             assert!(actions.creates.is_empty());
             assert!(matches!(actions.become_, Step::Continue));
@@ -389,7 +397,7 @@ async fn fifo_unavailable_uses_only_configured_failure_reaction() {
             PoolFailureReaction::RetireRole => {
                 assert!(returned.sends.worker_shutdowns.is_empty());
                 assert!(matches!(returned.become_, Step::Continue));
-                let accepted=pool.receive(RuntimeAddr(7),FifoCommand::submit(SubmissionId::new(9),55,Recipient::<MessageProtocol<RuntimeAddr,FifoOutcome<Role,u8,u16>>>::global(RuntimeAddr(90)))).unwrap();
+                let accepted=pool.receive(RuntimeAddr(7),FifoCommand::submit(SubmissionId::new(9),55,Recipient::<MessageProtocol<RuntimeAddr,FifoOutcome<Role,u8,u16>>>::global(RuntimeAddr(90)), Admission::at(Instant::now()))).unwrap();
                 assert_eq!(accepted.sends.worker_assignments.len(), 1);
             }
             PoolFailureReaction::StopPool => {

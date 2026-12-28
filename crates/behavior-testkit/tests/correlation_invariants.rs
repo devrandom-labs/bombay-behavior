@@ -216,8 +216,8 @@ fn check_ack_trace(turns: impl IntoIterator<Item = AckTurn>) -> TestCaseResult {
         prop_assert_eq!(&actions.sends[0].message, &outcome);
         prop_assert!(actions.creates.is_empty());
         prop_assert_eq!(actions.become_, Step::Continue);
-        prop_assert_eq!(actual.records().len(), expected.len());
-        for (record, modeled) in actual.records().iter().zip(&expected) {
+        prop_assert_eq!(actual.definition().records().len(), expected.len());
+        for (record, modeled) in actual.definition().records().iter().zip(&expected) {
             prop_assert_eq!(record.key, modeled.key);
             let modeled_state = match &modeled.phase {
                 AckPhase::Pending { declared, accepted } => AcknowledgementState::Pending {
@@ -310,8 +310,8 @@ proptest! {
                 (2, Some(CorrelationPhase::Cancelled)) => prop_assert!(matches!(result, Err(CorrelatorError::AlreadyCancelled(returned)) if returned == key)),
                 _ => unreachable!(),
             }
-            prop_assert_eq!(actual.states().len(), expected.len());
-            for (state, (modeled_key, phase)) in actual.states().iter().zip(&expected) {
+            prop_assert_eq!(actual.definition().states().len(), expected.len());
+            for (state, (modeled_key, phase)) in actual.definition().states().iter().zip(&expected) {
                 let same = match (state, phase) {
                     (CorrelationState::Pending { key, reply_to }, CorrelationPhase::Pending(destination)) => {
                         key == modeled_key && *reply_to == Recipient::global(*destination)

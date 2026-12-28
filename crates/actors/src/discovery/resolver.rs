@@ -232,6 +232,6 @@ mod tests {
                 (Resolution::Found { .. }, 1) | (Resolution::Missing { .. }, 2)
             ));
         }
-        assert_eq!(s.bindings().len(), 1);
+        assert_eq!(s.definition().bindings().len(), 1);
     }
 }

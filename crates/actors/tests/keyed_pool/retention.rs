@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::time::Instant;
 
 use behavior::{
     Behavior, ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreateChild,
@@ -12,8 +13,8 @@ use behavior_actors::pool::router::{
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
 };
 use behavior_actors::pool::{
-    AssignWorker, BacklogCapacity, CustomerDelivery, Interruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, FailOnInterruption,
+    PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome,
@@ -39,6 +40,7 @@ type Pool = Active<
         Account,
         SearchJob,
         SearchResult,
+        FailOnInterruption,
     >,
 >;
 
@@ -76,7 +78,8 @@ async fn evicting_pool(bindings: usize) -> (Pool, CreationId) {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings,
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -116,19 +119,19 @@ async fn evicting_pool(bindings: usize) -> (Pool, CreationId) {
         .unwrap_or_else(|error| panic!("worker start failed: {error}"));
     assert!(matches!(started.become_, Step::Continue));
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(matches!(ready.become_, Step::Continue));
     (pool, worker)
 }
 
-enum Admission {
+enum Submitted {
     Assigned(Assign),
     Queued,
     Rejected(KeyedAdmissionRejection),
 }
 
-fn submit(pool: &mut Pool, submission: u64, account: u64) -> Admission {
+fn submit(pool: &mut Pool, submission: u64, account: u64) -> Submitted {
     let customer = Recipient::<
         MessageProtocol<RuntimeAddr, KeyedOutcome<Account, SearchRole, SearchJob, SearchResult>>,
     >::global(RuntimeAddr(90));
@@ -140,6 +143,7 @@ fn submit(pool: &mut Pool, submission: u64, account: u64) -> Admission {
                 Account(account),
                 SearchJob(1),
                 customer,
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("submission failed: {error}"));
@@ -151,13 +155,13 @@ fn submit(pool: &mut Pool, submission: u64, account: u64) -> Admission {
         .unwrap_or_else(|_| panic!("one submission has one outcome"));
     match outcome {
         CustomerDelivery::RejectedLogical { delivery, .. } => match delivery.message {
-            KeyedOutcome::Rejected { reason, .. } => Admission::Rejected(reason),
+            KeyedOutcome::Rejected { reason, .. } => Submitted::Rejected(reason),
             _ => panic!("a rejected delivery carries a rejection"),
         },
         CustomerDelivery::Logical { .. } => {
             match actions.sends.worker_assignments.into_items().pop() {
-                Some(assignment) => Admission::Assigned(assignment),
-                None => Admission::Queued,
+                Some(assignment) => Submitted::Assigned(assignment),
+                None => Submitted::Queued,
             }
         }
         CustomerDelivery::Established { .. } | CustomerDelivery::RejectedEstablished { .. } => {
@@ -176,7 +180,7 @@ fn complete(pool: &mut Pool, worker: CreationId, assignment: Assign) {
     assert!(assigned.sends.customer_outcomes.is_empty());
     let completion = delivery.message.complete(SearchResult(101)).into_inner();
     let completed = pool
-        .on(ChildReport::new(worker, completion))
+        .on(ChildReport::new(worker, completion, Instant::now()))
         .unwrap_or_else(|error| panic!("completion failed: {error}"));
     assert_eq!(completed.sends.customer_outcomes.len(), 1);
 }
@@ -184,12 +188,12 @@ fn complete(pool: &mut Pool, worker: CreationId, assignment: Assign) {
 #[tokio::test]
 async fn an_idle_key_is_evicted_for_a_smaller_new_key() {
     let (mut pool, worker) = evicting_pool(1).await;
-    let Admission::Assigned(assignment) = submit(&mut pool, 1, 5) else {
+    let Submitted::Assigned(assignment) = submit(&mut pool, 1, 5) else {
         panic!("the idle worker takes the first job")
     };
     complete(&mut pool, worker, assignment);
 
-    let Admission::Assigned(assignment) = submit(&mut pool, 2, 3) else {
+    let Submitted::Assigned(assignment) = submit(&mut pool, 2, 3) else {
         panic!("the idle key makes room for the new key")
     };
     complete(&mut pool, worker, assignment);
@@ -198,11 +202,11 @@ async fn an_idle_key_is_evicted_for_a_smaller_new_key() {
 #[tokio::test]
 async fn a_key_with_a_busy_job_is_not_evicted() {
     let (mut pool, _) = evicting_pool(1).await;
-    let Admission::Assigned(_assignment) = submit(&mut pool, 1, 5) else {
+    let Submitted::Assigned(_assignment) = submit(&mut pool, 1, 5) else {
         panic!("the idle worker takes the first job")
     };
 
-    let Admission::Rejected(reason) = submit(&mut pool, 2, 3) else {
+    let Submitted::Rejected(reason) = submit(&mut pool, 2, 3) else {
         panic!("the busy key keeps the only binding")
     };
     assert_eq!(reason, KeyedAdmissionRejection::BindingCapacityExhausted);
@@ -211,14 +215,14 @@ async fn a_key_with_a_busy_job_is_not_evicted() {
 #[tokio::test]
 async fn a_key_with_a_queued_job_is_not_evicted() {
     let (mut pool, _) = evicting_pool(2).await;
-    let Admission::Assigned(_assignment) = submit(&mut pool, 1, 5) else {
+    let Submitted::Assigned(_assignment) = submit(&mut pool, 1, 5) else {
         panic!("the idle worker takes the first job")
     };
-    let Admission::Queued = submit(&mut pool, 2, 6) else {
+    let Submitted::Queued = submit(&mut pool, 2, 6) else {
         panic!("the busy worker queues the second key's job")
     };
 
-    let Admission::Rejected(reason) = submit(&mut pool, 3, 7) else {
+    let Submitted::Rejected(reason) = submit(&mut pool, 3, 7) else {
         panic!("the busy key and the queued key keep both bindings")
     };
     assert_eq!(reason, KeyedAdmissionRejection::BindingCapacityExhausted);

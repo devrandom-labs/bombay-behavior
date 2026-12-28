@@ -17,6 +17,7 @@ impl<M> behavior_core::Protocol for TestRecipient<M> {
 }
 
 pub mod model;
+pub mod offers;
 
 pub struct Mailbox<E> {
     events: VecDeque<E>,

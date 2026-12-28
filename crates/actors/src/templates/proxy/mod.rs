@@ -173,6 +173,13 @@ mod shutdown_ownership_tests {
         {
             installed.endpoint
         }
+
+        fn address<P>(_: &SearchEndpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            SearchAddress
+        }
     }
 
     struct SearchWorker;

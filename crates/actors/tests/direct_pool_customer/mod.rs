@@ -16,7 +16,7 @@ pub(crate) enum WorkEnding {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeskReturn {
+pub(crate) enum DeskFailure {
     WorkerExited,
     PoolClosed,
 }
@@ -26,7 +26,7 @@ enum DeskState {
     AwaitingDelivery(VecDeque<WorkEnding>),
     Delivered,
     Completed,
-    Returned(DeskReturn),
+    Failed(DeskFailure),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +34,6 @@ pub(crate) struct DeskJob {
     pub(crate) customer: u64,
     pub(crate) submission: u64,
     pub(crate) job: u64,
-    pub(crate) payload: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,11 +48,11 @@ pub(crate) enum DeskNotice {
         job: u64,
         worker_result: u16,
     },
-    Returned {
+    /// The worker held the only copy of the job, so nothing returns with it.
+    Failed {
         customer: u64,
         job: u64,
-        payload: u8,
-        reason: DeskReturn,
+        reason: DeskFailure,
     },
 }
 
@@ -93,7 +92,7 @@ impl CustomerDesk {
             }
             (DeskState::Delivered, DeskInput::WorkEnded(ending)) => Self::settle(job, ending),
             (DeskState::AwaitingDelivery(_) | DeskState::Delivered, DeskInput::Shutdown) => {
-                Self::return_job(job, DeskReturn::PoolClosed)
+                Self::fail_job(job, DeskFailure::PoolClosed)
             }
             (state, _) => (state, None),
         };
@@ -110,17 +109,16 @@ impl CustomerDesk {
                     worker_result: 58,
                 }),
             ),
-            WorkEnding::WorkerExited => Self::return_job(job, DeskReturn::WorkerExited),
+            WorkEnding::WorkerExited => Self::fail_job(job, DeskFailure::WorkerExited),
         }
     }
 
-    fn return_job(job: DeskJob, reason: DeskReturn) -> (DeskState, Option<DeskNotice>) {
+    fn fail_job(job: DeskJob, reason: DeskFailure) -> (DeskState, Option<DeskNotice>) {
         (
-            DeskState::Returned(reason),
-            Some(DeskNotice::Returned {
+            DeskState::Failed(reason),
+            Some(DeskNotice::Failed {
                 customer: job.customer,
                 job: job.job,
-                payload: job.payload,
                 reason,
             }),
         )

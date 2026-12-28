@@ -1,43 +1,50 @@
+use core::hash::Hash;
 use core::ops::ControlFlow;
 
 use behavior::{
     Actions, Address, Behavior, BehaviorAddr, BehaviorBase, EndpointAddress, Here, InjectEvent,
-    InterpreterRequests, ItemSettlement, Protocol, SendEffects, SettledItem,
+    InterpreterRequests, Protocol, SendEffects,
 };
 
 use crate::{DiagnosticRoute, EstablishedShutdownResolved, ShutdownRequested, StopOnShutdown};
 
 use behavior::ChildReport;
 
+use crate::composition::LifecycleRoute;
+
 use crate::templates::pool::assignment::{
-    AssignmentReceipt, AssignmentReceiptOutcome, AssignmentRejectionOutcome, CorrelationMatch,
-    CustomerJob, WorkerCompletionOutcome, WorkerExitOutcome,
+    AssignmentReceipt, AssignmentReceiptOutcome, AssignmentRefusal, AssignmentRejectionOutcome,
+    CorrelationMatch, CustomerJob, WorkerCompletionOutcome, WorkerExitOutcome,
 };
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
     Member, MemberState, ShutdownJoin, StoppingWorker, Worker, WorkerPhase,
 };
 use crate::templates::pool::{
-    AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery, PoolLifecycleRoute,
+    AssignWorker, Assignment, Completion, CustomerDelivery, InterruptionPolicy, PoolLifecycle,
 };
 use crate::templates::restart::RecoveryCount;
 use crate::templates::roster::RoleName;
 use crate::worker::StartupPlan;
 use crate::worker::WorkerSource;
 
+use super::binding::BindingTable;
+use super::job::ReleasedCustomer;
 use super::protocol;
 use super::role::RoleCell;
 use super::{
-    CustomerRoute, KeyedActions, KeyedAssignedReturnReason, KeyedCustomer, KeyedDiagnostic,
-    KeyedEvent, KeyedOperating, KeyedOutcome, KeyedPool, KeyedPoolState, KeyedQueue,
+    KeyedActions, KeyedAssignedReturnReason, KeyedDiagnostic, KeyedEvent, KeyedJob, KeyedOperating,
+    KeyedOutcome, KeyedPool, KeyedPoolState, KeyedQueue, SelectRole,
 };
 
-impl<Role, W, P, Key, Job, WorkerResult> KeyedOperating<Role, W, P, Key, Job, WorkerResult>
+impl<Role, W, P, Key, Job, WorkerResult, Policy>
+    KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
 where
     Role: Eq,
     W: Behavior + BehaviorBase,
     P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
     fn worker_id_position(&self, worker: behavior::CreationId) -> Option<usize> {
         self.roles.iter().position(|cell| match &cell.member.state {
@@ -62,14 +69,13 @@ where
 
     fn completion_position(
         &self,
-        child: behavior::CreationId,
-        completion: &Completion<WorkerResult>,
+        completion: &ChildReport<Completion<WorkerResult>>,
     ) -> Option<usize> {
         self.roles.iter().position(|cell| match &cell.member.state {
             MemberState::Worker(Worker {
                 current,
                 phase: WorkerPhase::Busy(assignment),
-            }) if current.attempt.creation() == child => matches!(
+            }) if current.attempt.creation() == completion.child => matches!(
                 assignment.compare_completion(completion),
                 CorrelationMatch::Exact
             ),
@@ -94,34 +100,34 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
     P: StartupPlan,
     Source: WorkerSource<Role, W, P>,
-    Selector: Fn(&Key) -> Role,
+    Selector: SelectRole<Key, Role>,
     Diagnostics:
         DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
-    Lifecycle: PoolLifecycleRoute<Role, BehaviorAddr<W>> + Clone,
+    Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
     <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
-    Key: Ord + Send,
-    Job: Clone + Send,
+    Key: Clone + Eq + Hash + Send,
+    Job: Send,
+    Policy: InterruptionPolicy<Job>,
     WorkerResult: Send,
 {
+    /// Return one job that a worker held, or was to receive, to its customer.
     pub(super) fn return_assigned(
-        customer: CustomerJob<
-            Job,
-            KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
-        >,
+        customer: KeyedJob<Job, Role, W, Key, Job, WorkerResult>,
         reason: KeyedAssignedReturnReason,
+        bindings: &mut BindingTable<Key, Role>,
         actions: &mut KeyedActions<
             Role,
             W,
@@ -136,10 +142,11 @@ where
     ) {
         let CustomerJob {
             id,
-            admitted: _,
             payload,
-            customer: KeyedCustomer { binding, route },
+            customer,
+            ..
         } = customer;
+        let ReleasedCustomer { binding, route } = customer.release(bindings);
         actions
             .sends
             .customer_outcomes
@@ -156,29 +163,21 @@ where
 
     fn complete_assignment(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         current: direct_worker::CurrentWorker<W>,
-        customer: CustomerJob<
-            Job,
-            KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
-        >,
+        customer: KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>,
         worker_result: WorkerResult,
         stopped: Option<crate::ChildStopped<BehaviorAddr<W>>>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: BacklogCapacity,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
-        let CustomerJob {
-            id,
-            admitted: _,
-            payload: _,
-            customer: KeyedCustomer { binding, route },
-        } = customer;
+        let CustomerJob { id, customer, .. } = customer;
+        let ReleasedCustomer { binding, route } = customer.release(&mut operating.bindings);
         let mut actions = Self::no_effects();
         actions.sends.customer_outcomes = InterpreterRequests::one(CustomerDelivery::outcome(
             route,
@@ -202,7 +201,6 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 self.fill_role(&mut operating, position, &mut actions);
@@ -217,7 +215,6 @@ where
                 stopped,
                 None,
                 queue,
-                capacity,
                 actions,
             ),
         }
@@ -225,21 +222,17 @@ where
 
     fn interrupt_assignment(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         current: direct_worker::CurrentWorker<W>,
-        customer: CustomerJob<
-            Job,
-            KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
-        >,
+        customer: KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        late_completion: Option<Completion<WorkerResult>>,
+        late_completion: Option<ChildReport<Completion<WorkerResult>>>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: BacklogCapacity,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
@@ -249,10 +242,7 @@ where
                 .diagnostics
                 .append(InterpreterRequests::one(self.diagnostics.action(
                     KeyedDiagnostic::from(protocol::KeyedDiagnosticCause::Unexpected(
-                        KeyedEvent::WorkerCompleted(ChildReport::new(
-                            current.attempt.creation(),
-                            completion,
-                        )),
+                        KeyedEvent::WorkerCompleted(completion),
                     )),
                 )));
         }
@@ -265,14 +255,13 @@ where
             stopped,
             Some(customer),
             queue,
-            capacity,
             actions,
         )
     }
 
     pub(super) fn quarantine_worker(
         &self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -280,7 +269,6 @@ where
         worker: StoppingWorker,
         shutdown: crate::ShutdownId,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: BacklogCapacity,
         mut actions: KeyedActions<
             Role,
             W,
@@ -293,7 +281,7 @@ where
             Lifecycle,
         >,
     ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         actions
@@ -315,54 +303,33 @@ where
                     }),
                 },
                 queue,
-                capacity,
             },
         );
         (operating, actions)
     }
 
+    /// Take back a job that no worker received.
+    ///
+    /// The job returns to its admission position. The worker that refused it
+    /// stops, and its role recovers by the pool's policy.
     pub(super) fn reject_assignment_delivery(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         item: AssignWorker<W::Protocol, Job>,
-        reason: behavior::ExactDeliveryReason,
+        refusal: AssignmentRefusal,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let receipt = item.receipt();
         let Some(position) = operating.assignment_receipt_position(&receipt) else {
             return self.diagnose(
                 KeyedPoolState::Operating(operating),
-                KeyedEvent::AssignmentSettled(SettledItem::Attempted(ItemSettlement::Rejected {
-                    item,
-                    reason,
-                })),
+                KeyedEvent::AssignmentSettled(refusal.settlement(item)),
             );
-        };
-        let Some(shutdown) = self
-            .shutdowns
-            .reserve(1)
-            .and_then(|reserved| reserved.into_iter().next())
-        else {
-            let (state, actions) = self.diagnose(
-                KeyedPoolState::Operating(operating),
-                KeyedEvent::AssignmentSettled(SettledItem::Attempted(ItemSettlement::Rejected {
-                    item,
-                    reason,
-                })),
-            );
-            return match state {
-                KeyedPoolState::Operating(operating) => self.begin_retirement(operating, actions),
-                state => (state, actions),
-            };
         };
         let (target, returned, receipt) = item.into_parts();
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, mut queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -382,15 +349,13 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
             return self.diagnose(
                 KeyedPoolState::Operating(operating),
-                KeyedEvent::AssignmentSettled(SettledItem::Attempted(ItemSettlement::Rejected {
-                    item: AssignWorker::returned(target, returned, receipt),
-                    reason,
-                })),
+                KeyedEvent::AssignmentSettled(
+                    refusal.settlement(AssignWorker::returned(target, returned, receipt)),
+                ),
             );
         };
         let rejected = match assignment.accept_rejection(returned) {
@@ -408,147 +373,149 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 return self.diagnose(
                     KeyedPoolState::Operating(operating),
-                    KeyedEvent::AssignmentSettled(SettledItem::Attempted(
-                        ItemSettlement::Rejected {
-                            item: AssignWorker::returned(target, returned, receipt),
-                            reason,
-                        },
-                    )),
+                    KeyedEvent::AssignmentSettled(
+                        refusal.settlement(AssignWorker::returned(target, returned, receipt)),
+                    ),
                 );
             }
         };
+        let mut actions = Self::no_effects();
+        if let AssignmentRefusal::Corrupt(fault) = refusal {
+            actions
+                .sends
+                .diagnostics
+                .append(InterpreterRequests::one(self.diagnostics.action(
+                    KeyedDiagnostic::from(protocol::KeyedDiagnosticCause::AssignmentCorrupt {
+                        role: role.clone(),
+                        fault,
+                    }),
+                )));
+        }
         match rejected {
             AssignmentRejectionOutcome::JobReturned { customer, stopped } => {
-                let mut queue = queue;
-                queue.insert(customer.admitted, customer);
-                let actions = Actions::cont();
-                match stopped {
-                    None => {
-                        let (operating, actions) = self.quarantine_worker(
-                            operating,
-                            position,
-                            role,
-                            recoveries,
-                            current,
-                            StoppingWorker::Ready,
-                            shutdown,
-                            queue,
-                            capacity,
-                            actions,
-                        );
-                        (KeyedPoolState::Operating(operating), actions)
-                    }
-                    Some(stopped) => self.recover_worker(
-                        operating,
-                        position,
-                        role,
-                        recoveries,
-                        current.attempt,
-                        stopped,
-                        None,
-                        queue,
-                        capacity,
-                        actions,
-                    ),
-                }
+                queue.requeue_front(customer.in_flow());
+                self.stop_refusing_worker(
+                    operating, position, role, recoveries, current, stopped, queue, actions,
+                )
             }
             AssignmentRejectionOutcome::ConflictingCompletion {
                 customer,
-                assignment,
                 completion,
                 stopped,
             } => {
-                let mut actions = Actions::cont();
                 Self::return_assigned(
                     customer,
                     KeyedAssignedReturnReason::ContradictoryAssignmentSettlement,
+                    &mut operating.bindings,
                     &mut actions,
                 );
                 actions.sends.diagnostics.append(InterpreterRequests::one(
                     self.diagnostics.action(KeyedDiagnostic::from(
-                        protocol::KeyedDiagnosticCause::Unexpected(KeyedEvent::AssignmentSettled(
-                            SettledItem::Attempted(ItemSettlement::Rejected {
-                                item: AssignWorker::returned(target, assignment, receipt),
-                                reason,
-                            }),
-                        )),
-                    )),
-                ));
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(KeyedDiagnostic::from(
                         protocol::KeyedDiagnosticCause::Unexpected(KeyedEvent::WorkerCompleted(
-                            ChildReport::new(current.attempt.creation(), completion),
+                            completion,
                         )),
                     )),
                 ));
-                match stopped {
-                    None => {
-                        let (operating, actions) = self.quarantine_worker(
-                            operating,
-                            position,
-                            role,
-                            recoveries,
-                            current,
-                            StoppingWorker::Ready,
-                            shutdown,
-                            queue,
-                            capacity,
-                            actions,
-                        );
+                let (state, actions) = self.stop_refusing_worker(
+                    operating, position, role, recoveries, current, stopped, queue, actions,
+                );
+                match state {
+                    KeyedPoolState::Operating(operating) => {
                         self.begin_retirement(operating, actions)
                     }
-                    Some(stopped) => {
-                        let (state, actions) = self.recover_worker(
-                            operating,
-                            position,
+                    state => (state, actions),
+                }
+            }
+        }
+    }
+
+    /// Stop a worker that holds no job because it refused one, or recover its
+    /// role if it has stopped already. Without a shutdown identity for it the
+    /// whole pool retires.
+    fn stop_refusing_worker(
+        &mut self,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        position: usize,
+        role: RoleName<Role>,
+        recoveries: RecoveryCount,
+        current: direct_worker::CurrentWorker<W>,
+        stopped: Option<crate::ChildStopped<BehaviorAddr<W>>>,
+        queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
+        actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+    ) -> (
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+    ) {
+        if let Some(stopped) = stopped {
+            return self.recover_worker(
+                operating,
+                position,
+                role,
+                recoveries,
+                current.attempt,
+                stopped,
+                None,
+                queue,
+                actions,
+            );
+        }
+        match self.issue_shutdown() {
+            Some(shutdown) => {
+                let (operating, actions) = self.quarantine_worker(
+                    operating,
+                    position,
+                    role,
+                    recoveries,
+                    current,
+                    StoppingWorker::Ready,
+                    shutdown,
+                    queue,
+                    actions,
+                );
+                (KeyedPoolState::Operating(operating), actions)
+            }
+            None => {
+                operating.roles.insert(
+                    position,
+                    RoleCell {
+                        member: Member {
                             role,
                             recoveries,
-                            current.attempt,
-                            stopped,
-                            None,
-                            queue,
-                            capacity,
-                            actions,
-                        );
-                        match state {
-                            KeyedPoolState::Operating(operating) => {
-                                self.begin_retirement(operating, actions)
-                            }
-                            state => (state, actions),
-                        }
-                    }
-                }
+                            state: MemberState::Worker(Worker {
+                                current,
+                                phase: WorkerPhase::Idle,
+                            }),
+                        },
+                        queue,
+                    },
+                );
+                self.begin_retirement(operating, actions)
             }
         }
     }
 
     pub(super) fn accept_assignment_receipt(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         receipt: AssignmentReceipt,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             AssignmentReceipt,
         ),
     > {
         let Some(position) = operating.assignment_receipt_position(&receipt) else {
             return Err((operating, receipt));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -568,7 +535,6 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
             return Err((operating, receipt));
@@ -587,7 +553,6 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Ok((KeyedPoolState::Operating(operating), Actions::cont()))
@@ -598,7 +563,6 @@ where
                 stopped,
             }) => Ok(self.complete_assignment(
                 operating, position, role, recoveries, current, customer, result, stopped, queue,
-                capacity,
             )),
             Ok(AssignmentReceiptOutcome::JobInterrupted {
                 customer,
@@ -614,7 +578,6 @@ where
                 stopped,
                 late_completion,
                 queue,
-                capacity,
             )),
             Err((assignment, receipt)) => {
                 operating.roles.insert(
@@ -629,7 +592,6 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Err((operating, receipt))
@@ -639,27 +601,22 @@ where
 
     pub(super) fn accept_completion(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
-        child: behavior::CreationId,
-        completion: Completion<WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        completion: ChildReport<Completion<WorkerResult>>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             ChildReport<Completion<WorkerResult>>,
         ),
     > {
-        let Some(position) = operating.completion_position(child, &completion) else {
-            return Err((operating, ChildReport::new(child, completion)));
+        let Some(position) = operating.completion_position(&completion) else {
+            return Err((operating, completion));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -679,10 +636,9 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
-            return Err((operating, ChildReport::new(child, completion)));
+            return Err((operating, completion));
         };
         match assignment.accept_completion(completion) {
             Ok(WorkerCompletionOutcome::AwaitingReceipt(assignment)) => {
@@ -698,7 +654,6 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Ok((KeyedPoolState::Operating(operating), Actions::cont()))
@@ -709,7 +664,6 @@ where
                 stopped,
             }) => Ok(self.complete_assignment(
                 operating, position, role, recoveries, current, customer, result, stopped, queue,
-                capacity,
             )),
             Err((assignment, completion)) => {
                 operating.roles.insert(
@@ -724,25 +678,24 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
-                Err((operating, ChildReport::new(child, completion)))
+                Err((operating, completion))
             }
         }
     }
 
     pub(super) fn accept_worker_stop(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             crate::ChildStopped<BehaviorAddr<W>>,
         ),
     > {
@@ -760,11 +713,7 @@ where
                 }
             };
         }
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -780,7 +729,6 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
             return Err((operating, stopped));
@@ -805,7 +753,6 @@ where
                     current.attempt,
                     stopped,
                     queue,
-                    capacity,
                     actions,
                 ))
             }
@@ -818,7 +765,6 @@ where
                 stopped,
                 None,
                 queue,
-                capacity,
                 Actions::cont(),
             )),
             WorkerPhase::Busy(assignment) => match assignment.accept_worker_exit(stopped) {
@@ -835,7 +781,6 @@ where
                                 }),
                             },
                             queue,
-                            capacity,
                         },
                     );
                     Ok((KeyedPoolState::Operating(operating), Actions::cont()))
@@ -854,7 +799,6 @@ where
                     stopped,
                     late_completion,
                     queue,
-                    capacity,
                 )),
                 Err((assignment, stopped)) => {
                     operating.roles.insert(
@@ -869,7 +813,6 @@ where
                                 }),
                             },
                             queue,
-                            capacity,
                         },
                     );
                     Err((operating, stopped))
@@ -890,7 +833,6 @@ where
                                 }),
                             },
                             queue,
-                            capacity,
                         },
                     );
                     let mut actions = Self::no_effects();
@@ -904,7 +846,6 @@ where
                 }
                 Ok(ControlFlow::Break((shutdown, stopped))) => Ok(self.recover_quarantined_worker(
                     operating, position, role, recoveries, current, shutdown, stopped, queue,
-                    capacity,
                 )),
                 Err((join, stopped)) => {
                     operating.roles.insert(
@@ -919,7 +860,6 @@ where
                                 }),
                             },
                             queue,
-                            capacity,
                         },
                     );
                     Err((operating, stopped))
@@ -935,7 +875,6 @@ where
                             state: MemberState::Worker(Worker { current, phase }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Err((operating, stopped))
@@ -945,7 +884,7 @@ where
 
     fn recover_quarantined_worker(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -953,9 +892,8 @@ where
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: BacklogCapacity,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
@@ -981,33 +919,28 @@ where
             stopped,
             None,
             queue,
-            capacity,
             actions,
         )
     }
 
     pub(super) fn accept_quarantine_shutdown(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         settlement: EstablishedShutdownResolved<W::Protocol>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             EstablishedShutdownResolved<W::Protocol>,
         ),
     > {
         let Some(position) = operating.worker_shutdown_position(settlement.id()) else {
             return Err((operating, settlement));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -1027,7 +960,6 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
             return Err((operating, settlement));
@@ -1046,13 +978,12 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Ok((KeyedPoolState::Operating(operating), Actions::cont()))
             }
             Ok(ControlFlow::Break((shutdown, stopped))) => Ok(self.recover_quarantined_worker(
-                operating, position, role, recoveries, current, shutdown, stopped, queue, capacity,
+                operating, position, role, recoveries, current, shutdown, stopped, queue,
             )),
             Err((join, settlement)) => {
                 operating.roles.insert(
@@ -1067,7 +998,6 @@ where
                             }),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Err((operating, settlement))

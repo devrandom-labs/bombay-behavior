@@ -63,6 +63,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -313,7 +320,7 @@ async fn ready_hydrated_proxy(
         .expect("startup start is admitted before readiness");
     assert!(start.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(request.start().await)
+        .on(request.start(Instant::now).await)
         .expect("matching readiness completes the worker start");
     match ready
         .sends
@@ -371,7 +378,7 @@ fn dormant_owner_shutdown_stops_without_fabricating_an_owner_outcome() {
         .on(ProxyControl::shutdown())
         .expect("owner shutdown is total while dormant");
 
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(stopped.become_, Step::Stop(_)));
     assert!(stopped.creates.is_empty());
     assert!(stopped.sends.worker_observations.is_empty());
@@ -389,7 +396,7 @@ async fn ready_owner_shutdown_finishes_in(arrival: DrainArrival) {
     let started = proxy
         .on(ProxyControl::shutdown())
         .expect("ready owner shutdown begins exact worker departure");
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(started.become_, Step::Continue));
     let shutdown = started
         .sends
@@ -413,7 +420,7 @@ async fn ready_owner_shutdown_finishes_in(arrival: DrainArrival) {
             let waiting = proxy
                 .on(stopped)
                 .expect("exact stop waits for shutdown settlement");
-            assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+            assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
             assert!(matches!(waiting.become_, Step::Continue));
             proxy
                 .on(EstablishedShutdownResolved::accepted(shutdown.id))
@@ -423,7 +430,7 @@ async fn ready_owner_shutdown_finishes_in(arrival: DrainArrival) {
             let waiting = proxy
                 .on(EstablishedShutdownResolved::accepted(shutdown.id))
                 .expect("shutdown settlement waits for exact stop");
-            assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+            assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
             assert!(matches!(waiting.become_, Step::Continue));
             proxy
                 .on(stopped)
@@ -431,7 +438,7 @@ async fn ready_owner_shutdown_finishes_in(arrival: DrainArrival) {
         }
     };
 
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
     assert!(terminal.sends.worker_shutdowns.is_empty());
@@ -461,7 +468,7 @@ fn owner_shutdown_waits_for_emitted_creation_rejection_and_retains_the_submissio
     let waiting = proxy
         .on(ProxyControl::shutdown())
         .expect("emitted creation cannot be reconstructed or cancelled");
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(waiting.become_, Step::Continue));
     assert!(waiting.creates.is_empty());
 
@@ -472,7 +479,7 @@ fn owner_shutdown_waits_for_emitted_creation_rejection_and_retains_the_submissio
     let terminal = proxy
         .on(settled)
         .expect("creation rejection closes terminal ownership");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -527,7 +534,7 @@ fn owner_shutdown_after_committed_creation_waits_for_initialization_and_worker_d
         .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
         .expect("initialization settles without beginning startup");
     assert!(initialized.sends.worker_startups.is_empty());
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     let duplicate = proxy
         .on(duplicate)
         .expect("a duplicate initialization result is returned complete");
@@ -556,7 +563,7 @@ fn owner_shutdown_after_committed_creation_waits_for_initialization_and_worker_d
     let terminal = proxy
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
         .expect("exact stop closes initialization and departure ownership");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -605,7 +612,7 @@ fn owner_shutdown_after_stop_before_creation_never_sends_duplicate_worker_shutdo
     let terminal = proxy
         .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
         .expect("initialization closes the already stopped worker");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.worker_startups.is_empty());
     assert!(terminal.sends.worker_shutdowns.is_empty());
@@ -628,7 +635,7 @@ fn owner_shutdown_waiting_for_activation_start_retains_the_returned_request() {
     let startup = proxy
         .on(request.start_rejected(StartupRejection::OwnerStopped))
         .expect("the complete unaccepted startup request is retained");
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(startup.become_, Step::Continue));
     assert!(startup.sends.owner_outcomes.is_empty());
 
@@ -644,7 +651,7 @@ fn owner_shutdown_waiting_for_activation_start_retains_the_returned_request() {
         .on(EstablishedShutdownResolved::accepted(shutdown.id))
         .expect("startup return and worker departure close shutdown");
     assert_eq!(shutdown.id, ShutdownId(worker.creation().get()));
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -668,9 +675,9 @@ async fn owner_shutdown_during_running_activation_never_publishes_late_readiness
         .expect("one exact shutdown is emitted");
 
     let startup = proxy
-        .on(request.start().await)
+        .on(request.start(Instant::now).await)
         .expect("late readiness is retained without opening service");
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(startup.become_, Step::Continue));
     assert!(startup.sends.owner_outcomes.is_empty());
 
@@ -685,7 +692,7 @@ async fn owner_shutdown_during_running_activation_never_publishes_late_readiness
             Instant::now(),
         ))
         .expect("late readiness and worker departure close shutdown");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     let [report]: [_; 1] = terminal
         .sends
@@ -736,9 +743,9 @@ async fn worker_stop_during_running_activation_prevents_availability() {
     assert!(waiting.sends.owner_outcomes.is_empty());
 
     let completed = proxy
-        .on(request.start().await)
+        .on(request.start(Instant::now).await)
         .expect("readiness after the exact stop closes the unavailable worker");
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyAfter);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyAfter);
     match completed
         .sends
         .owner_outcomes
@@ -808,7 +815,7 @@ async fn worker_stop_before_activation_admission_returns_the_plan_without_shutdo
     assert_eq!(reason, StartupRejection::OwnerStopped);
     assert!(shutdown.is_none());
     assert_eq!(stopped, worker_stopped);
-    let readiness = match request.start().await.into_ready() {
+    let readiness = match request.start(Instant::now).await.into_ready() {
         Ok(readiness) => readiness,
         Err(_) => panic!("the returned startup plan did not complete"),
     };
@@ -830,7 +837,7 @@ async fn worker_stop_before_activation_failure_returns_the_failure_without_shutd
     assert!(waiting_for_activation.sends.worker_shutdowns.is_empty());
 
     let worker_unavailable = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .expect("startup failure returns the already stopped worker");
     let result = initial_worker_result(
         worker_unavailable
@@ -878,7 +885,7 @@ fn owner_shutdown_after_activation_worker_stop_emits_no_duplicate_shutdown() {
     let terminal = proxy
         .on(request.start_rejected(StartupRejection::OwnerStopped))
         .expect("startup return closes the already stopped worker");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -913,7 +920,7 @@ fn owner_shutdown_during_pre_ready_return_emits_no_duplicate_shutdown_or_outcome
             Instant::now(),
         ))
         .expect("pre-ready return closes into proxy retirement");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -939,7 +946,7 @@ async fn predecessor_stop_stages_one_successor_before_late_shutdown_resolution()
             Instant::now(),
         ))
         .expect("the exact predecessor stop stages the successor");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert_eq!(stopped.creates.len(), 1);
     match stopped
         .sends
@@ -957,7 +964,7 @@ async fn predecessor_stop_stages_one_successor_before_late_shutdown_resolution()
         .on(EstablishedShutdownResolved::<Worker>::accepted(shutdown.id))
         .expect("late shutdown resolution belongs to the active replacement");
     assert!(settled.sends.diagnostics.is_empty());
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
 }
 
 #[tokio::test]
@@ -987,7 +994,7 @@ async fn predecessor_shutdown_resolution_then_stop_stages_one_successor() {
             Instant::now(),
         ))
         .expect("the later predecessor stop stages the successor");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert_eq!(stopped.creates.len(), 1);
     match stopped
         .sends
@@ -1035,15 +1042,15 @@ async fn ready_successor_waits_for_late_predecessor_shutdown_resolution() {
     assert!(activation_started.creates.is_empty());
     assert!(activation_started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .expect("successor readiness joins the pending predecessor settlement");
 
-    assert_eq!(proxy.phase(), ProxyPhase::Replacing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
     assert!(ready.sends.owner_outcomes.is_empty());
     let published = proxy
         .on(EstablishedShutdownResolved::<Worker>::accepted(shutdown.id))
         .expect("late predecessor settlement publishes the retained replacement result");
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     match published
         .sends
         .owner_outcomes
@@ -1100,10 +1107,10 @@ async fn owner_shutdown_returns_ready_successor_before_late_predecessor_resoluti
         .expect("successor startup starts exactly once");
     assert!(started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .expect("successor readiness remains private until predecessor settlement");
     assert!(ready.sends.owner_outcomes.is_empty());
-    assert_eq!(proxy.phase(), ProxyPhase::Replacing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
 
     let draining = proxy
         .on(ProxyControl::shutdown())
@@ -1117,7 +1124,7 @@ async fn owner_shutdown_returns_ready_successor_before_late_predecessor_resoluti
     let successor_creation = successor.creation();
     assert_eq!(successor_shutdown.id, ShutdownId(successor_creation.get()));
     assert!(draining.sends.owner_outcomes.is_empty());
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
 
     let predecessor = proxy
         .on(EstablishedShutdownResolved::<Worker>::accepted(
@@ -1139,7 +1146,7 @@ async fn owner_shutdown_returns_ready_successor_before_late_predecessor_resoluti
             Instant::now(),
         ))
         .expect("both worker returns close the proxy");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -1155,7 +1162,7 @@ async fn replacement_from_empty_after_starts_a_fresh_worker() {
         ))
         .expect("the current worker stop leaves replacement provenance");
     assert_eq!(stopped.sends.owner_outcomes.len(), 1);
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyAfter);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyAfter);
 
     let creating = proxy
         .on(ProxyControl::replace_with(Worker(71), Hydrate(15)))
@@ -1173,9 +1180,9 @@ async fn replacement_from_empty_after_starts_a_fresh_worker() {
     assert!(activation_started.creates.is_empty());
     assert!(activation_started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .expect("successor readiness completes empty replacement");
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     match ready
         .sends
         .owner_outcomes
@@ -1253,7 +1260,7 @@ async fn foreign_predecessor_shutdown_result_cannot_advance_replacement() {
             999,
         )))
         .expect("a foreign shutdown result is returned as a diagnostic");
-    assert_eq!(proxy.phase(), ProxyPhase::Replacing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
     assert!(foreign.creates.is_empty());
     assert!(foreign.sends.owner_outcomes.is_empty());
     match foreign
@@ -1319,12 +1326,12 @@ async fn rejected_successor_waits_for_late_predecessor_shutdown_resolution() {
         ))
         .expect("successor rejection joins the pending predecessor settlement");
 
-    assert_eq!(proxy.phase(), ProxyPhase::Replacing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
     assert!(rejected.sends.owner_outcomes.is_empty());
     let published = proxy
         .on(EstablishedShutdownResolved::<Worker>::accepted(shutdown.id))
         .expect("late predecessor settlement publishes the retained rejection");
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyAfter);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyAfter);
     match published
         .sends
         .owner_outcomes
@@ -1392,7 +1399,7 @@ async fn owner_shutdown_retains_rejected_successor_until_predecessor_resolution(
     let draining = proxy
         .on(ProxyControl::shutdown())
         .expect("owner shutdown changes the retained rejection disposition");
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(draining.become_, Step::Continue));
     assert!(draining.sends.worker_shutdowns.is_empty());
     assert!(draining.sends.owner_outcomes.is_empty());
@@ -1402,7 +1409,7 @@ async fn owner_shutdown_retains_rejected_successor_until_predecessor_resolution(
             predecessor_shutdown.id,
         ))
         .expect("the exact predecessor result closes all retained replacement values");
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(terminal.become_, Step::Stop(_)));
     assert!(terminal.sends.owner_outcomes.is_empty());
 }
@@ -1460,7 +1467,7 @@ fn rejected_worker_is_returned_and_initial_empty_provenance_is_preserved() {
     let rejected = proxy
         .on(settled)
         .expect("worker rejection is a total proxy transition");
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     assert_eq!(rejected.sends.owner_outcomes.len(), 1);
     assert!(rejected.sends.diagnostics.is_empty());
     match rejected
@@ -1512,7 +1519,7 @@ fn panicked_initial_worker_returns_its_current_definition_without_a_birth() {
         ))
         .expect("a pure initialization panic is a total proxy input");
 
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     assert!(rejected.creates.is_empty());
     assert!(rejected.sends.diagnostics.is_empty());
     match rejected
@@ -1647,7 +1654,7 @@ fn foreign_worker_result_is_returned_without_disturbing_the_expected_start() {
     let returned = proxy
         .on(settlement)
         .expect("foreign worker result is returned explicitly");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert!(returned.sends.owner_outcomes.is_empty());
     let diagnostic = returned
         .sends
@@ -1693,7 +1700,7 @@ fn malformed_worker_creation_batch_returns_every_settlement() {
             behavior::Creations::empty(),
         )))
         .expect("empty settlement is returned to the owner");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     let diagnostic = empty
         .sends
         .diagnostics
@@ -1731,7 +1738,7 @@ fn malformed_worker_creation_batch_returns_every_settlement() {
             settlements,
         )))
         .expect("multi-item settlement is returned to the owner");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert!(returned.sends.owner_outcomes.is_empty());
     let diagnostic = returned
         .sends
@@ -1787,7 +1794,7 @@ fn committed_worker_enters_initializing_without_publishing_readiness() {
     let committed = proxy
         .on(settled)
         .expect("committed creation is a total proxy transition");
-    assert_eq!(proxy.phase(), ProxyPhase::Initializing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Initializing);
     assert_eq!(committed.sends.worker_initializations.len(), 1);
     worker_initialization(&committed.sends.worker_initializations[0]);
     assert!(committed.sends.owner_outcomes.is_empty());
@@ -1848,7 +1855,7 @@ async fn successful_initialization_authorizes_one_correlated_activation() {
     let activating = proxy
         .on(worker_initialized)
         .expect("matching initialization is a total proxy transition");
-    assert_eq!(proxy.phase(), ProxyPhase::Starting);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Starting);
     assert!(activating.sends.owner_outcomes.is_empty());
     assert!(activating.sends.worker_deliveries.is_empty());
     assert_eq!(activating.sends.worker_startups.len(), 1);
@@ -1872,14 +1879,14 @@ async fn successful_initialization_authorizes_one_correlated_activation() {
     let accepted = proxy
         .on(activation_started)
         .expect("startup start is a total proxy transition");
-    assert_eq!(proxy.phase(), ProxyPhase::Starting);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Starting);
     assert!(accepted.sends.owner_outcomes.is_empty());
 
-    let ready = request.start().await;
+    let ready = request.start(Instant::now).await;
     let activated = proxy
         .on(ready)
         .expect("matching readiness is a total proxy transition");
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     match activated
         .sends
         .owner_outcomes
@@ -1917,11 +1924,11 @@ async fn readiness_before_activation_start_is_returned_and_cannot_open_service()
     let (mut proxy, request) = awaiting_activation(Worker(40), Hydrate(19), Endpoint(89));
     let worker = request.worker();
     let started = request.started();
-    let ready = request.start().await;
+    let ready = request.start(Instant::now).await;
     let rejected = proxy
         .on(ready)
         .expect("readiness before startup start is a total diagnostic transition");
-    assert_eq!(proxy.phase(), ProxyPhase::Starting);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Starting);
     assert!(rejected.sends.owner_outcomes.is_empty());
     assert!(rejected.sends.worker_deliveries.is_empty());
     let ready = match rejected
@@ -1946,7 +1953,7 @@ async fn readiness_before_activation_start_is_returned_and_cannot_open_service()
     let completed = proxy
         .on(ready)
         .expect("returned readiness remains the exact authorized result");
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     match completed
         .sends
         .owner_outcomes
@@ -1975,7 +1982,7 @@ async fn activation_start_rejection_drains_the_exact_worker_before_reporting() {
     let draining = proxy
         .on(request.start_rejected(StartupRejection::OwnerStopped))
         .expect("exact startup start rejection begins worker drain");
-    assert_eq!(proxy.phase(), ProxyPhase::ReturningWorker);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ReturningWorker);
     assert_eq!(draining.sends.worker_shutdowns.len(), 1);
     assert!(draining.sends.owner_outcomes.is_empty());
     let mut shutdowns = draining.sends.worker_shutdowns.into_requests();
@@ -2018,7 +2025,7 @@ async fn activation_start_rejection_drains_the_exact_worker_before_reporting() {
             assert_eq!(reason, StartupRejection::OwnerStopped);
             assert_eq!(shutdown.id(), ShutdownId(worker.creation().get()));
             assert_eq!(stopped.child, worker.creation());
-            let readiness = match request.start().await.into_ready() {
+            let readiness = match request.start(Instant::now).await.into_ready() {
                 Ok(readiness) => readiness,
                 Err(_) => panic!("the returned request lost its startup plan"),
             };
@@ -2037,11 +2044,11 @@ async fn accepted_activation_rejection_drains_the_exact_worker_before_reporting(
         .on(started)
         .expect("startup start is a total proxy transition");
     assert!(accepted.sends.owner_outcomes.is_empty());
-    let rejected = request.start().await;
+    let rejected = request.start(Instant::now).await;
     let draining = proxy
         .on(rejected)
         .expect("application startup rejection begins worker drain");
-    assert_eq!(proxy.phase(), ProxyPhase::ReturningWorker);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ReturningWorker);
     assert_eq!(draining.sends.worker_shutdowns.len(), 1);
     assert!(draining.sends.owner_outcomes.is_empty());
     let mut shutdowns = draining.sends.worker_shutdowns.into_requests();
@@ -2119,7 +2126,7 @@ async fn activation_plan_rejection_remains_distinct_from_start_rejection() {
         _ => panic!("successful initialization returned the wrong authority"),
     };
 
-    match request.start().await.into_rejection() {
+    match request.start(Instant::now).await.into_rejection() {
         Ok(rejection) => assert_eq!(rejection, HydrationUnavailable),
         Err(_) => panic!("the plan rejection was not retained"),
     }
@@ -2203,7 +2210,7 @@ fn initialization_effect_rejection_drains_in(
             )),
         )
         .expect("matching initialization rejection begins exact worker drain");
-    assert_eq!(proxy.phase(), ProxyPhase::ReturningWorker);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ReturningWorker);
     assert!(draining.sends.worker_startups.is_empty());
     assert_eq!(draining.sends.worker_shutdowns.len(), 1);
     assert!(draining.sends.owner_outcomes.is_empty());
@@ -2225,7 +2232,7 @@ fn initialization_effect_rejection_drains_in(
             let waiting = proxy
                 .on(stopped)
                 .expect("the matching worker stop joins the unresolved shutdown");
-            assert_eq!(proxy.phase(), ProxyPhase::ReturningWorker);
+            assert_eq!(proxy.definition().phase(), ProxyPhase::ReturningWorker);
             assert!(waiting.sends.owner_outcomes.is_empty());
             proxy
                 .on(resolved)
@@ -2235,7 +2242,7 @@ fn initialization_effect_rejection_drains_in(
             let waiting = proxy
                 .on(resolved)
                 .expect("shutdown resolution joins the unresolved worker stop");
-            assert_eq!(proxy.phase(), ProxyPhase::ReturningWorker);
+            assert_eq!(proxy.definition().phase(), ProxyPhase::ReturningWorker);
             assert!(waiting.sends.owner_outcomes.is_empty());
             proxy
                 .on(stopped)
@@ -2243,7 +2250,7 @@ fn initialization_effect_rejection_drains_in(
         }
     };
 
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyAfter);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyAfter);
     match completed
         .sends
         .owner_outcomes
@@ -2339,7 +2346,7 @@ fn initialization_stop_never_emits_activation() {
         .on(request.resolve(WorkerInitializationOutcome::Stopped(stopped)))
         .expect("initialization stop is a total proxy transition");
 
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyAfter);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyAfter);
     assert!(completed.sends.worker_startups.is_empty());
     assert!(completed.sends.worker_shutdowns.is_empty());
     match completed
@@ -2487,7 +2494,7 @@ fn earlier_worker_stop_prevents_activation_after_initialization_succeeds() {
         .on(request.resolve(WorkerInitializationOutcome::ReadyForStartup))
         .expect("initialization after worker stop is a total transition");
 
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyAfter);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyAfter);
     assert!(completed.sends.worker_startups.is_empty());
     match completed
         .sends
@@ -2528,7 +2535,7 @@ fn initialization_result_sent_to_another_proxy_is_returned_unchanged() {
     let rejected = target
         .on(foreign.resolve(WorkerInitializationOutcome::ReadyForStartup))
         .expect("foreign initialization is a total diagnostic transition");
-    assert_eq!(target.phase(), ProxyPhase::Initializing);
+    assert_eq!(target.definition().phase(), ProxyPhase::Initializing);
     assert!(rejected.sends.worker_startups.is_empty());
     assert!(rejected.sends.owner_outcomes.is_empty());
     match rejected
@@ -2573,7 +2580,7 @@ fn activation_from_another_proxy_is_returned_unchanged() {
     let rejected = target
         .on(foreign.started())
         .expect("foreign startup is a total diagnostic transition");
-    assert_eq!(target.phase(), ProxyPhase::Starting);
+    assert_eq!(target.definition().phase(), ProxyPhase::Starting);
     assert!(rejected.sends.owner_outcomes.is_empty());
     assert_eq!(rejected.sends.diagnostics.len(), 1);
 
@@ -2593,7 +2600,7 @@ fn equal_worker_values_and_endpoints_do_not_share_activation_authority() {
     let rejected = target
         .on(foreign.started())
         .expect("foreign startup is a total diagnostic transition");
-    assert_eq!(target.phase(), ProxyPhase::Starting);
+    assert_eq!(target.definition().phase(), ProxyPhase::Starting);
     assert!(matches!(rejected.become_, Step::Continue));
     assert!(rejected.creates.is_empty());
     assert!(rejected.sends.worker_observations.is_empty());
@@ -2703,7 +2710,7 @@ fn stop_before_creation_rejection_returns_one_complete_contradiction() {
     let waiting = proxy
         .on(stopped)
         .expect("a matching stop waits for creation settlement");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert!(waiting.sends.worker_observations.is_empty());
     assert!(waiting.sends.owner_outcomes.is_empty());
     assert!(waiting.sends.diagnostics.is_empty());
@@ -2715,7 +2722,7 @@ fn stop_before_creation_rejection_returns_one_complete_contradiction() {
     let contradicted = proxy
         .on(settled)
         .expect("rejection after a stop retains both inputs");
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     match contradicted
         .sends
         .owner_outcomes
@@ -2769,7 +2776,7 @@ fn stop_before_committed_creation_remains_owned_during_initialization() {
     let committed = proxy
         .on(settled)
         .expect("committed creation retains the earlier stop");
-    assert_eq!(proxy.phase(), ProxyPhase::Initializing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Initializing);
     assert!(committed.sends.worker_observations.is_empty());
     assert_eq!(committed.sends.worker_initializations.len(), 1);
     worker_initialization(&committed.sends.worker_initializations[0]);
@@ -2820,14 +2827,14 @@ fn committed_creation_then_stop_remains_owned_during_initialization() {
     let committed = proxy
         .on(settled)
         .expect("committed creation enters initialization");
-    assert_eq!(proxy.phase(), ProxyPhase::Initializing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Initializing);
     assert!(committed.sends.owner_outcomes.is_empty());
 
     let stopped = ChildStopped::new(worker, Ok(Exit::Normal), Instant::now());
     let waiting = proxy
         .on(stopped)
         .expect("the matching stop joins the unresolved initialization");
-    assert_eq!(proxy.phase(), ProxyPhase::Initializing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Initializing);
     assert!(waiting.sends.worker_observations.is_empty());
     assert!(waiting.sends.owner_outcomes.is_empty());
     assert!(waiting.sends.diagnostics.is_empty());
@@ -2861,7 +2868,7 @@ fn foreign_and_duplicate_worker_stops_are_diagnostics_without_state_change() {
     let rejected = proxy
         .on(foreign)
         .expect("foreign stop is returned as a diagnostic");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     match rejected
         .sends
         .diagnostics
@@ -2885,7 +2892,7 @@ fn foreign_and_duplicate_worker_stops_are_diagnostics_without_state_change() {
     let duplicate = proxy
         .on(stopped)
         .expect("duplicate stop is returned as a diagnostic");
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     match duplicate
         .sends
         .diagnostics
@@ -3005,7 +3012,7 @@ async fn started_conversion_keeps_original_pending_activation_in_named_rows() {
     assert_eq!(request.initialization(), initialization);
     assert_eq!(request.target(), target);
     assert_eq!(allocation.strong_count(), 1);
-    let ready = request.start().await;
+    let ready = request.start(Instant::now).await;
     let original = match ready.into_ready() {
         Ok(original) => original,
         Err(returned) => {
@@ -3085,7 +3092,7 @@ async fn named_activation_retention_preserves_normal_admission_and_ready_reply()
     assert_eq!(request.initialization(), initialization);
     assert_eq!(request.target(), target);
     assert_eq!(allocation.strong_count(), 1);
-    let ready = request.start().await;
+    let ready = request.start(Instant::now).await;
     match ready.into_ready() {
         Ok(ready) => {
             assert_eq!(Arc::as_ptr(&ready), allocation.as_ptr());

@@ -5,7 +5,9 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::Assignment;
 use behavior_actors::pool::Completion;
 use behavior_actors::pool::router;
-use behavior_actors::pool::{BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery};
+use behavior_actors::pool::{
+    BacklogCapacity, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
+};
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
 #[path = "../pool/address.rs"]
@@ -48,7 +50,8 @@ fn main() {
             startup: StartupLimit::new(1).expect("one clerk startup"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
             bindings: router::BindingCapacity::new(2).expect("two bindings"),

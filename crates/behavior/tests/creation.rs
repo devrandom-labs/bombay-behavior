@@ -78,6 +78,13 @@ impl EndpointAddress for OpaqueAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &OpaqueEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        OpaqueAddress
+    }
 }
 
 struct WorkerProtocol;

@@ -157,7 +157,11 @@ fuzz_target!(|input: &[u8]| {
             _ => panic!("the actual proxy produces a ready initial worker"),
         };
         let ready = supervisor
-            .on(ChildReport::new(proxy_creation, ready_outcome))
+            .on(ChildReport::new(
+                proxy_creation,
+                ready_outcome,
+                Instant::now(),
+            ))
             .unwrap_or_else(|_| panic!("the exact ready outcome is accepted"));
         assert!(matches!(
             &ready.sends.lifecycle[0].message,
@@ -179,7 +183,11 @@ fuzz_target!(|input: &[u8]| {
             .expect("the proxy reports one exact worker stop")
             .into_inner();
         let stopped = supervisor
-            .on(ChildReport::new(proxy_creation, worker_stopped_outcome))
+            .on(ChildReport::new(
+                proxy_creation,
+                worker_stopped_outcome,
+                Instant::now(),
+            ))
             .unwrap_or_else(|_| panic!("the supervisor accepts the exact worker stop"));
         assert_eq!(stopped.sends.lifecycle.len(), 1);
         assert!(matches!(
@@ -254,6 +262,7 @@ fuzz_target!(|input: &[u8]| {
                             worker,
                             stopped: worker_stopped(worker_creation),
                         },
+                        Instant::now(),
                     ))
                     .unwrap_or_else(|_| panic!("duplicate worker stop is returned to diagnostics"));
                 assert!(duplicate.sends.lifecycle.is_empty());
@@ -383,6 +392,7 @@ fuzz_target!(|input: &[u8]| {
                             worker,
                             stopped: worker_stopped(worker_creation),
                         },
+                        Instant::now(),
                     ))
                     .unwrap_or_else(|_| panic!("old worker report is returned to diagnostics"));
                 assert!(old_worker.sends.lifecycle.is_empty());

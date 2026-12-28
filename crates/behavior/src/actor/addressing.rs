@@ -3,8 +3,8 @@
 use core::marker::PhantomData;
 
 use crate::{
-    ActionItem, Behavior, InterpretationProgress, ItemSettlement, MessageProtocol, Never, Protocol,
-    finish_item, prepare_item,
+    ActionItem, Behavior, BirthProtocol, InterpretationProgress, ItemSettlement, MessageProtocol,
+    Never, NoBirthProtocols, OwnedItem, Protocol, SourceAction, finish_item, prepare_item,
 };
 
 /// A pure logical actor-address namespace.
@@ -116,6 +116,15 @@ pub trait EndpointAddress: Address + Sized {
     ) -> <Self as EndpointAddress>::Established<B::Protocol>
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>;
+
+    /// Return the address an established endpoint was issued for.
+    ///
+    /// The value equals the address of a logical recipient for the same actor,
+    /// so an owner can key exact and logical routes in one namespace. Reading
+    /// it resolves nothing and proves nothing about current liveness.
+    fn address<P>(endpoint: &<Self as EndpointAddress>::Established<P>) -> Self
+    where
+        P: Protocol<Addr = Self>;
 }
 
 impl<A: EndpointAddress> RecipientAddress for A {
@@ -226,6 +235,20 @@ where
     }
 }
 
+impl<P> EstablishedRecipient<P>
+where
+    P: Protocol,
+    P::Addr: EndpointAddress,
+{
+    /// Return the address the endpoint was issued for.
+    ///
+    /// Reading it resolves nothing and proves nothing about current liveness.
+    #[must_use]
+    pub fn address(&self) -> P::Addr {
+        <P::Addr as EndpointAddress>::address::<P>(&self.endpoint)
+    }
+}
+
 /// Public power-user transfer boundary for one exact endpoint.
 pub trait InterpretEstablished<P>
 where
@@ -311,6 +334,12 @@ where
 ///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
 ///         installed.0.clone()
 ///     }
+///     fn address<P>(_: &Endpoint) -> Self
+///     where
+///         P: behavior::Protocol<Addr = Self>,
+///     {
+///         RuntimeAddr
+///     }
 /// }
 /// struct Worker;
 /// impl behavior::Protocol for Worker { type Addr = RuntimeAddr; type Msg = (); }
@@ -347,6 +376,12 @@ where
 ///     fn recipient<B>(installed: &Self::Installed<B>) -> Endpoint
 ///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
 ///         installed.0.clone()
+///     }
+///     fn address<P>(_: &Endpoint) -> Self
+///     where
+///         P: behavior::Protocol<Addr = Self>,
+///     {
+///         RuntimeAddr
 ///     }
 /// }
 /// struct Shared;
@@ -647,6 +682,17 @@ where
     type Prerequisite = Never;
 }
 
+/// A delivery whose exact result, including a refused message, returns to its
+/// emitter. An emitter selects this by using [`crate::SourceActions`] instead of
+/// an ordinary delivery lane; interpretation is the same.
+impl<P> SourceAction for Delivery<P>
+where
+    P: Protocol<Addr: Send, Msg: Send>,
+{
+    type Source = Self;
+    type LogicalProtocols = BirthProtocol<P, NoBirthProtocols>;
+}
+
 /// One pure communication to an exact installed incarnation.
 ///
 /// Unlike [`Delivery`], this effect carries the runtime-issued endpoint and
@@ -787,6 +833,224 @@ where
     type Prerequisite = Never;
 }
 
+/// An exact delivery whose result, including a refused message, returns to its
+/// emitter. It resolves no logical name.
+impl<P> SourceAction for EstablishedDelivery<P>
+where
+    P: Protocol<Addr: RecipientAddress, Msg: Send>,
+    <P::Addr as RecipientAddress>::Established<P>: Send,
+{
+    type Source = Self;
+    type LogicalProtocols = NoBirthProtocols;
+}
+
+/// One destination that keeps logical or exact routing as it was given.
+///
+/// This closed sum is useful when one running actor must serve both stable
+/// logical customers and exact external customers through the same protocol.
+/// Selecting a variant does not resolve, weaken, or otherwise convert the
+/// enclosed capability. Address types without an established endpoint family
+/// continue to use [`Recipient<P>`] directly as their route parameter.
+pub enum ReplyRoute<P: Protocol<Addr: EndpointAddress>> {
+    /// Resolve the logical name when the delivery is interpreted.
+    Logical(Recipient<P>),
+    /// Deliver to this one installed incarnation without name resolution.
+    Established(EstablishedRecipient<P>),
+}
+
+impl<P: Protocol<Addr: EndpointAddress>> Clone for ReplyRoute<P> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Logical(recipient) => Self::Logical(*recipient),
+            Self::Established(recipient) => Self::Established(recipient.clone()),
+        }
+    }
+}
+
+impl<P: Protocol<Addr: EndpointAddress>> ReplyRoute<P> {
+    /// Preserve one logical customer capability.
+    #[must_use]
+    pub const fn logical(recipient: Recipient<P>) -> Self {
+        Self::Logical(recipient)
+    }
+
+    /// Preserve one exact installed customer capability.
+    #[must_use]
+    pub const fn established(recipient: EstablishedRecipient<P>) -> Self {
+        Self::Established(recipient)
+    }
+
+    /// Return the destination address. Both routes to one actor agree.
+    #[must_use]
+    pub fn address(&self) -> P::Addr {
+        match self {
+            Self::Logical(recipient) => recipient.address(),
+            Self::Established(recipient) => recipient.address(),
+        }
+    }
+}
+
+impl<P: Protocol<Addr: EndpointAddress>> From<Recipient<P>> for ReplyRoute<P> {
+    fn from(recipient: Recipient<P>) -> Self {
+        Self::logical(recipient)
+    }
+}
+
+impl<P: Protocol<Addr: EndpointAddress>> From<EstablishedRecipient<P>> for ReplyRoute<P> {
+    fn from(recipient: EstablishedRecipient<P>) -> Self {
+        Self::established(recipient)
+    }
+}
+
+/// Why a non-waiting delivery was not admitted.
+///
+/// Every variant proves that the recipient did not receive the message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OfferRejection {
+    /// No actor is installed at the logical address. Never reported for an
+    /// [`ReplyRoute::Established`] route, which is not resolved.
+    UnknownAddress,
+    /// The recipient's admission is closed.
+    ClosedRecipient,
+    /// The recipient's mailbox had no free slot when the offer was made.
+    RecipientFull,
+}
+
+/// One message offered to one recipient without waiting for capacity.
+pub struct Offer<P: Protocol<Addr: EndpointAddress>> {
+    /// Destination, dropped as soon as its one admission attempt is made.
+    pub to: ReplyRoute<P>,
+    /// Message, dropped at a refusal.
+    pub message: P::Msg,
+}
+
+/// An ordered set of non-waiting deliveries interpreted as one settled effect.
+///
+/// Non-waiting admission is a Bombay policy, not an actor-model guarantee.
+/// Every interpreter of this item obeys one law:
+///
+/// 1. Offers are attempted in order, each with exactly one non-waiting
+///    admission attempt. The interpreter never awaits recipient capacity and
+///    never retries. A logical route is resolved first; an established route
+///    goes straight to its endpoint without a lookup.
+/// 2. Interpretation time is linear in the number of offers and independent of
+///    any recipient's backlog.
+/// 3. A refused offer's message is dropped at the refusal, and the emitter
+///    learns its address and reason. Every route is dropped as soon as its one
+///    attempt has been made.
+/// 4. One value produces exactly one settlement event, so a fan-out to many
+///    recipients adds one control item to the emitter.
+/// 5. The settlement has one outcome per offer in offer order, each naming
+///    [`ReplyRoute::address`] of its offer, and returns `tag` by value.
+///
+/// A full, closed, or unknown recipient is a value inside the accepted
+/// settlement and never an item rejection. One slow recipient therefore cannot
+/// turn the emitter's batch status into a rejection.
+///
+/// An emitter declares the offered protocol as a logical host requirement:
+///
+/// ```
+/// #[derive(Clone, Copy, Eq, PartialEq)]
+/// struct RuntimeAddr(u64);
+/// impl behavior::Address for RuntimeAddr { type Nonce = u64; }
+/// #[derive(Clone)]
+/// struct Endpoint(RuntimeAddr);
+/// impl behavior::EndpointAddress for RuntimeAddr {
+///     type Established<P> = Endpoint where P: behavior::Protocol<Addr = Self>;
+///     type Installed<B> = Endpoint
+///         where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>>;
+///     fn recipient<B>(installed: &Endpoint) -> Endpoint
+///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
+///         installed.clone()
+///     }
+///     fn address<P>(endpoint: &Endpoint) -> Self
+///     where P: behavior::Protocol<Addr = Self> {
+///         endpoint.0
+///     }
+/// }
+/// struct Inbox;
+/// impl behavior::Protocol for Inbox { type Addr = RuntimeAddr; type Msg = u8; }
+/// fn declares<Sends>()
+/// where
+///     Sends: behavior::LogicalDeliveryProtocols<
+///         Protocols = behavior::BirthProtocol<Inbox, behavior::NoBirthProtocols>,
+///     >,
+/// {}
+/// declares::<behavior::SourceActions<behavior::Offers<Inbox, ()>>>();
+/// ```
+pub struct Offers<P: Protocol<Addr: EndpointAddress>, Tag> {
+    /// The emitter's own correlation value; the settlement returns it.
+    pub tag: Tag,
+    /// Deliveries in the order they are attempted.
+    pub offers: Vec<Offer<P>>,
+}
+
+/// What happened to one offer.
+///
+/// Neither the refused message nor the route is returned. A settlement waiting
+/// in the emitter's mailbox therefore never keeps a recipient's mailbox open.
+#[must_use]
+pub struct OfferOutcome<P: Protocol> {
+    /// [`ReplyRoute::address`] of the route the offer was made to.
+    pub to: P::Addr,
+    /// Admission, or the exact reason the recipient did not receive it.
+    pub result: Result<(), OfferRejection>,
+}
+
+impl<P: Protocol> Copy for OfferOutcome<P> {}
+
+impl<P: Protocol> Clone for OfferOutcome<P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// The single settlement of one [`Offers`] effect.
+#[must_use]
+pub struct OffersSettled<P: Protocol, Tag> {
+    /// The `tag` of the [`Offers`] this settles.
+    pub tag: Tag,
+    /// One entry per offer, in offer order.
+    pub outcomes: Vec<OfferOutcome<P>>,
+}
+
+impl<P: Protocol, Tag> OffersSettled<P, Tag> {
+    /// Recipients that admitted their offer, in offer order.
+    pub fn admitted(&self) -> impl Iterator<Item = P::Addr> {
+        self.outcomes
+            .iter()
+            .filter_map(|outcome| outcome.result.ok().map(|()| outcome.to))
+    }
+
+    /// Refused offers, in offer order.
+    pub fn refused(&self) -> impl Iterator<Item = (P::Addr, OfferRejection)> {
+        self.outcomes
+            .iter()
+            .filter_map(|outcome| outcome.result.err().map(|reason| (outcome.to, reason)))
+    }
+}
+
+impl<P, Tag> OwnedItem for Offers<P, Tag>
+where
+    P: Protocol<Addr: EndpointAddress + Send, Msg: Send>,
+    <P::Addr as RecipientAddress>::Established<P>: Send,
+    Tag: Send,
+{
+    type Accepted = OffersSettled<P, Tag>;
+    type Rejection = Never;
+    type Prerequisite = Never;
+}
+
+impl<P, Tag> SourceAction for Offers<P, Tag>
+where
+    P: Protocol<Addr: EndpointAddress + Send, Msg: Send>,
+    <P::Addr as RecipientAddress>::Established<P>: Send,
+    Tag: Send,
+{
+    type Source = Self;
+    type LogicalProtocols = BirthProtocol<P, NoBirthProtocols>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,6 +1149,14 @@ mod tests {
             B: Behavior<Protocol: Protocol<Addr = Self>>,
         {
             installed.endpoint.clone()
+        }
+
+        fn address<P>(_: &LocalEndpoint<P>) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            // Every endpoint of this fixture belongs to one actor.
+            LocalAddr(0)
         }
     }
 

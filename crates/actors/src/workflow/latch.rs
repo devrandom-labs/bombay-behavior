@@ -182,7 +182,7 @@ mod tests {
             .unwrap();
         assert!(first.sends.is_empty());
         assert!(matches!(
-            latch.state(),
+            latch.definition().state(),
             LatchState::Counting {
                 remaining: 1,
                 waiting,
@@ -200,7 +200,7 @@ mod tests {
                 ]
         );
         assert!(released.creates.is_empty());
-        assert!(matches!(latch.state(), LatchState::Released));
+        assert!(matches!(latch.definition().state(), LatchState::Released));
 
         let immediate = latch
             .receive(MailAddr(9), LatchMessage::arrive(late))
@@ -212,7 +212,7 @@ mod tests {
     fn zero_count_starts_released() {
         let participant = Recipient::from(MailAddr(1));
         let mut latch = Latch::new(0).initialize().unwrap().behavior;
-        assert!(matches!(latch.state(), LatchState::Released));
+        assert!(matches!(latch.definition().state(), LatchState::Released));
         let actions = latch
             .receive(MailAddr(9), LatchMessage::arrive(participant))
             .unwrap();

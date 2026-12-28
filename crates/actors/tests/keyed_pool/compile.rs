@@ -1,5 +1,6 @@
 use behavior_actors::pool::router;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use behavior::{MessageProtocol, Recipient};
 use behavior_actors::diagnostic::DiagnosticDisposition;
@@ -9,8 +10,8 @@ use behavior_actors::pool::router::{
     KeyedAdmissionRejection, KeyedCommand, KeyedOutcome,
 };
 use behavior_actors::pool::{
-    BacklogCapacity, CustomerDelivery, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId,
+    Admission, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
+    RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit};
 use behavior_actors::{Activate, ReplyDelivery, ReplyRoute};
@@ -114,7 +115,8 @@ fn keyed_construction_and_commands_need_only_domain_types() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -136,7 +138,13 @@ fn keyed_construction_and_commands_need_only_domain_types() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            KeyedCommand::submit(SubmissionId::new(1), Account(42), SearchJob(9), customer),
+            KeyedCommand::submit(
+                SubmissionId::new(1),
+                Account(42),
+                SearchJob(9),
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("keyed submission failed: {error}"));
     let submitted = submitted
@@ -496,7 +504,8 @@ fn rejected_submission_keeps_both_customer_capabilities() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -513,7 +522,13 @@ fn rejected_submission_keeps_both_customer_capabilities() {
     let accepted = pool
         .receive(
             RuntimeAddr(7),
-            KeyedCommand::submit(SubmissionId::new(10), Account(2), SearchJob(1), customer),
+            KeyedCommand::submit(
+                SubmissionId::new(10),
+                Account(2),
+                SearchJob(1),
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("first keyed submission failed: {error}"));
     assert_eq!(accepted.sends.customer_outcomes.as_slice().len(), 1);
@@ -521,7 +536,13 @@ fn rejected_submission_keeps_both_customer_capabilities() {
     let rejected = pool
         .receive(
             RuntimeAddr(7),
-            KeyedCommand::submit(SubmissionId::new(11), Account(4), SearchJob(2), customer),
+            KeyedCommand::submit(
+                SubmissionId::new(11),
+                Account(4),
+                SearchJob(2),
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("second keyed submission failed: {error}"));
     let rejected = rejected

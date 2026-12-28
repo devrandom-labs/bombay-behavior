@@ -534,7 +534,7 @@ mod tests {
         ));
         assert!(released.creates.is_empty());
         assert_eq!(released.become_, behavior::Step::Continue);
-        assert!(matches!(s.state(), LeaseState::Vacant { .. }));
+        assert!(matches!(s.definition().state(), LeaseState::Vacant { .. }));
     }
     #[test]
     fn wrong_holder_and_matching_expiry_are_distinct() {
@@ -580,7 +580,7 @@ mod tests {
             expired.sends.outcomes[0].message,
             LeaseOutcome::Expired { holder: 1, .. }
         ));
-        assert!(matches!(s.state(), LeaseState::Vacant { .. }));
+        assert!(matches!(s.definition().state(), LeaseState::Vacant { .. }));
     }
 
     #[test]
@@ -611,7 +611,10 @@ mod tests {
         assert_eq!(expired.sends.outcomes.len(), 1);
         assert!(expired.creates.is_empty());
         assert_eq!(expired.become_, behavior::Step::Continue);
-        assert!(matches!(subject.state(), LeaseState::Exhausted));
+        assert!(matches!(
+            subject.definition().state(),
+            LeaseState::Exhausted
+        ));
         let rejected = subject
             .receive(
                 MailAddr(0),

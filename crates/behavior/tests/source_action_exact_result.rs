@@ -46,6 +46,7 @@ impl ActionItem for Operation {
 
 impl SourceAction for Operation {
     type Source = Owner;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 #[test]

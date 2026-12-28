@@ -76,6 +76,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(endpoint: &RuntimeEndpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

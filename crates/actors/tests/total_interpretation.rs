@@ -103,6 +103,13 @@ impl EndpointAddress for ProxyAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &ProxyEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        ProxyAddress
+    }
 }
 
 struct ProxyWorker;

@@ -289,7 +289,7 @@ mod tests {
         );
         assert!(resolved.creates.is_empty());
         assert!(matches!(
-            correlator.states(),
+            correlator.definition().states(),
             [CorrelationState::Completed { key: 1 }]
         ));
         let rejection = correlator.receive(

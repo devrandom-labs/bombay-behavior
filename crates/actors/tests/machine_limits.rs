@@ -109,7 +109,7 @@ fn full_holding_does_not_block_poll_open_or_later_work() {
         assert!(actions.creates.is_empty());
         assert_eq!(actions.become_, Step::Continue);
     }
-    assert_eq!(account.held(), 2);
+    assert_eq!(account.definition().held(), 2);
     let payload = vec![7_u64].into_boxed_slice();
     let original = payload.as_ptr();
     let overflow = account
@@ -130,33 +130,33 @@ fn full_holding_does_not_block_poll_open_or_later_work() {
     };
     assert_eq!(payload.as_ptr(), original);
     assert_eq!(&*payload, &[7]);
-    assert_eq!(account.held(), 2);
-    assert_eq!(account.state().attempts, 3);
+    assert_eq!(account.definition().held(), 2);
+    assert_eq!(account.definition().state().attempts, 3);
     let poll = account
         .receive(MailAddr(23), Command::Poll)
         .expect("poll needs no slot");
     assert!(poll.sends.is_empty());
     assert!(poll.creates.is_empty());
     assert_eq!(poll.become_, Step::Continue);
-    assert_eq!(account.held(), 2);
-    assert_eq!(account.phase(), Door::Admitting);
-    assert_eq!(account.state().attempts, 5);
+    assert_eq!(account.definition().held(), 2);
+    assert_eq!(account.definition().phase(), Door::Admitting);
+    assert_eq!(account.definition().state().attempts, 5);
     let opened = account
         .receive(MailAddr(31), Command::Open)
         .expect("open replays admitted work");
     assert!(opened.sends.is_empty());
     assert!(opened.creates.is_empty());
     assert_eq!(opened.become_, Step::Continue);
-    assert_eq!(account.state().deposits, [3, 5]);
-    assert_eq!(account.held(), 0);
+    assert_eq!(account.definition().state().deposits, [3, 5]);
+    assert_eq!(account.definition().held(), 0);
     let direct = account
         .receive(MailAddr(37), Command::Work(Box::from([41_u64])))
         .expect("open work does not require a held slot");
     assert!(direct.sends.is_empty());
     assert!(direct.creates.is_empty());
     assert_eq!(direct.become_, Step::Continue);
-    assert_eq!(account.state().deposits, [3, 5, 41]);
-    assert_eq!(account.held(), 0);
+    assert_eq!(account.definition().state().deposits, [3, 5, 41]);
+    assert_eq!(account.definition().held(), 0);
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn outer_stash_replay_accumulates_inner_capacity_refusals_without_actor_error() 
         assert!(actions.creates.is_empty());
         assert_eq!(actions.become_, Step::Continue);
     }
-    assert_eq!(stash.held(), 3);
+    assert_eq!(stash.definition().held(), 3);
     assert_eq!(stash.base().held(), 0);
     let released = stash
         .receive(MailAddr(89), Command::Poll)
@@ -269,7 +269,7 @@ fn outer_stash_replay_accumulates_inner_capacity_refusals_without_actor_error() 
         assert_eq!(payload.as_ptr(), pointer);
         assert_eq!(&*payload, &[amount]);
     }
-    assert_eq!(stash.held(), 0);
+    assert_eq!(stash.definition().held(), 0);
     assert_eq!(stash.base().held(), 1);
     assert_eq!(stash.base().state().attempts, 3);
     let opened = stash

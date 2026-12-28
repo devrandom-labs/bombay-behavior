@@ -415,7 +415,7 @@ async fn macro_defined_behavior_drives_like_a_base() {
     ));
     let echoes: Vec<u64> = trace.sends.iter().map(|d| d.message).collect();
     assert_eq!(echoes, [3, 9]);
-    assert_eq!(trace.behavior.seen, [3, 9]);
+    assert_eq!(trace.behavior.definition().seen, [3, 9]);
 }
 
 /// A stash release whose trigger stops the inner behavior: the Driver stops,
@@ -467,6 +467,6 @@ async fn driver_stash_stop_preserves_held_and_stops() {
         trace.disposition,
         DriveDisposition::BehaviorStopped(behavior_core::Stopped)
     ));
-    assert_eq!(trace.behavior.held(), 1); // the stashed message survives the stop
+    assert_eq!(trace.behavior.definition().held(), 1); // the stashed message survives the stop
     assert_eq!(trace.behavior.base().seen, [(MailAddr(9), 0)]);
 }

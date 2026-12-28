@@ -53,6 +53,13 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &AccountEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddress
+    }
 }
 
 struct AccountWorker;

@@ -205,6 +205,8 @@ that must always be used together:
 | domain state and protocol | the application behavior or one catalogue core |
 | bounded admission or ordering | `Buffer`, `PriorityQueue`, `OrderGate`, `Sequencer`, `WorkQueue` |
 | one-recipient selection | `Router` with `RoundRobin`, `LeastLoaded`, `ConsistentHash`, or `RendezvousHash` |
+| grouping items by size or time before one delivery | `Batcher` |
+| per-key admission rate with an exact retry time | `RateLimiter` |
 | fan-out to a membership snapshot | `Topic` or `PubSub` |
 | stable service identity across successive workers | `StableProxy` |
 | declared-roster coordinated recovery | `FixedSupervisor` |
@@ -228,8 +230,8 @@ worker replacement, so application clients receive only the service
 capability—not a worker route or supervisor control capability.
 
 A pool is different: it accepts customer jobs and owns direct assignment to its
-workers. It never exposes those worker routes. FIFO owns one global admission
-order; keyed pooling owns per-role queues and future-admission affinity. Their
+workers. It never exposes those worker routes. FIFO owns one global queue, in
+admission order within each flow; keyed pooling owns per-role queues and future-admission affinity. Their
 complete differences are owned by the two pool documents, not by a selector
 mode in this guide.
 
@@ -357,11 +359,16 @@ Fan-out is the distinct `Topic`/`PubSub` state-transition law:
 
 - `Topic<A, P, Route>` owns one insertion-ordered membership snapshot;
   `TopicMessage::Publish(P)` sends a clone to every member.
-- `PubSub<A, K, P, Route>` additionally owns keyed topic introduction,
-  known-empty retention, and per-topic membership;
-  `PubSubMessage::Publish { topic, value }` fans out within one key.
+- `PubSub<K, Sub, Sink>` additionally owns keyed topics and per-topic
+  membership. A topic exists exactly while it has a subscriber. Every command
+  carries a `ReplySink` that receives its one `PubSubOutcome`, and no command
+  stops the hub. `PubSubMessage::Publish { topic, value, reply_to }` *offers* a
+  `Publication` to every subscriber without waiting: a subscriber whose mailbox
+  is full misses it, sees a gap in `Publication::ordinal`, and is removed after
+  the configured number of consecutive misses. Stopped, closed and unknown
+  subscribers are removed. `publish_lifecycle` reports each removal.
 
-Choose `Route` truthfully. `EstablishedRecipient<P>` broadcasts to exact
+Choose the subscribed route truthfully. `EstablishedRecipient<P>` broadcasts to exact
 installed incarnations and adds no logical-host requirement. `Recipient<P>`
 broadcasts to intentional logical identities, so the application topology must
 install that concrete protocol. For stable replaceable workers, subscribe the

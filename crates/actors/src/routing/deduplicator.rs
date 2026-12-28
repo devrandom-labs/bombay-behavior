@@ -277,7 +277,7 @@ mod tests {
             duplicate.sends.outcomes[0].message,
             DeduplicatorOutcome::Duplicate { key: 1, value: 11 }
         ));
-        assert_eq!(subject.state().retained().to_vec(), vec![1]);
+        assert_eq!(subject.definition().state().retained().to_vec(), vec![1]);
     }
 
     #[test]
@@ -307,7 +307,7 @@ mod tests {
                 evicted: Some(1)
             }
         ));
-        assert_eq!(subject.state().retained().to_vec(), vec![2, 3]);
+        assert_eq!(subject.definition().state().retained().to_vec(), vec![2, 3]);
         let readmitted = deliver(&mut subject, 1, 12);
         assert_eq!(readmitted.sends.deliveries.len(), 1);
     }

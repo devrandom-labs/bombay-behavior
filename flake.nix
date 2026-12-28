@@ -301,10 +301,10 @@
                 '::submit|::announce'
               run_actor_campaign pub_sub_membership \
                 crates/actors/src/discovery/pub_sub.rs \
-                'PubSub<A, K, P, Route>::subscribe|PubSub<A, K, P, Route>::unsubscribe'
+                'PubSub<K, Sub, Sink, Lifecycle>::subscribe|PubSub<K, Sub, Sink, Lifecycle>::leave'
               run_actor_campaign pub_sub_publish \
                 crates/actors/src/discovery/pub_sub.rs \
-                '<impl Behavior for PubSub<A, K, P, Route>>::transition'
+                'PubSub<K, Sub, Sink, Lifecycle>::accept_refusal|PubSub<K, Sub, Sink, Lifecycle>::accept_settlement'
               run_actor_campaign worker_preparation \
                 crates/actors/src/templates/worker/preparation.rs \
                 '.'

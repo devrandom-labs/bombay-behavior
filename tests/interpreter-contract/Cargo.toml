@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 behavior = { package = "bombay-behavior", path = "../../crates/behavior" }
 behavior_actors = { package = "bombay-behavior-actors", path = "../../crates/actors" }
-tokio = { version = "1.47", features = ["macros", "rt", "sync"] }
+tokio = { version = "1.55.1", features = ["macros", "rt", "sync"] }
 
 [dev-dependencies]
-trybuild = "1.0"
+trybuild = "1.0.128"

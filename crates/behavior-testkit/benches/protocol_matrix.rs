@@ -76,10 +76,10 @@ fn preflight_fsm() {
     for (message, expected) in [(1, Phase::B), (2, Phase::A), (3, Phase::B)] {
         let actions = machine.receive(MailAddr(0), message).unwrap();
         assert!(matches!(actions.become_, Step::Continue));
-        assert_eq!(machine.phase(), expected);
+        assert_eq!(machine.definition().phase(), expected);
     }
-    assert_eq!(*machine.state(), 6);
-    assert_eq!(machine.held(), 0);
+    assert_eq!(*machine.definition().state(), 6);
+    assert_eq!(machine.definition().held(), 0);
 }
 
 fn measure_base() -> f64 {
@@ -95,7 +95,7 @@ fn measure_base() -> f64 {
             matches!(actions.become_, Step::Continue),
         ));
     }
-    black_box(behavior.0);
+    black_box(behavior.definition().0);
     rate(iterations, started.elapsed())
 }
 
@@ -117,16 +117,16 @@ fn measure_fsm() -> f64 {
             matches!(actions.become_, Step::Continue),
         ));
     }
-    assert_eq!(machine.held(), 0);
+    assert_eq!(machine.definition().held(), 0);
     assert_eq!(
-        machine.phase(),
+        machine.definition().phase(),
         if iterations % 2 == 0 {
             Phase::A
         } else {
             Phase::B
         }
     );
-    black_box(*machine.state());
+    black_box(*machine.definition().state());
     rate(iterations, started.elapsed())
 }
 
@@ -199,11 +199,11 @@ fn measure_machine_clone() -> f64 {
         assert!(actions.creates.is_empty());
         assert!(matches!(actions.become_, Step::Continue));
     }
-    assert_eq!(machine.state().len(), 64);
-    assert_eq!(machine.held(), 128);
+    assert_eq!(machine.definition().state().len(), 64);
+    assert_eq!(machine.definition().held(), 128);
     let started = Instant::now();
     for _ in 0..iterations {
-        let cloned = (*machine).clone();
+        let cloned = machine.definition().clone();
         black_box((&cloned.state()[0], cloned.held()));
     }
     rate(iterations, started.elapsed())

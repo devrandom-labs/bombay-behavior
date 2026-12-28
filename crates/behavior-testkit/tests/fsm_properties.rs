@@ -86,14 +86,14 @@ proptest! {
             let id = u64::try_from(index).unwrap();
             // The fresh message is a goto only if its residue is the
             // phase's goto class (0 in A, 2 in B) — observable via phase().
-            let goto_class = match machine.phase() {
+            let goto_class = match machine.definition().phase() {
                 Phase::A => 0,
                 Phase::B => 2,
             };
             consumed += usize::from(id % 4 == goto_class);
             let actions = machine.transition(User::user(MailAddr(0), id)).unwrap();
             assert_continue(&actions);
-            assert_no_drop_no_dup(machine.state(), machine.held(), consumed, index + 1);
+            assert_no_drop_no_dup(machine.definition().state(), machine.definition().held(), consumed, index + 1);
         }
     }
 
@@ -124,7 +124,7 @@ proptest! {
         let mut consumed = 0_usize;
         for (index, _) in ids.iter().enumerate() {
             let id = u64::try_from(index).unwrap();
-            let goto_class = match machine.phase() {
+            let goto_class = match machine.definition().phase() {
                 Phase3::A => 0,
                 Phase3::B => 2,
                 Phase3::C => 3,
@@ -132,7 +132,7 @@ proptest! {
             consumed += usize::from(id % 5 == goto_class);
             let actions = machine.transition(User::user(MailAddr(0), id)).unwrap();
             assert_continue(&actions);
-            assert_no_drop_no_dup(machine.state(), machine.held(), consumed, index + 1);
+            assert_no_drop_no_dup(machine.definition().state(), machine.definition().held(), consumed, index + 1);
         }
     }
 }
@@ -165,7 +165,7 @@ fn fsm_exhaustive_sequences_never_drop_or_duplicate() {
             }
             for (index, residue) in residues.into_iter().enumerate() {
                 let id = u64::try_from(index * ALPHABET + residue).unwrap();
-                let goto_class = match machine.phase() {
+                let goto_class = match machine.definition().phase() {
                     Phase::A => 0,
                     Phase::B => 2,
                 };
@@ -174,7 +174,12 @@ fn fsm_exhaustive_sequences_never_drop_or_duplicate() {
                     .block_on(async { machine.transition(User::user(MailAddr(0), id)) })
                     .unwrap();
                 assert_continue(&actions);
-                assert_no_drop_no_dup(machine.state(), machine.held(), consumed, index + 1);
+                assert_no_drop_no_dup(
+                    machine.definition().state(),
+                    machine.definition().held(),
+                    consumed,
+                    index + 1,
+                );
             }
             checked += 1;
         }
@@ -218,14 +223,14 @@ fn fsm_stop_mid_drain_preserves_remaining_batch() {
     assert!(opened.sends.is_empty());
     assert!(opened.creates.is_empty());
     assert!(matches!(opened.become_, Step::Stop(behavior_core::Stopped)));
-    assert!(machine.state().is_empty());
-    assert_eq!(machine.held(), 1);
+    assert!(machine.definition().state().is_empty());
+    assert_eq!(machine.definition().held(), 1);
 
     // The behavior is still live: id 3 records in P1.
     let recorded = machine.transition(User::user(MailAddr(0), 3)).unwrap();
     assert_continue(&recorded);
-    assert_eq!(machine.state().as_slice(), &[3]);
-    assert_eq!(machine.held(), 1);
+    assert_eq!(machine.definition().state().as_slice(), &[3]);
+    assert_eq!(machine.definition().held(), 1);
 }
 
 /// `Goto` to the CURRENT phase is a no-op verdict: no drain runs, held
@@ -255,19 +260,19 @@ fn fsm_self_goto_does_not_drain() {
     let mut machine = machine.initialize().unwrap().behavior;
     let deferred = machine.transition(User::user(MailAddr(0), 1)).unwrap();
     assert_continue(&deferred);
-    assert_eq!(machine.held(), 1);
+    assert_eq!(machine.definition().held(), 1);
 
     // Self-goto: no phase change, no drain, the deferred message stays.
     let stayed = machine.transition(User::user(MailAddr(0), 3)).unwrap();
     assert_continue(&stayed);
-    assert_eq!(machine.held(), 1);
-    assert!(machine.state().is_empty());
+    assert_eq!(machine.definition().held(), 1);
+    assert!(machine.definition().state().is_empty());
 
     // A real phase change drains and replays it.
     let changed = machine.transition(User::user(MailAddr(0), 2)).unwrap();
     assert_continue(&changed);
-    assert_eq!(machine.state().as_slice(), &[1]);
-    assert_eq!(machine.held(), 0);
+    assert_eq!(machine.definition().state().as_slice(), &[1]);
+    assert_eq!(machine.definition().held(), 0);
 }
 
 #[test]
@@ -318,6 +323,6 @@ fn deferred_input_rejoins_after_the_remaining_drain_batch() {
         .unwrap();
     assert_continue(&replayed);
 
-    assert_eq!(machine.state(), &['c', 'a']);
-    assert_eq!(machine.held(), 0);
+    assert_eq!(machine.definition().state(), &['c', 'a']);
+    assert_eq!(machine.definition().held(), 0);
 }

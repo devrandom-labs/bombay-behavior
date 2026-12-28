@@ -65,7 +65,7 @@ fn fsm_error_mid_drain_preserves_the_unprocessed_batch() {
     assert_machine_continue(&deferred);
     let deferred = machine.transition(User::user(MailAddr(0), 2)).unwrap();
     assert_machine_continue(&deferred);
-    assert_eq!(machine.held(), 2);
+    assert_eq!(machine.definition().held(), 2);
 
     let result = machine.transition(User::user(MailAddr(0), 0));
     assert!(matches!(
@@ -78,14 +78,14 @@ fn fsm_error_mid_drain_preserves_the_unprocessed_batch() {
             cause: Boom,
         })
     ));
-    assert_eq!(machine.held(), 1);
-    assert!(machine.phase() == Phase::P1);
-    assert!(machine.state().is_empty());
+    assert_eq!(machine.definition().held(), 1);
+    assert!(machine.definition().phase() == Phase::P1);
+    assert!(machine.definition().state().is_empty());
 
     // The next P1 communication succeeds without replaying the unread suffix.
     let deferred = machine.transition(User::user(MailAddr(0), 2)).unwrap();
     assert_machine_continue(&deferred);
-    assert_eq!(machine.held(), 1);
+    assert_eq!(machine.definition().held(), 1);
 }
 
 /// A direct refusal returns its input and retains actual callback mutations.
@@ -115,7 +115,7 @@ fn fsm_direct_step_error_keeps_held_intact() {
     assert_machine_continue(&deferred);
     let opened = machine.transition(User::user(MailAddr(0), 0)).unwrap();
     assert_machine_continue(&opened);
-    assert_eq!(machine.held(), 0);
+    assert_eq!(machine.definition().held(), 0);
 
     // In P1 now: a direct id-1 message errors, held untouched.
     let result = machine.transition(User::user(MailAddr(0), 1));
@@ -129,8 +129,8 @@ fn fsm_direct_step_error_keeps_held_intact() {
             cause: Boom,
         })
     ));
-    assert_eq!(machine.held(), 0);
-    assert_eq!(machine.state(), &[99]);
+    assert_eq!(machine.definition().held(), 0);
+    assert_eq!(machine.definition().state(), &[99]);
     // The machine is still live for a non-failing message.
     let continued = machine.transition(User::user(MailAddr(0), 3)).unwrap();
     assert_machine_continue(&continued);
@@ -222,8 +222,8 @@ fn fsm_error_mid_drain_retains_the_completed_prefix() {
             cause: Boom,
         })
     ));
-    assert_eq!(machine.state(), &[2, 3]);
-    assert!(machine.phase() == Phase::P1);
-    assert_eq!(machine.held(), 0);
+    assert_eq!(machine.definition().state(), &[2, 3]);
+    assert!(machine.definition().phase() == Phase::P1);
+    assert_eq!(machine.definition().held(), 0);
 }
 use behavior_actors::Activate;

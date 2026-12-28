@@ -48,6 +48,13 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &WorkerEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddress
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -99,7 +106,7 @@ fn created_worker(
 fn completed_activation(
     startup: StartWorker<Worker, ImmediateStartup>,
 ) -> WorkerStartup<Worker, ImmediateStartup> {
-    let mut future = core::pin::pin!(startup.start());
+    let mut future = core::pin::pin!(startup.start(Instant::now));
     let mut context = Context::from_waker(Waker::noop());
     match future.as_mut().poll(&mut context) {
         Poll::Ready(result) => result,
@@ -161,7 +168,7 @@ pub(crate) fn start_ready_worker(
         .pop()
         .expect("ready proxy reports one initial outcome")
         .into_inner();
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     (worker, outcome)
 }
 

@@ -116,6 +116,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint
     }
+
+    fn address<P>(endpoint: &Endpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        endpoint.address
+    }
 }
 
 struct WorkerProtocol;
@@ -495,7 +502,7 @@ async fn parent_retains_the_exact_capability_and_emits_delivery_only_through_act
     let actions = active
         .on(result)
         .expect("the first committed creation is accepted");
-    let ParentState::Active(retained) = &active.state else {
+    let ParentState::Active(retained) = &active.definition().state else {
         panic!("the exact capability is retained")
     };
     assert_eq!(retained, &actions.sends.inner[0].to);
@@ -542,7 +549,7 @@ fn rejected_creation_retains_no_capability_and_produces_no_effect() {
     assert!(actions.sends.inner.is_empty());
     assert!(actions.creates.is_empty());
     assert!(matches!(
-        active.state,
+        active.definition().state,
         ParentState::Rejected(CreationRejection::InitializationFailed)
     ));
 }

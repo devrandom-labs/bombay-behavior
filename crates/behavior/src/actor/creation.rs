@@ -3,6 +3,7 @@
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
+use std::time::Instant;
 
 use super::addressing::{Address, EndpointAddress, EstablishedActor, EstablishedRecipient};
 use crate::next::Never;
@@ -1009,25 +1010,31 @@ pub enum ChildInputReason {
 /// emitting behavior supplies only `report`. `EventIngress` separately keeps
 /// the concrete child behavior and occurrence in the parent's event type, so
 /// equal nonce representations cannot confuse different child roles.
+///
+/// The interpreter also stamps the report, because a pure transition reads no
+/// clock. The parent may take `at` as a lower bound of the present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildReport<R> {
     /// Creator-local ID of the child that emitted the report.
     pub child: CreationId,
     /// Complete report value transferred by that child.
     pub report: R,
+    /// Monotonic instant read before the report reached its parent.
+    pub at: Instant,
 }
 
 impl<R> ChildReport<R> {
-    /// Attach an established creator-local creation ID to one report.
+    /// Attach an established creator-local creation ID and the instant read by
+    /// the interpreter to one report.
     #[must_use]
-    pub const fn new(child: CreationId, report: R) -> Self {
-        Self { child, report }
+    pub const fn new(child: CreationId, report: R, at: Instant) -> Self {
+        Self { child, report, at }
     }
 }
 
-impl<R> From<(CreationId, crate::ReportToParent<R>)> for ChildReport<R> {
-    fn from((child, request): (CreationId, crate::ReportToParent<R>)) -> Self {
-        Self::new(child, request.into_inner())
+impl<R> From<(CreationId, crate::ReportToParent<R>, Instant)> for ChildReport<R> {
+    fn from((child, request, at): (CreationId, crate::ReportToParent<R>, Instant)) -> Self {
+        Self::new(child, request.into_inner(), at)
     }
 }
 
@@ -1199,6 +1206,12 @@ where
 ///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
 ///         installed.0.clone()
 ///     }
+///     fn address<P>(_: &Endpoint) -> Self
+///     where
+///         P: behavior::Protocol<Addr = Self>,
+///     {
+///         RuntimeAddr
+///     }
 /// }
 /// struct Child;
 /// impl behavior::Protocol for Child {
@@ -1359,6 +1372,12 @@ where
 ///     fn recipient<B>(installed: &Self::Installed<B>) -> Endpoint
 ///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
 ///         installed.0.clone()
+///     }
+///     fn address<P>(_: &Endpoint) -> Self
+///     where
+///         P: behavior::Protocol<Addr = Self>,
+///     {
+///         RuntimeAddr
 ///     }
 /// }
 /// struct CacheWorker;
@@ -2537,6 +2556,14 @@ mod tests {
             B: Behavior<Protocol: Protocol<Addr = Self>>,
         {
             installed.endpoint
+        }
+
+        fn address<P>(_: &TestEndpoint<P>) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            // Every endpoint of this fixture belongs to one actor.
+            TestAddr(0)
         }
     }
 

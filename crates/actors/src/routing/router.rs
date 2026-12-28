@@ -964,7 +964,7 @@ mod tests {
             rejection,
             Err(RouterError::NoEligibleRecipients(11))
         ));
-        assert!(router.recipients().is_empty());
+        assert!(router.definition().recipients().is_empty());
     }
 
     #[test]
@@ -1088,7 +1088,7 @@ mod tests {
             })
         ));
         assert_eq!(
-            router.load_evidence(&one),
+            router.definition().load_evidence(&one),
             Some(LoadEvidence::Observed {
                 version: LoadVersion(2),
                 load: Load(4)
@@ -1285,7 +1285,7 @@ mod tests {
             }) if returned == one
         ));
         assert_eq!(
-            router.member_token_evidence(&one),
+            router.definition().member_token_evidence(&one),
             Some(MemberTokenEvidence::Observed {
                 version: MemberTokenVersion(0),
                 token: MemberToken(11)
@@ -1332,7 +1332,7 @@ mod tests {
             }) if returned == recipient
         ));
         assert_eq!(
-            router.member_token_evidence(&recipient),
+            router.definition().member_token_evidence(&recipient),
             Some(MemberTokenEvidence::Observed {
                 version: MemberTokenVersion(2),
                 token: MemberToken(11),
@@ -1355,7 +1355,7 @@ mod tests {
             assert_eq!(accepted.become_, Step::Continue);
         }
         assert_eq!(
-            router.member_token_evidence(&recipient),
+            router.definition().member_token_evidence(&recipient),
             Some(MemberTokenEvidence::Observed {
                 version: MemberTokenVersion(3),
                 token: MemberToken(22),
@@ -1434,7 +1434,7 @@ mod tests {
             }
             _ => panic!("unavailable reading must return its original allocation"),
         }
-        assert_eq!(router.strategy().current, None);
+        assert_eq!(router.definition().strategy().current, None);
 
         let observed = router
             .receive(
@@ -1445,7 +1445,7 @@ mod tests {
         assert!(observed.sends.is_empty());
         assert!(observed.creates.is_empty());
         assert_eq!(observed.become_, Step::Continue);
-        assert_eq!(router.strategy().current, Some(3));
+        assert_eq!(router.definition().strategy().current, Some(3));
 
         let routed = router
             .receive(MailAddr(9), RouterMessage::Route(42))
@@ -1500,7 +1500,7 @@ mod tests {
                 members: 1,
             })
         ));
-        assert_eq!(router.strategy().selections, 0);
+        assert_eq!(router.definition().strategy().selections, 0);
 
         let rejection = router.receive(MailAddr(9), RouterMessage::Observe(7));
         assert!(matches!(
@@ -1510,6 +1510,6 @@ mod tests {
                 error: 99,
             })
         ));
-        assert_eq!(router.strategy().observations, 0);
+        assert_eq!(router.definition().strategy().observations, 0);
     }
 }

@@ -30,6 +30,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -38,7 +45,7 @@ pub(super) enum SearchRole {
     Replica,
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Account(pub(super) u64);
 
 #[derive(Clone, Debug, Eq, PartialEq)]

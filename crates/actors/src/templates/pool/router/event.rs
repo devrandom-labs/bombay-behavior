@@ -1,5 +1,7 @@
 //! Closed application and worker-runtime inputs for one keyed pool.
 
+use std::time::Instant;
+
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, Births, ChildReport, CreationsSettled,
     EndpointAddress, EventIngress, InjectEvent, Protocol, RecoverEvent, User, UserEvent,
@@ -39,6 +41,37 @@ where
     RestartElapsed(TimerElapsed),
     WorkerShutdownSettled(EstablishedShutdownResolved<W::Protocol>),
     Shutdown(ShutdownRequested),
+}
+
+impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+    KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+where
+    W: Behavior,
+    W::Protocol: Protocol<Msg = Assignment<Job>>,
+    P: StartupPlan,
+    BehaviorAddr<W>: EndpointAddress,
+    <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
+    Job: Send,
+{
+    /// The instant stamped into this input, if it carries one.
+    pub(super) const fn stamped_at(&self) -> Option<Instant> {
+        match self {
+            Self::Command(User { message, .. }) => message.submitted_at(),
+            Self::WorkerInitialization(WorkerInitializationReport::Stopped { stopped, .. })
+            | Self::WorkerStopped(stopped) => Some(stopped.at),
+            Self::WorkerStartupReported(startup) => startup.ready_at(),
+            Self::WorkerCompleted(completion) => Some(completion.at),
+            Self::WorkerCreationsSettled(_)
+            | Self::WorkerInitialization(_)
+            | Self::AssignmentSettled(_)
+            | Self::WorkerPreparationStarted(_)
+            | Self::WorkerPreparationReturned(_)
+            | Self::RestartScheduleSettled(_)
+            | Self::RestartElapsed(_)
+            | Self::WorkerShutdownSettled(_)
+            | Self::Shutdown(_) => None,
+        }
+    }
 }
 
 impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn> UserEvent

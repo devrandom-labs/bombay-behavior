@@ -642,7 +642,7 @@ mod tests {
             stale.sends.replies[0].message,
             PresenceReply::Outcome(PresenceOutcome::Rejected(PresenceError::Stale { .. }))
         ));
-        assert_eq!(s.report().entries.len(), 1);
+        assert_eq!(s.definition().report().entries.len(), 1);
     }
 
     #[test]
@@ -685,7 +685,7 @@ mod tests {
             .unwrap();
         assert!(delayed_duplicate.sends.replies.is_empty());
         assert!(matches!(
-            subject.report().entries[1].phase,
+            subject.definition().report().entries[1].phase,
             PresencePhase::Present {
                 generation: TimerGeneration(1),
                 ..
@@ -752,7 +752,7 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            s.report().entries[0].phase,
+            s.definition().report().entries[0].phase,
             PresencePhase::Present {
                 version: PresenceVersion(1),
                 generation: TimerGeneration(u64::MAX),

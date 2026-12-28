@@ -1867,7 +1867,11 @@ where
                         proxy,
                         replacement,
                     },
-                    ChildReport::new(report.child, crate::ProxyOutcome::Replacement { outcome }),
+                    ChildReport::new(
+                        report.child,
+                        crate::ProxyOutcome::Replacement { outcome },
+                        report.at,
+                    ),
                 )),
             },
             (
@@ -1897,11 +1901,12 @@ where
                         ChildReport::new(
                             report.child,
                             crate::ProxyOutcome::WorkerStopped { worker, stopped },
+                            report.at,
                         ),
                     )),
                 }
             }
-            (member, outcome) => Err((member, ChildReport::new(report.child, outcome))),
+            (member, outcome) => Err((member, ChildReport::new(report.child, outcome, report.at))),
         }
     }
 

@@ -125,7 +125,7 @@ fuzz_target!(|bytes: &[u8]| {
             plan,
             phase,
             awaiting,
-        } = subject.state()
+        } = subject.definition().state()
         {
             assert!(*phase < plan.phases().len());
             assert!(!awaiting.is_empty());

@@ -144,6 +144,7 @@ impl<Target: TimerTarget> OwnedItem for ScheduleAt<Target> {
 
 impl<Target: TimerTarget> SourceAction for ScheduleAt<Target> {
     type Source = Self;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 /// Request scheduling relative to the interpreter's clock.
@@ -151,6 +152,10 @@ impl<Target: TimerTarget> SourceAction for ScheduleAt<Target> {
 /// Constructing this value does not observe a clock. The interpreter resolves
 /// `after` only when it interprets the successful transition that emitted the
 /// request.
+///
+/// An interpreter must not deliver the elapsed timer before `after` has passed
+/// on the monotonic clock. It may deliver it later. A timer's owner relies on
+/// this to conclude that a deadline has been reached without reading a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduleAfter<Target: TimerTarget> {
     pub id: Target,
@@ -205,6 +210,7 @@ impl<Target: TimerTarget> OwnedItem for ScheduleAfter<Target> {
 
 impl<Target: TimerTarget> SourceAction for ScheduleAfter<Target> {
     type Source = Self;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 /// An elapsed generation returned to the request's exact typed ingress.

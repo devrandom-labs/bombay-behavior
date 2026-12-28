@@ -666,25 +666,25 @@ where
     }
 }
 
-pub(in crate::templates) enum MemberState<W, P, Job, WorkerResult, Customer>
+pub(in crate::templates) enum MemberState<W, P, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     Creating(CreatingWorker<W, P>),
-    Worker(Worker<W, P, AssignedJob<Job, Customer, WorkerResult, BehaviorAddr<W>>>),
+    Worker(Worker<W, P, AssignedJob<Retained, Customer, WorkerResult, BehaviorAddr<W>>>),
     Recovering(RecoveringWorker<W, P>),
     Retired,
 }
 
-pub(in crate::templates) struct Member<Role, W, P, Job, WorkerResult, Customer>
+pub(in crate::templates) struct Member<Role, W, P, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) role: RoleName<Role>,
     pub(in crate::templates) recoveries: RecoveryCount,
-    pub(in crate::templates) state: MemberState<W, P, Job, WorkerResult, Customer>,
+    pub(in crate::templates) state: MemberState<W, P, Retained, WorkerResult, Customer>,
 }
 
 pub(in crate::templates) enum WorkerStartupCustody<W, P>
@@ -1427,7 +1427,7 @@ where
             let startup = match &outcome {
                 WorkerStartupOutcome::Started => Some(WorkerStartupCustody::Starting(expected)),
                 WorkerStartupOutcome::StartRejected { .. }
-                | WorkerStartupOutcome::Ready(_)
+                | WorkerStartupOutcome::Ready { .. }
                 | WorkerStartupOutcome::Rejected(_) => None,
             };
             workers.insert(
@@ -1542,65 +1542,66 @@ where
     Err((workers, settlement))
 }
 
-pub(in crate::templates) struct MemberRetirement<Role, W, P, Job, Customer, WorkerResult>
+pub(in crate::templates) struct MemberRetirement<Role, W, P, Retained, Customer, WorkerResult>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) member: RetiringWorker<Role, W, P>,
     pub(in crate::templates) request: Option<ShutdownEstablished<StopOnShutdown<W>, Here>>,
-    pub(in crate::templates) custody: RetirementReturns<W, P, Job, Customer, WorkerResult>,
+    pub(in crate::templates) custody: RetirementReturns<W, P, Retained, Customer, WorkerResult>,
 }
 
-pub(in crate::templates) enum RetirementReturns<W, P, Job, Customer, WorkerResult>
+pub(in crate::templates) enum RetirementReturns<W, P, Retained, Customer, WorkerResult>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     NoTransfer,
-    Assignment(AssignmentShutdown<Job, Customer, WorkerResult, BehaviorAddr<W>>),
+    Assignment(AssignmentShutdown<Retained, Customer, WorkerResult, BehaviorAddr<W>>),
     Replacement(PendingWorkerReplacement<W, P>),
 }
 
-pub(in crate::templates) enum WorkerCreationAdmission<Role, W, P, Job, WorkerResult, Customer>
+pub(in crate::templates) enum WorkerCreationAdmission<Role, W, P, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     Initializing {
-        member: Member<Role, W, P, Job, WorkerResult, Customer>,
+        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
         request: InitializeWorker<W, P>,
     },
     Rejected {
-        member: Member<Role, W, P, Job, WorkerResult, Customer>,
+        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
         role: RoleName<Role>,
         rejection: WorkerCreationRejection<W>,
         startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     Unrelated {
-        member: Member<Role, W, P, Job, WorkerResult, Customer>,
+        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
     },
 }
 
 /// Progress of one member after an exact startup report.
-pub(in crate::templates) enum WorkerStartupAdmission<Role, W, P, Job, WorkerResult, Customer>
+pub(in crate::templates) enum WorkerStartupAdmission<Role, W, P, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     /// The runtime began the authorized startup.
-    Starting(Member<Role, W, P, Job, WorkerResult, Customer>),
+    Starting(Member<Role, W, P, Retained, WorkerResult, Customer>),
     /// Startup finished and the member is ready for its first job.
     Ready {
-        member: Member<Role, W, P, Job, WorkerResult, Customer>,
+        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
         /// Recovery that admitted this worker; absent for an initial worker.
         recovery: Option<RecoveryOrdinal>,
     },
 }
 
-impl<Role, W, P, Job, WorkerResult, Customer> Member<Role, W, P, Job, WorkerResult, Customer>
+impl<Role, W, P, Retained, WorkerResult, Customer>
+    Member<Role, W, P, Retained, WorkerResult, Customer>
 where
     W: Behavior + behavior::BehaviorBase,
     P: StartupPlan,
@@ -1904,7 +1905,7 @@ where
     pub(in crate::templates) fn admit_creation(
         self,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
-    ) -> WorkerCreationAdmission<Role, W, P, Job, WorkerResult, Customer> {
+    ) -> WorkerCreationAdmission<Role, W, P, Retained, WorkerResult, Customer> {
         let Self {
             role,
             recoveries,
@@ -2043,7 +2044,7 @@ where
         self,
         input: WorkerStartup<W, P>,
     ) -> Result<
-        WorkerStartupAdmission<Role, W, P, Job, WorkerResult, Customer>,
+        WorkerStartupAdmission<Role, W, P, Retained, WorkerResult, Customer>,
         (Self, WorkerStartup<W, P>),
     > {
         let Self {
@@ -2139,7 +2140,7 @@ where
     pub(in crate::templates) fn shutdown(
         self,
         shutdown: Option<ShutdownId>,
-    ) -> MemberRetirement<Role, W, P, Job, Customer, WorkerResult>
+    ) -> MemberRetirement<Role, W, P, Retained, Customer, WorkerResult>
     where
         <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
     {
@@ -2446,6 +2447,7 @@ pub(in crate::templates) fn ordered_creation_positions(
 #[cfg(test)]
 mod startup_correlation {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use behavior::{
         ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, CreationSequence,
@@ -2485,6 +2487,13 @@ mod startup_correlation {
             B: Behavior<Protocol: Protocol<Addr = Self>>,
         {
             *installed
+        }
+
+        fn address<P>(endpoint: &StartupEndpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            StartupAddress(endpoint.0)
         }
     }
 
@@ -2622,7 +2631,7 @@ mod startup_correlation {
                 },
             }),
         };
-        let input = foreign.start().await;
+        let input = foreign.start(Instant::now).await;
         let admission = member.admit_startup(input);
         drop(original);
         let Err((returned_member, returned_input)) = admission else {
@@ -2778,6 +2787,13 @@ pub(in crate::templates) mod startup_pool_correlation {
             B: Behavior<Protocol: Protocol<Addr = Self>>,
         {
             *installed
+        }
+
+        fn address<P>(endpoint: &StartupEndpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            StartupAddress(endpoint.0)
         }
     }
 

@@ -53,6 +53,13 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &WorkerEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddress
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -101,12 +108,12 @@ async fn ready_proxy() -> (Active<StableProxy<Worker, ImmediateStartup>>, Creati
     assert!(started.sends.owner_outcomes.is_empty());
 
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|_| panic!("worker startup makes the proxy ready"));
     assert!(matches!(ready.become_, Step::Continue));
     assert_eq!(ready.sends.owner_outcomes.len(), 1);
 
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     (proxy, id)
 }
 
@@ -260,7 +267,7 @@ fn initialization_shutdown_accepts_every_arrival_order() {
         let terminal = admit_initialization_shutdown(&mut proxy, terminal)
             .unwrap_or_else(|_| panic!("the final exact input closes the proxy"));
 
-        assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+        assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
         assert!(matches!(terminal.become_, Step::Stop(_)));
     }
 }
@@ -373,7 +380,7 @@ async fn activation_shutdown_waiting_for_start_accepts_every_lawful_arrival_orde
         let (mut proxy, worker, startup) = activating_proxy();
         let shutdown = begin_shutdown(&mut proxy);
         let started = startup.started();
-        let ready = startup.start().await;
+        let ready = startup.start(Instant::now).await;
         let mut inputs = BTreeMap::from([
             (
                 ActivationStarted,
@@ -410,7 +417,7 @@ async fn activation_shutdown_waiting_for_start_accepts_every_lawful_arrival_orde
         let terminal = admit_activation_shutdown(&mut proxy, terminal)
             .unwrap_or_else(|_| panic!("the final exact input closes the proxy"));
 
-        assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+        assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
         assert!(matches!(terminal.become_, Step::Stop(_)));
     }
 }
@@ -433,7 +440,7 @@ async fn activation_shutdown_running_accepts_every_arrival_order() {
             .unwrap_or_else(|_| panic!("worker startup starts"));
         assert!(matches!(started.become_, Step::Continue));
         let shutdown = begin_shutdown(&mut proxy);
-        let ready = startup.start().await;
+        let ready = startup.start(Instant::now).await;
         let mut inputs = BTreeMap::from([
             (ActivationReady, ActivationShutdownEvent::Activation(ready)),
             (
@@ -466,7 +473,7 @@ async fn activation_shutdown_running_accepts_every_arrival_order() {
         let terminal = admit_activation_shutdown(&mut proxy, terminal)
             .unwrap_or_else(|_| panic!("the final exact input closes the proxy"));
 
-        assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+        assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
         assert!(matches!(terminal.become_, Step::Stop(_)));
     }
 }
@@ -506,7 +513,7 @@ fn never_started_proxy_stops_without_runtime_work() {
         .on(ProxyControl::shutdown())
         .unwrap_or_else(|_| panic!("an empty proxy stops immediately"));
 
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(stopped.become_, Step::Stop(_)));
     assert!(stopped.sends.worker_shutdowns.is_empty());
 }
@@ -521,7 +528,7 @@ fn a_non_integer_runtime_route_does_not_enter_proxy_creation() {
         .on(ProxyControl::start(Worker(1)))
         .unwrap_or_else(|_| panic!("worker admission emits one creation"));
 
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert_eq!(creating.creates.len(), 1);
     let creation = creating
         .creates
@@ -547,7 +554,7 @@ fn namespace_rejection_returns_the_worker_and_closes_initial_start() {
         }))
         .unwrap_or_else(|_| panic!("namespace rejection is a total transition"));
 
-    assert_eq!(proxy.phase(), ProxyPhase::EmptyInitial);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::EmptyInitial);
     let outcome = rejected
         .sends
         .owner_outcomes
@@ -582,7 +589,7 @@ fn namespace_rejection_returns_the_worker_and_closes_initial_start() {
     let stopped = proxy
         .on(ProxyControl::shutdown())
         .unwrap_or_else(|_| panic!("an initial-empty proxy stops immediately"));
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(stopped.become_, Step::Stop(_)));
     assert!(stopped.sends.worker_shutdowns.is_empty());
 }
@@ -595,13 +602,13 @@ async fn shutdown_result_then_worker_stop_closes_the_proxy() {
         .on(EstablishedShutdownResolved::accepted(shutdown))
         .unwrap_or_else(|_| panic!("the exact shutdown result is accepted"));
 
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(waiting.become_, Step::Continue));
 
     let stopped = proxy
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
         .unwrap_or_else(|_| panic!("the exact worker stop is accepted"));
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(stopped.become_, Step::Stop(_)));
 }
 
@@ -613,13 +620,13 @@ async fn worker_stop_then_shutdown_result_closes_the_proxy() {
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
         .unwrap_or_else(|_| panic!("the exact worker stop is accepted"));
 
-    assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
     assert!(matches!(waiting.become_, Step::Continue));
 
     let stopped = proxy
         .on(EstablishedShutdownResolved::accepted(shutdown))
         .unwrap_or_else(|_| panic!("the exact shutdown result is accepted"));
-    assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
     assert!(matches!(stopped.become_, Step::Stop(_)));
 }
 
@@ -687,7 +694,7 @@ async fn replacement_report_waits_for_the_predecessor_shutdown_result() {
         .unwrap_or_else(|_| panic!("successor startup starts"));
     assert!(started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|_| panic!("successor becomes ready"));
 
     assert!(ready.sends.owner_outcomes.is_empty());

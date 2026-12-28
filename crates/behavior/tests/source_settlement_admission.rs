@@ -66,6 +66,7 @@ impl ActionItem for ProxyOperation {
 
 impl SourceAction for ProxyOperation {
     type Source = ProxyOwner;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +120,7 @@ impl ActionItem for AssignmentDelivery {
 
 impl SourceAction for AssignmentDelivery {
     type Source = PoolOwner;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 enum SystemEvent {

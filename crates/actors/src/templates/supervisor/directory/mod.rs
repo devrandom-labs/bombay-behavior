@@ -1493,8 +1493,8 @@ where
                     },
                 );
                 match initial {
-                    Some(InitialProxyReport { outcome, stopped }) => self.accept_proxy_report(
-    ChildReport::new(creation, ProxyOutcome::Initial { outcome }), stopped,
+                    Some(InitialProxyReport { outcome, at, stopped }) => self.accept_proxy_report(
+    ChildReport::new(creation, ProxyOutcome::Initial { outcome }, at), stopped,
 ),
                     None => Ok(Actions::cont()),
                 }
@@ -1876,8 +1876,9 @@ where
                         self.reject_start_reports(creation, initial, &mut requests.diagnostics);
                     }
                     if let Some((worker, stopped)) = departure {
+                        let at = stopped.at;
                         requests.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
-                            DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, ProxyOutcome::WorkerStopped { worker, stopped }) },
+                            DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, ProxyOutcome::WorkerStopped { worker, stopped }, at) },
                         )));
                     }
                     work
@@ -2299,7 +2300,7 @@ where
         report: ChildReport<ProxyOutcome<Worker, Plan>>,
         initial_stop: Option<(crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
     ) -> BehaviorActed<Self> {
-        let child = report.child;
+        let (child, at) = (report.child, report.at);
         let Some((key, mut entry)) = self.take_proxy_entry(child) else {
             let mut requests = DynamicSupervisorRequests::empty();
             requests.diagnostics = InterpreterRequests::one(
@@ -2322,12 +2323,12 @@ where
             _ => None,
         };
         let outcome = match (pending, report.report) {
-            (Some(pending), outcome @ (ProxyOutcome::Initial { .. } | ProxyOutcome::WorkerStopped { .. })) => return match pending.retain_report(outcome) {
+            (Some(pending), outcome @ (ProxyOutcome::Initial { .. } | ProxyOutcome::WorkerStopped { .. })) => return match pending.retain_report(outcome, at) {
                 Ok(()) => {
                     self.services.insert(key, entry);
                     Ok(Actions::cont())
                 }
-                Err(outcome) => self.reject_proxy_report(key, entry, ChildReport::new(child, outcome)),
+                Err(outcome) => self.reject_proxy_report(key, entry, ChildReport::new(child, outcome, at)),
             },
             (_, outcome) => outcome,
         };
@@ -2505,7 +2506,7 @@ where
                                     operation: proxy_operation,
                                 },
                             },
-                            ChildReport::new(child, ProxyOutcome::Replacement { outcome }),
+                            ChildReport::new(child, ProxyOutcome::Replacement { outcome }, at),
                         );
                     }
                     _ => {}
@@ -2577,7 +2578,7 @@ where
                                     operation: proxy_operation,
                                 },
                             },
-                            ChildReport::new(child, ProxyOutcome::Replacement { outcome }),
+                            ChildReport::new(child, ProxyOutcome::Replacement { outcome }, at),
                         );
                     }
                 };
@@ -2662,7 +2663,7 @@ where
                                     stopped,
                                 }),
                             },
-                            ChildReport::new(child, outcome),
+                            ChildReport::new(child, outcome, at),
                         );
                     }
                 }
@@ -2740,7 +2741,7 @@ where
                 let mut requests = DynamicSupervisorRequests::empty();
                 requests.diagnostics = InterpreterRequests::one(self.diagnostics.action(
                     DynamicDiagnostic::RejectedProxyOutcome {
-                        report: ChildReport::new(child, outcome),
+                        report: ChildReport::new(child, outcome, at),
                     },
                 ));
                 Ok(Actions::send(requests))
@@ -2813,11 +2814,14 @@ where
         initial: Option<InitialProxyReport<Worker, Plan>>,
         diagnostics: &mut InterpreterRequests<DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>>,
     ) {
-        if let Some(InitialProxyReport { outcome, stopped }) = initial {
-            let stopped = stopped.map(|(worker, stopped)| ProxyOutcome::WorkerStopped { worker, stopped });
-            for outcome in [Some(ProxyOutcome::Initial { outcome }), stopped].into_iter().flatten() {
+        if let Some(InitialProxyReport { outcome, at, stopped }) = initial {
+            let stopped = stopped.map(|(worker, stopped)| {
+                let at = stopped.at;
+                (ProxyOutcome::WorkerStopped { worker, stopped }, at)
+            });
+            for (outcome, at) in [Some((ProxyOutcome::Initial { outcome }, at)), stopped].into_iter().flatten() {
                 diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
-                    DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, outcome) },
+                    DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, outcome, at) },
                 )));
             }
         }

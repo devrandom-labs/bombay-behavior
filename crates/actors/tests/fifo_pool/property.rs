@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::time::Instant;
 
 use behavior::{
     ActionItemResult, ChildReport, CreationId, ItemSettlement, MessageProtocol, Never, Recipient,
@@ -11,8 +12,8 @@ use behavior_actors::pool::queue::{
     QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Interruption, JobId,
-    PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, FailOnInterruption,
+    JobId, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::ImmediateStartup;
 use behavior_actors::{Active, ReplyDelivery};
@@ -349,7 +350,17 @@ enum DeliveryCustody {
 
 struct PoolWitness {
     pool: Active<
-        FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, MixedReplies>,
+        FifoPool<
+            Role,
+            SearchWorker,
+            ImmediateStartup,
+            Never,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            FailOnInterruption,
+        >,
     >,
     worker: CreationId,
     delivery: DeliveryCustody,
@@ -358,7 +369,7 @@ struct PoolWitness {
 }
 
 impl PoolWitness {
-    fn new(ready: ReadySearchPool<Never>, foreign_job: JobId) -> Self {
+    fn new(ready: ReadySearchPool<Never, FailOnInterruption>, foreign_job: JobId) -> Self {
         Self {
             pool: ready.pool,
             worker: ready.workers[0],
@@ -388,7 +399,12 @@ impl PoolWitness {
                 let acted = pool
                     .receive(
                         RuntimeAddr(7),
-                        FifoCommand::submit(SubmissionId::new(submission), payload, customer),
+                        FifoCommand::submit(
+                            SubmissionId::new(submission),
+                            payload,
+                            customer,
+                            Admission::at(Instant::now()),
+                        ),
                     )
                     .map_err(|error| TestCaseError::fail(format!("submission failed: {error}")))?;
                 (delivery, acted)
@@ -434,6 +450,7 @@ impl PoolWitness {
                     .on(ChildReport::new(
                         worker,
                         assignment.complete(result).into_inner(),
+                        Instant::now(),
                     ))
                     .map_err(|error| {
                         TestCaseError::fail(format!("early completion failed: {error}"))
@@ -446,6 +463,7 @@ impl PoolWitness {
                     .on(ChildReport::new(
                         worker,
                         assignment.complete(result).into_inner(),
+                        Instant::now(),
                     ))
                     .map_err(|error| TestCaseError::fail(format!("completion failed: {error}")))?;
                 (DeliveryCustody::Available, acted)
@@ -574,7 +592,7 @@ impl PoolWitness {
                             payload,
                         }
                     }
-                    FifoOutcomeKind::ReturnedAssigned => {
+                    FifoOutcomeKind::ReturnedAssigned | FifoOutcomeKind::AssignedFailed => {
                         return Err(TestCaseError::fail(
                             "operating queue sequence returned assigned work",
                         ));
@@ -698,13 +716,13 @@ proptest! {
         let ready = runtime.block_on(ready_search_pool(
             super::OrderedRoles::single(Role::Search),
             BacklogCapacity::new(BACKLOG_MAXIMUM),
-            Interruption::Fail,
+            FailOnInterruption,
             PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         ));
         let mut foreign_ready = runtime.block_on(ready_search_pool(
             super::OrderedRoles::single(Role::Search),
             BacklogCapacity::new(1),
-            Interruption::Fail,
+            FailOnInterruption,
             PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         ));
         let foreign_customer = Recipient::<
@@ -714,7 +732,7 @@ proptest! {
             .pool
             .receive(
                 RuntimeAddr(7),
-                FifoCommand::submit(SubmissionId::new(1), 99, foreign_customer),
+                FifoCommand::submit(SubmissionId::new(1), 99, foreign_customer, Admission::at(Instant::now())),
             )
             .unwrap_or_else(|error| panic!("foreign pool submission failed: {error}"));
         let mut foreign_outcomes = foreign_submitted.sends.customer_outcomes.into_deliveries();

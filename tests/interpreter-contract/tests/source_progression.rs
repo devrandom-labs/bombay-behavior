@@ -40,6 +40,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(endpoint: &u64) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(*endpoint)
+    }
 }
 
 struct Child(Box<str>);
@@ -176,6 +183,7 @@ impl ActionItem for ReplyRequest {
 
 impl SourceAction for ReplyRequest {
     type Source = ReplySource;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 struct ReturnEvent(ActionItemResult<ReplyRequest>);

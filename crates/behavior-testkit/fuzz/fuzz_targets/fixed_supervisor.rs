@@ -1,6 +1,7 @@
 //! Current one-role FixedSupervisor setup backed by its actual StableProxy.
 
 use core::convert::Infallible;
+use std::time::Instant;
 
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
@@ -31,8 +32,18 @@ pub(crate) struct ReadySupervisor<Source>
 where
     Source: WorkerSource<Role, Worker, ImmediateStartup>,
 {
-    pub(crate) supervisor:
-        Active<FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible, MixedReplies, MixedReplies>>,
+    pub(crate) supervisor: Active<
+        FixedSupervisor<
+            Role,
+            Worker,
+            ImmediateStartup,
+            Source,
+            Infallible,
+            Infallible,
+            MixedReplies,
+            MixedReplies,
+        >,
+    >,
     pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
     pub(crate) proxy_id: CreationId,
     pub(crate) worker: WorkerAttempt,
@@ -80,7 +91,9 @@ where
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
-    ).status_by_address().capabilities_by_address()
+    )
+    .status_by_address()
+    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker is prepared"))
     .initialize()
@@ -126,7 +139,7 @@ where
         .unwrap_or_else(|_| panic!("the exact initial proxy input is accepted"));
     assert!(matches!(accepted.become_, Step::Continue));
     let opened = supervisor
-        .on(ChildReport::new(proxy_id, ready))
+        .on(ChildReport::new(proxy_id, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact proxy outcome opens the roster"));
     assert!(matches!(opened.become_, Step::Continue));
 

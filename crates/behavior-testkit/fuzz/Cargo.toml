@@ -13,8 +13,8 @@ cargo-fuzz = true
 [dependencies]
 behavior-actors = { package = "bombay-behavior-actors", path = "../../../crates/actors" }
 behavior-core = { package = "bombay-behavior", path = "../../../crates/behavior" }
-libfuzzer-sys = "0.4"
-tokio = { version = "1.47", features = ["rt", "time"] }
+libfuzzer-sys = "0.4.13"
+tokio = { version = "1.55.1", features = ["rt", "time"] }
 
 [[bin]]
 name = "stable_proxy_shutdown_sequences"

@@ -149,7 +149,7 @@ mod tests {
             assert!(subscribed.creates.is_empty());
             assert_eq!(subscribed.become_, behavior::Step::Continue);
         }
-        assert!(topic.subscribers() == [one, two]);
+        assert!(topic.definition().subscribers() == [one, two]);
         let published = topic
             .receive(MailAddr(9), TopicMessage::Publish(7))
             .unwrap();
@@ -160,7 +160,7 @@ mod tests {
         assert!(unsubscribed.sends.is_empty());
         assert!(unsubscribed.creates.is_empty());
         assert_eq!(unsubscribed.become_, behavior::Step::Continue);
-        assert!(topic.subscribers() == [two]);
+        assert!(topic.definition().subscribers() == [two]);
     }
 
     #[test]

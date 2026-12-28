@@ -814,6 +814,12 @@ pub struct ShutdownId(pub u64);
 ///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
 ///         installed.0.clone()
 ///     }
+///     fn address<P>(_: &Endpoint) -> Self
+///     where
+///         P: behavior::Protocol<Addr = Self>,
+///     {
+///         RuntimeAddr(0)
+///     }
 /// }
 /// struct Worker;
 /// impl behavior::Protocol for Worker { type Addr = RuntimeAddr; type Msg = (); }

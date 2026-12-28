@@ -229,7 +229,7 @@ fn attribute_preserves_normal_methods_and_exact_actions() {
     let initialized = counter.initialize().unwrap();
     let mut counter = initialized.behavior;
     let actions = counter.receive(MailAddr(7), 4).unwrap();
-    assert_eq!(counter.total, 5);
+    assert_eq!(counter.definition().total, 5);
     assert_eq!(actions.sends[0].message, 5);
     assert_eq!(actions.sends[0].to, Recipient::global(MailAddr(7)));
 }
@@ -240,6 +240,6 @@ fn attribute_preserves_impl_generics_and_where_clause() {
     let initialized = generic.initialize().unwrap();
     let mut generic = initialized.behavior;
     let actions = generic.receive(MailAddr(3), 11).unwrap();
-    assert_eq!(generic.last, Some(11));
+    assert_eq!(generic.definition().last, Some(11));
     assert_eq!(actions.sends[0].message, 11);
 }

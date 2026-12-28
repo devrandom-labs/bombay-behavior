@@ -77,9 +77,9 @@ fn refused_deposit_returns_its_original_sender_and_payload() {
     };
     assert_eq!(payload.as_ptr(), original);
     assert_eq!(&*payload, &[11, 13]);
-    assert_eq!(account.phase(), Phase::Open);
-    assert_eq!(account.held(), 0);
-    assert!(account.state().deposits.is_empty());
+    assert_eq!(account.definition().phase(), Phase::Open);
+    assert_eq!(account.definition().held(), 0);
+    assert!(account.definition().state().deposits.is_empty());
 }
 
 #[test]
@@ -102,9 +102,9 @@ fn later_refusal_preserves_the_completed_deposit() {
     let refusal = account
         .receive(MailAddr(47), Command::Open)
         .expect_err("the middle input refuses after the first deposit");
-    assert_eq!(account.state().deposits, [29]);
-    assert_eq!(account.phase(), Phase::Open);
-    assert_eq!(account.held(), 1);
+    assert_eq!(account.definition().state().deposits, [29]);
+    assert_eq!(account.definition().phase(), Phase::Open);
+    assert_eq!(account.definition().held(), 1);
     assert_eq!(refusal.event.from, MailAddr(31));
     assert_eq!(refusal.cause, Refusal);
     let Command::Refuse(amounts) = refusal.event.message else {
@@ -284,9 +284,9 @@ fn direct_refusal_keeps_actual_mutations_and_the_original_input() {
     };
     assert_eq!(amounts.as_ptr(), original);
     assert_eq!(&*amounts, &[149]);
-    assert_eq!(account.state().deposits, [149]);
-    assert_eq!(account.phase(), Phase::Open);
-    assert_eq!(account.held(), 0);
+    assert_eq!(account.definition().state().deposits, [149]);
+    assert_eq!(account.definition().phase(), Phase::Open);
+    assert_eq!(account.definition().held(), 0);
 }
 
 #[test]

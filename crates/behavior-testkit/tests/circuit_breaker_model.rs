@@ -375,7 +375,7 @@ fn exercise(instructions: Vec<Instruction>) {
             }
             _ => panic!("circuit command acceptance differs from the expected trace"),
         }
-        assert_stage(breaker.phase(), oracle.stage);
+        assert_stage(breaker.definition().phase(), oracle.stage);
     }
 }
 

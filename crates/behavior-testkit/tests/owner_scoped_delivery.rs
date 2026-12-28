@@ -51,6 +51,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &Endpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.id)
+    }
 }
 
 struct Worker;

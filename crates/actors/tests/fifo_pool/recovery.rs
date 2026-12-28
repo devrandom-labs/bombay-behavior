@@ -15,10 +15,10 @@ use super::{WorkerInitializationOutcome, created_worker};
 use std::time::{Duration, Instant};
 
 use super::{
-    BacklogCapacity, ChildStopped, DiagnosticAction, Exit, FallibleSearchSource, FifoCommand,
-    FifoEvent, InterpreterFault, Interruption, ItemSettlement, OrderedRoles, PoolFailureReaction,
-    PoolRecovery, ReadySearchPool, RestartLimit, RestartRelease, Role, RuntimeAddr,
-    SearchSourceRejection, SearchWorker, SearchWorkerRejection, SettledItem, Step,
+    BacklogCapacity, ChildStopped, DiagnosticAction, Exit, FailOnInterruption,
+    FallibleSearchSource, FifoCommand, FifoEvent, InterpreterFault, ItemSettlement, OrderedRoles,
+    PoolFailureReaction, PoolRecovery, ReadySearchPool, RestartLimit, RestartRelease, Role,
+    RuntimeAddr, SearchSourceRejection, SearchWorker, SearchWorkerRejection, SettledItem, Step,
     WorkerSubmission, ready_search_pool,
 };
 
@@ -91,7 +91,7 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                 } = ready_search_pool(
                     roles,
                     BacklogCapacity::new(0),
-                    Interruption::Fail,
+                    FailOnInterruption,
                     PoolRecovery::permanent(
                         FallibleSearchSource,
                         RecoveryPolicy {
@@ -259,7 +259,8 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
                 },
             ),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -347,7 +348,7 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(activation_started.sends.restart_schedules.len(), 0);
     assert_eq!(activation_started.sends.worker_shutdowns.len(), 0);
     assert_eq!(activation_started.sends.diagnostics.len(), 0);
-    let active = startup.start().await;
+    let active = startup.start(Instant::now).await;
     let activated = pool
         .on(active)
         .unwrap_or_else(|error| panic!("activate: {error}"));

@@ -729,7 +729,7 @@ async fn stashing_is_local_state_and_replay() {
     let released = behavior.transition(User::user(MailAddr(1), 0)).unwrap();
     assert_no_vec_effects!(released, Step::Continue);
     assert_eq!(behavior.base().0, vec![0]);
-    assert_eq!(behavior.held(), 1);
+    assert_eq!(behavior.definition().held(), 1);
 }
 
 #[tokio::test]
@@ -768,7 +768,7 @@ async fn fsm_is_receive_plus_become_policy() {
         .transition(User::user(MailAddr(0), Message::Ready))
         .unwrap();
     assert_no_vec_effects!(ready, Step::Continue);
-    assert_eq!(machine.state(), &[3]);
+    assert_eq!(machine.definition().state(), &[3]);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -820,7 +820,7 @@ fn stash_accepts_an_infallible_machine_and_preserves_both_queues() {
             .expect("both owners retain their own work");
         assert_no_vec_effects!(actions, Step::Continue);
     }
-    assert_eq!(stash.held(), 2);
+    assert_eq!(stash.definition().held(), 2);
     assert_eq!(stash.base().held(), 1);
     assert_eq!(stash.base().phase(), Phase::Closed);
     assert_eq!(stash.base().state(), &[]);
@@ -828,7 +828,7 @@ fn stash_accepts_an_infallible_machine_and_preserves_both_queues() {
         .transition(User::user(MailAddr(2), Parcel::Release))
         .expect("both owned queues replay without failure");
     assert_no_vec_effects!(released, Step::Continue);
-    assert_eq!(stash.held(), 0);
+    assert_eq!(stash.definition().held(), 0);
     assert_eq!(stash.base().held(), 0);
     assert_eq!(stash.base().phase(), Phase::Open);
     assert_eq!(stash.base().state(), &[3, 5, 7]);
@@ -1065,7 +1065,7 @@ async fn stash_release_delivers_the_trigger_then_drains_the_held_fifo() {
     assert_no_vec_effects!(released, Step::Continue);
     assert_eq!(behavior.base().received, [2, 1]);
     assert_eq!(behavior.base().admission, StashAdmission::Accepting);
-    assert_eq!(behavior.held(), 0);
+    assert_eq!(behavior.definition().held(), 0);
 }
 
 #[tokio::test]
@@ -1090,11 +1090,11 @@ async fn stash_replay_preserves_fifo_and_selectively_retains_ineligible_input() 
     assert_no_vec_effects!(released, Step::Continue);
     assert_eq!(behavior.base().received, [2, 1, 3]);
     assert_eq!(behavior.base().admission, StashAdmission::Accepting);
-    assert_eq!(behavior.held(), 1);
+    assert_eq!(behavior.definition().held(), 1);
     let replayed = behavior.transition(User::user(MailAddr(0), 2)).unwrap();
     assert_no_vec_effects!(replayed, Step::Continue);
     assert_eq!(behavior.base().received, [2, 1, 3, 2]);
-    assert_eq!(behavior.held(), 1);
+    assert_eq!(behavior.definition().held(), 1);
 }
 
 #[tokio::test]
@@ -1119,7 +1119,7 @@ async fn stash_replay_stop_preserves_the_unread_held_tail() {
     assert_no_vec_effects!(stopped, Step::Stop(_));
     assert_eq!(behavior.base().received, [2, 1, 0]);
     assert_eq!(behavior.base().admission, StashAdmission::Accepting);
-    assert_eq!(behavior.held(), 1);
+    assert_eq!(behavior.definition().held(), 1);
 }
 
 fn continue_on_death(
@@ -1186,8 +1186,8 @@ async fn fsm_preserves_direct_stop_and_does_not_drain_on_stay() {
         .transition(User::user(MailAddr(0), MutationMessage::Stay))
         .unwrap();
     assert_no_vec_effects!(stayed, Step::Continue);
-    assert_eq!(*machine.state(), 1);
-    assert_eq!(machine.held(), 1);
+    assert_eq!(*machine.definition().state(), 1);
+    assert_eq!(machine.definition().held(), 1);
     let stopped = machine
         .transition(User::user(MailAddr(0), MutationMessage::Stop))
         .unwrap();

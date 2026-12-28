@@ -57,7 +57,7 @@ fn initialized_behavior_processes_mailbox_events() {
     assert_eq!(actions.sends[0].message, 7);
     assert!(actions.creates.is_empty());
     assert!(matches!(actions.become_, Step::Continue));
-    assert_eq!(recorder.seen, [(peer, 7)]);
+    assert_eq!(recorder.definition().seen, [(peer, 7)]);
 }
 
 proptest! {

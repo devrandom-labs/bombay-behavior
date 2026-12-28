@@ -25,8 +25,9 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
 use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedEvent, KeyedPool};
 use behavior_actors::pool::{
-    AssignWorker, Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction,
-    PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy, SubmissionId, pool_worker,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, FailOnInterruption,
+    PoolFailureReaction, PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
+    SubmissionId, pool_worker,
 };
 use behavior_actors::worker::{
     InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartWorker,
@@ -83,9 +84,16 @@ impl EndpointAddress for RuntimeAddr {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Role {
     Search,
     Index,
@@ -166,6 +174,7 @@ enum Published {
     Admitted(Role, u32),
     Restarted(Role, u32),
     Retired(Role),
+    Evicted(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +192,7 @@ fn read(lifecycle: &PoolLifecycle<Role>) -> Published {
             Published::Restarted(*role, recovery.get())
         }
         PoolLifecycleEvent::RoleRetired { role } => Published::Retired(*role),
+        PoolLifecycleEvent::BindingEvicted { generation } => Published::Evicted(generation.get()),
     }
 }
 
@@ -413,6 +423,7 @@ type Fifo<Route> = FifoPool<
     u8,
     u16,
     MixedReplies,
+    FailOnInterruption,
     Route,
 >;
 
@@ -426,6 +437,7 @@ type Keyed<Route> = KeyedPool<
     Role,
     u8,
     u16,
+    FailOnInterruption,
     Route,
 >;
 
@@ -438,8 +450,8 @@ macro_rules! running_pools {
                         FifoCommand::submit(
                             SubmissionId::new(submission),
                             5,
-                            Recipient::global(CUSTOMER),
-                        )
+                            Recipient::global(CUSTOMER), Admission::at(Instant::now()),
+)
                     };
                     let actions =
                         apply_input!(self, FifoEvent, submit, FifoCommand::shutdown(), input);
@@ -454,8 +466,8 @@ macro_rules! running_pools {
                             SubmissionId::new(submission),
                             role,
                             5,
-                            Recipient::global(CUSTOMER),
-                        )
+                            Recipient::global(CUSTOMER), Admission::at(Instant::now()),
+)
                     };
                     let actions =
                         apply_input!(self, KeyedEvent, submit, KeyedCommand::shutdown(), input);
@@ -527,12 +539,15 @@ fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker, SearchStartup> {
     WorkerSubmission::with_startup(SearchWorker, SearchStartup)
 }
 
-fn fifo_config(recovery: PoolRecovery<SearchSource>) -> queue::Config<SearchSource, Infallible> {
+fn fifo_config(
+    recovery: PoolRecovery<SearchSource>,
+) -> queue::Config<SearchSource, Infallible, FailOnInterruption> {
     queue::Config {
         startup: one_startup(),
         recovery,
         backlog: BacklogCapacity::new(4),
-        interruption: Interruption::Fail,
+        dwell: None,
+        interruption: FailOnInterruption,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         diagnostics: DiagnosticDisposition::terminate(),
     }
@@ -596,7 +611,8 @@ impl PoolFamily for KeyAffinity {
                 backlog: BacklogCapacity::new(4),
                 bindings: BindingCapacity::new(4)
                     .unwrap_or_else(|_| panic!("four bindings are valid")),
-                interruption: Interruption::Fail,
+                dwell: None,
+                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -825,7 +841,7 @@ impl<P: RunningPool> Session<P> {
 
     async fn start_worker(&mut self, creation: WorkerCreation) -> (CreationId, Turn) {
         let (worker, startup) = self.begin_startup(creation);
-        let ready = self.apply(Input::Startup(startup.start().await));
+        let ready = self.apply(Input::Startup(startup.start(Instant::now).await));
         (worker, ready)
     }
 
@@ -886,7 +902,8 @@ impl<P: RunningPool> Session<P> {
         let started = self.apply(Input::Startup(startup.started())).silent();
         assert_eq!(started.lengths, LaneLengths::QUIET);
         self.stop_while(worker, outstanding, Outstanding::Readiness);
-        self.apply(Input::Startup(startup.start().await)).silent()
+        self.apply(Input::Startup(startup.start(Instant::now).await))
+            .silent()
     }
 
     /// Stop the worker when the start has reached `selected`, and repeat the
@@ -940,7 +957,7 @@ impl<P: RunningPool> Session<P> {
                 let started = self.apply(Input::Startup(startup.started())).silent();
                 assert_eq!(started.lengths, LaneLengths::QUIET);
                 let (_, _, grant) = startup.into_parts();
-                Input::Startup(grant.resolve(Err(StartupRefusal::IndexMissing)))
+                Input::Startup(grant.resolve(Err(StartupRefusal::IndexMissing), Instant::now()))
             }
         }
     }
@@ -1004,7 +1021,11 @@ impl<P: RunningPool> Session<P> {
         assert_eq!(assigned.progress(), Progress::Running);
         let completion = delivery.message.complete(105).into_inner();
         let completed = self
-            .apply(Input::Completed(ChildReport::new(worker, completion)))
+            .apply(Input::Completed(ChildReport::new(
+                worker,
+                completion,
+                Instant::now(),
+            )))
             .silent();
         assert_eq!(completed.lengths.outcomes, 1);
     }
@@ -1183,7 +1204,7 @@ where
     let draining = session.apply(Input::Shutdown).silent();
     assert_eq!(draining.progress(), Progress::Running);
     let ready = session
-        .apply(Input::Startup(startup.start().await))
+        .apply(Input::Startup(startup.start(Instant::now).await))
         .silent();
     assert_eq!(ready.progress(), Progress::Running);
     let progress = session.drain(&[replacement]);
@@ -1560,7 +1581,7 @@ where
     let started = session.apply(Input::Startup(startup.started())).silent();
     assert_eq!(started.lengths, LaneLengths::QUIET);
     let returned = session
-        .apply(Input::Startup(startup.start().await))
+        .apply(Input::Startup(startup.start(Instant::now).await))
         .silent();
     assert_eq!(
         returned.lengths,
@@ -1590,7 +1611,7 @@ where
 
         let stopped = session.stop(worker, crash(), 1).silent();
         assert_eq!(stopped.lengths, LaneLengths::QUIET);
-        let returned = session.apply(Input::Startup(startup.start().await));
+        let returned = session.apply(Input::Startup(startup.start(Instant::now).await));
         assert_eq!(returned.published(), [Published::Retired(Role::Search)]);
         assert_eq!(
             returned.lengths,
@@ -1745,7 +1766,7 @@ where
             ..LaneLengths::QUIET
         }
     );
-    let returned = session.apply(Input::Startup(startup.start().await));
+    let returned = session.apply(Input::Startup(startup.start(Instant::now).await));
     let admitted = session.prepare(only(returned.preparations));
     let (_, ready) = session.start_worker(only(admitted.creations)).await;
     assert_eq!(ready.published(), [Published::Restarted(Role::Search, 1)]);

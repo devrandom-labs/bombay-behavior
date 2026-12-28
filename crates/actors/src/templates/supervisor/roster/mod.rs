@@ -5,6 +5,7 @@ use crate::composition::replies::ReplyRoutes;
 use core::marker::PhantomData;
 use core::mem;
 use core::ops::ControlFlow;
+use std::time::Instant;
 
 use crate::{DeliveryRoute, DiagnosticAction, DiagnosticDisposition, ObserveChild, ScheduleAfter};
 use behavior::{
@@ -387,8 +388,8 @@ where
                         InitialProxyDecision::Ready(member, Some(stopped)) => self.accept_initial_worker_stop(
                             AcceptedWorkerStop::new(owners, member, stopped),
                         )?,
-                        InitialProxyDecision::Failed { child, role, outcome } =>
-                            self.accept_initial_failure(owners, child, role, outcome)?,
+                        InitialProxyDecision::Failed { role, report } =>
+                            self.accept_initial_failure(owners, role, report)?,
                         InitialProxyDecision::Ready(_, None) => unreachable!("ready worker was published"),
                     };
                     sends.append(actions.sends);
@@ -772,6 +773,7 @@ where
         let behavior::ChildReport {
             child,
             report: outcome,
+            at,
         } = report;
         let report = match outcome {
             crate::proxy::ProxyOutcome::Unavailable {
@@ -779,9 +781,9 @@ where
                 phase,
                 command,
             } => {
-                return self.accept_unavailable(roster, child, sender, phase, command);
+                return self.accept_unavailable(roster, child, at, sender, phase, command);
             }
-            outcome => behavior::ChildReport::new(child, outcome),
+            outcome => behavior::ChildReport::new(child, outcome, at),
         };
         match roster {
             FixedRoster::ShuttingDown(shutdown) => match shutdown.accept_outcome(report) {
@@ -812,7 +814,7 @@ where
                 };
                 match report.report {
                     outcome @ crate::proxy::ProxyOutcome::WorkerStopped { .. } => {
-                        let report = behavior::ChildReport::new(report.child, outcome);
+                        let report = behavior::ChildReport::new(report.child, outcome, report.at);
                         match roster.accept_worker_stop(report) {
                             WorkerStopDecision::Accepted(stopped) => {
                                 self.accept_worker_stop(stopped, ReadinessPublication::Published)
@@ -840,6 +842,7 @@ where
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
         child: CreationId,
+        at: Instant,
         sender: BehaviorAddr<Worker>,
         phase: crate::proxy::ProxyPhase,
         command: <Worker::Protocol as behavior::Protocol>::Msg,
@@ -856,6 +859,7 @@ where
                             phase,
                             command,
                         },
+                        at,
                     )),
                 });
             }
@@ -1358,10 +1362,14 @@ where
     fn accept_initial_failure(
         &mut self,
         owners: Vec<RosterOwner<Role, Worker, Plan>>,
-        child: CreationId,
         role: RoleName<Role>,
-        outcome: crate::proxy::ProxyOutcome<Worker, Plan>,
+        report: behavior::ChildReport<crate::proxy::ProxyOutcome<Worker, Plan>>,
     ) -> BehaviorActed<Self> {
+        let behavior::ChildReport {
+            child,
+            report: outcome,
+            at,
+        } = report;
         match (&self.diagnostics, self.failure_reaction) {
             (DiagnosticDisposition::Terminate, _) => {
                 self.roster = FixedRoster::Terminating {
@@ -1386,7 +1394,7 @@ where
                     Err(roster) => {
                         self.roster = roster;
                         return Err(FixedSupervisorError::InitialOutcomeContradiction {
-                            report: behavior::ChildReport::new(child, outcome),
+                            report: behavior::ChildReport::new(child, outcome, at),
                         });
                     }
                 };
@@ -1408,7 +1416,7 @@ where
                     Err(roster) => {
                         self.roster = roster;
                         return Err(FixedSupervisorError::InitialOutcomeContradiction {
-                            report: behavior::ChildReport::new(child, outcome),
+                            report: behavior::ChildReport::new(child, outcome, at),
                         });
                     }
                 };

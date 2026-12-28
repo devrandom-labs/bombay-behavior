@@ -168,6 +168,19 @@ impl<A> From<A> for UnwatchPeer<A> {
     }
 }
 
+impl<A> behavior::InterpreterRequest for UnwatchPeer<A> {
+    type ReturnToEmitter = behavior::NoReturnToEmitter;
+    type LogicalProtocols = behavior::NoBirthProtocols;
+}
+
+/// Cancellation is inert for absent relationships, so acceptance is unit and
+/// no request is rejected.
+impl<A: Send> behavior::OwnedItem for UnwatchPeer<A> {
+    type Accepted = ();
+    type Rejection = behavior::Never;
+    type Prerequisite = behavior::Never;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerStopped<A: Address> {
     pub peer: A,

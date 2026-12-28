@@ -23,8 +23,8 @@ use behavior_actors::pool::router::{
     KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, BacklogCapacity, CustomerDelivery, Interruption, PoolFailureReaction,
-    PoolRecovery, RecoveryPolicy, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
+    RecoveryPolicy, RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::{
     InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartWorker,
@@ -89,6 +89,7 @@ type Pool = Active<
         Account,
         SearchJob,
         SearchResult,
+        RetryOnInterruption,
     >,
 >;
 
@@ -302,7 +303,8 @@ impl Desk {
                 backlog: BacklogCapacity::new(2),
                 bindings: BindingCapacity::new(3)
                     .unwrap_or_else(|_| panic!("three bindings are valid")),
-                interruption: Interruption::Retry,
+                dwell: None,
+                interruption: RetryOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -379,6 +381,7 @@ impl Desk {
                         Account(key),
                         SearchJob(job),
                         Recipient::global(CUSTOMER),
+                        Admission::at(Instant::now()),
                     ),
                 )
                 .unwrap_or_else(|error| panic!("submission failed: {error}"))
@@ -445,7 +448,7 @@ impl Desk {
             StartReport::Creation(creation) => only(self.create(creation).initializations),
             StartReport::Initialization(initialization) => initialization,
             StartReport::Startup(startup) => {
-                return self.report_startup(startup.start().await);
+                return self.report_startup(startup.start(Instant::now).await);
             }
         };
         self.initialize(initialization, WorkerInitializationOutcome::ReadyForStartup)
@@ -473,7 +476,7 @@ impl Desk {
                     }
                     StartFailure::Startup => {
                         let (_, _, grant) = startup.into_parts();
-                        grant.resolve(Err(IndexRefusal::Missing))
+                        grant.resolve(Err(IndexRefusal::Missing), Instant::now())
                     }
                 };
                 self.report_startup(refused)

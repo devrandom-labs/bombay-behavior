@@ -404,7 +404,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            subject.dependencies()[0].evidence,
+            subject.definition().dependencies()[0].evidence,
             ReadinessEvidence::Observed {
                 status: ReadinessStatus::Ready,
                 ..

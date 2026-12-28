@@ -1,17 +1,17 @@
 //! One semantic role, its direct worker, and its own admission queue.
 
-use std::collections::BTreeMap;
-
 use behavior::{Behavior, BehaviorAddr, EndpointAddress};
 
 use super::job::KeyedCustomer;
 use crate::ChildStopped;
 use crate::pool::BacklogCapacity;
-use crate::templates::pool::assignment::{AdmissionOrdinal, CustomerJob};
+use crate::templates::pool::assignment::CustomerJob;
 use crate::templates::pool::worker::{
     CreatingWorker, Member, MemberState, ShutdownJoin, StoppingWorker, Worker, WorkerPhase,
 };
-use crate::templates::pool::{PoolRecoveryState, RecoveryEligibility};
+use crate::templates::pool::{
+    FairQueue, InterruptionPolicy, PoolRecoveryState, RecoveryEligibility,
+};
 use crate::templates::worker::{StopKind, stop_kind};
 use crate::worker::StartupPlan;
 
@@ -27,30 +27,33 @@ pub(super) enum ManagementTarget {
     Unavailable,
 }
 
-pub(super) struct RoleCell<Role, W, P, Job, WorkerResult, Route>
+pub(super) struct RoleCell<Role, W, P, Job, WorkerResult, Route, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
-    pub(super) member: Member<Role, W, P, Job, WorkerResult, KeyedCustomer<Role, Route>>,
-    pub(super) queue: BTreeMap<AdmissionOrdinal, CustomerJob<Job, KeyedCustomer<Role, Route>>>,
-    pub(super) capacity: BacklogCapacity,
+    pub(super) member:
+        Member<Role, W, P, Policy::Retained, WorkerResult, KeyedCustomer<Role, Route>>,
+    /// Waiting jobs, served round-robin over the role's bindings.
+    pub(super) queue: FairQueue<CustomerJob<Job, KeyedCustomer<Role, Route>>>,
 }
 
-impl<Role, W, P, Job, WorkerResult, Route> RoleCell<Role, W, P, Job, WorkerResult, Route>
+impl<Role, W, P, Job, WorkerResult, Route, Policy>
+    RoleCell<Role, W, P, Job, WorkerResult, Route, Policy>
 where
     W: Behavior,
     P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
     pub(super) fn new(
-        member: Member<Role, W, P, Job, WorkerResult, KeyedCustomer<Role, Route>>,
+        member: Member<Role, W, P, Policy::Retained, WorkerResult, KeyedCustomer<Role, Route>>,
         capacity: BacklogCapacity,
     ) -> Self {
         Self {
             member,
-            queue: BTreeMap::new(),
-            capacity,
+            queue: FairQueue::new(capacity),
         }
     }
 
@@ -180,9 +183,9 @@ where
     }
 
     fn queue_target(&self) -> AdmissionTarget {
-        match self.queue.len().cmp(&self.capacity.maximum()) {
-            core::cmp::Ordering::Less => AdmissionTarget::Queue,
-            core::cmp::Ordering::Equal | core::cmp::Ordering::Greater => AdmissionTarget::QueueFull,
+        match self.queue.room() {
+            Some(_) => AdmissionTarget::Queue,
+            None => AdmissionTarget::QueueFull,
         }
     }
 }

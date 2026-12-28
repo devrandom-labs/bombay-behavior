@@ -43,6 +43,13 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &WorkerEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddress
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]

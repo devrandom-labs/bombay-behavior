@@ -112,6 +112,12 @@ state, or perform lifecycle work.
 | `EstablishedActor<B>` | Struct | Exact installed capability that preserves both the public recipient and the concrete installed behavior type `B`. |
 | `Delivery<P>` | Struct | Pure logical communication containing `Recipient<P>` and `P::Msg`. |
 | `EstablishedDelivery<P>` | Struct | Pure communication to one exact `EstablishedRecipient<P>` without logical-address resolution. |
+| `ReplyRoute<P>` | Enum | One reply destination selected by its owner: a `Logical` recipient or an `Established` one. `address()` names it for observation and reports. |
+| `Offer<P>` | Struct | One message for one `ReplyRoute<P>` that must not wait for the recipient. |
+| `Offers<P, Tag>` | Struct | Ordered batch of offers with the emitter's correlation. The interpreter attempts each once, without waiting, and always accepts the batch. |
+| `OfferOutcome<P>` | Struct | Address and result of one offer. It names the recipient without holding its mailbox open. |
+| `OfferRejection` | Enum | Why one offer was refused: unknown address, closed recipient, or full recipient. |
+| `OffersSettled<P, Tag>` | Struct | One outcome per offer in offer order, with the emitter's tag. |
 
 The capability strength increases from logical naming to installed evidence:
 

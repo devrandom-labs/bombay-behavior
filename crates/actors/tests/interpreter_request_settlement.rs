@@ -43,6 +43,13 @@ impl EndpointAddress for ProbeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &ProbeEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        ProbeAddr(endpoint.0)
+    }
 }
 
 struct ProbeProtocol;

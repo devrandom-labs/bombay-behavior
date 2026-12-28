@@ -1795,7 +1795,7 @@ mod tests {
             ]
         );
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Stopping {
                 phase: 0,
                 awaiting,
@@ -1806,7 +1806,7 @@ mod tests {
         let one = active.on_path(stopped(children.pool)).unwrap();
         assert_eq!(one.sends, SendLayer::empty());
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Stopping {
                 phase: 0,
                 awaiting,
@@ -1820,7 +1820,7 @@ mod tests {
             [ShutdownChild::new(children.fallback)]
         );
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Stopping {
                 phase: 1,
                 awaiting,
@@ -1830,7 +1830,7 @@ mod tests {
 
         let complete = active.on_path(stopped(children.fallback)).unwrap();
         assert!(matches!(complete.become_, Step::Stop(_)));
-        assert_eq!(active.state(), &ShutdownState::Completed);
+        assert_eq!(active.definition().state(), &ShutdownState::Completed);
     }
 
     #[test]
@@ -2106,7 +2106,7 @@ mod tests {
             Err(ShutdownCoordinatorError::UnexpectedChildStopped(duplicate))
         );
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Stopping {
                 phase: 0,
                 awaiting,
@@ -2132,7 +2132,7 @@ mod tests {
         assert!(started.sends.inner.is_empty());
         assert!(started.creates.is_empty());
         assert!(matches!(started.become_, Step::Continue));
-        let before = active.state().clone();
+        let before = active.definition().state().clone();
         assert_eq!(
             active.on_path(ChildShutdownRejected::new(
                 children.primary,
@@ -2143,7 +2143,7 @@ mod tests {
                 reason: ChildShutdownRejection::NotEstablished
             })
         );
-        assert_eq!(active.state(), &before);
+        assert_eq!(active.definition().state(), &before);
     }
 
     #[test]
@@ -2175,7 +2175,10 @@ mod tests {
             .initialize()
             .unwrap()
             .behavior;
-        assert!(matches!(active.state(), ShutdownState::AwaitingPlan));
+        assert!(matches!(
+            active.definition().state(),
+            ShutdownState::AwaitingPlan
+        ));
 
         let children = ApplicationCreations::issue();
         let plan = ShutdownPlan::new([
@@ -2188,7 +2191,7 @@ mod tests {
             .unwrap();
         assert_eq!(installed.sends, SendLayer::empty());
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Ready { plan: installed } if installed == &plan
         ));
         assert_eq!(
@@ -2219,7 +2222,7 @@ mod tests {
 
         assert_eq!(installed.sends, SendLayer::empty());
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Ready { plan: installed } if installed == &plan
         ));
     }
@@ -2239,7 +2242,7 @@ mod tests {
         assert!(waiting.creates.is_empty());
         assert!(matches!(waiting.become_, Step::Continue));
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::AwaitingPlanAfterShutdown
         ));
         let started = active
@@ -2273,7 +2276,7 @@ mod tests {
             .on_path(InstallShutdownPlan::new(ShutdownPlan::new([]).unwrap()))
             .unwrap();
         assert!(matches!(stopped.become_, Step::Stop(_)));
-        assert_eq!(empty.state(), &ShutdownState::Completed);
+        assert_eq!(empty.definition().state(), &ShutdownState::Completed);
     }
 
     #[test]
@@ -2316,7 +2319,7 @@ mod tests {
         assert!(started.creates.is_empty());
         assert!(matches!(started.become_, Step::Continue));
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Stopping {
                 phase: 0,
                 awaiting,

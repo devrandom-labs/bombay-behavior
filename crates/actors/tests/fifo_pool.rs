@@ -41,8 +41,9 @@ use behavior_actors::pool::queue::{
     FifoOutcomeKind, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, BacklogCapacity, Completion, Interruption, JobId,
-    PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, FailOnInterruption,
+    InterruptionPolicy, JobId, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
+    SubmissionId,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartWorker, StartupLimit,
@@ -77,10 +78,28 @@ mod retirement;
 
 #[test]
 fn fifo_pool_projects_its_customer_host_from_real_behavior_sends() {
-    type ExactPool =
-        FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, ExactReplies>;
-    type MixedPool =
-        FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, MixedReplies>;
+    type ExactPool = FifoPool<
+        Role,
+        SearchWorker,
+        ImmediateStartup,
+        Never,
+        Infallible,
+        u8,
+        u16,
+        ExactReplies,
+        FailOnInterruption,
+    >;
+    type MixedPool = FifoPool<
+        Role,
+        SearchWorker,
+        ImmediateStartup,
+        Never,
+        Infallible,
+        u8,
+        u16,
+        MixedReplies,
+        FailOnInterruption,
+    >;
     type Customer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>;
     type Cancel = MessageProtocol<RuntimeAddr, FifoCancelReply>;
     type ExpectedMixed = BirthProtocol<Customer, BirthProtocol<Cancel, NoBirthProtocols>>;
@@ -122,6 +141,13 @@ impl EndpointAddress for RuntimeAddr {
         B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 
@@ -284,24 +310,36 @@ fn created_worker(
     ))
 }
 
-struct ReadySearchPool<Source>
+struct ReadySearchPool<Source, Policy>
 where
     Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Policy: InterruptionPolicy<u8>,
 {
     pool: Active<
-        FifoPool<Role, SearchWorker, ImmediateStartup, Source, Infallible, u8, u16, MixedReplies>,
+        FifoPool<
+            Role,
+            SearchWorker,
+            ImmediateStartup,
+            Source,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            Policy,
+        >,
     >,
     workers: Vec<CreationId>,
 }
 
-async fn ready_search_pool<Source>(
+async fn ready_search_pool<Source, Policy>(
     roles: OrderedRoles<Role>,
     backlog: BacklogCapacity,
-    interruption: Interruption,
+    interruption: Policy,
     recovery: PoolRecovery<Source>,
-) -> ReadySearchPool<Source>
+) -> ReadySearchPool<Source, Policy>
 where
     Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Policy: InterruptionPolicy<u8>,
 {
     ready_search_pool_with_drain(
         roles,
@@ -313,15 +351,16 @@ where
     .await
 }
 
-async fn ready_search_pool_with_drain<Source>(
+async fn ready_search_pool_with_drain<Source, Policy>(
     roles: OrderedRoles<Role>,
     backlog: BacklogCapacity,
-    interruption: Interruption,
+    interruption: Policy,
     recovery: PoolRecovery<Source>,
     actor_drain: ActorDrainPolicy,
-) -> ReadySearchPool<Source>
+) -> ReadySearchPool<Source, Policy>
 where
     Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Policy: InterruptionPolicy<u8>,
 {
     let pool = queue::new(
         prepare_search_worker,
@@ -330,7 +369,8 @@ where
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: recovery,
             backlog: backlog,
-            interruption: interruption,
+            dwell: None,
+            interruption,
             shutdown: actor_drain,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -368,7 +408,7 @@ where
             .unwrap_or_else(|error| panic!("startup start failed: {error}"));
         assert!(activation_started.sends.worker_assignments.is_empty());
         let worker_ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(worker_ready.sends.worker_assignments.is_empty());
     }
@@ -378,7 +418,19 @@ where
 fn pending_search_activation<P>(
     startup: P,
 ) -> (
-    Active<FifoPool<Role, SearchWorker, P, Never, Infallible, u8, u16, MixedReplies>>,
+    Active<
+        FifoPool<
+            Role,
+            SearchWorker,
+            P,
+            Never,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            FailOnInterruption,
+        >,
+    >,
     CreationId,
     StartWorker<SearchWorker, P>,
 )
@@ -392,7 +444,19 @@ fn pending_search_activation_with_drain<P>(
     startup: P,
     actor_drain: ActorDrainPolicy,
 ) -> (
-    Active<FifoPool<Role, SearchWorker, P, Never, Infallible, u8, u16, MixedReplies>>,
+    Active<
+        FifoPool<
+            Role,
+            SearchWorker,
+            P,
+            Never,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            FailOnInterruption,
+        >,
+    >,
     CreationId,
     StartWorker<SearchWorker, P>,
 )
@@ -415,7 +479,8 @@ where
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: actor_drain,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -459,7 +524,17 @@ async fn pool_awaiting_worker_preparation<Source>(
     source: Source,
 ) -> (
     Active<
-        FifoPool<Role, SearchWorker, ImmediateStartup, Source, Infallible, u8, u16, MixedReplies>,
+        FifoPool<
+            Role,
+            SearchWorker,
+            ImmediateStartup,
+            Source,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            FailOnInterruption,
+        >,
     >,
     PrepareWorkers<Source, Role, SearchWorker, ImmediateStartup>,
 )
@@ -474,7 +549,7 @@ where
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             source,
             RecoveryPolicy {
@@ -524,14 +599,25 @@ where
     (pool, preparation)
 }
 
-fn stop_search_worker<Source>(
+fn stop_search_worker<Source, Policy>(
     pool: &mut Active<
-        FifoPool<Role, SearchWorker, ImmediateStartup, Source, Infallible, u8, u16, MixedReplies>,
+        FifoPool<
+            Role,
+            SearchWorker,
+            ImmediateStartup,
+            Source,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            Policy,
+        >,
     >,
     worker: CreationId,
 ) -> PrepareWorkers<Source, Role, SearchWorker, ImmediateStartup>
 where
     Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Policy: InterruptionPolicy<u8>,
 {
     pool.on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
         .unwrap_or_else(|error| panic!("worker exit input failed: {error}"))
@@ -542,12 +628,15 @@ where
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"))
 }
 
-fn assert_search_pool_unavailable<P, Source>(
-    pool: &mut Active<FifoPool<Role, SearchWorker, P, Source, Infallible, u8, u16, MixedReplies>>,
+fn assert_search_pool_unavailable<P, Source, Policy>(
+    pool: &mut Active<
+        FifoPool<Role, SearchWorker, P, Source, Infallible, u8, u16, MixedReplies, Policy>,
+    >,
     submission: u64,
 ) where
     P: StartupPlan,
     Source: WorkerSource<Role, SearchWorker, P>,
+    Policy: InterruptionPolicy<u8>,
 {
     let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
         RuntimeAddr(88),
@@ -555,7 +644,12 @@ fn assert_search_pool_unavailable<P, Source>(
     let rejected = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(submission), 41, customer),
+            FifoCommand::submit(
+                SubmissionId::new(submission),
+                41,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     assert!(rejected.sends.worker_assignments.is_empty());
@@ -586,6 +680,7 @@ async fn scheduling_search_replacement() -> (
             u8,
             u16,
             MixedReplies,
+            FailOnInterruption,
         >,
     >,
     ScheduleAfter,
@@ -606,6 +701,7 @@ async fn scheduling_search_replacement_with_drain(
             u8,
             u16,
             MixedReplies,
+            FailOnInterruption,
         >,
     >,
     ScheduleAfter,
@@ -618,7 +714,7 @@ async fn scheduling_search_replacement_with_drain(
     } = ready_search_pool_with_drain(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -665,6 +761,7 @@ async fn draining_search_restart_schedule() -> (
             u8,
             u16,
             MixedReplies,
+            FailOnInterruption,
         >,
     >,
     ScheduleAfter,
@@ -681,7 +778,19 @@ async fn draining_search_restart_schedule() -> (
 fn pending_creation_with_deadline(
     activation_drops: Arc<AtomicUsize>,
 ) -> (
-    Active<FifoPool<Role, SearchWorker, HeldActivation, Never, Infallible, u8, u16, MixedReplies>>,
+    Active<
+        FifoPool<
+            Role,
+            SearchWorker,
+            HeldActivation,
+            Never,
+            Infallible,
+            u8,
+            u16,
+            MixedReplies,
+            FailOnInterruption,
+        >,
+    >,
     ScheduleAfter,
 ) {
     let roles = OrderedRoles::new(Role::Search, [])
@@ -701,7 +810,8 @@ fn pending_creation_with_deadline(
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::RetireActorGraphAfter {
                 deadline: Duration::from_secs(2),
             },
@@ -742,7 +852,8 @@ fn canonical_fifo_domain_surface_exists_without_structural_types() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -794,7 +905,8 @@ fn construction_rejection_returns_the_worker_roster() {
             startup: startup,
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -834,7 +946,8 @@ fn initialization_stop_completes_drain_without_a_second_stop_observation() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -929,7 +1042,7 @@ async fn drain_advances_started_activation_without_restoring_eligibility() {
     assert_eq!(duplicate.sends.diagnostics.len(), 1);
     assert!(duplicate.sends.worker_assignments.is_empty());
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("late startup readiness failed: {error}"));
     assert_eq!(ready.sends.diagnostics.len(), 1);
     assert!(ready.sends.worker_assignments.is_empty());
@@ -1034,7 +1147,7 @@ async fn drain_retains_activation_plan_rejection_without_assigning_work() {
         .unwrap_or_else(|| panic!("shutdown emits one exact worker request"));
 
     let rejected = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("startup rejection failed: {error}"));
     assert_eq!(rejected.sends.diagnostics.len(), 1);
     assert!(rejected.sends.worker_assignments.is_empty());
@@ -1083,7 +1196,7 @@ async fn preparation_start_commits_before_shutdown_and_late_worker_return() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -1116,7 +1229,12 @@ async fn preparation_start_commits_before_shutdown_and_late_worker_return() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(88), 41, customer),
+            FifoCommand::submit(
+                SubmissionId::new(88),
+                41,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission during shutdown failed: {error}"));
     assert!(submitted.creates.is_empty());
@@ -1420,7 +1538,8 @@ async fn cancelled_restart_keeps_the_uncommitted_activation_until_diagnostic_del
                 },
             ),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -1462,7 +1581,7 @@ async fn cancelled_restart_keeps_the_uncommitted_activation_until_diagnostic_del
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
     assert_eq!(initial_drops.load(Ordering::SeqCst), 1);
@@ -1567,7 +1686,8 @@ async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -1609,7 +1729,7 @@ async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
@@ -1882,7 +2002,7 @@ async fn forced_retirement_keeps_worker_source_owned_by_its_pending_request() {
     } = ready_search_pool_with_drain(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             TrackedSearchSource(Arc::clone(&source_drops)),
             RecoveryPolicy {
@@ -1947,7 +2067,7 @@ async fn forced_retirement_returns_queued_and_assigned_jobs_once() {
     } = ready_search_pool_with_drain(
         roles,
         BacklogCapacity::new(1),
-        Interruption::Retry,
+        RetryOnInterruption,
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
         ActorDrainPolicy::RetireActorGraphAfter {
             deadline: Duration::from_secs(2),
@@ -1960,7 +2080,12 @@ async fn forced_retirement_returns_queued_and_assigned_jobs_once() {
     let first = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(51), 7, customer),
+            FifoCommand::submit(
+                SubmissionId::new(51),
+                7,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("first FIFO submission failed: {error}"));
     let assignment = first
@@ -1974,7 +2099,12 @@ async fn forced_retirement_returns_queued_and_assigned_jobs_once() {
     let second = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(52), 9, customer),
+            FifoCommand::submit(
+                SubmissionId::new(52),
+                9,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("second FIFO submission failed: {error}"));
     assert!(second.sends.worker_assignments.is_empty());
@@ -2053,7 +2183,8 @@ async fn stop_before_creation_settlement_never_advertises_the_worker() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2109,7 +2240,8 @@ async fn stop_during_initialization_is_retained_once_until_initialization_return
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2170,7 +2302,8 @@ async fn stop_while_waiting_for_activation_retires_the_exact_role() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2240,7 +2373,8 @@ async fn stop_before_activation_start_releases_capacity_only_after_start_returns
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2314,7 +2448,8 @@ async fn stop_before_activation_start_remains_owned_until_late_readiness() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2364,7 +2499,7 @@ async fn stop_before_activation_start_remains_owned_until_late_readiness() {
     assert!(started.sends.worker_preparations.is_empty());
 
     let retired = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("late readiness failed: {error}"));
     assert!(retired.sends.worker_assignments.is_empty());
     assert!(retired.sends.worker_startups.is_empty());
@@ -2383,7 +2518,8 @@ async fn initialization_reported_stop_retires_without_a_separate_stop_input() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2445,7 +2581,8 @@ async fn initialization_rejection_after_stop_retires_without_losing_the_plan() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2512,7 +2649,8 @@ async fn activation_rejection_after_stop_never_restores_worker_eligibility() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2559,7 +2697,7 @@ async fn activation_rejection_after_stop_never_restores_worker_eligibility() {
     assert!(stopped.sends.diagnostics.is_empty());
 
     let retired = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("startup rejection input failed: {error}"));
     assert!(retired.sends.worker_assignments.is_empty());
     assert!(retired.sends.worker_startups.is_empty());
@@ -2587,7 +2725,8 @@ async fn permanent_pre_ready_stop_requests_replacement_only_after_initialization
                 },
             ),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2639,7 +2778,8 @@ async fn foreign_stop_during_initialization_cannot_retire_the_worker() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2710,7 +2850,8 @@ async fn initialization_failure_stops_the_worker_before_permanent_recovery() {
                 },
             ),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2790,7 +2931,8 @@ async fn activation_failure_releases_capacity_but_waits_for_worker_exit() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2838,7 +2980,7 @@ async fn activation_failure_releases_capacity_but_waits_for_worker_exit() {
     assert!(started.sends.diagnostics.is_empty());
 
     let failed = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("startup failure input failed: {error}"));
     assert_eq!(failed.sends.diagnostics.len(), 1);
     assert_eq!(failed.sends.worker_startups.len(), 1);
@@ -2881,7 +3023,8 @@ async fn activation_start_rejection_stops_the_installed_worker() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2955,7 +3098,8 @@ async fn delivery_and_completion_orders_complete_once() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -2998,7 +3142,7 @@ async fn delivery_and_completion_orders_complete_once() {
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
@@ -3008,7 +3152,12 @@ async fn delivery_and_completion_orders_complete_once() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(9), 7, customer),
+            FifoCommand::submit(
+                SubmissionId::new(9),
+                7,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     assert_eq!(submitted.sends.customer_outcomes.as_slice().len(), 1);
@@ -3023,7 +3172,7 @@ async fn delivery_and_completion_orders_complete_once() {
     assert_eq!(delivery.to, target);
     let assignment = delivery.message;
 
-    let completion = ChildReport::new(worker, assignment.complete(21).into_inner());
+    let completion = ChildReport::new(worker, assignment.complete(21).into_inner(), Instant::now());
     let waiting = pool
         .on(completion)
         .unwrap_or_else(|error| panic!("completion input failed: {error}"));
@@ -3052,7 +3201,12 @@ async fn delivery_and_completion_orders_complete_once() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(10), 8, customer),
+            FifoCommand::submit(
+                SubmissionId::new(10),
+                8,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("second FIFO submission failed: {error}"));
     let assignment = submitted
@@ -3075,6 +3229,7 @@ async fn delivery_and_completion_orders_complete_once() {
         .on(ChildReport::new(
             worker,
             assignment.complete(34).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("second completion failed: {error}"));
     assert!(completed.sends.diagnostics.is_empty());
@@ -3093,7 +3248,12 @@ async fn delivery_and_completion_orders_complete_once() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(11), 9, customer),
+            FifoCommand::submit(
+                SubmissionId::new(11),
+                9,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("third FIFO submission failed: {error}"));
     let assignment = submitted
@@ -3115,6 +3275,7 @@ async fn delivery_and_completion_orders_complete_once() {
         .on(ChildReport::new(
             foreign,
             assignment.complete(55).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("foreign completion input failed: {error}"));
     assert!(
@@ -3141,16 +3302,16 @@ async fn delivery_and_completion_orders_complete_once() {
     assert_eq!(deliveries.len(), 1);
     let outcome = match deliveries
         .pop()
-        .unwrap_or_else(|| panic!("shutdown returns the still-assigned job"))
+        .unwrap_or_else(|| panic!("shutdown reports the still-assigned job"))
     {
         ReplyDelivery::Logical(delivery) => delivery.message,
         ReplyDelivery::Established(_) => panic!("the test customer route is logical"),
     };
-    assert_eq!(outcome.kind(), FifoOutcomeKind::ReturnedAssigned);
-    let (_, payload, reason) = outcome
-        .into_returned_assigned()
-        .unwrap_or_else(|_| panic!("shutdown returns an assigned outcome"));
-    assert_eq!(payload, 9);
+    assert_eq!(outcome.kind(), FifoOutcomeKind::AssignedFailed);
+    assert_eq!(outcome.payload(), None);
+    let (_, reason) = outcome
+        .into_assigned_failed()
+        .unwrap_or_else(|_| panic!("shutdown fails the assigned job"));
     assert_eq!(reason, AssignedReturnReason::PoolShutdown);
     drop(foreign_completion);
 }
@@ -3166,7 +3327,8 @@ async fn rejected_assignment_is_requeued_and_its_worker_is_quarantined() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -3209,7 +3371,7 @@ async fn rejected_assignment_is_requeued_and_its_worker_is_quarantined() {
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
@@ -3219,7 +3381,12 @@ async fn rejected_assignment_is_requeued_and_its_worker_is_quarantined() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(20), 13, customer),
+            FifoCommand::submit(
+                SubmissionId::new(20),
+                13,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     let assignment = submitted
@@ -3294,7 +3461,12 @@ async fn rejected_assignment_is_requeued_and_its_worker_is_quarantined() {
     let next = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(21), 17, customer),
+            FifoCommand::submit(
+                SubmissionId::new(21),
+                17,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("second FIFO submission failed: {error}"));
     assert!(next.sends.worker_assignments.is_empty());
@@ -3331,7 +3503,8 @@ async fn rejected_quarantine_shutdown_waits_for_worker_exit() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -3374,7 +3547,7 @@ async fn rejected_quarantine_shutdown_waits_for_worker_exit() {
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
@@ -3384,7 +3557,12 @@ async fn rejected_quarantine_shutdown_waits_for_worker_exit() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(22), 19, customer),
+            FifoCommand::submit(
+                SubmissionId::new(22),
+                19,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     let assignment = submitted
@@ -3472,7 +3650,7 @@ async fn accepted_quarantine_shutdown_still_waits_for_worker_exit() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(1),
-        Interruption::Retry,
+        RetryOnInterruption,
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -3485,7 +3663,12 @@ async fn accepted_quarantine_shutdown_still_waits_for_worker_exit() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(23), 31, customer),
+            FifoCommand::submit(
+                SubmissionId::new(23),
+                31,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     let assignment = submitted
@@ -3555,7 +3738,7 @@ async fn temporary_retirement_reassigns_retry_to_a_surviving_worker() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(1),
-        Interruption::Retry,
+        RetryOnInterruption,
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -3566,7 +3749,12 @@ async fn temporary_retirement_reassigns_retry_to_a_surviving_worker() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(24), 37, customer),
+            FifoCommand::submit(
+                SubmissionId::new(24),
+                37,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     let assignment = submitted
@@ -3620,7 +3808,7 @@ async fn temporary_stop_pool_shuts_down_only_surviving_workers() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::temporary(PoolFailureReaction::StopPool),
     )
     .await;
@@ -3648,7 +3836,7 @@ async fn permanent_worker_stop_emits_one_affine_source_request() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -3689,7 +3877,7 @@ async fn transient_normal_stop_retires_without_preparation() {
         } = ready_search_pool(
             roles,
             BacklogCapacity::new(1),
-            Interruption::Fail,
+            FailOnInterruption,
             PoolRecovery::transient(
                 SearchSource,
                 RecoveryPolicy {
@@ -3715,7 +3903,12 @@ async fn transient_normal_stop_retires_without_preparation() {
         let rejected = pool
             .receive(
                 RuntimeAddr(7),
-                FifoCommand::submit(SubmissionId::new(25), 41, customer),
+                FifoCommand::submit(
+                    SubmissionId::new(25),
+                    41,
+                    customer,
+                    Admission::at(Instant::now()),
+                ),
             )
             .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
         let mut outcomes = rejected.sends.customer_outcomes.into_deliveries();
@@ -3756,7 +3949,7 @@ async fn transient_abnormal_stop_emits_one_affine_source_request() {
         } = ready_search_pool(
             roles,
             BacklogCapacity::new(0),
-            Interruption::Fail,
+            FailOnInterruption,
             PoolRecovery::transient(
                 SearchSource,
                 RecoveryPolicy {
@@ -3788,7 +3981,7 @@ async fn concurrent_stops_do_not_duplicate_the_affine_source() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -3829,7 +4022,7 @@ async fn accepted_preparation_starts_one_immediate_replacement() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -3878,7 +4071,7 @@ async fn returned_source_prepares_the_first_waiting_role() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -3942,7 +4135,7 @@ async fn delayed_replacement_waits_for_schedule_and_timer() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -4013,7 +4206,7 @@ async fn restart_limit_denial_retires_the_role_without_creation() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -4061,7 +4254,7 @@ async fn restart_limit_keeps_a_charge_at_the_inclusive_cutoff() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -4126,7 +4319,7 @@ async fn restart_limit_keeps_a_charge_at_the_inclusive_cutoff() {
         .unwrap_or_else(|error| panic!("replacement startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let replacement_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("replacement readiness failed: {error}"));
     assert!(replacement_ready.sends.worker_assignments.is_empty());
 
@@ -4166,7 +4359,7 @@ async fn rejected_restart_schedule_retires_without_creation() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             SearchSource,
             RecoveryPolicy {
@@ -4229,7 +4422,7 @@ async fn rejected_preparation_restores_source_for_next_waiting_role() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             FallibleSearchSource,
             RecoveryPolicy {
@@ -4281,7 +4474,7 @@ async fn rejected_preparation_preserves_source_and_reason_custody() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             TrackedSearchSource(Arc::clone(&source_drops)),
             RecoveryPolicy {
@@ -4325,7 +4518,7 @@ async fn worker_preparation_rejection_retires_the_role() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             FallibleSearchSource,
             RecoveryPolicy {
@@ -4364,7 +4557,7 @@ async fn preparation_failure_can_stop_the_pool_and_drain_surviving_workers() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             FallibleSearchSource,
             RecoveryPolicy {
@@ -4399,7 +4592,7 @@ async fn corrupt_preparation_retires_the_role_without_losing_its_source() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             FallibleSearchSource,
             RecoveryPolicy {
@@ -4441,7 +4634,7 @@ async fn unattempted_preparation_retires_the_role_without_losing_its_source() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::permanent(
             FallibleSearchSource,
             RecoveryPolicy {
@@ -4490,7 +4683,7 @@ async fn foreign_preparation_cannot_advance_another_pool() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         recovery(),
     )
     .await;
@@ -4502,7 +4695,7 @@ async fn foreign_preparation_cannot_advance_another_pool() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        Interruption::Fail,
+        FailOnInterruption,
         recovery(),
     )
     .await;
@@ -4643,7 +4836,8 @@ async fn worker_exit_waits_for_delivery_then_retries_the_same_job() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -4686,7 +4880,7 @@ async fn worker_exit_waits_for_delivery_then_retries_the_same_job() {
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
@@ -4696,7 +4890,12 @@ async fn worker_exit_waits_for_delivery_then_retries_the_same_job() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(30), 23, customer),
+            FifoCommand::submit(
+                SubmissionId::new(30),
+                23,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     let assignment = submitted
@@ -4775,7 +4974,8 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -4814,7 +5014,7 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
             .unwrap_or_else(|error| panic!("startup start failed: {error}"));
         assert!(activation_started.sends.worker_assignments.is_empty());
         let worker_ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(worker_ready.sends.worker_assignments.is_empty());
     }
@@ -4841,7 +5041,12 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(40), 29, customer),
+            FifoCommand::submit(
+                SubmissionId::new(40),
+                29,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
     let assignment = submitted
@@ -4866,18 +5071,18 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
     assert!(interrupted.sends.worker_assignments.is_empty());
     let mut outcomes = interrupted.sends.customer_outcomes.into_deliveries();
     assert_eq!(outcomes.len(), 1);
-    let returned = match outcomes
+    let failed = match outcomes
         .pop()
-        .unwrap_or_else(|| panic!("Fail returns the interrupted job"))
+        .unwrap_or_else(|| panic!("Fail reports the interrupted job"))
     {
         ReplyDelivery::Logical(delivery) => delivery.message,
         ReplyDelivery::Established(_) => panic!("the test customer route is logical"),
     };
-    assert_eq!(returned.kind(), FifoOutcomeKind::ReturnedAssigned);
-    let (_, payload, reason) = returned
-        .into_returned_assigned()
-        .unwrap_or_else(|_| panic!("Fail returns one assigned outcome"));
-    assert_eq!(payload, 29);
+    assert_eq!(failed.kind(), FifoOutcomeKind::AssignedFailed);
+    assert_eq!(failed.payload(), None);
+    let (_, reason) = failed
+        .into_assigned_failed()
+        .unwrap_or_else(|_| panic!("Fail reports one assigned outcome"));
     assert_eq!(reason, AssignedReturnReason::WorkerStopped);
 
     let duplicate = pool
@@ -4894,7 +5099,7 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
     let ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(1),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -4908,7 +5113,12 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
     let first_submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(10), 41, customer),
+            FifoCommand::submit(
+                SubmissionId::new(10),
+                41,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("first submission failed: {error}"));
     let mut first_outcomes = first_submitted.sends.customer_outcomes.into_deliveries();
@@ -4932,7 +5142,12 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
     let second_submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(11), 42, customer),
+            FifoCommand::submit(
+                SubmissionId::new(11),
+                42,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("second submission failed: {error}"));
     let mut second_outcomes = second_submitted.sends.customer_outcomes.into_deliveries();
@@ -4951,7 +5166,12 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
     let full_rejected = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(12), 43, customer),
+            FifoCommand::submit(
+                SubmissionId::new(12),
+                43,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("third submission failed: {error}"));
     let mut full_outcomes = full_rejected.sends.customer_outcomes.into_deliveries();
@@ -5018,7 +5238,12 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
     let readmitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(13), 44, customer),
+            FifoCommand::submit(
+                SubmissionId::new(13),
+                44,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("re-admission into freed slot failed: {error}"));
     assert!(readmitted.sends.worker_assignments.is_empty());
@@ -5064,6 +5289,7 @@ async fn queued_cancellation_frees_full_backlog_slot_immediately_while_worker_st
         .on(ChildReport::new(
             worker,
             first_assignment.complete(141).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("first completion failed: {error}"));
     let mut completed_outcomes = completed_first.sends.customer_outcomes.into_deliveries();
@@ -5094,7 +5320,7 @@ async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatch
     let ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(1),
-        Interruption::Retry,
+        RetryOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -5108,7 +5334,12 @@ async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatch
         let submitted = pool
             .receive(
                 RuntimeAddr(7),
-                FifoCommand::submit(SubmissionId::new(submission), payload, customer),
+                FifoCommand::submit(
+                    SubmissionId::new(submission),
+                    payload,
+                    customer,
+                    Admission::at(Instant::now()),
+                ),
             )
             .expect("idle worker receives the submission");
         assert_eq!(submitted.sends.customer_outcomes.as_slice().len(), 1);
@@ -5135,7 +5366,12 @@ async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatch
     let queued = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(3), 43, customer),
+            FifoCommand::submit(
+                SubmissionId::new(3),
+                43,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .expect("third submission reaches the backlog");
     assert!(queued.sends.worker_assignments.is_empty());
@@ -5201,7 +5437,12 @@ async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatch
     let full = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(4), 44, customer),
+            FifoCommand::submit(
+                SubmissionId::new(4),
+                44,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .expect("submission settles with backlog at capacity");
     assert!(full.sends.worker_assignments.is_empty());
@@ -5223,6 +5464,7 @@ async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatch
         .on(ChildReport::new(
             workers[1],
             delivered.message.complete(142).into_inner(),
+            Instant::now(),
         ))
         .expect("completion dispatches the retry to the remaining worker");
     let Ok([retry]): Result<[_; 1], _> = completed.sends.worker_assignments.into_items().try_into()
@@ -5235,7 +5477,12 @@ async fn queued_cancellation_leaves_admission_full_until_overflow_retry_dispatch
     let reopened = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(5), 45, customer),
+            FifoCommand::submit(
+                SubmissionId::new(5),
+                45,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .expect("submission settles after the retry dispatches");
     assert!(reopened.sends.worker_assignments.is_empty());
@@ -5260,7 +5507,7 @@ async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors()
     let ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(3),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -5274,7 +5521,12 @@ async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors()
     let active_submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(1), 10, customer),
+            FifoCommand::submit(
+                SubmissionId::new(1),
+                10,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("active submission failed: {error}"));
     let mut active_items = active_submitted.sends.worker_assignments.into_items();
@@ -5289,7 +5541,12 @@ async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors()
         let submitted = pool
             .receive(
                 RuntimeAddr(7),
-                FifoCommand::submit(SubmissionId::new(sub), payload, customer),
+                FifoCommand::submit(
+                    SubmissionId::new(sub),
+                    payload,
+                    customer,
+                    Admission::at(Instant::now()),
+                ),
             )
             .unwrap_or_else(|error| panic!("queued submission {sub} failed: {error}"));
         let mut outcomes = submitted.sends.customer_outcomes.into_deliveries();
@@ -5332,6 +5589,7 @@ async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors()
         .on(ChildReport::new(
             worker,
             active_assignment.complete(110).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("active completion failed: {error}"));
     let mut first_survivor_items = after_active.sends.worker_assignments.into_items();
@@ -5352,6 +5610,7 @@ async fn cancelling_middle_queued_job_preserves_strict_fifo_order_of_survivors()
         .on(ChildReport::new(
             worker,
             first_survivor_assignment.complete(121).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("first survivor completion failed: {error}"));
     let mut second_survivor_items = after_first.sends.worker_assignments.into_items();
@@ -5378,7 +5637,7 @@ async fn assigned_and_requeued_jobs_report_already_assigned_while_foreign_and_dr
     } = ready_search_pool(
         OrderedRoles::single(Role::Search),
         BacklogCapacity::new(1),
-        Interruption::Retry,
+        RetryOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -5387,7 +5646,7 @@ async fn assigned_and_requeued_jobs_report_already_assigned_while_foreign_and_dr
     } = ready_search_pool(
         OrderedRoles::single(Role::Search),
         BacklogCapacity::new(1),
-        Interruption::Fail,
+        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -5395,7 +5654,12 @@ async fn assigned_and_requeued_jobs_report_already_assigned_while_foreign_and_dr
     let sub_a1 = pool_a
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(1), 51, customer),
+            FifoCommand::submit(
+                SubmissionId::new(1),
+                51,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("pool A first submit failed: {error}"));
     let mut out_a1 = sub_a1.sends.customer_outcomes.into_deliveries();
@@ -5416,7 +5680,12 @@ async fn assigned_and_requeued_jobs_report_already_assigned_while_foreign_and_dr
     let sub_a2 = pool_a
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(2), 52, customer),
+            FifoCommand::submit(
+                SubmissionId::new(2),
+                52,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("pool A second submit failed: {error}"));
     let mut out_a2 = sub_a2.sends.customer_outcomes.into_deliveries();
@@ -5433,13 +5702,23 @@ async fn assigned_and_requeued_jobs_report_already_assigned_while_foreign_and_dr
     let _sub_b1 = pool_b
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(1), 61, customer),
+            FifoCommand::submit(
+                SubmissionId::new(1),
+                61,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("pool B first submit failed: {error}"));
     let sub_b2 = pool_b
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(2), 62, customer),
+            FifoCommand::submit(
+                SubmissionId::new(2),
+                62,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("pool B second submit failed: {error}"));
     let mut out_b2 = sub_b2.sends.customer_outcomes.into_deliveries();

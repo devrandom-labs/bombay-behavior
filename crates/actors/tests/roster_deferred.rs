@@ -80,6 +80,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
 /// One bookshop service. `Audit` is never declared in a roster.
@@ -589,7 +596,7 @@ fn ready_outcome(control: ProxyControl<ShopWorker, ImmediateStartup>) -> (Outcom
         .unwrap_or_else(|_| panic!("the startup begins once"));
     assert!(started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(finish(startup.start()))
+        .on(finish(startup.start(Instant::now)))
         .unwrap_or_else(|_| panic!("the started worker is ready"));
     let outcome = ready
         .sends
@@ -626,7 +633,7 @@ fn come_online<Route: Diagnostics>(
         .unwrap_or_else(|_| panic!("the initial operation settles"));
     assert_quiet(&settled);
     let opened = supervisor
-        .on(ChildReport::new(proxy, outcome))
+        .on(ChildReport::new(proxy, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the ready worker enters service"));
     assert_eq!(opened.sends.lifecycle.len(), 1);
     assert!(matches!(
@@ -661,6 +668,7 @@ fn worker_stopped(
             worker: member.worker.clone(),
             stopped: ChildStopped::new(member.worker.creation(), outcome, Instant::now()),
         },
+        Instant::now(),
     )
 }
 
@@ -967,7 +975,7 @@ fn undeliverable(proxy: CreationId, title: &str) -> (ChildReport<Outcome>, *cons
         .pop()
         .expect("the dormant proxy reports one undelivered command")
         .into_inner();
-    (ChildReport::new(proxy, report), allocation)
+    (ChildReport::new(proxy, report, Instant::now()), allocation)
 }
 
 #[test]
@@ -1037,7 +1045,7 @@ fn a_lifecycle_message_without_a_command_returns_whole() {
         .unwrap_or_else(|_| panic!("the initial operation settles"));
     assert_quiet(&settled);
     let mut opened = supervisor
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the ready worker enters service"));
     let message = opened
         .sends
@@ -1130,6 +1138,7 @@ fn a_command_from_an_unestablished_or_foreign_proxy_returns_complete() {
         let Event::ProxyReported(ChildReport {
             child: reported,
             report: Outcome::Unavailable { command, .. },
+            ..
         }) = unexpected(delivered(returned))
         else {
             panic!("the complete report returns")
@@ -2097,7 +2106,7 @@ fn proxy_settlements_cannot_arrive_before_the_first_worker() {
 
     let (outcome, worker) = ready_outcome(control);
     let returned = supervisor
-        .on(ChildReport::new(proxies[0], outcome))
+        .on(ChildReport::new(proxies[0], outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("readiness without a worker is diagnosed"));
     let Event::ProxyReported(ChildReport {
         child,
@@ -2108,6 +2117,7 @@ fn proxy_settlements_cannot_arrive_before_the_first_worker() {
                         result: WorkerStartResult::Ready { attempt, .. },
                     },
             },
+        ..
     }) = unexpected(delivered(returned))
     else {
         panic!("the complete readiness report returns")
@@ -2268,6 +2278,7 @@ fn a_coordinated_recovery_that_needs_a_retired_role_returns_the_exact_stop() {
         let Event::ProxyReported(ChildReport {
             child,
             report: Outcome::WorkerStopped { worker, .. },
+            ..
         }) = unexpected(delivered(refused))
         else {
             panic!("the exact worker stop returns")
@@ -2628,7 +2639,7 @@ fn finish_start(
     assert_quiet(&settled);
     let (outcome, _) = ready_outcome(control);
     supervisor
-        .on(ChildReport::new(proxy, outcome))
+        .on(ChildReport::new(proxy, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the ready worker reports inside the recovery"))
 }
 
@@ -2701,8 +2712,7 @@ fn a_coordinated_recovery_refuses_a_role_whose_first_input_was_refused() {
         input,
         Event::ProxyReported(ChildReport {
             child,
-            report: Outcome::WorkerStopped { .. },
-        }) if child == gateway.proxy
+            report: Outcome::WorkerStopped { .. }, .. }) if child == gateway.proxy
     ));
 }
 
@@ -3918,7 +3928,7 @@ fn outstanding(
             )
         }
     };
-    let report = ChildReport::new(operation.creation(), outcome);
+    let report = ChildReport::new(operation.creation(), outcome, Instant::now());
     assert_eq!(report.child, proxies[2]);
     (supervisor, operation, report, proxies)
 }
@@ -4072,6 +4082,7 @@ fn a_report_that_a_retired_role_does_not_owe_returns_whole() {
                     startup: ImmediateStartup,
                 },
             },
+            Instant::now(),
         );
         let returned = supervisor
             .on(foreign)
