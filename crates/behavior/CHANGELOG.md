@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-v0.36.0...bombay-behavior-v0.37.0) - 2026-12-29
+
+### Added
+
+- [**breaking**] Batcher, RateLimiter, FairQueue, DwellPolicy, LRU KeyedPool, PubSub cleanup, and supervision hardening (v0.37.0) ([#151](https://github.com/devrandom-labs/bombay-behavior/pull/151))
+
+### Other
+
+- *(behavior)* cover OffersSettled partition iterators and sync mutation ratchet ([#152](https://github.com/devrandom-labs/bombay-behavior/pull/152))
+
 ## [0.36.0](https://github.com/devrandom-labs/bombay-behavior/compare/bombay-behavior-v0.35.0...bombay-behavior-v0.36.0) - 2026-12-26
 
 ### Added
