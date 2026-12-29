@@ -1,40 +1,41 @@
 //! Lifecycle messages published by one direct-worker pool.
 
-use core::convert::Infallible;
 use core::fmt;
 use core::num::NonZeroU32;
 
-use behavior::{
-    Delivery, EndpointAddress, EstablishedDelivery, EstablishedRecipient, NoSends, Protocol,
-    Recipient, SendEffects,
-};
-
+use super::router::BindingGeneration;
 use crate::templates::restart::RecoveryOrdinal;
 use crate::templates::roster::RoleName;
-use crate::{DeliveryRoute, ReplyDeliveries, ReplyRoute};
 
-mod sealed {
-    pub trait PoolLifecycleRoute<Role, A> {}
-}
-
-pub(in crate::templates) enum PoolLifecycleChange {
+/// What changed for one role.
+pub(in crate::templates) enum RoleChange {
     RestartAdmitted { recovery: RecoveryOrdinal },
     Restarted { recovery: RecoveryOrdinal },
-    RoleRetired,
+    Retired,
+}
+
+pub(in crate::templates) enum PoolLifecycleChange<Role> {
+    Role {
+        role: RoleName<Role>,
+        change: RoleChange,
+    },
+    BindingEvicted {
+        generation: BindingGeneration,
+    },
 }
 
 /// One lifecycle message published by a direct-worker pool.
 ///
-/// The pool publishes one message for each of three transitions while it
-/// operates. An initial worker start publishes nothing, and neither does a
-/// worker that finishes a job and becomes ready for the next one.
+/// The pool publishes one message for each of three role transitions while it
+/// operates, and a keyed pool one for each binding it evicts to make room. An
+/// initial worker start publishes nothing, and neither does a worker that
+/// finishes a job and becomes ready for the next one.
 ///
 /// [`PoolLifecycle::event`] exposes a borrowed application view without
 /// requiring `Role: Clone`. Two messages are equal when their views are, and
 /// `Debug` prints that view.
 pub struct PoolLifecycle<Role> {
-    role: RoleName<Role>,
-    change: PoolLifecycleChange,
+    change: PoolLifecycleChange<Role>,
 }
 
 /// Borrowed exhaustive view of one pool lifecycle message.
@@ -83,25 +84,47 @@ pub enum PoolLifecycleEvent<'a, Role> {
         /// Role that no longer accepts work.
         role: &'a Role,
     },
+    /// A keyed pool at binding capacity gave an idle binding's place to a new
+    /// key.
+    ///
+    /// The evicted binding had no work in the pool. Its key is bound again, with
+    /// a new generation, when it next submits.
+    BindingEvicted {
+        /// Generation of the removed binding.
+        generation: &'a BindingGeneration,
+    },
 }
 
 impl<Role> PoolLifecycle<Role> {
-    /// Inspect the complete lifecycle change while borrowing its role.
+    pub(in crate::templates) const fn new(change: PoolLifecycleChange<Role>) -> Self {
+        Self { change }
+    }
+
+    /// Inspect the complete lifecycle change while borrowing its values.
     #[must_use]
     pub fn event(&self) -> PoolLifecycleEvent<'_, Role> {
-        let role = self.role.role();
-        match self.change {
-            PoolLifecycleChange::RestartAdmitted { recovery } => {
-                PoolLifecycleEvent::RestartAdmitted {
-                    role,
-                    recovery: recovery.into(),
-                }
-            }
-            PoolLifecycleChange::Restarted { recovery } => PoolLifecycleEvent::Restarted {
+        match &self.change {
+            PoolLifecycleChange::Role {
                 role,
-                recovery: recovery.into(),
+                change: RoleChange::RestartAdmitted { recovery },
+            } => PoolLifecycleEvent::RestartAdmitted {
+                role: role.role(),
+                recovery: (*recovery).into(),
             },
-            PoolLifecycleChange::RoleRetired => PoolLifecycleEvent::RoleRetired { role },
+            PoolLifecycleChange::Role {
+                role,
+                change: RoleChange::Restarted { recovery },
+            } => PoolLifecycleEvent::Restarted {
+                role: role.role(),
+                recovery: (*recovery).into(),
+            },
+            PoolLifecycleChange::Role {
+                role,
+                change: RoleChange::Retired,
+            } => PoolLifecycleEvent::RoleRetired { role: role.role() },
+            PoolLifecycleChange::BindingEvicted { generation } => {
+                PoolLifecycleEvent::BindingEvicted { generation }
+            }
         }
     }
 }
@@ -123,104 +146,9 @@ impl<Role: PartialEq> PartialEq for PoolLifecycle<Role> {
 
 impl<Role: Eq> Eq for PoolLifecycle<Role> {}
 
-/// Publish one change through the configured route.
-///
-/// An unconfigured pool holds no route, so it neither clones the role nor
-/// touches its send lane.
-pub(in crate::templates) fn publish<Role, A, Route>(
-    route: Option<&Route>,
-    role: &RoleName<Role>,
-    change: PoolLifecycleChange,
-    lane: &mut Route::Sends,
-) where
-    Route: PoolLifecycleRoute<Role, A> + Clone,
-{
-    if let Some(route) = route {
-        lane.append(route.clone().deliver(PoolLifecycle {
-            role: role.clone(),
-            change,
-        }));
-    }
-}
-
-/// Static lifecycle delivery product selected by the configured capability.
-///
-/// [`Infallible`] is the unconfigured choice: it has no value to deliver
-/// through and its lane is [`NoSends`].
-#[doc(hidden)]
-pub trait PoolLifecycleRoute<Role, A>: sealed::PoolLifecycleRoute<Role, A> + Sized {
-    type Sends: SendEffects;
-
-    fn deliver(self, lifecycle: PoolLifecycle<Role>) -> Self::Sends;
-}
-
-impl<Role, A> sealed::PoolLifecycleRoute<Role, A> for Infallible {}
-
-impl<Role, A> PoolLifecycleRoute<Role, A> for Infallible {
-    type Sends = NoSends;
-
-    fn deliver(self, _: PoolLifecycle<Role>) -> Self::Sends {
-        match self {}
-    }
-}
-
-impl<Role, P> sealed::PoolLifecycleRoute<Role, P::Addr> for Recipient<P> where
-    P: Protocol<Msg = PoolLifecycle<Role>>
-{
-}
-
-impl<Role, P> PoolLifecycleRoute<Role, P::Addr> for Recipient<P>
-where
-    P: Protocol<Msg = PoolLifecycle<Role>>,
-{
-    type Sends = Vec<Delivery<P>>;
-
-    fn deliver(self, lifecycle: PoolLifecycle<Role>) -> Self::Sends {
-        DeliveryRoute::deliver(self, lifecycle)
-    }
-}
-
-impl<Role, P> sealed::PoolLifecycleRoute<Role, P::Addr> for EstablishedRecipient<P>
-where
-    P: Protocol<Msg = PoolLifecycle<Role>>,
-    P::Addr: EndpointAddress,
-{
-}
-
-impl<Role, P> PoolLifecycleRoute<Role, P::Addr> for EstablishedRecipient<P>
-where
-    P: Protocol<Msg = PoolLifecycle<Role>>,
-    P::Addr: EndpointAddress,
-{
-    type Sends = Vec<EstablishedDelivery<P>>;
-
-    fn deliver(self, lifecycle: PoolLifecycle<Role>) -> Self::Sends {
-        DeliveryRoute::deliver(self, lifecycle)
-    }
-}
-
-impl<Role, P> sealed::PoolLifecycleRoute<Role, P::Addr> for ReplyRoute<P>
-where
-    P: Protocol<Msg = PoolLifecycle<Role>>,
-    P::Addr: EndpointAddress,
-{
-}
-
-impl<Role, P> PoolLifecycleRoute<Role, P::Addr> for ReplyRoute<P>
-where
-    P: Protocol<Msg = PoolLifecycle<Role>>,
-    P::Addr: EndpointAddress,
-{
-    type Sends = ReplyDeliveries<Delivery<P>, EstablishedDelivery<P>>;
-
-    fn deliver(self, lifecycle: PoolLifecycle<Role>) -> Self::Sends {
-        DeliveryRoute::deliver(self, lifecycle)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{PoolLifecycle, PoolLifecycleChange};
+    use super::{PoolLifecycle, PoolLifecycleChange, RoleChange};
     use crate::templates::restart::{RecoveryCount, RecoveryOrdinal, RecoveryProposal};
     use crate::templates::roster::RoleName;
 
@@ -246,18 +174,18 @@ mod tests {
 
     /// Build a message with its own role allocation, as separate pools do.
     fn message(role: &'static str, change: Change) -> PoolLifecycle<&'static str> {
-        PoolLifecycle {
+        PoolLifecycle::new(PoolLifecycleChange::Role {
             role: RoleName::new(role),
             change: match change {
-                Change::Admitted(position) => PoolLifecycleChange::RestartAdmitted {
+                Change::Admitted(position) => RoleChange::RestartAdmitted {
                     recovery: recovery(position),
                 },
-                Change::Restarted(position) => PoolLifecycleChange::Restarted {
+                Change::Restarted(position) => RoleChange::Restarted {
                     recovery: recovery(position),
                 },
-                Change::Retired => PoolLifecycleChange::RoleRetired,
+                Change::Retired => RoleChange::Retired,
             },
-        }
+        })
     }
 
     const DISTINCT: [(&str, Change); 7] = [

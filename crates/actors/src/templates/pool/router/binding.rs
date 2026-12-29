@@ -1,8 +1,12 @@
 //! Binding capacity and generation-exact application evidence.
 
-use core::cmp::Ordering;
-use core::num::NonZeroU64;
+use core::hash::Hash;
+use core::num::{NonZeroU64, NonZeroUsize};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use foldhash::fast::RandomState;
+use hashlink::LruCache;
 
 use crate::templates::capacity::{PositiveCapacity, ZeroCapacity};
 use crate::templates::roster::RoleName;
@@ -14,9 +18,12 @@ pub enum KeyRetentionPolicy {
     /// with `KeyedAdmissionRejection::BindingCapacityExhausted`.
     #[default]
     RejectWhenFull,
-    /// Evict the least-recently-used binding that has zero queued or busy jobs
-    /// to admit the new key; if every retained binding has in-flight work,
-    /// still reject with `KeyedAdmissionRejection::BindingCapacityExhausted`.
+    /// Evict the binding that has been idle longest to admit the new key.
+    ///
+    /// A binding is idle while its current generation has no queued or assigned
+    /// job. If every retained binding has work, still reject with
+    /// `KeyedAdmissionRejection::BindingCapacityExhausted`. A submission that is
+    /// rejected for another reason evicts nothing.
     EvictIdleLru,
 }
 
@@ -177,18 +184,6 @@ impl BindingRequestId {
     }
 }
 
-struct Binding<Key, Role> {
-    key: Key,
-    evidence: BindingEvidence<Role>,
-    last_used_ordinal: u64,
-}
-
-impl<Key, Role> Binding<Key, Role> {
-    fn into_parts(self) -> (Key, BindingEvidence<Role>) {
-        (self.key, self.evidence)
-    }
-}
-
 struct GenerationSequence {
     next: Option<NonZeroU64>,
     token: Arc<()>,
@@ -209,209 +204,318 @@ impl GenerationSequence {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub(super) enum BindingReservationRejected<Key> {
-    AlreadyBound(Key),
     CapacityExhausted(Key),
     GenerationsExhausted(Key),
 }
 
+/// The jobs one generation has in the pool, queued or assigned.
+struct Flight<Key> {
+    key: Key,
+    in_flight: NonZeroUsize,
+}
+
+/// Retained bindings and the work of every generation that still has some.
 pub(super) struct BindingTable<Key, Role> {
     capacity: BindingCapacity,
-    bindings: Vec<Binding<Key, Role>>,
+    bound: HashMap<Key, BindingEvidence<Role>, RandomState>,
+    /// A generation is present exactly while it has work in the pool. It can
+    /// outlive its binding.
+    flights: HashMap<NonZeroU64, Flight<Key>, RandomState>,
+    /// The bound keys whose current generation has no work, idle longest first.
+    idle: LruCache<Key, (), RandomState>,
     generations: GenerationSequence,
-    usage_clock: u64,
 }
 
 impl<Key, Role> BindingTable<Key, Role>
 where
-    Key: Ord,
+    Key: Clone + Eq + Hash,
 {
     pub(super) fn new(capacity: BindingCapacity) -> Self {
         Self {
             capacity,
-            bindings: Vec::new(),
+            bound: HashMap::default(),
+            flights: HashMap::default(),
+            idle: LruCache::with_hasher(usize::MAX, RandomState::default()),
             generations: GenerationSequence::new(),
-            usage_clock: 0,
-        }
-    }
-
-    pub(super) fn touch(&mut self, key: &Key) {
-        if let Ok(position) = self.position(key) {
-            self.usage_clock = self.usage_clock.saturating_add(1);
-            self.bindings[position].last_used_ordinal = self.usage_clock;
         }
     }
 
     pub(super) fn binding(&self, key: &Key) -> Option<&BindingEvidence<Role>> {
-        self.position(key)
-            .ok()
-            .map(|position| &self.bindings[position].evidence)
+        self.bound.get(key)
     }
 
-    pub(super) fn occupied(&mut self, key: &Key) -> Option<OccupiedBinding<'_, Key, Role>> {
-        let position = self.position(key).ok()?;
-        Some(OccupiedBinding {
-            binding: &mut self.bindings[position],
-            generations: &mut self.generations,
-        })
-    }
-
-    pub(super) fn reserve(
-        &mut self,
-        key: Key,
-        role: RoleName<Role>,
-    ) -> Result<ReservedBinding<'_, Key, Role>, BindingReservationRejected<Key>> {
-        self.reserve_inner(key, role, None)
-    }
-
-    pub(super) fn reserve_for_submission<F>(
-        &mut self,
-        key: Key,
-        role: RoleName<Role>,
-        is_quiescent: F,
-    ) -> Result<ReservedBinding<'_, Key, Role>, BindingReservationRejected<Key>>
-    where
-        F: Fn(&BindingEvidence<Role>) -> bool,
-    {
-        let evict_position = match (
-            self.bindings.len().cmp(&self.capacity.maximum()),
-            self.capacity.retention(),
-        ) {
-            (Ordering::Less, _) => None,
-            (Ordering::Equal | Ordering::Greater, KeyRetentionPolicy::RejectWhenFull) => {
-                return Err(BindingReservationRejected::CapacityExhausted(key));
-            }
-            (Ordering::Equal | Ordering::Greater, KeyRetentionPolicy::EvictIdleLru) => {
-                let victim = self
-                    .bindings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, binding)| is_quiescent(&binding.evidence))
-                    .min_by_key(|(_, binding)| binding.last_used_ordinal)
-                    .map(|(index, _)| index);
-                match victim {
-                    Some(index) => Some(index),
-                    None => return Err(BindingReservationRejected::CapacityExhausted(key)),
-                }
-            }
-        };
-        self.reserve_inner(key, role, evict_position)
-    }
-
-    fn reserve_inner(
-        &mut self,
-        key: Key,
-        role: RoleName<Role>,
-        evict_position: Option<usize>,
-    ) -> Result<ReservedBinding<'_, Key, Role>, BindingReservationRejected<Key>> {
-        let position = match self.position(&key) {
-            Ok(_) => return Err(BindingReservationRejected::AlreadyBound(key)),
-            Err(position) => position,
-        };
-        if evict_position.is_none() {
-            match self.bindings.len().cmp(&self.capacity.maximum()) {
-                Ordering::Less => {}
-                Ordering::Equal | Ordering::Greater => {
-                    return Err(BindingReservationRejected::CapacityExhausted(key));
-                }
-            }
+    /// Look `key` up once for one submission or binding change.
+    pub(super) fn entry(&mut self, key: Key) -> BindingEntry<'_, Key, Role> {
+        match self.bound.get(&key).cloned() {
+            Some(evidence) => BindingEntry::Retained(RetainedBinding {
+                table: self,
+                key,
+                evidence,
+            }),
+            None => BindingEntry::Vacant(VacantBinding { table: self, key }),
         }
-        let generation = match self.generations.issue() {
-            Some(generation) => generation,
-            None => return Err(BindingReservationRejected::GenerationsExhausted(key)),
-        };
-        Ok(ReservedBinding {
-            bindings: &mut self.bindings,
-            usage_clock: &mut self.usage_clock,
-            position,
-            evict_position,
-            key,
-            generation,
-            role,
-        })
     }
 
     pub(super) fn remove(&mut self, key: &Key) -> Option<(Key, BindingEvidence<Role>)> {
-        self.position(key)
-            .ok()
-            .map(|position| self.bindings.remove(position).into_parts())
+        self.idle.remove(key);
+        self.bound.remove_entry(key)
     }
 
+    /// Remove every binding of `role`, in ascending generation order.
     pub(super) fn retire_role(&mut self, role: &Role) -> Vec<(Key, BindingEvidence<Role>)>
     where
         Role: Eq,
     {
-        self.bindings
-            .extract_if(.., |binding| binding.evidence.role() == role)
-            .map(Binding::into_parts)
-            .collect()
+        let retired = self
+            .bound
+            .extract_if(|_, evidence| evidence.role() == role)
+            .collect::<Vec<_>>();
+        for (key, _) in &retired {
+            self.idle.remove(key);
+        }
+        Self::in_generation_order(retired)
     }
 
+    /// Remove every binding, in ascending generation order.
     pub(super) fn drain(&mut self) -> Vec<(Key, BindingEvidence<Role>)> {
-        self.bindings.drain(..).map(Binding::into_parts).collect()
+        self.idle.clear();
+        Self::in_generation_order(self.bound.drain().collect())
     }
 
-    fn position(&self, key: &Key) -> Result<usize, usize> {
-        self.bindings
-            .binary_search_by(|binding| binding.key.cmp(key))
+    fn in_generation_order(
+        mut removed: Vec<(Key, BindingEvidence<Role>)>,
+    ) -> Vec<(Key, BindingEvidence<Role>)> {
+        removed.sort_unstable_by_key(|(_, evidence)| evidence.generation().ordinal);
+        removed
+    }
+
+    /// Record that one job of `generation` left the pool.
+    ///
+    /// The binding becomes idle with its last job, unless its key was unbound
+    /// or given another generation meanwhile.
+    pub(super) fn release(&mut self, generation: &BindingGeneration) {
+        let Some(flight) = self.flights.get_mut(&generation.ordinal) else {
+            return;
+        };
+        if let Some(remaining) = flight
+            .in_flight
+            .get()
+            .checked_sub(1)
+            .and_then(NonZeroUsize::new)
+        {
+            flight.in_flight = remaining;
+            return;
+        }
+        if let Some(Flight { key, .. }) = self.flights.remove(&generation.ordinal)
+            && self
+                .bound
+                .get(&key)
+                .is_some_and(|evidence| evidence.generation() == generation)
+        {
+            self.idle.insert(key, ());
+        }
+    }
+
+    /// The flight count of `generation` with one more job, if representable.
+    fn joined_flight(&self, generation: &BindingGeneration) -> Option<NonZeroUsize> {
+        self.flights
+            .get(&generation.ordinal)
+            .map_or(Some(NonZeroUsize::MIN), |flight| {
+                flight.in_flight.checked_add(1)
+            })
+    }
+
+    fn record_flight(&mut self, key: Key, generation: &BindingGeneration, in_flight: NonZeroUsize) {
+        self.idle.remove(&key);
+        self.flights
+            .insert(generation.ordinal, Flight { key, in_flight });
+    }
+
+    /// Bindings that can still be added before one has to be evicted.
+    pub(super) fn vacancies(&self) -> Option<NonZeroUsize> {
+        self.capacity
+            .maximum()
+            .checked_sub(self.bound.len())
+            .and_then(NonZeroUsize::new)
     }
 }
 
-#[must_use = "a reserved binding must commit or return its key"]
-pub(super) struct ReservedBinding<'table, Key, Role> {
-    bindings: &'table mut Vec<Binding<Key, Role>>,
-    usage_clock: &'table mut u64,
-    position: usize,
-    evict_position: Option<usize>,
+/// One key at the table: bound, or not bound yet.
+pub(super) enum BindingEntry<'table, Key, Role> {
+    Retained(RetainedBinding<'table, Key, Role>),
+    Vacant(VacantBinding<'table, Key, Role>),
+}
+
+/// A bound key together with the table that binds it.
+pub(super) struct RetainedBinding<'table, Key, Role> {
+    table: &'table mut BindingTable<Key, Role>,
     key: Key,
-    generation: BindingGeneration,
-    role: RoleName<Role>,
+    evidence: BindingEvidence<Role>,
 }
 
-pub(super) struct OccupiedBinding<'table, Key, Role> {
-    binding: &'table mut Binding<Key, Role>,
-    generations: &'table mut GenerationSequence,
-}
+impl<'table, Key, Role> RetainedBinding<'table, Key, Role>
+where
+    Key: Clone + Eq + Hash,
+{
+    pub(super) fn role(&self) -> &Role {
+        self.evidence.role()
+    }
 
-impl<Key, Role> OccupiedBinding<'_, Key, Role> {
+    pub(super) fn into_key(self) -> Key {
+        self.key
+    }
+
+    pub(super) fn into_evidence(self) -> BindingEvidence<Role> {
+        self.evidence
+    }
+
+    /// Give the key another role under a new generation, and return the prior
+    /// and the current evidence. `None` changes nothing: no generation remains.
+    ///
+    /// No job carries the new generation yet, so the key becomes the most
+    /// recently idle one. Jobs of the prior generation leave without affecting
+    /// it.
     pub(super) fn rebind(
         self,
         role: RoleName<Role>,
     ) -> Option<(BindingEvidence<Role>, BindingEvidence<Role>)> {
-        let generation = self.generations.issue()?;
-        let current = BindingEvidence::issued(generation, role);
-        let admitted = current.clone();
-        let prior = core::mem::replace(&mut self.binding.evidence, current);
-        Some((prior, admitted))
+        let Self {
+            table,
+            key,
+            evidence: prior,
+        } = self;
+        let current = BindingEvidence::issued(table.generations.issue()?, role);
+        table.idle.insert(key.clone(), ());
+        table.bound.insert(key, current.clone());
+        Some((prior, current))
+    }
+
+    /// Prove that this generation can count one more job. Returns the key if it
+    /// cannot. Changes nothing.
+    pub(super) fn reserve(self) -> Result<AdmissionBinding<'table, Key, Role>, Key> {
+        let Self {
+            table,
+            key,
+            evidence,
+        } = self;
+        match table.joined_flight(evidence.generation()) {
+            Some(in_flight) => Ok(AdmissionBinding::Retained {
+                table,
+                key,
+                evidence,
+                in_flight,
+            }),
+            None => Err(key),
+        }
     }
 }
 
-impl<Key, Role> ReservedBinding<'_, Key, Role> {
-    pub(super) fn commit(self) -> BindingEvidence<Role> {
-        let evidence = BindingEvidence::issued(self.generation, self.role);
-        let admitted = evidence.clone();
-        let insert_position = match self.evict_position {
-            Some(victim) => {
-                self.bindings.remove(victim);
-                if victim < self.position {
-                    self.position - 1
-                } else {
-                    self.position
-                }
+/// An unbound key together with the table that can bind it.
+pub(super) struct VacantBinding<'table, Key, Role> {
+    table: &'table mut BindingTable<Key, Role>,
+    key: Key,
+}
+
+impl<'table, Key, Role> VacantBinding<'table, Key, Role>
+where
+    Key: Clone + Eq + Hash,
+{
+    pub(super) const fn key(&self) -> &Key {
+        &self.key
+    }
+
+    pub(super) fn into_key(self) -> Key {
+        self.key
+    }
+
+    /// Prove that a slot can be had for a submission: one is free, or the
+    /// retention policy can evict an idle binding. Nothing is evicted before
+    /// [`ReservedBinding::commit`].
+    pub(super) fn reserve(
+        self,
+        role: RoleName<Role>,
+    ) -> Result<ReservedBinding<'table, Key, Role>, BindingReservationRejected<Key>> {
+        match (self.table.vacancies(), self.table.capacity.retention()) {
+            (Some(_), _) => self.issue(role),
+            (None, KeyRetentionPolicy::EvictIdleLru) if !self.table.idle.is_empty() => {
+                self.issue(role)
             }
-            None => self.position,
+            (None, KeyRetentionPolicy::EvictIdleLru | KeyRetentionPolicy::RejectWhenFull) => {
+                Err(BindingReservationRejected::CapacityExhausted(self.key))
+            }
+        }
+    }
+
+    /// Prove that a slot is free. A binding command never evicts another key.
+    pub(super) fn reserve_free(
+        self,
+        role: RoleName<Role>,
+    ) -> Result<ReservedBinding<'table, Key, Role>, BindingReservationRejected<Key>> {
+        match self.table.vacancies() {
+            Some(_) => self.issue(role),
+            None => Err(BindingReservationRejected::CapacityExhausted(self.key)),
+        }
+    }
+
+    fn issue(
+        self,
+        role: RoleName<Role>,
+    ) -> Result<ReservedBinding<'table, Key, Role>, BindingReservationRejected<Key>> {
+        let Self { table, key } = self;
+        match table.generations.issue() {
+            Some(generation) => Ok(ReservedBinding {
+                table,
+                key,
+                evidence: BindingEvidence::issued(generation, role),
+            }),
+            None => Err(BindingReservationRejected::GenerationsExhausted(key)),
+        }
+    }
+}
+
+/// A slot that can be had, not yet taken.
+///
+/// It borrows the table until it commits, so the proof stays true. Dropping it
+/// leaves every binding as it was; only its generation is never issued again.
+#[must_use = "a reserved binding must commit or return its key"]
+pub(super) struct ReservedBinding<'table, Key, Role> {
+    table: &'table mut BindingTable<Key, Role>,
+    key: Key,
+    evidence: BindingEvidence<Role>,
+}
+
+/// The evidence of one committed binding, and the generation evicted for it.
+#[must_use = "an eviction is reported to the pool's lifecycle route"]
+pub(super) struct CommittedBinding<Role> {
+    pub(super) evidence: BindingEvidence<Role>,
+    pub(super) evicted: Option<BindingGeneration>,
+}
+
+impl<Key, Role> ReservedBinding<'_, Key, Role>
+where
+    Key: Clone + Eq + Hash,
+{
+    /// Take the slot, evicting the binding idle longest if the table is full.
+    /// The new binding has no work and is itself idle.
+    pub(super) fn commit(self) -> CommittedBinding<Role> {
+        let Self {
+            table,
+            key,
+            evidence,
+        } = self;
+        let evicted = match table.vacancies() {
+            Some(_) => None,
+            None => table
+                .idle
+                .remove_lru()
+                .and_then(|(longest_idle, ())| table.bound.remove(&longest_idle))
+                .map(|evicted| evicted.generation),
         };
-        *self.usage_clock = self.usage_clock.saturating_add(1);
-        let last_used_ordinal = *self.usage_clock;
-        self.bindings.insert(
-            insert_position,
-            Binding {
-                key: self.key,
-                evidence,
-                last_used_ordinal,
-            },
-        );
-        admitted
+        table.idle.insert(key.clone(), ());
+        table.bound.insert(key, evidence.clone());
+        CommittedBinding { evidence, evicted }
     }
 
     pub(super) fn reject(self) -> Key {
@@ -419,21 +523,81 @@ impl<Key, Role> ReservedBinding<'_, Key, Role> {
     }
 }
 
+/// The binding of one submission that is not accepted yet.
+#[must_use = "a submission's binding must commit or return its key"]
+pub(super) enum AdmissionBinding<'table, Key, Role> {
+    Retained {
+        table: &'table mut BindingTable<Key, Role>,
+        key: Key,
+        evidence: BindingEvidence<Role>,
+        in_flight: NonZeroUsize,
+    },
+    Reserved(ReservedBinding<'table, Key, Role>),
+}
+
+impl<Key, Role> AdmissionBinding<'_, Key, Role>
+where
+    Key: Clone + Eq + Hash,
+{
+    /// Admit the job: its generation has one more job in the pool.
+    pub(super) fn commit(self) -> CommittedBinding<Role> {
+        match self {
+            Self::Retained {
+                table,
+                key,
+                evidence,
+                in_flight,
+            } => {
+                table.record_flight(key, evidence.generation(), in_flight);
+                CommittedBinding {
+                    evidence,
+                    evicted: None,
+                }
+            }
+            Self::Reserved(ReservedBinding {
+                table,
+                key,
+                evidence,
+            }) => {
+                let committed = ReservedBinding {
+                    table: &mut *table,
+                    key: key.clone(),
+                    evidence,
+                }
+                .commit();
+                table.record_flight(key, committed.evidence.generation(), NonZeroUsize::MIN);
+                committed
+            }
+        }
+    }
+
+    pub(super) fn reject(self) -> Key {
+        match self {
+            Self::Retained { key, .. } => key,
+            Self::Reserved(binding) => binding.reject(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use proptest::prelude::*;
+
     use super::{
-        BindingCapacity, BindingEvidence, BindingGeneration, BindingReservationRejected,
-        BindingTable, GenerationSequence,
+        AdmissionBinding, BindingCapacity, BindingEntry, BindingEvidence, BindingGeneration,
+        BindingReservationRejected, BindingTable, CommittedBinding, GenerationSequence,
+        KeyRetentionPolicy, ReservedBinding,
     };
     use crate::templates::roster::RoleName;
 
-    #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     struct Account(u8);
 
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum SearchRole {
         Primary,
         Replica,
@@ -445,15 +609,71 @@ mod tests {
         BindingTable::new(capacity)
     }
 
+    fn evicting(maximum: usize) -> BindingTable<Account, SearchRole> {
+        let capacity = BindingCapacity::new(maximum)
+            .unwrap_or_else(|_| panic!("test binding capacity must be positive"))
+            .with_retention(KeyRetentionPolicy::EvictIdleLru);
+        BindingTable::new(capacity)
+    }
+
+    fn reserve(
+        table: &mut BindingTable<Account, SearchRole>,
+        account: Account,
+        role: SearchRole,
+    ) -> Result<ReservedBinding<'_, Account, SearchRole>, BindingReservationRejected<Account>> {
+        match table.entry(account) {
+            BindingEntry::Vacant(vacant) => vacant.reserve(RoleName::new(role)),
+            BindingEntry::Retained(_) => panic!("the test key must not be bound"),
+        }
+    }
+
     fn commit(
         table: &mut BindingTable<Account, SearchRole>,
         account: Account,
         role: SearchRole,
     ) -> BindingEvidence<SearchRole> {
-        table
-            .reserve(account, RoleName::new(role))
+        reserve(table, account, role)
             .unwrap_or_else(|_| panic!("test binding reservation must succeed"))
             .commit()
+            .evidence
+    }
+
+    /// Admit one job of `account`, or return the reason it was refused.
+    fn admit(
+        table: &mut BindingTable<Account, SearchRole>,
+        account: Account,
+        role: SearchRole,
+    ) -> Result<CommittedBinding<SearchRole>, BindingReservationRejected<Account>> {
+        match table.entry(account) {
+            BindingEntry::Retained(retained) => Ok(retained
+                .reserve()
+                .unwrap_or_else(|_| panic!("test flights are few"))
+                .commit()),
+            BindingEntry::Vacant(vacant) => vacant
+                .reserve(RoleName::new(role))
+                .map(|reserved| AdmissionBinding::Reserved(reserved).commit()),
+        }
+    }
+
+    fn admitted(
+        table: &mut BindingTable<Account, SearchRole>,
+        account: u8,
+    ) -> CommittedBinding<SearchRole> {
+        admit(table, Account(account), SearchRole::Primary)
+            .unwrap_or_else(|_| panic!("the test submission must be admitted"))
+    }
+
+    /// Give a bound account another role. `None`: it is not bound, or no
+    /// generation remains.
+    fn rebind(
+        table: &mut BindingTable<Account, SearchRole>,
+        account: Account,
+        role: SearchRole,
+    ) -> Option<(BindingEvidence<SearchRole>, BindingEvidence<SearchRole>)> {
+        match table.entry(account) {
+            BindingEntry::Retained(retained) => retained.rebind(RoleName::new(role)),
+            BindingEntry::Vacant(_) => None,
+        }
     }
 
     fn first_generation() -> BindingGeneration {
@@ -486,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn table_preserves_order_and_returns_rejected_keys_without_clone() {
+    fn table_returns_rejected_keys_and_drains_in_generation_order() {
         let mut table = bindings(2);
         let second = commit(&mut table, Account(2), SearchRole::Replica);
         let first = commit(&mut table, Account(1), SearchRole::Primary);
@@ -502,17 +722,12 @@ mod tests {
         assert_eq!(found_second.generation(), second.generation());
         assert_eq!(found_second.role(), second.role());
 
-        let duplicate = table
-            .reserve(Account(1), RoleName::new(SearchRole::Replica))
-            .err()
-            .unwrap_or_else(|| panic!("duplicate key must be rejected"));
         assert!(matches!(
-            duplicate,
-            BindingReservationRejected::AlreadyBound(Account(1))
+            table.entry(Account(1)),
+            BindingEntry::Retained(retained) if retained.role() == &SearchRole::Primary
         ));
 
-        let full = table
-            .reserve(Account(3), RoleName::new(SearchRole::Primary))
+        let full = reserve(&mut table, Account(3), SearchRole::Primary)
             .err()
             .unwrap_or_else(|| panic!("full table must reject the owned key"));
         assert!(matches!(
@@ -526,15 +741,14 @@ mod tests {
                 .iter()
                 .map(|(account, _)| account.0)
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![2, 1]
         );
     }
 
     #[test]
     fn rejected_admission_burns_its_generation_without_retaining_the_key() {
         let mut table = bindings(2);
-        let rejected_key = table
-            .reserve(Account(1), RoleName::new(SearchRole::Primary))
+        let rejected_key = reserve(&mut table, Account(1), SearchRole::Primary)
             .unwrap_or_else(|_| panic!("first reservation must succeed"))
             .reject();
         assert_eq!(rejected_key, Account(1));
@@ -561,8 +775,7 @@ mod tests {
 
         let mut table = bindings(1);
         table.generations.next = None;
-        let rejection = table
-            .reserve(Account(9), RoleName::new(SearchRole::Primary))
+        let rejection = reserve(&mut table, Account(9), SearchRole::Primary)
             .err()
             .unwrap_or_else(|| panic!("exhaustion must reject the reservation"));
         assert!(matches!(
@@ -584,7 +797,7 @@ mod tests {
                 .iter()
                 .map(|(account, _)| account.0)
                 .collect::<Vec<_>>(),
-            vec![2, 3]
+            vec![3, 2]
         );
         assert!(matches!(table.binding(&Account(2)), None));
         assert!(matches!(table.binding(&Account(3)), None));
@@ -602,10 +815,7 @@ mod tests {
         let mut table = bindings(1);
         let original = commit(&mut table, Account(1), SearchRole::Primary);
 
-        let (prior, current) = table
-            .occupied(&Account(1))
-            .unwrap_or_else(|| panic!("the binding must remain occupied"))
-            .rebind(RoleName::new(SearchRole::Replica))
+        let (prior, current) = rebind(&mut table, Account(1), SearchRole::Replica)
             .unwrap_or_else(|| panic!("a fresh generation must remain"));
 
         assert_eq!(prior.generation(), original.generation());
@@ -625,10 +835,7 @@ mod tests {
         let original = commit(&mut table, Account(1), SearchRole::Primary);
         table.generations.next = None;
 
-        let replacement = table
-            .occupied(&Account(1))
-            .unwrap_or_else(|| panic!("the binding must remain occupied"))
-            .rebind(RoleName::new(SearchRole::Replica));
+        let replacement = rebind(&mut table, Account(1), SearchRole::Replica);
         assert!(matches!(replacement, None));
 
         let retained = table
@@ -639,58 +846,190 @@ mod tests {
     }
 
     #[test]
-    fn evict_idle_lru_reclaims_oldest_quiescent_key_and_preserves_busy_keys() {
-        let capacity = BindingCapacity::new(2)
-            .unwrap_or_else(|_| panic!("positive capacity"))
-            .with_retention(super::KeyRetentionPolicy::EvictIdleLru);
-        let mut table = BindingTable::new(capacity);
+    fn eviction_is_refused_while_every_binding_has_work() {
+        let mut table = evicting(2);
+        let first = admitted(&mut table, 1).evidence;
+        let second = admitted(&mut table, 2).evidence;
 
-        let gen1 = table
-            .reserve_for_submission(Account(1), RoleName::new(SearchRole::Primary), |_| true)
-            .unwrap_or_else(|_| panic!("first key fits"))
-            .commit();
-        let gen2 = table
-            .reserve_for_submission(Account(2), RoleName::new(SearchRole::Replica), |_| true)
-            .unwrap_or_else(|_| panic!("second key fits"))
-            .commit();
-
-        // Touch Account(1) so Account(2) becomes the LRU candidate.
-        table.touch(&Account(1));
-
-        // When ALL bound keys have in-flight work, eviction is refused.
-        let busy_full =
-            table.reserve_for_submission(Account(3), RoleName::new(SearchRole::Primary), |_| false);
-        assert!(matches!(
-            busy_full,
-            Err(BindingReservationRejected::CapacityExhausted(Account(3)))
-        ));
-        assert!(table.binding(&Account(1)).is_some());
-        assert!(table.binding(&Account(2)).is_some());
-
-        // If Account(2) is busy, LRU eviction skips it and evicts quiescent Account(1).
-        let rejected = table
-            .reserve_for_submission(Account(3), RoleName::new(SearchRole::Primary), |ev| {
-                ev.generation() != gen2.generation()
-            })
-            .unwrap_or_else(|_| panic!("quiescent Account(1) can be reserved for eviction"));
-        // Rejecting the admission leaves Account(1) untouched.
-        let returned_key = rejected.reject();
-        assert_eq!(returned_key, Account(3));
+        let observed = admit(&mut table, Account(3), SearchRole::Primary)
+            .map(|committed| committed.evidence.generation().get());
         assert_eq!(
-            table.binding(&Account(1)).map(BindingEvidence::generation),
-            Some(gen1.generation())
+            observed,
+            Err(BindingReservationRejected::CapacityExhausted(Account(3)))
         );
 
-        // Committing evicts quiescent Account(2) (the true LRU) when both are idle.
-        let gen3 = table
-            .reserve_for_submission(Account(3), RoleName::new(SearchRole::Primary), |_| true)
-            .unwrap_or_else(|_| panic!("LRU quiescent Account(2) can be evicted"))
-            .commit();
-        assert!(table.binding(&Account(1)).is_some());
+        table.release(second.generation());
+        let third = admitted(&mut table, 3);
+        assert_eq!(third.evicted.as_ref(), Some(second.generation()));
         assert!(table.binding(&Account(2)).is_none());
         assert_eq!(
-            table.binding(&Account(3)).map(BindingEvidence::generation),
-            Some(gen3.generation())
+            table.binding(&Account(1)).map(BindingEvidence::generation),
+            Some(first.generation())
         );
+    }
+
+    #[test]
+    fn evicts_longest_idle_not_oldest_admitted() {
+        let mut table = evicting(2);
+        let admitted_first = admitted(&mut table, 1).evidence;
+        let admitted_second = admitted(&mut table, 2).evidence;
+        table.release(admitted_second.generation());
+        table.release(admitted_first.generation());
+
+        let evicted = admitted(&mut table, 3).evicted;
+
+        assert_eq!(evicted.as_ref(), Some(admitted_second.generation()));
+        assert!(table.binding(&Account(1)).is_some());
+        assert!(table.binding(&Account(2)).is_none());
+    }
+
+    #[test]
+    fn a_dropped_reservation_evicts_nothing() {
+        let mut table = evicting(1);
+        let idle = commit(&mut table, Account(1), SearchRole::Primary);
+
+        let returned = reserve(&mut table, Account(2), SearchRole::Primary)
+            .unwrap_or_else(|_| panic!("the idle binding can be evicted"))
+            .reject();
+
+        assert_eq!(returned, Account(2));
+        assert_eq!(
+            table.binding(&Account(1)).map(BindingEvidence::generation),
+            Some(idle.generation())
+        );
+        assert!(table.idle.contains_key(&Account(1)));
+    }
+
+    #[test]
+    fn a_binding_command_never_evicts() {
+        let mut table = evicting(1);
+        commit(&mut table, Account(1), SearchRole::Primary);
+
+        let rejected = match table.entry(Account(2)) {
+            BindingEntry::Vacant(vacant) => vacant
+                .reserve_free(RoleName::new(SearchRole::Replica))
+                .map(ReservedBinding::reject),
+            BindingEntry::Retained(_) => panic!("the second key is not bound"),
+        };
+
+        assert_eq!(
+            rejected,
+            Err(BindingReservationRejected::CapacityExhausted(Account(2)))
+        );
+        assert!(table.binding(&Account(1)).is_some());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Admit(u8, SearchRole),
+        Release(usize),
+        Rebalance(u8, SearchRole),
+        Unbind(u8),
+        RetireRole(SearchRole),
+    }
+
+    fn role() -> impl Strategy<Value = SearchRole> {
+        prop_oneof![Just(SearchRole::Primary), Just(SearchRole::Replica)]
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            4 => (0_u8..8, role()).prop_map(|(key, role)| Step::Admit(key, role)),
+            4 => any::<usize>().prop_map(Step::Release),
+            1 => (0_u8..8, role()).prop_map(|(key, role)| Step::Rebalance(key, role)),
+            1 => (0_u8..8).prop_map(Step::Unbind),
+            1 => role().prop_map(Step::RetireRole),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// The reference finds idle bindings as version 0.36 did: by scanning
+        /// every job in the pool for the generation of each binding.
+        #[test]
+        fn prop_idle_set_equals_reference_scan(
+            maximum in 1_usize..=4,
+            steps in proptest::collection::vec(step(), 1..200),
+        ) {
+            let mut table = evicting(maximum);
+            let mut bound = BTreeMap::<u8, (u64, SearchRole)>::new();
+            let mut jobs = Vec::<BindingGeneration>::new();
+
+            for step in steps {
+                match step {
+                    Step::Admit(key, role) => {
+                        let idle = bound
+                            .values()
+                            .any(|(generation, _)| jobs.iter().all(|job| job.get() != *generation));
+                        let admissible =
+                            bound.contains_key(&key) || bound.len() < maximum || idle;
+                        match admit(&mut table, Account(key), role) {
+                            Ok(CommittedBinding { evidence, evicted }) => {
+                                prop_assert!(admissible);
+                                if let Some(evicted) = evicted {
+                                    prop_assert!(jobs.iter().all(|job| job != &evicted));
+                                    let before = bound.len();
+                                    bound.retain(|_, (generation, _)| *generation != evicted.get());
+                                    prop_assert_eq!(bound.len(), before - 1);
+                                }
+                                bound.insert(key, (evidence.generation().get(), *evidence.role()));
+                                jobs.push(evidence.generation().clone());
+                            }
+                            Err(rejected) => {
+                                prop_assert!(!admissible);
+                                prop_assert_eq!(
+                                    rejected,
+                                    BindingReservationRejected::CapacityExhausted(Account(key))
+                                );
+                            }
+                        }
+                    }
+                    Step::Release(index) => {
+                        if !jobs.is_empty() {
+                            let job = jobs.swap_remove(index % jobs.len());
+                            table.release(&job);
+                        }
+                    }
+                    Step::Rebalance(key, role) => {
+                        let rebound =
+                            rebind(&mut table, Account(key), role).map(|(_, current)| current);
+                        prop_assert_eq!(rebound.is_some(), bound.contains_key(&key));
+                        if let Some(current) = rebound {
+                            bound.insert(key, (current.generation().get(), role));
+                        }
+                    }
+                    Step::Unbind(key) => {
+                        let removed = table.remove(&Account(key)).is_some();
+                        let observed = bound.remove(&key).is_some();
+                        prop_assert_eq!(removed, observed);
+                    }
+                    Step::RetireRole(role) => {
+                        let retired = table
+                            .retire_role(&role)
+                            .iter()
+                            .map(|(_, evidence)| evidence.generation().get())
+                            .collect::<Vec<_>>();
+                        let mut expected = bound
+                            .extract_if(.., |_, (_, bound_role)| *bound_role == role)
+                            .map(|(_, (generation, _))| generation)
+                            .collect::<Vec<_>>();
+                        expected.sort_unstable();
+                        prop_assert_eq!(retired, expected);
+                    }
+                }
+
+                let mut idle = table.idle.iter().map(|(key, ())| key.0).collect::<Vec<_>>();
+                idle.sort_unstable();
+                let scanned = bound
+                    .iter()
+                    .filter(|(_, (generation, _))| jobs.iter().all(|job| job.get() != *generation))
+                    .map(|(key, _)| *key)
+                    .collect::<Vec<_>>();
+                prop_assert_eq!(idle, scanned);
+                prop_assert_eq!(table.bound.len(), bound.len());
+                prop_assert!(table.bound.len() <= maximum);
+            }
+        }
     }
 }

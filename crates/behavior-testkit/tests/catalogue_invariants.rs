@@ -2,15 +2,13 @@
 //! examples but not long, adversarial histories. The models use ordinary
 //! collections and domain facts rather than reproducing template branches.
 
-use std::collections::BTreeMap;
-
 use behavior_actors::{
     Activate as _, Cache, CacheConfiguration, CacheEntry, CacheMessage, CacheResult,
     ComponentHealth, ComponentHealthState, Configuration, ConfigurationError, ConfigurationMessage,
     ConfigurationState, ConfigurationVersion, Health, HealthError, HealthEvidence, HealthMessage,
-    HealthStatus, ObservationVersion, PubSub, PubSubError, PubSubMessage, Readiness,
-    ReadinessError, ReadinessEvidence, ReadinessMessage, ReadinessStatus, Registry, RegistryError,
-    RegistryMessage, RegistryResult, Topic, TopicError, TopicMessage,
+    HealthStatus, ObservationVersion, Readiness, ReadinessError, ReadinessEvidence,
+    ReadinessMessage, ReadinessStatus, Registry, RegistryMessage, RegistryResult, Topic,
+    TopicMessage,
 };
 
 use behavior_core::{MailAddr, MessageProtocol, Recipient, Step};
@@ -38,7 +36,6 @@ type TestReadiness = Readiness<MailAddr, u8, Recipient<ReadinessReply>>;
 type TestHealth = Health<MailAddr, u8, Recipient<HealthReply>>;
 type TestCache = Cache<MailAddr, u8, u8, Recipient<MessageProtocol<MailAddr, CacheResult<u8, u8>>>>;
 type TestRegistry = Registry<MailAddr, u8, RegistryDestination, Recipient<RegistryReply>>;
-type TestPubSub = PubSub<MailAddr, u8, String, Recipient<MessageProtocol<MailAddr, String>>>;
 
 proptest! {
     #![proptest_config(ProptestConfig {
@@ -103,7 +100,7 @@ proptest! {
                     value,
                 },
             };
-            prop_assert_eq!(actual.state(), &state);
+            prop_assert_eq!(actual.definition().state(), &state);
         }
     }
 
@@ -153,8 +150,8 @@ proptest! {
                 }
             }
 
-            prop_assert_eq!(actual.dependencies().len(), expected.len());
-            for (index, state) in actual.dependencies().iter().enumerate() {
+            prop_assert_eq!(actual.definition().dependencies().len(), expected.len());
+            for (index, state) in actual.definition().dependencies().iter().enumerate() {
                 let modeled = expected[index].map_or(ReadinessEvidence::Unknown, |(version, status)| {
                     ReadinessEvidence::Observed {
                         version: ObservationVersion(version),
@@ -235,7 +232,7 @@ proptest! {
                     version: ObservationVersion(u64::from(*version)),
                 },
             }).collect::<Vec<_>>();
-            prop_assert_eq!(actual.components(), modeled.as_slice());
+            prop_assert_eq!(actual.definition().components(), modeled.as_slice());
         }
     }
 
@@ -290,9 +287,9 @@ proptest! {
                 .map(|delivery| (delivery.to.address(), delivery.message))
                 .collect::<Vec<_>>();
             prop_assert_eq!(replies, [(MailAddr(1), expected_result)]);
-            let retained = actual.state().entries().iter().map(|entry| (entry.key, entry.value)).collect::<Vec<_>>();
+            let retained = actual.definition().state().entries().iter().map(|entry| (entry.key, entry.value)).collect::<Vec<_>>();
             prop_assert_eq!(retained, expected.clone());
-            prop_assert!(actual.state().len() <= capacity);
+            prop_assert!(actual.definition().state().len() <= capacity);
         }
     }
 
@@ -314,13 +311,10 @@ proptest! {
                 0 => {
                     let result = actual.receive(MailAddr(9), RegistryMessage::Bind { key, recipient });
                     if expected.iter().any(|(candidate, _)| *candidate == key) {
-                        let current = expected
-                            .iter()
-                            .find(|(candidate, _)| *candidate == key)
-                            .expect("the independent model found the binding")
-                            .1;
-                        let matched = matches!(result, Err(RegistryError::AlreadyBound { key: returned, recipient: returned_recipient, current: returned_current }) if returned == key && returned_recipient == recipient && returned_current == current);
-                        prop_assert!(matched);
+                        let actions = result.expect("duplicate bind must not fail shared registry behavior");
+                        prop_assert!(actions.sends.is_empty());
+                        prop_assert!(actions.creates.is_empty());
+                        prop_assert!(matches!(actions.become_, Step::Continue));
                     } else {
                         let actions = result.expect("the independent model accepted this binding");
                         prop_assert!(actions.sends.is_empty());
@@ -334,12 +328,16 @@ proptest! {
                     let result = actual.receive(MailAddr(9), RegistryMessage::Unbind { key, recipient });
                     match position {
                         None => {
-                            let matched = matches!(result, Err(RegistryError::NotBound { key: returned, recipient: returned_recipient }) if returned == key && returned_recipient == recipient);
-                            prop_assert!(matched);
+                            let actions = result.expect("absent unbind must not fail shared registry behavior");
+                            prop_assert!(actions.sends.is_empty());
+                            prop_assert!(actions.creates.is_empty());
+                            prop_assert!(matches!(actions.become_, Step::Continue));
                         }
                         Some(index) if expected[index].1 != recipient => {
-                            let matched = matches!(result, Err(RegistryError::StaleBinding { key: returned, recipient: returned_recipient, current }) if returned == key && returned_recipient == recipient && current == expected[index].1);
-                            prop_assert!(matched);
+                            let actions = result.expect("stale unbind must not fail shared registry behavior");
+                            prop_assert!(actions.sends.is_empty());
+                            prop_assert!(actions.creates.is_empty());
+                            prop_assert!(matches!(actions.become_, Step::Continue));
                         }
                         Some(index) => {
                             let actions = result.expect("the independent model removed this binding");
@@ -364,104 +362,7 @@ proptest! {
                     prop_assert!(replies == [(MailAddr(99), expected_result)]);
                 }
             }
-            prop_assert_eq!(actual.bindings(), expected.as_slice());
-        }
-    }
-
-    #[test]
-    fn pub_sub_preserves_topic_membership_and_rejected_publications(
-        operations in vec((0_u8..3, 0_u8..8, 0_u8..8, any::<u8>()), 0..160),
-    ) {
-        let initialized = TestPubSub::new().initialize().unwrap();
-        prop_assert!(initialized.actions.sends.is_empty());
-        prop_assert!(initialized.actions.creates.is_empty());
-        prop_assert!(matches!(initialized.actions.become_, Step::Continue));
-        let mut actual = initialized.behavior;
-        let mut membership = BTreeMap::<
-            u8,
-            Vec<Recipient<MessageProtocol<MailAddr, String>>>,
-        >::new();
-        let mut introduced = Vec::<u8>::new();
-
-        for (turn, (operation, topic, address, content)) in operations.into_iter().enumerate() {
-            let subscriber = Recipient::global(MailAddr(u64::from(address)));
-            match operation {
-                0 => {
-                    let actions = actual.receive(
-                        MailAddr(9),
-                        PubSubMessage::Subscribe { topic, subscriber },
-                    ).unwrap();
-                    prop_assert!(actions.sends.is_empty());
-                    prop_assert!(actions.creates.is_empty());
-                    prop_assert!(matches!(actions.become_, Step::Continue));
-                    if let Some(members) = membership.get_mut(&topic) {
-                        if !members.contains(&subscriber) { members.push(subscriber); }
-                    } else {
-                        membership.insert(topic, vec![subscriber]);
-                        introduced.push(topic);
-                    }
-                }
-                1 => {
-                    let result = actual.receive(
-                        MailAddr(9),
-                        PubSubMessage::Unsubscribe { topic, subscriber },
-                    );
-                    if let Some(members) = membership.get_mut(&topic) {
-                        if let Some(index) = members.iter().position(|member| *member == subscriber) {
-                            members.remove(index);
-                            let actions = result.unwrap();
-                            prop_assert!(actions.sends.is_empty());
-                            prop_assert!(actions.creates.is_empty());
-                            prop_assert!(matches!(actions.become_, Step::Continue));
-                        } else {
-                            let exact = matches!(result, Err(PubSubError::NotSubscribed {
-                                topic: returned_topic,
-                                subscriber: returned_subscriber,
-                            }) if returned_topic == topic && returned_subscriber == subscriber);
-                            prop_assert!(exact);
-                        }
-                    } else {
-                        let exact = matches!(result, Err(PubSubError::UnknownTopic {
-                            topic: returned_topic,
-                            subscriber: returned_subscriber,
-                        }) if returned_topic == topic && returned_subscriber == subscriber);
-                        prop_assert!(exact);
-                    }
-                }
-                _ => {
-                    let expected_publication = format!("publication-{turn}-{content}");
-                    let publication = expected_publication.clone();
-                    let original_pointer = publication.as_ptr();
-                    let result = actual.receive(
-                        MailAddr(9),
-                        PubSubMessage::Publish { topic, value: publication },
-                    );
-                    if let Some(members) = membership.get(&topic).filter(|members| !members.is_empty()) {
-                        let actions = result.unwrap();
-                        let deliveries = actions.sends.into_iter()
-                            .map(|delivery| (delivery.to, delivery.message))
-                            .collect::<Vec<_>>();
-                        let expected_deliveries = members.iter().copied()
-                            .map(|to| (to, expected_publication.clone()))
-                            .collect::<Vec<_>>();
-                        prop_assert_eq!(deliveries, expected_deliveries);
-                        prop_assert!(actions.creates.is_empty());
-                        prop_assert!(matches!(actions.become_, Step::Continue));
-                    } else {
-                        let exact = matches!(result, Err(PubSubError::NoSubscribers {
-                            topic: returned_topic,
-                            value: returned_value,
-                        }) if returned_topic == topic && returned_value == expected_publication
-                            && returned_value.as_ptr() == original_pointer);
-                        prop_assert!(exact);
-                    }
-                }
-            }
-            prop_assert_eq!(actual.topics().len(), introduced.len());
-            for (state, topic) in actual.topics().iter().zip(&introduced) {
-                prop_assert_eq!(&state.topic, topic);
-                prop_assert_eq!(state.subscribers.as_slice(), membership[topic].as_slice());
-            }
+            prop_assert_eq!(actual.definition().bindings(), expected.as_slice());
         }
     }
 
@@ -504,9 +405,12 @@ proptest! {
                     expected.retain(|candidate| *candidate != subscriber);
                 }
                 _ if expected.is_empty() => {
-                    let result = actual.receive(MailAddr(9), TopicMessage::Publish(value));
-                    let matched = matches!(result, Err(TopicError::NoSubscribers(returned)) if returned == value);
-                    prop_assert!(matched);
+                    let actions = actual
+                        .receive(MailAddr(9), TopicMessage::Publish(value))
+                        .expect("empty topic publish must not fail shared topic behavior");
+                    prop_assert!(actions.sends.is_empty());
+                    prop_assert!(actions.creates.is_empty());
+                    prop_assert!(matches!(actions.become_, Step::Continue));
                 }
                 _ => {
                     let actions = actual.receive(MailAddr(9), TopicMessage::Publish(value)).unwrap();
@@ -520,7 +424,7 @@ proptest! {
                     prop_assert!(matches!(actions.become_, Step::Continue));
                 }
             }
-            prop_assert_eq!(actual.subscribers(), expected.as_slice());
+            prop_assert_eq!(actual.definition().subscribers(), expected.as_slice());
         }
     }
 }

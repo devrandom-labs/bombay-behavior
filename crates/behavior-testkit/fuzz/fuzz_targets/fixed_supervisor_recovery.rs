@@ -1,6 +1,7 @@
 //! Actual stopped search-service setup shared by recovery sequence targets.
 
 use core::convert::Infallible;
+use std::time::Instant;
 
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
@@ -21,8 +22,18 @@ pub(crate) struct SearchRecovery<Source>
 where
     Source: WorkerSource<Role, Worker, ImmediateStartup>,
 {
-    pub(crate) supervisor:
-        Active<FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible, MixedReplies, MixedReplies>>,
+    pub(crate) supervisor: Active<
+        FixedSupervisor<
+            Role,
+            Worker,
+            ImmediateStartup,
+            Source,
+            Infallible,
+            Infallible,
+            MixedReplies,
+            MixedReplies,
+        >,
+    >,
     pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
     pub(crate) proxy_id: behavior_core::CreationId,
     pub(crate) previous: WorkerAttempt,
@@ -56,7 +67,7 @@ where
         .into_inner();
     assert!(matches!(stop_report, ProxyOutcome::WorkerStopped { .. }));
     let preparing = supervisor
-        .on(ChildReport::new(proxy_id, stop_report))
+        .on(ChildReport::new(proxy_id, stop_report, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact eligible stop begins preparation"));
     let preparation = match preparing
         .sends
@@ -83,7 +94,16 @@ where
 
 pub(crate) fn search_capability<Source>(
     supervisor: &mut Active<
-        FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible, MixedReplies, MixedReplies>,
+        FixedSupervisor<
+            Role,
+            Worker,
+            ImmediateStartup,
+            Source,
+            Infallible,
+            Infallible,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
 ) -> CapabilityResult<Role, Worker>
 where

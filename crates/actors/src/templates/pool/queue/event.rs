@@ -2,6 +2,8 @@
 
 use crate::composition::replies::ReplyRoutes;
 
+use std::time::Instant;
+
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, Births, ChildReport, CreationsSettled,
     EndpointAddress, EventIngress, InjectEvent, Protocol, RecoverEvent, User, UserEvent,
@@ -72,6 +74,41 @@ where
         match self {
             Self::Command(command) => Ok(command),
             input => Err(input),
+        }
+    }
+}
+
+impl<Role, W, P, Job, WorkerResult, PreparationStart, PreparationReturn, Replies: ReplyRoutes>
+    FifoEvent<Role, W, P, Job, WorkerResult, PreparationStart, PreparationReturn, Replies>
+where
+    W: Behavior,
+    W::Protocol: Protocol<Msg = super::Assignment<Job>>,
+    P: StartupPlan,
+    BehaviorAddr<W>: EndpointAddress,
+    <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
+    Job: Send,
+{
+    /// The instant this input was stamped with, if its source reads a clock.
+    pub(super) const fn stamped_at(&self) -> Option<Instant> {
+        match self {
+            Self::Command(User {
+                message: FifoCommand::Submit { admission, .. },
+                ..
+            }) => Some(admission.submitted_at),
+            Self::WorkerInitialization(WorkerInitializationReport::Stopped { stopped, .. })
+            | Self::WorkerStopped(stopped) => Some(stopped.at),
+            Self::WorkerStartupReported(startup) => startup.ready_at(),
+            Self::WorkerCompleted(completion) => Some(completion.at),
+            Self::Command(_)
+            | Self::WorkerCreationsSettled(_)
+            | Self::WorkerInitialization(_)
+            | Self::AssignmentSettled(_)
+            | Self::WorkerPreparationStarted(_)
+            | Self::WorkerPreparationReturned(_)
+            | Self::RestartScheduleSettled(_)
+            | Self::RestartElapsed(_)
+            | Self::WorkerShutdownSettled(_)
+            | Self::Shutdown(_) => None,
         }
     }
 }

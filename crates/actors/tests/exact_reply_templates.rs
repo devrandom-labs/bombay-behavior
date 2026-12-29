@@ -5,9 +5,9 @@ mod installed_control;
 use behavior::*;
 use behavior_actors::*;
 use core::marker::PhantomData;
-use core::num::NonZeroU64;
+use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RuntimeAddr(u64);
 
 impl Address for RuntimeAddr {
@@ -58,6 +58,13 @@ impl EndpointAddress for RuntimeAddr {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &Endpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.id)
     }
 }
 
@@ -186,8 +193,8 @@ fn every_non_owning_customer_seam_accepts_exact_and_mixed_capabilities() {
     type RateReply = MessageProtocol<RuntimeAddr, RateLimiterOutcome<u8>>;
     assert_both_routes!(
         RateReply,
-        RateLimiter<RuntimeAddr, u8, Recipient<Target>, EstablishedRecipient<RateReply>>,
-        RateLimiter<RuntimeAddr, u8, Recipient<Target>, ReplyRoute<RateReply>>
+        RateLimiter<RuntimeAddr, u8, u8, Recipient<Target>, EstablishedRecipient<RateReply>>,
+        RateLimiter<RuntimeAddr, u8, u8, Recipient<Target>, ReplyRoute<RateReply>>
     );
 
     type ReadinessReply = MessageProtocol<RuntimeAddr, ReadinessReport<u8>>;
@@ -278,7 +285,7 @@ fn every_payload_and_membership_seam_accepts_exact_capabilities() {
 
     type RateReply = MessageProtocol<RuntimeAddr, RateLimiterOutcome<u8>>;
     assert_behavior::<
-        RateLimiter<RuntimeAddr, u8, EstablishedRecipient<Target>, Recipient<RateReply>>,
+        RateLimiter<RuntimeAddr, u8, u8, EstablishedRecipient<Target>, Recipient<RateReply>>,
     >();
 
     type SequenceReply = MessageProtocol<RuntimeAddr, SequencerOutcome<u8>>;
@@ -292,7 +299,13 @@ fn every_payload_and_membership_seam_accepts_exact_capabilities() {
     assert_behavior::<WorkQueue<RuntimeAddr, u8, EstablishedRecipient<Target>, Recipient<WorkReply>>>(
     );
     assert_behavior::<Topic<RuntimeAddr, u8, EstablishedRecipient<Target>>>();
-    assert_behavior::<PubSub<RuntimeAddr, u8, u8, EstablishedRecipient<Target>>>();
+    type Feed = MessageProtocol<RuntimeAddr, Publication<u8, u8>>;
+    type FeedReply = MessageProtocol<RuntimeAddr, PubSubOutcome<u8, u8>>;
+    assert_both_routes!(
+        FeedReply,
+        PubSub<u8, Feed, EstablishedRecipient<FeedReply>>,
+        PubSub<u8, Feed, ReplyRoute<FeedReply>>
+    );
 }
 
 #[test]
@@ -337,20 +350,22 @@ fn exact_capabilities_survive_every_payload_and_membership_transition() {
     assert!(matches!(deduplicated.become_, Step::Continue));
 
     type RateReply = MessageProtocol<RuntimeAddr, RateLimiterOutcome<u8>>;
-    let mut limiter =
-        RateLimiter::<RuntimeAddr, u8, EstablishedRecipient<Target>, Recipient<RateReply>>::new(
-            TokenCount::new(NonZeroU64::new(2).unwrap()),
-            2,
-        )
-        .unwrap()
-        .initialize()
-        .unwrap()
-        .behavior;
+    let mut limiter = RateLimiter::<
+        RuntimeAddr,
+        u8,
+        u8,
+        EstablishedRecipient<Target>,
+        Recipient<RateReply>,
+    >::new(RatePolicy::standard())
+    .initialize()
+    .unwrap()
+    .behavior;
     let admitted = limiter
         .receive(
             sender,
             RateLimiterMessage::Acquire {
-                cost: TokenCount::new(NonZeroU64::new(1).unwrap()),
+                partition: 1,
+                at: Instant::now(),
                 value: 41,
                 to: target.clone(),
                 reply_to: Recipient::global(RuntimeAddr(11)),
@@ -362,7 +377,7 @@ fn exact_capabilities_survive_every_payload_and_membership_transition() {
     assert_eq!(admitted.sends.deliveries[0].message, 41);
     assert!(matches!(
         admitted.sends.outcomes[0].message,
-        RateLimiterOutcome::Admitted { remaining: 1 }
+        RateLimiterOutcome::Admitted
     ));
 
     type SequenceReply = MessageProtocol<RuntimeAddr, SequencerOutcome<u8>>;
@@ -587,33 +602,50 @@ fn exact_capabilities_survive_every_payload_and_membership_transition() {
     assert_eq!(published.sends[0].to, subscriber);
     assert_eq!(published.sends[0].message, 48);
 
-    let subscriber = exact::<Target>(31);
-    let mut pub_sub = PubSub::<RuntimeAddr, u8, u8, EstablishedRecipient<Target>>::new()
-        .initialize()
-        .unwrap()
-        .behavior;
+    type Feed = MessageProtocol<RuntimeAddr, Publication<u8, u8>>;
+    type FeedReply = MessageProtocol<RuntimeAddr, PubSubOutcome<u8, u8>>;
+    let subscriber = exact::<Feed>(31);
+    let customer = exact::<FeedReply>(32);
+    let mut pub_sub =
+        PubSub::<u8, Feed, EstablishedRecipient<FeedReply>>::new(PubSubLimits::standard())
+            .initialize()
+            .unwrap()
+            .behavior;
     let subscribed = pub_sub
         .receive(
             sender,
             PubSubMessage::Subscribe {
                 topic: 7,
-                subscriber: subscriber.clone(),
+                subscriber: ReplyRoute::Established(subscriber.clone()),
+                reply_to: customer.clone(),
             },
         )
         .unwrap();
-    assert!(subscribed.sends.is_empty());
     assert!(subscribed.creates.is_empty());
     assert_eq!(subscribed.become_, behavior::Step::Continue);
+    assert!(subscribed.sends.publications.is_empty());
+    assert_eq!(subscribed.sends.outcomes.len(), 1);
+    assert_eq!(subscribed.sends.outcomes[0].to, customer);
     let published = pub_sub
         .receive(
             sender,
             PubSubMessage::Publish {
                 topic: 7,
                 value: 49,
+                reply_to: customer,
             },
         )
         .unwrap();
-    assert_eq!(published.sends.len(), 1);
-    assert_eq!(published.sends[0].to, subscriber);
-    assert_eq!(published.sends[0].message, 49);
+    let [offers]: [_; 1] = published
+        .sends
+        .publications
+        .into_items()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one publication has one effect"));
+    assert_eq!(offers.offers.len(), 1);
+    let ReplyRoute::Established(offered) = &offers.offers[0].to else {
+        panic!("an exact subscriber keeps its exact route");
+    };
+    assert_eq!(offered, &subscriber);
+    assert_eq!(offers.offers[0].message.value, 49);
 }

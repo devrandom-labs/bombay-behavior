@@ -165,7 +165,9 @@ or keep the key. Multiple jobs may copy the non-authorizing evidence without
 creating a binding, changing affinity, or extending binding retention. A
 rejected admission or management command returns its one complete owned key.
 
-The selector is one concrete statically known function `Fn(&Key) -> Role`. It
+The selector is one concrete statically known `SelectRole<Key, Role>`. Every
+`Fn(&Key) -> Role` implements it, and a named type may carry state such as a
+hash seed. It
 cannot select an address, nonce, worker birth, customer route, assignment lane,
 or behavior implementation. Its output is validated against the immutable
 semantic roster. It is evaluated at most once for one unbound submission and
@@ -187,13 +189,15 @@ failure before this model can be complete.
 KeyedPoolDefinition = {
     initial_factory,
     roles: NonEmptyOrderedUnique<Role>,
-    selector: one concrete Fn(&Key) -> Role,
+    selector: one concrete SelectRole<Key, Role>,
     activation: ActivationContract,
     activation_limit: PositiveMaximum,
     recovery: RecoveryPolicy,
     backlog_capacity_per_role: NonNegativeMaximum,
     binding_capacity: PositiveMaximum,
-    interruption: Fail | Retry,
+    binding_retention: RejectWhenFull | EvictIdleLru,
+    queue_dwell: None | Some(PositiveDuration),
+    interruption: FailOnInterruption | RetryOnInterruption,
     actor_drain: ActorDrainPolicy,
     diagnostics: DeliverTo { route } | Terminate,
 }
@@ -261,11 +265,25 @@ committing permanent role unavailability delete entries and release capacity
 immediately. Queued and assigned work does not keep a binding entry alive; it
 owns admitted-binding evidence and its admission record independently.
 
-Each role partition owns one FIFO queue with its own full
-`backlog_capacity_per_role`. A job admitted to role `R` can inhabit only `R`'s
+Under `EvictIdleLru` a full table gives a new key the place of the binding that
+has been idle longest. A binding is idle while its current generation has no
+queued or assigned job, and it becomes the most recently idle one when its last
+such job ends. A submission first proves that a place can be had, then checks its
+role's queue, and evicts only when it commits. A submission refused for any
+reason evicts nothing. Each eviction publishes one `BindingEvicted` lifecycle
+event with the evicted generation. A binding command never evicts.
+
+Each role partition owns one queue with its own full
+`backlog_capacity_per_role`. The flow of a job is its binding generation: jobs
+of one binding stay first-in, first-out, and bindings with waiting jobs take
+turns. A job admitted to role `R` can inhabit only `R`'s
 queue or active assignment state. It cannot consume the queue budget of role
-`S`, even when `S` is idle. Retry reinserts within the same role by immutable
-admission ordinal rather than unconditional front insertion.
+`S`, even when `S` is idle. A refused or retried job is reinserted within the
+same role and binding by immutable admission ordinal rather than unconditional
+front insertion.
+
+The [queue dwell](fifo-pool.md#queue-dwell) law applies to every role queue. One
+timer serves the whole pool, armed for the earliest expiry of any role.
 
 ## Accepted-work ownership
 
@@ -274,17 +292,19 @@ CustomerObligation = {
     job: JobId,
     admitted_at: AdmissionOrdinal,
     admitted_binding: AdmittedBindingEvidence,
+    expires_at: None | Some(Instant),
     customer: CustomerRoute,
-    retained_payload,
 }
 
 QueuedJob = {
     obligation: CustomerObligation,
+    payload,
     origin: NeverAssigned | Retried { interruption },
 }
 
 AssignedJob = {
     obligation: CustomerObligation,
+    retained: InterruptionPolicy::Retained,
     assignment: AssignmentId,
     completion: CompletionCorrelation,
     worker: CurrentWorker,
@@ -296,8 +316,8 @@ exactly one per-role queue, exact member assignment, or terminal settlement.
 The admitted-binding evidence is historical correlation data; it neither owns
 the key nor preserves or recreates a removed binding. The caller's
 `RequestCorrelation` is moved into the emitted `Accepted` admission outcome
-and is not retained in actor state. Retry may retain a canonical payload while
-an execution value has escaped to a worker, but that represents one semantic
+and is not retained in actor state. Assignment moves the payload to the worker.
+`RetryOnInterruption` keeps a copy meanwhile, but that represents one semantic
 obligation and explicitly at-least-once execution, not exactly-once external
 side effects.
 
@@ -593,7 +613,7 @@ Admission is one transaction:
    `Unavailable` and check only that role's queue capacity;
 6. reserve fresh job and admission-ordinal correlations;
 7. for immediate assignment, reserve the assignment/completion pair and
-   prepare execution and customer-route clones; preparation failure does not
+   prepare the retained value and customer-route clone; preparation failure does not
    fall back to queuing;
 8. commit a proposed binding if and only if the same transition commits the customer
    obligation; and
@@ -639,9 +659,12 @@ admitted role, exact worker birth, and active phase. Binding-table contents are
 not part of completion matching and cannot retarget accepted work.
 
 Matching completion emits one `Completed` outcome and fills only the admitted
-role's oldest queue entry. Matching exit after accepted delivery applies `Fail
-| Retry` once; retry retains the admitted role and reinserts by ordinal in that
-same role. Assignment rejection must reunite the returned affine authority
+role's next queued job. Matching exit after accepted delivery applies the
+interruption policy once: `FailOnInterruption` emits `AssignedFailed` without a
+payload, and `RetryOnInterruption` keeps the admitted role and reinserts its copy
+by ordinal in that same role. An unattempted or corrupt assignment follows the
+rejected branch, because the request comes back with its payload; a corrupt one
+is also diagnosed. Assignment rejection must reunite the returned affine authority
 with the retained half before the proven-unaccepted job can requeue. Mismatch
 or a completion that already consumed the authority transfers both inputs
 terminally and begins whole-pool drain. Duplicate, stale, foreign, old-birth,
@@ -654,6 +677,7 @@ Exactly one terminal customer outcome exists for each accepted job:
 TerminalCustomerOutcome =
     Completed { job, role, result }
   | ReturnedQueued { job, role, payload, reason }
+  | AssignedFailed { job, role, reason }
   | ReturnedAssigned { job, role, payload, reason }
 
 QueuedReturnReason =
@@ -661,12 +685,12 @@ QueuedReturnReason =
   | RolePermanentlyUnavailable
   | NoRecoverableWorkers
   | DispatchCorrelationUnavailable
+  | DwellExceeded
 
 AssignedReturnReason =
     PoolShutdown
   | RolePermanentlyUnavailable
   | WorkerStopped
-  | AssignmentReturnedUnaccepted
   | RetryPreparationRejected
   | ContradictoryAssignmentSettlement
 ```
@@ -697,7 +721,8 @@ In that transition:
    `ReturnedQueued` outcome;
 3. an active assignment loses retry authority and moves with its complete join
    to terminal assignment settlement; it produces completion if completion had
-   already lawfully won, otherwise exactly one `ReturnedAssigned`;
+   already lawfully won, otherwise exactly one `AssignedFailed`, or
+   `ReturnedAssigned` when the interruption policy retained a copy;
 4. every binding whose role matches is removed from the table, releasing
    capacity immediately;
 5. each complete removed `Binding` moves to one diagnostic containing its key,
@@ -794,7 +819,8 @@ The first `Shutdown` atomically:
 3. extracts every per-role queue in role order and FIFO order and emits one
    `ReturnedQueued { PoolShutdown }` per obligation;
 4. removes the customer right from every active assignment and emits exactly
-   one `ReturnedAssigned { PoolShutdown }`; any retained completion becomes
+   one `AssignedFailed { PoolShutdown }`, or `ReturnedAssigned { PoolShutdown }`
+   when the interruption policy retained a copy; any retained completion becomes
    stale diagnostic ownership and the remaining affine delivery join moves to
    drain;
 5. disables dispatch, retry, recovery admission, and readiness publication;

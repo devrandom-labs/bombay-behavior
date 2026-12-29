@@ -158,7 +158,7 @@ fn five_unrelated_protocols_share_one_phase_machine() {
         assert!(retained.creates.is_empty());
         assert!(matches!(retained.become_, Step::Continue));
         assert!(matches!(
-            active.state(),
+            active.definition().state(),
             ShutdownState::Stopping { phase: 0, .. }
         ));
     }
@@ -177,7 +177,7 @@ fn five_unrelated_protocols_share_one_phase_machine() {
     assert!(next_phase.creates.is_empty());
     assert!(matches!(next_phase.become_, Step::Continue));
     assert!(matches!(
-        active.state(),
+        active.definition().state(),
         ShutdownState::Stopping { phase: 1, .. }
     ));
     let retained = active.on_path(stopped(children[1])).unwrap();
@@ -190,7 +190,10 @@ fn five_unrelated_protocols_share_one_phase_machine() {
     assert!(matches!(completed.sends.inner, behavior_core::NoSends));
     assert!(completed.creates.is_empty());
     assert!(matches!(completed.become_, Step::Stop(_)));
-    assert!(matches!(active.state(), ShutdownState::Completed));
+    assert!(matches!(
+        active.definition().state(),
+        ShutdownState::Completed
+    ));
 }
 
 proptest! {
@@ -363,7 +366,7 @@ proptest! {
                             Err(error) => prop_assert!(false, "wrong rejection: {error:?}"),
                             Ok(_) => prop_assert!(false, "unexpected child stop was accepted"),
                         }
-                        assert_late_plan_state(actual.state(), &model);
+                        assert_late_plan_state(actual.definition().state(), &model);
                         continue;
                     }
                     let actions = result.unwrap();
@@ -397,7 +400,7 @@ proptest! {
                     }
                 }
             }
-            assert_late_plan_state(actual.state(), &model);
+            assert_late_plan_state(actual.definition().state(), &model);
         }
     }
 }

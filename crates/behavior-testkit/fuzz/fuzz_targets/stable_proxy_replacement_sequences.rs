@@ -182,7 +182,7 @@ fn exercise(inputs: &[u8]) {
         }
         .expect("every modeled replacement input is total");
 
-        assert_eq!(proxy.phase(), state.phase());
+        assert_eq!(proxy.definition().phase(), state.phase());
         let observations = match &decision {
             ReplacementDecision::SuccessorCreated => 1,
             _ => 0,

@@ -1,11 +1,15 @@
 //! Binding management commands and replies.
 
-use behavior::{Address, Behavior, BehaviorAddr, EndpointAddress, MessageProtocol, Protocol};
+use std::time::Instant;
+
+use behavior::{
+    Address, Behavior, BehaviorAddr, EndpointAddress, InterpreterFault, MessageProtocol, Protocol,
+};
 
 use crate::{ChildStopped, EstablishedShutdownResolved, ReplyRoute};
 
 use super::{BindingEvidence, BindingExpectation, BindingRequestId};
-use crate::pool::{JobId, SubmissionId};
+use crate::pool::{Admission, JobId, SubmissionId};
 use crate::templates::pool::worker::{
     CurrentWorker, PendingWorkerReplacement, WorkerPreparationError, WorkerReplacementError,
 };
@@ -100,40 +104,6 @@ where
 
     pub(super) const fn change(&self) -> &BindingChange<Role> {
         &self.change
-    }
-
-    pub(super) fn from_parts(
-        request: BindingRequestId,
-        key: Key,
-        expected: BindingExpectation,
-        change: BindingChange<Role>,
-        reply: ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>,
-    ) -> Self {
-        Self {
-            request,
-            key,
-            expected,
-            change,
-            reply,
-        }
-    }
-
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        BindingRequestId,
-        Key,
-        BindingExpectation,
-        BindingChange<Role>,
-        ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>,
-    ) {
-        (
-            self.request,
-            self.key,
-            self.expected,
-            self.change,
-            self.reply,
-        )
     }
 }
 
@@ -233,6 +203,7 @@ pub enum KeyedAdmissionRejection {
 
 /// Exact reason accepted queued work returned without assignment completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum KeyedQueuedReturnReason {
     /// Global pool shutdown extracted the waiting work.
     PoolShutdown,
@@ -242,9 +213,13 @@ pub enum KeyedQueuedReturnReason {
     NoRecoverableWorkers,
     /// A ready worker could not obtain fresh assignment authority.
     AssignmentCorrelationExhausted,
+    /// The job waited for the pool's queue dwell without reaching a worker, or
+    /// the runtime refused the timer that would have ended its wait. The refusal
+    /// is also reported as a diagnostic.
+    DwellExceeded,
 }
 
-/// Exact reason accepted assigned work returned without a completed result.
+/// Exact reason accepted assigned work ended without a completed result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyedAssignedReturnReason {
     /// Global pool shutdown extracted the assignment.
@@ -253,8 +228,6 @@ pub enum KeyedAssignedReturnReason {
     RolePermanentlyUnavailable,
     /// The exact direct worker stopped and policy selected failure.
     WorkerStopped,
-    /// Worker delivery returned the complete unaccepted assignment.
-    AssignmentReturned,
     /// Retry could not reserve fresh assignment authority.
     RetryPreparationRejected,
     /// Delivery settlement contradicted an already received completion.
@@ -303,6 +276,19 @@ pub enum KeyedOutcome<Key, Role, Job, WorkerResult> {
         /// Exact terminal reason.
         reason: KeyedQueuedReturnReason,
     },
+    /// Accepted assigned work ended without completion, and its payload was
+    /// lost with the worker that held it.
+    ///
+    /// A pool that fails interrupted jobs keeps no copy of a job that a worker
+    /// holds. The worker may have performed any part of the job.
+    AssignedFailed {
+        /// Pool-issued accepted-job correlation.
+        job: JobId,
+        /// Immutable admitted role and generation.
+        binding: BindingEvidence<Role>,
+        /// Exact terminal reason.
+        reason: KeyedAssignedReturnReason,
+    },
     /// Accepted assigned work returned without completion.
     ReturnedAssigned {
         /// Pool-issued accepted-job correlation.
@@ -325,6 +311,7 @@ where
         key: Key,
         payload: Job,
         customer: ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>,
+        admission: Admission,
     },
     Binding(BindingCommand<A, Key, Role>),
     Shutdown,
@@ -343,8 +330,17 @@ where
     A: Address + EndpointAddress,
 {
     /// Submit one affinity key, payload, correlation, and customer capability.
+    ///
+    /// The pool serves one flow per binding, so it ignores the flow named by
+    /// `admission` and uses only its instant.
     #[must_use]
-    pub fn submit<Route>(submission: SubmissionId, key: Key, payload: Job, customer: Route) -> Self
+    pub fn submit<Route>(
+        submission: SubmissionId,
+        key: Key,
+        payload: Job,
+        customer: Route,
+        admission: Admission,
+    ) -> Self
     where
         Route: Into<ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>>,
     {
@@ -354,6 +350,7 @@ where
                 key,
                 payload,
                 customer: customer.into(),
+                admission,
             },
         }
     }
@@ -406,6 +403,22 @@ where
     pub const fn shutdown() -> Self {
         Self {
             request: KeyedRequest::Shutdown,
+        }
+    }
+
+    /// Extract the submitted payload when this command is a work submission.
+    #[must_use]
+    pub fn into_payload(self) -> Option<Job> {
+        match self.request {
+            KeyedRequest::Submit { payload, .. } => Some(payload),
+            KeyedRequest::Binding(_) | KeyedRequest::Shutdown => None,
+        }
+    }
+
+    pub(super) const fn submitted_at(&self) -> Option<Instant> {
+        match &self.request {
+            KeyedRequest::Submit { admission, .. } => Some(admission.submitted_at),
+            KeyedRequest::Binding(_) | KeyedRequest::Shutdown => None,
         }
     }
 
@@ -463,6 +476,10 @@ where
         worker: WorkerAttempt,
         startup: WorkerStartupGrant<W, P>,
         outcome: WorkerStartupOutcome<W, P>,
+    },
+    AssignmentCorrupt {
+        role: RoleName<Role>,
+        fault: InterpreterFault,
     },
     WorkerShutdownRejected {
         role: RoleName<Role>,
@@ -565,13 +582,13 @@ mod live_startup_correlation {
     use super::super::{KeyedEvent, KeyedOperating, KeyedPool, KeyedPoolState};
     use super::{KeyedDiagnostic, KeyedDiagnosticCause};
     use crate::lifecycle::ActorDrainPolicy;
-    use crate::pool::{BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery};
-    use crate::templates::pool::ShutdownSequence;
+    use crate::pool::{BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery};
     use crate::templates::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
     use crate::templates::pool::worker::startup_pool_correlation::{
         StartupEndpoint, StartupWorker, assert_current_worker, initialized_startup,
     };
     use crate::templates::pool::worker::{CurrentWorker, Member, MemberState, Worker, WorkerPhase};
+    use crate::templates::pool::{DwellClock, ShutdownSequence};
     use crate::templates::restart::RecoveryCount;
     use crate::templates::restart::RestartBudget;
     use crate::templates::roster::RoleName;
@@ -582,6 +599,7 @@ mod live_startup_correlation {
     };
     use behavior::{Actions, CreationSequence, EstablishedActor, Never, Step};
     use core::convert::Infallible;
+    use core::marker::PhantomData;
     use std::sync::Arc;
     use std::time::Instant;
     fn role_for_key(_: &u64) -> u64 {
@@ -606,8 +624,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -635,6 +656,7 @@ mod live_startup_correlation {
                 u64,
                 u8,
                 u16,
+                FailOnInterruption,
             > = KeyedPool {
                 state: KeyedPoolState::Operating(KeyedOperating {
                     roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
@@ -646,7 +668,8 @@ mod live_startup_correlation {
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
                 binding_capacity,
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -712,11 +735,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let KeyedPoolState::Operating(operating) = &pool.state else {
+                let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.roles.len(), 1);
-                assert!(operating.roles[0].queue.is_empty());
+                assert_eq!(operating.roles[0].queue.len(), 0);
                 assert!(operating.bindings.binding(&7_u64).is_none());
                 let member = &operating.roles[0].member;
                 let role = member.role.clone().into_role();
@@ -739,7 +762,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -765,8 +788,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -794,6 +820,7 @@ mod live_startup_correlation {
                 u64,
                 u8,
                 u16,
+                FailOnInterruption,
             > = KeyedPool {
                 state: KeyedPoolState::Operating(KeyedOperating {
                     roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
@@ -805,7 +832,8 @@ mod live_startup_correlation {
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
                 binding_capacity,
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -871,11 +899,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let KeyedPoolState::Operating(operating) = &pool.state else {
+                let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.roles.len(), 1);
-                assert!(operating.roles[0].queue.is_empty());
+                assert_eq!(operating.roles[0].queue.len(), 0);
                 assert!(operating.bindings.binding(&7_u64).is_none());
                 let member = &operating.roles[0].member;
                 let role = member.role.clone().into_role();
@@ -903,7 +931,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -928,8 +956,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -957,6 +988,7 @@ mod live_startup_correlation {
                 u64,
                 u8,
                 u16,
+                FailOnInterruption,
             > = KeyedPool {
                 state: KeyedPoolState::Operating(KeyedOperating {
                     roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
@@ -968,7 +1000,8 @@ mod live_startup_correlation {
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
                 binding_capacity,
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -1034,11 +1067,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let KeyedPoolState::Operating(operating) = &pool.state else {
+                let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.roles.len(), 1);
-                assert!(operating.roles[0].queue.is_empty());
+                assert_eq!(operating.roles[0].queue.len(), 0);
                 assert!(operating.bindings.binding(&7_u64).is_none());
                 let member = &operating.roles[0].member;
                 let role = member.role.clone().into_role();
@@ -1061,7 +1094,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -1087,8 +1120,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -1116,6 +1152,7 @@ mod live_startup_correlation {
                 u64,
                 u8,
                 u16,
+                FailOnInterruption,
             > = KeyedPool {
                 state: KeyedPoolState::Operating(KeyedOperating {
                     roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
@@ -1127,7 +1164,8 @@ mod live_startup_correlation {
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
                 binding_capacity,
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -1193,11 +1231,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let KeyedPoolState::Operating(operating) = &pool.state else {
+                let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.roles.len(), 1);
-                assert!(operating.roles[0].queue.is_empty());
+                assert_eq!(operating.roles[0].queue.len(), 0);
                 assert!(operating.bindings.binding(&7_u64).is_none());
                 let member = &operating.roles[0].member;
                 let role = member.role.clone().into_role();
@@ -1225,7 +1263,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -1266,6 +1304,7 @@ mod live_startup_correlation {
             u64,
             u8,
             u16,
+            FailOnInterruption,
         > = KeyedPool {
             state: KeyedPoolState::Operating(KeyedOperating {
                 roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
@@ -1277,7 +1316,8 @@ mod live_startup_correlation {
             restarts: RestartBudget::empty(),
             backlog: BacklogCapacity::new(2),
             binding_capacity,
-            interruption: Interruption::Fail,
+            interruption: PhantomData,
+            clock: DwellClock::new(None),
             actor_drain: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
             lifecycle: None,
@@ -1295,8 +1335,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                original.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                original.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -1335,11 +1378,11 @@ mod live_startup_correlation {
             assert!(diagnostics.is_empty());
             assert!(creates.is_empty());
             assert!(matches!(become_, Step::Continue));
-            let KeyedPoolState::Operating(operating) = &pool.state else {
+            let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                 panic!("original startup leaves the pool operating")
             };
             assert_eq!(operating.roles.len(), 1);
-            assert!(operating.roles[0].queue.is_empty());
+            assert_eq!(operating.roles[0].queue.len(), 0);
             assert!(operating.bindings.binding(&7_u64).is_none());
             let member = &operating.roles[0].member;
             let actual_role = member.role.clone().into_role();
@@ -1360,7 +1403,7 @@ mod live_startup_correlation {
                 ) => {
                     assert!(attempt == &original_attempt);
                 }
-                (WorkerStartupOutcome::Ready(()), WorkerPhase::Idle) => {}
+                (WorkerStartupOutcome::Ready { .. }, WorkerPhase::Idle) => {}
                 _ => panic!("actual Started enters Starting and actual Ready enters Idle"),
             }
         }

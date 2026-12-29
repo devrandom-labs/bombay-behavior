@@ -1,14 +1,17 @@
 //! Complete construction choices and refusal for a keyed worker router.
 
+use core::marker::PhantomData;
+
 use behavior::{Behavior, BehaviorAddr, CreationSequence, EndpointAddress, Protocol};
 
 use super::{
     AcceptedJobSequence, AssignmentSequence, BindingCapacity, KeyedPool, KeyedPoolState,
-    ShutdownSequence,
+    SelectRole, ShutdownSequence,
 };
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
-use crate::pool::{Assignment, BacklogCapacity, Interruption, PoolRecovery};
+use crate::pool::{Assignment, BacklogCapacity, InterruptionPolicy, PoolRecovery, QueueDwell};
+use crate::templates::pool::DwellClock;
 use crate::templates::worker::{
     InitialWorkerPreparation, InitialWorkerRejection, prepare_initial_workers,
 };
@@ -20,17 +23,19 @@ use crate::worker::{OrderedRoles, StartupLimit};
 /// Preparation either succeeds for every worker or returns this complete product
 /// with the original selector, prepared prefix, refused role and untouched suffix.
 /// Backlog and binding capacities retain their distinct validated meanings.
-pub struct Config<Source, Diagnostics> {
+pub struct Config<Source, Diagnostics, Policy> {
     /// Bound concurrent worker startup.
     pub startup: StartupLimit,
     /// Select eligibility, worker source and recovery failure policy.
     pub recovery: PoolRecovery<Source>,
     /// Bound waiting jobs in each role's queue.
     pub backlog: BacklogCapacity,
+    /// Bound how long an accepted job may wait for a worker, if at all.
+    pub dwell: Option<QueueDwell>,
     /// Bound the number of retained key-to-role bindings.
     pub bindings: BindingCapacity,
-    /// Select whether interrupted jobs are returned or retried.
-    pub interruption: Interruption,
+    /// Select whether interrupted jobs fail or run again.
+    pub interruption: Policy,
     /// Select how the worker graph drains during shutdown.
     pub shutdown: ActorDrainPolicy,
     /// Deliver complete diagnostics through a typed route or terminate.
@@ -38,21 +43,31 @@ pub struct Config<Source, Diagnostics> {
 }
 
 /// Complete custody when initial keyed-worker preparation rejects.
-pub struct KeyedConstructionRejected<Factory, Selector, Role, W, P, Rejection, Source, Diagnostics>
-{
+pub struct KeyedConstructionRejected<
+    Factory,
+    Selector,
+    Role,
+    W,
+    P,
+    Rejection,
+    Source,
+    Diagnostics,
+    Policy,
+> {
     /// Complete initial-worker rejection.
     pub workers: InitialWorkerRejection<Factory, Role, W, P, Rejection>,
     /// Complete key selector.
     pub selector: Selector,
     /// Complete named choices, unchanged from construction.
-    pub config: Config<Source, Diagnostics>,
+    pub config: Config<Source, Diagnostics, Policy>,
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
     /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
     /// one typed route.
@@ -63,7 +78,8 @@ where
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Route> {
+    ) -> KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Route>
+    {
         KeyedPool {
             state: self.state,
             selector: self.selector,
@@ -72,7 +88,8 @@ where
             restarts: self.restarts,
             backlog: self.backlog,
             binding_capacity: self.binding_capacity,
-            interruption: self.interruption,
+            interruption: PhantomData,
+            clock: self.clock,
             actor_drain: self.actor_drain,
             diagnostics: self.diagnostics,
             lifecycle: Some(route),
@@ -105,14 +122,15 @@ pub fn new<
     Key,
     Job,
     WorkerResult,
+    Policy,
     Path,
 >(
     factory: Factory,
     roles: OrderedRoles<Role>,
     selector: Selector,
-    config: Config<Source, Diagnostics>,
+    config: Config<Source, Diagnostics, Policy>,
 ) -> Result<
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult>,
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>,
     KeyedConstructionRejected<
         Factory,
         Selector,
@@ -122,12 +140,14 @@ pub fn new<
         Preparation::Rejection,
         Source,
         Diagnostics,
+        Policy,
     >,
 >
 where
     Factory: FnMut(&Role) -> Preparation,
     Preparation: InitialWorkerPreparation<Worker = W, Plan = P>,
-    Selector: Fn(&Key) -> Role,
+    Selector: SelectRole<Key, Role>,
+    Policy: InterruptionPolicy<Job>,
     Role: Eq,
     W: Behavior,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
@@ -150,8 +170,9 @@ where
         startup,
         recovery,
         backlog,
+        dwell,
         bindings: binding_capacity,
-        interruption,
+        interruption: _,
         shutdown: actor_drain,
         diagnostics,
     } = config;
@@ -163,7 +184,8 @@ where
         restarts: crate::templates::restart::RestartBudget::empty(),
         backlog,
         binding_capacity,
-        interruption,
+        interruption: PhantomData,
+        clock: DwellClock::new(dwell),
         actor_drain,
         diagnostics,
         lifecycle: None,

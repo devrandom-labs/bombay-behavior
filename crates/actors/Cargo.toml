@@ -22,6 +22,9 @@ serde = ["dep:serde"]
 [dependencies]
 behavior.workspace = true
 behavior-macros.workspace = true
+foldhash.workspace = true
+governor.workspace = true
+hashlink.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
@@ -29,6 +32,10 @@ thiserror.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
+
+[[bench]]
+name = "binding_admission"
+harness = false
 
 [[bench]]
 name = "fifo_pool"

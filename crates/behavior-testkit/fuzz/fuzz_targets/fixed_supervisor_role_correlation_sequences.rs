@@ -13,7 +13,7 @@ mod stable_proxy;
 use core::convert::Infallible;
 use core::ops::ControlFlow;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticAction;
@@ -133,11 +133,20 @@ fn begin_recovery(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop, MixedReplies, MixedReplies>,
+                    FixedDiagnostic<
+                        Role,
+                        Worker,
+                        ImmediateStartup,
+                        Workshop,
+                        MixedReplies,
+                        MixedReplies,
+                    >,
                 >,
             >,
             Infallible,
-         MixedReplies, MixedReplies>,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
     mut member: ReadyMember,
     successor: u8,
@@ -154,7 +163,7 @@ fn begin_recovery(
         .expect("the stable proxy reports its exact worker stop")
         .into_inner();
     let preparing = supervisor
-        .on(ChildReport::new(member.proxy_id, report))
+        .on(ChildReport::new(member.proxy_id, report, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact worker stop starts one-role recovery"));
     let preparation = match preparing
         .sends
@@ -237,11 +246,20 @@ fn assert_capabilities(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop, MixedReplies, MixedReplies>,
+                    FixedDiagnostic<
+                        Role,
+                        Worker,
+                        ImmediateStartup,
+                        Workshop,
+                        MixedReplies,
+                        MixedReplies,
+                    >,
                 >,
             >,
             Infallible,
-         MixedReplies, MixedReplies>,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
     recoveries: &BTreeMap<Role, PendingRecovery>,
 ) {
@@ -308,11 +326,20 @@ fn return_receipt(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop, MixedReplies, MixedReplies>,
+                    FixedDiagnostic<
+                        Role,
+                        Worker,
+                        ImmediateStartup,
+                        Workshop,
+                        MixedReplies,
+                        MixedReplies,
+                    >,
                 >,
             >,
             Infallible,
-         MixedReplies, MixedReplies>,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
     mut recovery: PendingRecovery,
 ) -> PendingRecovery {
@@ -343,11 +370,20 @@ fn return_report(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop, MixedReplies, MixedReplies>,
+                    FixedDiagnostic<
+                        Role,
+                        Worker,
+                        ImmediateStartup,
+                        Workshop,
+                        MixedReplies,
+                        MixedReplies,
+                    >,
                 >,
             >,
             Infallible,
-         MixedReplies, MixedReplies>,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
     mut recovery: PendingRecovery,
 ) -> PendingRecovery {
@@ -359,7 +395,7 @@ fn return_report(
         }
     };
     let accepted = supervisor
-        .on(ChildReport::new(recovery.proxy_id, report))
+        .on(ChildReport::new(recovery.proxy_id, report, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact proxy report advances its recovery"));
     assert!(matches!(accepted.become_, Step::Continue));
     assert!(accepted.sends.diagnostics.is_empty());
@@ -377,11 +413,20 @@ fn return_cross_report(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop, MixedReplies, MixedReplies>,
+                    FixedDiagnostic<
+                        Role,
+                        Worker,
+                        ImmediateStartup,
+                        Workshop,
+                        MixedReplies,
+                        MixedReplies,
+                    >,
                 >,
             >,
             Infallible,
-         MixedReplies, MixedReplies>,
+            MixedReplies,
+            MixedReplies,
+        >,
     >,
     source_proxy: CreationId,
     mut recovery: PendingRecovery,
@@ -394,7 +439,7 @@ fn return_cross_report(
         }
     };
     let rejected = supervisor
-        .on(ChildReport::new(source_proxy, report))
+        .on(ChildReport::new(source_proxy, report, Instant::now()))
         .unwrap_or_else(|_| panic!("a cross-sourced report becomes a diagnostic"));
     assert!(matches!(rejected.become_, Step::Continue));
     let mut diagnostics = rejected.sends.diagnostics.into_requests();
@@ -477,6 +522,7 @@ fn exercise(inputs: &[u8]) {
                             worker: recovery.previous.clone(),
                             stopped: repeated_stop,
                         },
+                        Instant::now(),
                     ))
                     .unwrap_or_else(|_| panic!("a repeated predecessor stop becomes a diagnostic"));
                 assert!(matches!(repeated.become_, Step::Continue));
@@ -488,6 +534,7 @@ fn exercise(inputs: &[u8]) {
                                 FixedSupervisorEvent::ProxyReported(ChildReport {
                                     child,
                                     report: ProxyOutcome::WorkerStopped { worker, stopped },
+                                    ..
                                 }),
                         },
                     ..

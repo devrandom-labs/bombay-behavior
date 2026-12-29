@@ -1,10 +1,10 @@
 //! Independent state-machine attacks for workflow coordination templates.
 
 use behavior_actors::{
-    Activate as _, Barrier, BarrierError, BarrierGeneration, BarrierMembership, BarrierMessage,
-    BarrierReleased, BarrierState, Latch, LatchMessage, LatchState, Workflow, WorkflowDefinition,
-    WorkflowError, WorkflowInput, WorkflowMessage, WorkflowOutcome, WorkflowRejection,
-    WorkflowState, WorkflowStepState,
+    Activate as _, Barrier, BarrierGeneration, BarrierMembership, BarrierMessage, BarrierReleased,
+    BarrierState, Latch, LatchMessage, LatchState, Workflow, WorkflowDefinition, WorkflowError,
+    WorkflowInput, WorkflowMessage, WorkflowOutcome, WorkflowRejection, WorkflowState,
+    WorkflowStepState,
 };
 
 use behavior_core::{
@@ -58,21 +58,13 @@ proptest! {
             let result = actual.receive(MailAddr(9), BarrierMessage {
                 generation: BarrierGeneration(observed), participant, reply_to: reply,
             });
-            if participant >= 3 {
-                let exact = matches!(result, Err(BarrierError::UnknownParticipant { participant: returned, reply_to }) if returned == participant && reply_to == reply);
-                prop_assert!(exact);
-                prop_assert_eq!(&arrivals, &before);
-            } else if observed < generation {
-                let matched = matches!(result, Err(BarrierError::StaleGeneration { participant: returned, reply_to, .. }) if returned == participant && reply_to == reply);
-                prop_assert!(matched);
-                prop_assert_eq!(&arrivals, &before);
-            } else if observed > generation {
-                let matched = matches!(result, Err(BarrierError::FutureGeneration { participant: returned, reply_to, .. }) if returned == participant && reply_to == reply);
-                prop_assert!(matched);
-                prop_assert_eq!(&arrivals, &before);
-            } else if arrivals.iter().any(|(arrived, _)| *arrived == participant) {
-                let matched = matches!(result, Err(BarrierError::DuplicateArrival { participant: returned, reply_to, .. }) if returned == participant && reply_to == reply);
-                prop_assert!(matched);
+            if participant >= 3
+                || observed != generation
+                || arrivals.iter().any(|(arrived, _)| *arrived == participant)
+            {
+                let actions = result.expect("rejected barrier arrival must not fail shared barrier behavior");
+                prop_assert!(actions.sends.is_empty());
+                prop_assert!(actions.creates.is_empty());
                 prop_assert_eq!(&arrivals, &before);
             } else {
                 arrivals.push((participant, reply));
@@ -87,7 +79,7 @@ proptest! {
                     prop_assert!(actions.sends.is_empty());
                 }
             }
-            match actual.state() {
+            match actual.definition().state() {
                 BarrierState::Gathering { generation: actual_generation, arrivals: actual_arrivals } => {
                     prop_assert_eq!(*actual_generation, BarrierGeneration(generation));
                     prop_assert_eq!(actual_arrivals.iter().map(|arrival| (arrival.participant, arrival.reply_to)).collect::<Vec<_>>(), arrivals.clone());
@@ -121,7 +113,7 @@ proptest! {
                     prop_assert!(actions.sends.is_empty());
                 }
             }
-            match actual.state() {
+            match actual.definition().state() {
                 LatchState::Released => prop_assert!(released),
                 LatchState::Counting { remaining, waiting: actual_waiting } => {
                     prop_assert!(!released);
@@ -166,7 +158,7 @@ proptest! {
                     result,
                     Err(WorkflowError::NotStarted(returned)) if returned == expected
                 ));
-                prop_assert!(matches!(actual.state(), WorkflowState::Ready));
+                prop_assert!(matches!(actual.definition().state(), WorkflowState::Ready));
                 continue;
             }
             let actions = result.unwrap();
@@ -266,7 +258,7 @@ proptest! {
             if matches!(phase_before, Phase::Succeeded | Phase::Failed | Phase::Cancelled) {
                 prop_assert_eq!(steps, before, "terminal operations cannot mutate step phases");
             }
-            match (phase, actual.state()) {
+            match (phase, actual.definition().state()) {
                 (Phase::Ready, WorkflowState::Ready)
                 | (Phase::Succeeded, WorkflowState::Succeeded { .. })
                 | (Phase::Failed, WorkflowState::Failed { .. })

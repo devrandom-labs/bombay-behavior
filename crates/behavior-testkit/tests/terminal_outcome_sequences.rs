@@ -305,7 +305,7 @@ proptest! {
                 _ => prop_assert!(false, "model produced an incompatible prediction"),
             }
 
-            prop_assert_eq!(expected_state(subject.state()), model);
+            prop_assert_eq!(expected_state(subject.definition().state()), model);
         }
     }
 }

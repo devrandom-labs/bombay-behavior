@@ -45,7 +45,8 @@ use correlation::{AcceptedRecoveryCorrelations, RecoveryCorrelations, RecoveryTi
 use crate::templates::schedule::ScheduleKey;
 pub(super) use correlation::RecoveryTicket;
 pub(super) use stop::{
-    AcceptedWorkerStop, EmptyMember, ReadinessPublication, StoppedMember, WorkerStopDecision,
+    AcceptedWorkerStop, EmptyMember, PeerConflict, ReadinessPublication, StoppedMember,
+    WorkerStopDecision,
 };
 
 #[derive(Clone, Copy)]
@@ -101,7 +102,10 @@ pub(super) struct SupervisorRecovery<Source, PreparationReturn> {
 
 pub(super) enum RecoveryChoice<Source, PreparationReturn> {
     LeaveEmpty(SupervisorRecovery<Source, PreparationReturn>),
-    SourceUnavailable(SupervisorRecovery<Source, PreparationReturn>),
+    SourceUnavailable {
+        recovery: SupervisorRecovery<Source, PreparationReturn>,
+        strategy: Strategy,
+    },
     Prepare(RecoveryPreparation<Source>),
 }
 
@@ -309,9 +313,26 @@ impl<Source, PreparationReturn> SupervisorRecovery<Source, PreparationReturn> {
                     source: WorkerSourceCustody::Retirement(_),
                     ..
                 },
-            ) => RecoveryChoice::SourceUnavailable(Self {
-                state: SupervisorRecoveryState::Automatic(recovery),
-            }),
+            ) => RecoveryChoice::SourceUnavailable {
+                strategy: recovery.settings.strategy,
+                recovery: Self {
+                    state: SupervisorRecoveryState::Automatic(recovery),
+                },
+            },
+        }
+    }
+
+    /// The strategy of a recovery that could prepare its workers now.
+    pub(super) const fn available_strategy(&self) -> Option<Strategy> {
+        match &self.state {
+            SupervisorRecoveryState::Automatic(AutomaticRecovery {
+                settings,
+                source: WorkerSourceCustody::Available(_),
+                ..
+            }) => Some(settings.strategy),
+            SupervisorRecoveryState::Automatic(_)
+            | SupervisorRecoveryState::InitialOnly(_)
+            | SupervisorRecoveryState::Temporary => None,
         }
     }
 
@@ -1123,6 +1144,7 @@ where
                 pending,
             }),
             RosterOwner::Online(member) => Ok(Self::Online(member)),
+            RosterOwner::AwaitingRecovery(member) => Ok(Self::Stopped(member)),
             owner => Err(owner),
         }
     }
@@ -1140,6 +1162,38 @@ where
             Self::Stopped(member) => member.role.position(),
             Self::Initial { role, .. } => role.position(),
             Self::Online(member) => member.role.position(),
+        }
+    }
+
+    /// Record the exact stop of a peer that was online when it was selected.
+    fn accept_worker_stop(
+        self,
+        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
+    ) -> Result<Self, (Self, ChildReport<crate::ProxyOutcome<Worker, Plan>>)> {
+        match (self, report.report) {
+            (
+                Self::Online(OnlineMember {
+                    role,
+                    creation,
+                    proxy,
+                    worker,
+                    readiness,
+                }),
+                crate::ProxyOutcome::WorkerStopped {
+                    worker: reported,
+                    stopped,
+                },
+            ) if creation == report.child && worker == reported => {
+                Ok(Self::Stopped(StoppedMember {
+                    role,
+                    creation,
+                    proxy,
+                    worker,
+                    readiness,
+                    stopped,
+                }))
+            }
+            (member, outcome) => Err((member, ChildReport::new(report.child, outcome, report.at))),
         }
     }
 
@@ -1206,9 +1260,10 @@ where
         }
     }
 
+    /// Return the participant to the roster; a stopped one recovers later.
     pub(super) fn release(self) -> RosterOwner<Role, Worker, Plan> {
         match self {
-            Self::Stopped(member) => RosterOwner::Empty(member.retain_stop()),
+            Self::Stopped(member) => RosterOwner::AwaitingRecovery(member),
             Self::Initial {
                 role,
                 creation,
@@ -1676,6 +1731,17 @@ where
         }
     }
 
+    fn conflict(&self) -> Option<PeerConflict> {
+        match self {
+            Self::Waiting {
+                member: RecoveryParticipant::Initial { pending, .. },
+                ..
+            } if pending.rejected() => Some(PeerConflict::Unrecoverable),
+            Self::Waiting { .. } => None,
+            Self::Replacing { .. } => Some(PeerConflict::Replacing),
+        }
+    }
+
     fn authorization_count(&self) -> usize {
         match self {
             Self::Waiting { member, .. } => member.startup_occupancy(),
@@ -1815,34 +1881,12 @@ where
         (Self, ChildReport<crate::ProxyOutcome<Worker, Plan>>),
     > {
         match (self, report.report) {
-            (
-                Self::Waiting {
-                    member:
-                        RecoveryParticipant::Online(OnlineMember {
-                            role,
-                            creation,
-                            proxy,
-                            worker,
-                            readiness,
-                        }),
-                    submission,
-                },
-                crate::ProxyOutcome::WorkerStopped {
-                    worker: reported,
-                    stopped,
-                },
-            ) if creation == report.child && worker == reported => {
-                Ok(ControlFlow::Continue(Self::Waiting {
-                    member: RecoveryParticipant::Stopped(StoppedMember {
-                        role,
-                        creation,
-                        proxy,
-                        worker,
-                        readiness,
-                        stopped,
-                    }),
-                    submission,
-                }))
+            (Self::Waiting { member, submission }, outcome) => {
+                match member.accept_worker_stop(ChildReport::new(report.child, outcome, report.at))
+                {
+                    Ok(member) => Ok(ControlFlow::Continue(Self::Waiting { member, submission })),
+                    Err((member, report)) => Err((Self::Waiting { member, submission }, report)),
+                }
             }
             (
                 Self::Replacing {
@@ -1867,7 +1911,11 @@ where
                         proxy,
                         replacement,
                     },
-                    ChildReport::new(report.child, crate::ProxyOutcome::Replacement { outcome }),
+                    ChildReport::new(
+                        report.child,
+                        crate::ProxyOutcome::Replacement { outcome },
+                        report.at,
+                    ),
                 )),
             },
             (
@@ -1897,11 +1945,12 @@ where
                         ChildReport::new(
                             report.child,
                             crate::ProxyOutcome::WorkerStopped { worker, stopped },
+                            report.at,
                         ),
                     )),
                 }
             }
-            (member, outcome) => Err((member, ChildReport::new(report.child, outcome))),
+            (member, outcome) => Err((member, ChildReport::new(report.child, outcome, report.at))),
         }
     }
 
@@ -2236,6 +2285,46 @@ where
             .iter()
             .map(RecoveryMember::authorization_count)
             .sum()
+    }
+
+    /// A restart timer outlives its last participant until Bombay settles it.
+    pub(super) fn is_finished(&self) -> bool {
+        self.members.is_empty() && matches!(self.release, RestartReleaseState::Ready)
+    }
+
+    /// Why a selected participant cannot join a wider recovery.
+    pub(super) fn conflict(
+        &self,
+        strategy: Strategy,
+        trigger: RosterPosition,
+    ) -> Option<PeerConflict> {
+        self.members
+            .iter()
+            .filter(|member| strategy.recovers_peer(trigger, member.position()))
+            .filter_map(RecoveryMember::conflict)
+            .max()
+    }
+
+    /// Release selected participants whose replacements were never issued.
+    ///
+    /// Their prepared workers are discarded: the wider recovery prepares and
+    /// admits its own.
+    pub(super) fn take_unissued(
+        &mut self,
+        strategy: Strategy,
+        trigger: RosterPosition,
+    ) -> Vec<RecoveryParticipant<Role, Worker, Plan>> {
+        let mut selected = Vec::new();
+        for member in mem::take(&mut self.members) {
+            match member {
+                RecoveryMember::Waiting {
+                    member,
+                    submission: _,
+                } if strategy.recovers_peer(trigger, member.position()) => selected.push(member),
+                member => self.members.push_back(member),
+            }
+        }
+        selected
     }
 
     fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker, Plan>>) {
@@ -2694,8 +2783,7 @@ where
                 member => recovery.members.push_back(member),
             }
         }
-        // A restart timer outlives its last participant until Bombay settles it.
-        !recovery.members.is_empty() || !matches!(recovery.release, RestartReleaseState::Ready)
+        !recovery.is_finished()
     }
 
     fn initial_participants(
@@ -2848,6 +2936,17 @@ where
         for declaration in 0..owners.len() {
             let owner = owners.remove(declaration);
             match owner {
+                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(mut recovery)) => {
+                    let accepted = recovery.accept_worker_stop(report);
+                    owners.insert(
+                        declaration,
+                        RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
+                    );
+                    match accepted {
+                        Ok(()) => return Ok(ControlFlow::Continue(Self::Operating(owners))),
+                        Err(returned) => report = returned,
+                    }
+                }
                 RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
                     match recovery.accept_recovery_report(report) {
                         Ok(ControlFlow::Continue(recovery)) => {
@@ -3045,6 +3144,29 @@ where
             trigger: Some(trigger),
             after_trigger,
         }
+    }
+
+    /// Record the exact stop of one selected peer while its replacement is prepared.
+    fn accept_worker_stop(
+        &mut self,
+        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
+    ) -> Result<(), ChildReport<crate::ProxyOutcome<Worker, Plan>>> {
+        let mut report = report;
+        for peers in [&mut self.before_trigger, &mut self.after_trigger] {
+            for position in 0..peers.len() {
+                match peers.remove(position).accept_worker_stop(report) {
+                    Ok(stopped) => {
+                        peers.insert(position, stopped);
+                        return Ok(());
+                    }
+                    Err((peer, returned)) => {
+                        peers.insert(position, peer);
+                        report = returned;
+                    }
+                }
+            }
+        }
+        Err(report)
     }
 
     fn release_participant(

@@ -4,12 +4,13 @@ use core::convert::Infallible;
 
 use behavior::{
     ActionItem, EndpointAddress, EstablishedRecipient, ExactDeliveryReason, InterpretationProgress,
-    InterpreterRequest, ItemSettlement, LogicalDeliveryReason, Never, NoReturnToEmitter, Protocol,
-    Recipient, finish_item, prepare_item,
+    InterpreterRequest, InterpreterRequests, ItemSettlement, LogicalDeliveryReason, Never,
+    NoReturnToEmitter, Protocol, Recipient, SendEffects, finish_item, prepare_item,
 };
 
 mod sealed {
     pub trait DiagnosticRoute<Diagnostic> {}
+    pub trait RejectionDiagnostics {}
 }
 
 /// One-attempt diagnostic delivery or route-free terminal custody.
@@ -47,6 +48,74 @@ impl DiagnosticDisposition<Infallible> {
     #[must_use]
     pub const fn terminate() -> Self {
         Self::Terminate
+    }
+}
+
+/// No diagnostics: a rejected input is dropped and its actor stays unchanged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiagnosticIgnore;
+
+/// Deliveries of an actor that also diagnoses the inputs it rejects.
+#[derive(behavior_macros::Sends)]
+pub struct DiagnosedDeliveries<Deliveries, Diagnostics> {
+    /// What the actor delivers without diagnostics.
+    pub deliveries: Deliveries,
+    /// One diagnostic for each rejected input.
+    pub diagnostics: Diagnostics,
+}
+
+/// Send product of a shared actor, selected by its configured diagnostics.
+///
+/// [`DiagnosticIgnore`] adds no lane. A [`DiagnosticDisposition`] returns every
+/// complete rejection through its own lane.
+#[doc(hidden)]
+pub trait RejectionDiagnostics<Deliveries, Rejection>: sealed::RejectionDiagnostics {
+    type Sends: SendEffects;
+
+    fn delivered(deliveries: Deliveries) -> Self::Sends;
+
+    fn rejected(&self, rejection: Rejection) -> Self::Sends;
+}
+
+impl sealed::RejectionDiagnostics for DiagnosticIgnore {}
+
+impl<Deliveries: SendEffects, Rejection> RejectionDiagnostics<Deliveries, Rejection>
+    for DiagnosticIgnore
+{
+    type Sends = Deliveries;
+
+    fn delivered(deliveries: Deliveries) -> Self::Sends {
+        deliveries
+    }
+
+    fn rejected(&self, _: Rejection) -> Self::Sends {
+        Deliveries::empty()
+    }
+}
+
+impl<Route> sealed::RejectionDiagnostics for DiagnosticDisposition<Route> {}
+
+impl<Deliveries, Rejection, Route> RejectionDiagnostics<Deliveries, Rejection>
+    for DiagnosticDisposition<Route>
+where
+    Deliveries: SendEffects,
+    Route: DiagnosticRoute<Rejection> + Clone,
+{
+    type Sends =
+        DiagnosedDeliveries<Deliveries, InterpreterRequests<DiagnosticAction<Route, Rejection>>>;
+
+    fn delivered(deliveries: Deliveries) -> Self::Sends {
+        DiagnosedDeliveries {
+            deliveries,
+            diagnostics: InterpreterRequests::empty(),
+        }
+    }
+
+    fn rejected(&self, rejection: Rejection) -> Self::Sends {
+        DiagnosedDeliveries {
+            deliveries: Deliveries::empty(),
+            diagnostics: InterpreterRequests::one(self.action(rejection)),
+        }
     }
 }
 

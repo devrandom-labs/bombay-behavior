@@ -11,15 +11,15 @@ use behavior_actors::pool::router::{
     BindingCapacity, KeyedAssignedReturnReason, KeyedCommand, KeyedEvent, KeyedOutcome,
 };
 use behavior_actors::pool::{
-    BacklogCapacity, CustomerDelivery, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId,
+    Admission, BacklogCapacity, CustomerDelivery, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerInitializationOutcome};
 use behavior_actors::{Activate, ChildStopped, Exit, StopOnShutdown};
 
 use super::assignment_delivery::accepted_assignment;
 use super::direct_pool_customer::{
-    CustomerDesk, DeskInput, DeskJob, DeskNotice, DeskReturn, WorkEnding, input_orders,
+    CustomerDesk, DeskFailure, DeskInput, DeskJob, DeskNotice, WorkEnding, input_orders,
 };
 use super::domain::{
     Account, Endpoint, RuntimeAddr, SearchJob, SearchResult, SearchRole, SearchWorker,
@@ -94,34 +94,33 @@ fn keyed_customer_notice(
                 binding.generation().clone(),
             )
         }
-        KeyedOutcome::ReturnedAssigned {
+        KeyedOutcome::AssignedFailed {
             job,
             binding,
-            payload,
             reason,
         } => {
             assert_eq!(binding.role(), &SearchRole::Primary);
             let reason = match reason {
-                KeyedAssignedReturnReason::WorkerStopped => DeskReturn::WorkerExited,
-                KeyedAssignedReturnReason::PoolShutdown => DeskReturn::PoolClosed,
+                KeyedAssignedReturnReason::WorkerStopped => DeskFailure::WorkerExited,
+                KeyedAssignedReturnReason::PoolShutdown => DeskFailure::PoolClosed,
                 KeyedAssignedReturnReason::RolePermanentlyUnavailable
-                | KeyedAssignedReturnReason::AssignmentReturned
                 | KeyedAssignedReturnReason::RetryPreparationRejected
                 | KeyedAssignedReturnReason::ContradictoryAssignmentSettlement => {
                     panic!("the selected scenario cannot produce this return")
                 }
             };
             (
-                DeskNotice::Returned {
+                DeskNotice::Failed {
                     customer,
                     job: job.get(),
-                    payload: payload.0,
                     reason,
                 },
                 binding.generation().clone(),
             )
         }
-        KeyedOutcome::Rejected { .. } | KeyedOutcome::ReturnedQueued { .. } => {
+        KeyedOutcome::Rejected { .. }
+        | KeyedOutcome::ReturnedQueued { .. }
+        | KeyedOutcome::ReturnedAssigned { .. } => {
             panic!("one ready keyed worker accepts and assigns the model job")
         }
     }
@@ -142,7 +141,8 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
                 backlog: BacklogCapacity::new(0),
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
-                interruption: Interruption::Fail,
+                dwell: None,
+                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -182,7 +182,7 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
             .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
         assert!(started.sends.worker_assignments.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.sends.worker_assignments.is_empty());
 
@@ -195,7 +195,13 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
         let submitted = pool
             .receive(
                 RuntimeAddr(7),
-                KeyedCommand::submit(SubmissionId::new(40), Account(2), SearchJob(29), customer),
+                KeyedCommand::submit(
+                    SubmissionId::new(40),
+                    Account(2),
+                    SearchJob(29),
+                    customer,
+                    Admission::at(Instant::now()),
+                ),
             )
             .unwrap_or_else(|error| panic!("keyed submission failed: {error}"));
         let (initial, binding) = submitted
@@ -213,13 +219,15 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
             .unwrap_or_else(|| panic!("ready worker receives the accepted job"));
         let (receipt, delivery) = accepted_assignment(assignment);
         let assignment = delivery.message;
-        let completion =
-            ChildReport::new(worker, assignment.complete(SearchResult(58)).into_inner());
+        let completion = ChildReport::new(
+            worker,
+            assignment.complete(SearchResult(58)).into_inner(),
+            Instant::now(),
+        );
         let job = DeskJob {
             customer: 88,
             submission: 40,
             job: 1,
-            payload: 29,
         };
         let (mut desk, accepted) = CustomerDesk::accepted(job);
         let mut expected = vec![accepted];

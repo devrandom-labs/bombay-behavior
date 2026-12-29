@@ -1,7 +1,5 @@
 //! Exact ready-worker stop admission for one fixed roster owner.
 
-use core::cmp::Ordering;
-
 use behavior::{
     Behavior, BehaviorAddr, ChildReport, CreationId, EndpointAddress, EstablishedActor,
 };
@@ -12,8 +10,8 @@ use crate::worker::WorkerSource;
 use crate::{ChildStopped, ProxyOutcome, StableProxy, WorkerAttempt};
 
 use super::super::member::{OnlineMember, RosterOwner};
-use super::super::proxy::FixedRoster;
-use super::super::role::MemberRole;
+use super::super::proxy::{FixedRoster, ProxyStartingMember};
+use super::super::role::{MemberRole, RosterPosition};
 use super::super::{EstablishedRoster, RosterPreparation, StartupPlan, Strategy};
 use super::{
     PreparingRecovery, RecoveryParticipant, RecoveryPreparation, RecoveryRosterOwner,
@@ -145,35 +143,13 @@ where
     },
 }
 
-fn select_recovery_peers<Role, Worker, Plan>(
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
-) -> Result<Vec<RecoveryParticipant<Role, Worker, Plan>>, Vec<RosterOwner<Role, Worker, Plan>>>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-{
-    let mut remaining = owners.into_iter();
-    let mut selected = Vec::new();
-    loop {
-        let owner = match remaining.next() {
-            Some(owner) => owner,
-            None => return Ok(selected),
-        };
-        match RecoveryParticipant::select(owner) {
-            Ok(participant) => selected.push(participant),
-            Err(owner) => {
-                let mut restored = selected
-                    .into_iter()
-                    .map(RecoveryParticipant::release)
-                    .collect::<Vec<_>>();
-                restored.push(owner);
-                restored.extend(remaining);
-                return Err(restored);
-            }
-        }
-    }
+/// Why a peer selected by a coordinated recovery cannot join it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(in super::super) enum PeerConflict {
+    /// Its worker is being started or replaced, which settles by itself.
+    Replacing,
+    /// Its role never recovers again.
+    Unrecoverable,
 }
 
 impl<Role, Worker, Plan> RosterOwner<Role, Worker, Plan>
@@ -185,6 +161,27 @@ where
 {
     fn owns_online_proxy(&self, child: CreationId) -> bool {
         matches!(self, Self::Online(member) if member.creation == child)
+    }
+
+    fn conflict(&self, strategy: Strategy, trigger: RosterPosition) -> Option<PeerConflict> {
+        if let Self::Recovery(RecoveryRosterOwner::Admitted(recovery)) = self {
+            return recovery.conflict(strategy, trigger);
+        }
+        self.last_roster_position()
+            .filter(|peer| strategy.recovers_peer(trigger, *peer))?;
+        match self {
+            Self::Online(_) | Self::AwaitingRecovery(_) => None,
+            Self::Starting(ProxyStartingMember::Initial { pending, .. }) if !pending.rejected() => {
+                None
+            }
+            Self::Starting(ProxyStartingMember::WaitingForAuthorization { .. })
+            | Self::Recovery(_) => Some(PeerConflict::Replacing),
+            Self::Starting(_)
+            | Self::Stopping(_)
+            | Self::Empty(_)
+            | Self::Unrecovered(_)
+            | Self::Retired { .. } => Some(PeerConflict::Unrecoverable),
+        }
     }
 }
 
@@ -271,6 +268,7 @@ where
                         worker: reported_worker,
                         stopped,
                     },
+                    report.at,
                 ),
             };
         }
@@ -285,6 +283,74 @@ where
             },
             stopped,
         ))
+    }
+}
+
+/// The strongest conflict among the peers that a stop at `trigger` selects.
+fn peer_conflict<Role, Worker, Plan>(
+    owners: &[RosterOwner<Role, Worker, Plan>],
+    strategy: Strategy,
+    trigger: RosterPosition,
+) -> Option<PeerConflict>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    owners
+        .iter()
+        .filter_map(|owner| owner.conflict(strategy, trigger))
+        .max()
+}
+
+impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    /// Take the next waiting stop whose selected peers can all recover with it.
+    ///
+    /// Independent recoveries start in stop order. Coordinated ones start with
+    /// the first declared role, whose recovery selects the most peers.
+    pub(in super::super) fn take_waiting_stop(
+        self,
+        strategy: Strategy,
+    ) -> Result<AcceptedWorkerStop<Role, Worker, Plan>, Self> {
+        let Self::Operating(mut owners) = self else {
+            return Err(self);
+        };
+        let next = owners
+            .iter()
+            .enumerate()
+            .filter_map(|(declaration, owner)| match owner {
+                RosterOwner::AwaitingRecovery(member) => Some((declaration, member)),
+                _ => None,
+            })
+            .filter(|(_, member)| {
+                peer_conflict(&owners, strategy, member.role.position())
+                    != Some(PeerConflict::Replacing)
+            })
+            .map(|(declaration, member)| {
+                let stopped_at = match strategy {
+                    Strategy::OneForOne => Some(member.stopped.at),
+                    Strategy::OneForAll | Strategy::RestForOne => None,
+                };
+                (stopped_at, member.role.position(), declaration)
+            })
+            .min();
+        let Some((_, _, declaration)) = next else {
+            return Err(Self::Operating(owners));
+        };
+        match owners.remove(declaration) {
+            RosterOwner::AwaitingRecovery(member) => Ok(AcceptedWorkerStop { owners, member }),
+            owner => {
+                owners.insert(declaration, owner);
+                Err(Self::Operating(owners))
+            }
+        }
     }
 }
 
@@ -344,35 +410,63 @@ where
         (FixedRoster::Operating(owners), role, stopped)
     }
 
+    /// Keep the complete stop until its recovery can start.
+    pub(in super::super) fn await_recovery(self) -> FixedRoster<Role, Worker, Plan> {
+        let Self { mut owners, member } = self;
+        owners.push(RosterOwner::AwaitingRecovery(member));
+        FixedRoster::Operating(owners)
+    }
+
+    /// Return the exact stop; its role stays empty behind the live proxy.
     pub(in super::super) fn reject(
         self,
-        publication: ReadinessPublication,
     ) -> (
         FixedRoster<Role, Worker, Plan>,
         ChildReport<ProxyOutcome<Worker, Plan>>,
     ) {
-        let mut owners = self.owners;
-        let (member, stopped) = self.member.into_empty();
-        let report = ChildReport::new(
-            member.creation,
-            ProxyOutcome::WorkerStopped {
-                worker: member.worker.clone(),
-                stopped,
-            },
-        );
-        owners.push(match publication {
-            ReadinessPublication::Pending => RosterOwner::Empty(member),
-            ReadinessPublication::Published => RosterOwner::Online(OnlineMember {
-                role: member.role,
-                creation: member.creation,
-                proxy: member.proxy,
-                worker: member.worker,
-                readiness: member.readiness,
-            }),
-        });
+        let Self { mut owners, member } = self;
+        let (member, stopped) = member.into_empty();
+        let report = stop_report(member.creation, member.worker.clone(), stopped);
+        owners.push(RosterOwner::Empty(member));
         (FixedRoster::Operating(owners), report)
     }
 
+    /// Return the exact stop and the unchanged roster it was reported to.
+    pub(in super::super) fn decline(
+        self,
+    ) -> (
+        FixedRoster<Role, Worker, Plan>,
+        ChildReport<ProxyOutcome<Worker, Plan>>,
+    ) {
+        let Self {
+            mut owners,
+            member:
+                StoppedMember {
+                    role,
+                    creation,
+                    proxy,
+                    worker,
+                    readiness,
+                    stopped,
+                },
+        } = self;
+        let report = stop_report(creation, worker.clone(), stopped);
+        owners.push(RosterOwner::Online(OnlineMember {
+            role,
+            creation,
+            proxy,
+            worker,
+            readiness,
+        }));
+        (FixedRoster::Operating(owners), report)
+    }
+
+    /// Prepare one recovery of this role and every peer its strategy selects.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged stop and preparation with the conflict of a
+    /// selected peer that cannot join the recovery.
     pub(in super::super) fn begin_recovery<Source, PreparationReturn>(
         self,
         preparation: RecoveryPreparation<Source>,
@@ -382,7 +476,7 @@ where
             FixedRoster<Role, Worker, Plan>,
             RosterPreparation<Source, Role, Worker, Plan>,
         ),
-        (Self, RecoveryPreparation<Source>),
+        (Self, RecoveryPreparation<Source>, PeerConflict),
     >
     where
         Role: Send + Sync,
@@ -390,6 +484,10 @@ where
         Source: WorkerSource<Role, Worker, Plan>,
     {
         let strategy = preparation.strategy();
+        let trigger = self.member.role.position();
+        if let Some(conflict) = peer_conflict(&self.owners, strategy, trigger) {
+            return Err((self, preparation, conflict));
+        }
         let Self { mut owners, member } = self;
         let established = EstablishedRoster::from_live_proxies(
             owners
@@ -397,55 +495,36 @@ where
                 .flat_map(RosterOwner::live_proxies)
                 .chain([(&member.role, &member.proxy)]),
         );
-        let trigger = member.role.position();
         owners.sort_by_key(RosterOwner::last_roster_position);
-        let (mut owners, before_trigger, after_trigger) = match strategy {
-            Strategy::OneForOne => (owners, Vec::new(), Vec::new()),
-            Strategy::OneForAll => {
-                let selected = match select_recovery_peers(owners) {
-                    Ok(selected) => selected,
-                    Err(owners) => {
-                        return Err((Self { owners, member }, preparation));
-                    }
-                };
-                let mut before_trigger = Vec::new();
-                let mut after_trigger = Vec::new();
-                for participant in selected {
-                    match participant.position().cmp(&trigger) {
-                        Ordering::Less => before_trigger.push(participant),
-                        Ordering::Equal | Ordering::Greater => after_trigger.push(participant),
+        let mut unselected = Vec::with_capacity(owners.len());
+        let mut peers = Vec::new();
+        for owner in owners {
+            match owner {
+                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(mut recovery)) => {
+                    peers.extend(recovery.take_unissued(strategy, trigger));
+                    if !recovery.is_finished() {
+                        unselected.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                            recovery,
+                        )));
                     }
                 }
-                (Vec::new(), before_trigger, after_trigger)
-            }
-            Strategy::RestForOne => {
-                let mut before_trigger = Vec::new();
-                let mut selected_owners = Vec::new();
-                for owner in owners {
-                    match owner.last_roster_position() {
-                        Some(position) => match position.cmp(&trigger) {
-                            Ordering::Less => before_trigger.push(owner),
-                            Ordering::Equal | Ordering::Greater => selected_owners.push(owner),
-                        },
-                        None => selected_owners.push(owner),
+                owner
+                    if owner
+                        .last_roster_position()
+                        .is_some_and(|peer| strategy.recovers_peer(trigger, peer)) =>
+                {
+                    match RecoveryParticipant::select(owner) {
+                        Ok(peer) => peers.push(peer),
+                        Err(owner) => unselected.push(owner),
                     }
                 }
-                let after_trigger = match select_recovery_peers(selected_owners) {
-                    Ok(selected) => selected,
-                    Err(selected_owners) => {
-                        before_trigger.extend(selected_owners);
-                        return Err((
-                            Self {
-                                owners: before_trigger,
-                                member,
-                            },
-                            preparation,
-                        ));
-                    }
-                };
-                (before_trigger, Vec::new(), after_trigger)
+                owner => unselected.push(owner),
             }
-        };
+        }
+        peers.sort_by_key(RecoveryParticipant::position);
+        let (before_trigger, after_trigger) = peers
+            .into_iter()
+            .partition(|peer| peer.position() < trigger);
         let (recovery, selected, request) = PreparingRecovery::begin(
             preparation,
             before_trigger,
@@ -453,11 +532,25 @@ where
             after_trigger,
             established,
         );
-        owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
+        unselected.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
             selected,
         )));
-        Ok((recovery, FixedRoster::Operating(owners), request))
+        Ok((recovery, FixedRoster::Operating(unselected), request))
     }
+}
+
+fn stop_report<Worker, Plan>(
+    proxy: CreationId,
+    worker: WorkerAttempt,
+    stopped: ChildStopped<BehaviorAddr<Worker>>,
+) -> ChildReport<ProxyOutcome<Worker, Plan>>
+where
+    Worker: Behavior,
+    Plan: StartupPlan,
+    BehaviorAddr<Worker>: EndpointAddress,
+{
+    let at = stopped.at;
+    ChildReport::new(proxy, ProxyOutcome::WorkerStopped { worker, stopped }, at)
 }
 
 #[cfg(test)]

@@ -34,6 +34,16 @@ pub struct Active<B: Behavior> {
 }
 
 impl<B: Behavior> Active<B> {
+    /// Borrow the activated definition.
+    ///
+    /// The borrow is read-only: folding still goes through
+    /// [`Self::transition`], [`Self::receive`], [`Self::on`] and
+    /// [`Self::on_path`].
+    #[must_use]
+    pub const fn definition(&self) -> &B {
+        &self.behavior
+    }
+
     /// Inspect the authored base behavior through any wrapper depth.
     #[must_use]
     pub fn base(&self) -> &B::Base
@@ -92,14 +102,6 @@ impl<B: Behavior> Active<B> {
         B::Event: InjectEvent<Input, Path>,
     {
         self.transition(B::Event::inject_at(input))
-    }
-}
-
-impl<B: Behavior> core::ops::Deref for Active<B> {
-    type Target = B;
-
-    fn deref(&self) -> &Self::Target {
-        &self.behavior
     }
 }
 

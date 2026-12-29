@@ -887,6 +887,7 @@ struct LookupOwner;
 
 impl SourceAction for Lookup {
     type Source = LookupOwner;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 /// Event algebra of one branch that owns lookups.

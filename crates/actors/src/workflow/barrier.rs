@@ -9,6 +9,7 @@ use behavior::{Delivery, Recipient};
 use thiserror::Error;
 
 use crate::DeliveryRoute;
+use crate::diagnostic::{DiagnosticDisposition, DiagnosticIgnore, RejectionDiagnostics};
 
 /// Explicit barrier generation carried by every arrival and release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -149,14 +150,17 @@ pub enum BarrierError<K, Route> {
 /// Each generation accepts every configured key exactly once. The final
 /// arrival commits the successor generation before emitting one
 /// [`BarrierReleased`] delivery to every arrival recipient in arrival order.
-/// Stale, future, duplicate, unknown, and exhausted arrivals are distinct
-/// typed errors and preserve state. At `u64::MAX`, the final release commits
-/// [`BarrierState::Exhausted`] instead of inferring wraparound. Initialization
-/// is empty and the behavior never terminates itself. Membership, generation,
-/// and release ordering are Bombay workflow policy; delivery is interpreted
-/// by Address and Communication. Construction rejects empty or duplicate
-/// membership. No method has a semantic panic condition.
-pub struct Barrier<A, K, Route>
+/// Stale, future, duplicate, unknown, and exhausted arrivals preserve state and
+/// never fail the barrier, because one participant's mistake must not strand the
+/// others. Each distinct [`BarrierError`] is dropped unless
+/// [`Self::with_diagnostics`] selects where the complete rejection goes. At
+/// `u64::MAX`, the final release commits [`BarrierState::Exhausted`] instead of
+/// inferring wraparound. Initialization is empty and the behavior never
+/// terminates itself. Membership, generation, and release ordering are Bombay
+/// workflow policy; delivery is interpreted by Address and Communication.
+/// Construction rejects empty or duplicate membership. No method has a semantic
+/// panic condition.
+pub struct Barrier<A, K, Route, Diagnostics = DiagnosticIgnore>
 where
     A: Address,
     Route: DeliveryRoute,
@@ -164,6 +168,7 @@ where
 {
     members: Vec<K>,
     state: BarrierState<K, Route>,
+    diagnostics: Diagnostics,
     marker: core::marker::PhantomData<fn() -> A>,
 }
 
@@ -183,10 +188,32 @@ where
                 generation: BarrierGeneration(0),
                 arrivals: Vec::new(),
             },
+            diagnostics: DiagnosticIgnore,
             marker: core::marker::PhantomData,
         }
     }
 
+    /// Return every rejected arrival through `diagnostics`.
+    #[must_use]
+    pub fn with_diagnostics<Rejections>(
+        self,
+        diagnostics: DiagnosticDisposition<Rejections>,
+    ) -> Barrier<A, K, Route, DiagnosticDisposition<Rejections>> {
+        Barrier {
+            members: self.members,
+            state: self.state,
+            diagnostics,
+            marker: self.marker,
+        }
+    }
+}
+
+impl<A, K, Route, Diagnostics> Barrier<A, K, Route, Diagnostics>
+where
+    A: Address,
+    Route: DeliveryRoute,
+    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
+{
     /// Fixed participant keys in definition order.
     #[must_use]
     pub fn members(&self) -> &[K] {
@@ -198,52 +225,20 @@ where
     pub const fn state(&self) -> &BarrierState<K, Route> {
         &self.state
     }
-}
 
-impl<A, K, Route> BehaviorBase for Barrier<A, K, Route>
-where
-    A: Address,
-    Route: DeliveryRoute,
-    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
-{
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl<A, K, Route> behavior::Protocol for Barrier<A, K, Route>
-where
-    A: Address,
-    Route: DeliveryRoute,
-    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
-{
-    type Addr = A;
-    type Msg = BarrierMessage<K, Route>;
-}
-
-impl<A, K, Route> Behavior for Barrier<A, K, Route>
-where
-    A: Address,
-    K: Clone + Eq,
-    Route: DeliveryRoute,
-    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
-    Route::Sends: behavior::SendsFor<User<A, BarrierMessage<K, Route>>>,
-{
-    type Protocol = Self;
-    type Event = User<A, behavior::BehaviorMessage<Self>>;
-    type Sends = Route::Sends;
-    type Ph = Never;
-    type Error = BarrierError<K, Route>;
-    type Birth = NoBirths;
-
-    fn transition(&mut self, _: behavior::ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+    /// Admit one arrival and release the generation it completes.
+    fn arrive(
+        &mut self,
+        arrival: BarrierMessage<K, Route>,
+    ) -> Result<Route::Sends, BarrierError<K, Route>>
+    where
+        K: Eq,
+    {
         let BarrierMessage {
             generation: observed,
             participant,
             reply_to,
-        } = event.message;
+        } = arrival;
         if !self.members.contains(&participant) {
             return Err(BarrierError::UnknownParticipant {
                 participant,
@@ -294,7 +289,7 @@ where
             reply_to,
         });
         if arrivals.len() < self.members.len() {
-            return Ok(Actions::cont());
+            return Ok(Route::Sends::empty());
         }
         let generation = *current;
         let completed = core::mem::take(arrivals);
@@ -312,7 +307,54 @@ where
         for arrival in completed {
             sends.append(arrival.reply_to.deliver(BarrierReleased { generation }));
         }
-        Ok(Actions::send(sends))
+        Ok(sends)
+    }
+}
+
+impl<A, K, Route, Diagnostics> BehaviorBase for Barrier<A, K, Route, Diagnostics>
+where
+    A: Address,
+    Route: DeliveryRoute,
+    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
+{
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl<A, K, Route, Diagnostics> behavior::Protocol for Barrier<A, K, Route, Diagnostics>
+where
+    A: Address,
+    Route: DeliveryRoute,
+    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
+{
+    type Addr = A;
+    type Msg = BarrierMessage<K, Route>;
+}
+
+impl<A, K, Route, Diagnostics> Behavior for Barrier<A, K, Route, Diagnostics>
+where
+    A: Address,
+    K: Clone + Eq,
+    Route: DeliveryRoute,
+    Route::Protocol: Protocol<Addr = A, Msg = BarrierReleased>,
+    Diagnostics: RejectionDiagnostics<Route::Sends, BarrierError<K, Route>>,
+    Diagnostics::Sends: behavior::SendsFor<User<A, BarrierMessage<K, Route>>>,
+{
+    type Protocol = Self;
+    type Event = User<A, behavior::BehaviorMessage<Self>>;
+    type Sends = Diagnostics::Sends;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: behavior::ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        Ok(Actions::send(match self.arrive(event.message) {
+            Ok(releases) => Diagnostics::delivered(releases),
+            Err(rejection) => self.diagnostics.rejected(rejection),
+        }))
     }
 }
 
@@ -320,7 +362,9 @@ where
 mod tests {
     use super::*;
     use crate::Activate as _;
-    use behavior::MailAddr;
+    use crate::diagnostic::DiagnosticAction;
+    use behavior::{MailAddr, MessageProtocol};
+    use core::convert::Infallible;
 
     #[test]
     fn configuration_rejects_empty_and_duplicate_membership() {
@@ -334,11 +378,71 @@ mod tests {
         ));
     }
 
+    type Release = Recipient<MessageProtocol<MailAddr, BarrierReleased>>;
+    type Diagnosed = Barrier<MailAddr, u8, Release, DiagnosticDisposition<Infallible>>;
+
+    /// The one rejection of a turn that neither released nor failed.
+    fn rejection(acted: BehaviorActed<Diagnosed>) -> BarrierError<u8, Release> {
+        let actions = acted.unwrap();
+        assert!(actions.sends.deliveries.is_empty());
+        assert!(actions.creates.is_empty());
+        assert_eq!(actions.become_, behavior::Step::Continue);
+        let mut diagnostics = actions.sends.diagnostics.into_requests().into_iter();
+        let (Some(DiagnosticAction::Terminal { diagnostic }), None) =
+            (diagnostics.next(), diagnostics.next())
+        else {
+            panic!("one rejected arrival has one terminal diagnostic")
+        };
+        diagnostic
+    }
+
+    #[test]
+    fn rejected_arrivals_leave_the_generation_gathering() {
+        let one = Recipient::from(MailAddr(1));
+        let two = Recipient::from(MailAddr(2));
+        let mut barrier: crate::Active<Barrier<MailAddr, u8, Release>> =
+            Barrier::new(BarrierMembership::new(vec![1, 2]).unwrap())
+                .initialize()
+                .unwrap()
+                .behavior;
+        for (generation, participant) in [(0, 1), (0, 1), (0, 3), (1, 2)] {
+            let actions = barrier
+                .receive(
+                    MailAddr(9),
+                    BarrierMessage {
+                        generation: BarrierGeneration(generation),
+                        participant,
+                        reply_to: one,
+                    },
+                )
+                .unwrap();
+            assert!(actions.sends.is_empty());
+            assert!(actions.creates.is_empty());
+            assert_eq!(actions.become_, behavior::Step::Continue);
+        }
+        let released = barrier
+            .receive(
+                MailAddr(9),
+                BarrierMessage {
+                    generation: BarrierGeneration(0),
+                    participant: 2,
+                    reply_to: two,
+                },
+            )
+            .unwrap();
+        let generation = BarrierGeneration(0);
+        assert!(
+            released.sends
+                == [one, two].map(|to| Delivery::new(to, BarrierReleased { generation }))
+        );
+    }
+
     #[test]
     fn generation_releases_exact_membership_in_arrival_order() {
         let one = Recipient::from(MailAddr(1));
         let two = Recipient::from(MailAddr(2));
         let mut barrier = Barrier::new(BarrierMembership::new(vec![1_u8, 2]).unwrap())
+            .with_diagnostics(DiagnosticDisposition::terminate())
             .initialize()
             .unwrap()
             .behavior;
@@ -352,22 +456,23 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(first.sends.is_empty());
-        let rejection = barrier.receive(
+        assert!(first.sends.deliveries.is_empty());
+        assert!(first.sends.diagnostics.is_empty());
+        let rejection = self::rejection(barrier.receive(
             MailAddr(9),
             BarrierMessage {
                 generation: BarrierGeneration(0),
                 participant: 2,
                 reply_to: two,
             },
-        );
+        ));
         assert!(matches!(
             rejection,
-            Err(BarrierError::DuplicateArrival {
+            BarrierError::DuplicateArrival {
                 participant: 2,
                 generation: BarrierGeneration(0),
                 reply_to,
-            }) if reply_to == two
+            } if reply_to == two
         ));
         let released = barrier
             .receive(
@@ -380,7 +485,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            released.sends
+            released.sends.deliveries
                 == vec![
                     Delivery::new(
                         two,
@@ -397,27 +502,27 @@ mod tests {
                 ]
         );
         assert!(matches!(
-            barrier.state(),
+            barrier.definition().state(),
             BarrierState::Gathering {
                 generation: BarrierGeneration(1),
                 arrivals,
             } if arrivals.is_empty()
         ));
-        let rejection = barrier.receive(
+        let rejection = self::rejection(barrier.receive(
             MailAddr(9),
             BarrierMessage {
                 generation: BarrierGeneration(0),
                 participant: 1,
                 reply_to: one,
             },
-        );
+        ));
         assert!(matches!(
             rejection,
-            Err(BarrierError::StaleGeneration {
+            BarrierError::StaleGeneration {
                 current: BarrierGeneration(1),
                 reply_to,
                 ..
-            }) if reply_to == one
+            } if reply_to == one
         ));
     }
 
@@ -442,7 +547,7 @@ mod tests {
             .unwrap();
         assert_eq!(released.sends.len(), 1);
         assert!(matches!(
-            barrier.state(),
+            barrier.definition().state(),
             BarrierState::Exhausted {
                 generation: BarrierGeneration(u64::MAX),
             }

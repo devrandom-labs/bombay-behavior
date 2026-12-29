@@ -127,6 +127,12 @@ where
 ///     where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> {
 ///         installed.0.clone()
 ///     }
+///     fn address<P>(_: &Endpoint) -> Self
+///     where
+///         P: behavior::Protocol<Addr = Self>,
+///     {
+///         RuntimeAddress
+///     }
 /// }
 /// struct Service;
 /// impl behavior::Protocol for Service {

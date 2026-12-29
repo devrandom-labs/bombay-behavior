@@ -1,8 +1,7 @@
 //! Keyed-role recovery and direct-worker replacement.
 
-use core::{num::NonZeroUsize, ops::ControlFlow};
+use core::{hash::Hash, mem, num::NonZeroUsize, ops::ControlFlow};
 use std::collections::BTreeMap;
-use std::mem;
 
 use behavior::{
     Actions, Address, Behavior, BehaviorAddr, BehaviorBase, ChildCreationSettled, CreateChild,
@@ -10,18 +9,18 @@ use behavior::{
     InterpreterRequests, Protocol, SendEffects,
 };
 
+use crate::composition::LifecycleRoute;
 use crate::{DiagnosticRoute, ScheduleAfter, ShutdownRequested, StopOnShutdown};
 
 use super::binding::BindingTable;
-use super::job::KeyedCustomer;
+use super::job::ReleasedCustomer;
 use super::protocol;
 use super::role::{ManagementTarget, RoleCell};
 use super::{
-    CustomerDelivery, CustomerRoute, KeyedActions, KeyedAssignedReturnReason, KeyedDiagnostic,
-    KeyedEvent, KeyedOperating, KeyedOutcome, KeyedPool, KeyedPoolState, KeyedQueue,
-    KeyedQueuedReturnReason,
+    CustomerDelivery, KeyedActions, KeyedAssignedReturnReason, KeyedDiagnostic, KeyedEvent,
+    KeyedJob, KeyedOperating, KeyedOutcome, KeyedPool, KeyedPoolState, KeyedQueue,
+    KeyedQueuedReturnReason, KeyedRoleCell, SelectRole,
 };
-use crate::templates::pool::assignment::CustomerJob;
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
     CreationBatchRejection, Member, MemberState, PreparedReplacement, WorkerCreationAdmission,
@@ -29,8 +28,8 @@ use crate::templates::pool::worker::{
     WorkerReplacementError, WorkerReplacementRelease,
 };
 use crate::templates::pool::{
-    Assignment, Interruption, PoolFailureReaction, PoolLifecycleChange, PoolLifecycleRoute,
-    PoolRecoveryState, WorkerRecoveryDecision,
+    Assignment, Interrupted, InterruptionPolicy, PoolFailureReaction, PoolLifecycle,
+    PoolRecoveryState, RoleChange, WorkerRecoveryDecision,
 };
 use crate::templates::restart::{
     RecoveryCount, RecoveryRelease, RestartAdmission, RestartBudget, admit_restart,
@@ -41,12 +40,14 @@ use crate::templates::worker::{WorkerPreparationExpectation, stop_kind};
 use crate::worker::{PrepareWorkers, WorkerPreparation, WorkerSource};
 use crate::worker::{PreparedWorker, StartupPlan, WorkerAttempt, WorkerSubmission};
 
-impl<Role, W, P, Key, Job, WorkerResult> KeyedOperating<Role, W, P, Key, Job, WorkerResult>
+impl<Role, W, P, Key, Job, WorkerResult, Policy>
+    KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
 where
     Role: Eq,
     W: Behavior + BehaviorBase,
     P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
+    Policy: InterruptionPolicy<Job>,
 {
     fn preparation_start_position<Source>(
         &self,
@@ -117,39 +118,40 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
     P: StartupPlan,
     Source: WorkerSource<Role, W, P>,
-    Selector: Fn(&Key) -> Role,
+    Selector: SelectRole<Key, Role>,
     Diagnostics:
         DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
-    Lifecycle: PoolLifecycleRoute<Role, BehaviorAddr<W>> + Clone,
+    Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
     <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, behavior::Here>,
-    Key: Ord + Send,
-    Job: Clone + Send,
+    Key: Clone + Eq + Hash + Send,
+    Job: Send,
+    Policy: InterruptionPolicy<Job>,
     WorkerResult: Send,
 {
     pub(super) fn accept_creations(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         ),
     > {
@@ -188,21 +190,10 @@ where
         let mut received: BTreeMap<_, _> = positions.into_iter().zip(settlements).collect();
         let mut actions = Self::no_effects();
         while let Some((position, settlement)) = received.pop_first() {
-            let RoleCell {
-                member,
-                queue,
-                capacity,
-            } = operating.roles.remove(position);
+            let RoleCell { member, queue } = operating.roles.remove(position);
             match member.admit_creation(ChildCreationSettled::new(settlement)) {
                 WorkerCreationAdmission::Initializing { member, request } => {
-                    operating.roles.insert(
-                        position,
-                        RoleCell {
-                            member,
-                            queue,
-                            capacity,
-                        },
-                    );
+                    operating.roles.insert(position, RoleCell { member, queue });
                     actions
                         .sends
                         .worker_initializations
@@ -227,7 +218,7 @@ where
                         )),
                     ));
                     let (state, mut recovered) = self.retire_unrecovered_worker(
-                        operating, position, role, recoveries, queue, capacity, actions,
+                        operating, position, role, recoveries, queue, actions,
                     );
                     match state {
                         KeyedPoolState::Operating(resumed) => {
@@ -258,14 +249,7 @@ where
                     }
                 }
                 WorkerCreationAdmission::Unrelated { member, creation } => {
-                    operating.roles.insert(
-                        position,
-                        RoleCell {
-                            member,
-                            queue,
-                            capacity,
-                        },
-                    );
+                    operating.roles.insert(position, RoleCell { member, queue });
                     let returned = CreationsSettled::new(CreationSettlement::Settled(
                         Creations::one(creation.into_settlement()),
                     ));
@@ -284,16 +268,16 @@ where
 
     fn reject_creation_batch(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         creations: Creations<CreateChild<BehaviorAddr<W>, StopOnShutdown<W>>>,
         rejection: CreationBatchRejection,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         ),
     > {
@@ -315,7 +299,6 @@ where
                         state,
                     },
                 queue,
-                capacity,
             } = operating.roles.remove(position);
             match state {
                 MemberState::Creating(starting) => {
@@ -331,7 +314,7 @@ where
                         )),
                     ));
                     let (state, mut recovered) = self.retire_unrecovered_worker(
-                        operating, position, role, recoveries, queue, capacity, actions,
+                        operating, position, role, recoveries, queue, actions,
                     );
                     match state {
                         KeyedPoolState::Operating(resumed) => {
@@ -369,7 +352,6 @@ where
                                 state,
                             },
                             queue,
-                            capacity,
                         },
                     );
                     actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -394,7 +376,7 @@ where
     /// arrives, and then has nothing left to return. An open role is unchanged.
     pub(super) fn close_unrecoverable_role(
         &self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         actions: &mut KeyedActions<
             Role,
@@ -413,8 +395,7 @@ where
         match cell.management_target(&self.recovery) {
             ManagementTarget::Bindable => {}
             ManagementTarget::Unavailable => {
-                let queue = mem::take(&mut cell.queue);
-                self.close_role(bindings, &cell.member.role, queue, actions);
+                self.close_role(bindings, &cell.member.role, &mut cell.queue, actions);
             }
         }
     }
@@ -423,7 +404,7 @@ where
         &self,
         bindings: &mut BindingTable<Key, Role>,
         role: &RoleName<Role>,
-        queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
+        queue: &mut KeyedQueue<Role, W, Key, Job, WorkerResult>,
         actions: &mut KeyedActions<
             Role,
             W,
@@ -436,25 +417,13 @@ where
             Lifecycle,
         >,
     ) {
-        for (_, customer) in queue {
-            let CustomerJob {
-                id,
-                admitted: _,
-                payload,
-                customer: KeyedCustomer { binding, route },
-            } = customer;
-            actions
-                .sends
-                .customer_outcomes
-                .append(InterpreterRequests::one(CustomerDelivery::outcome(
-                    route,
-                    KeyedOutcome::ReturnedQueued {
-                        job: id,
-                        binding,
-                        payload,
-                        reason: KeyedQueuedReturnReason::RolePermanentlyUnavailable,
-                    },
-                )));
+        for queued in queue.drain_in_admission_order() {
+            Self::return_queued(
+                queued,
+                KeyedQueuedReturnReason::RolePermanentlyUnavailable,
+                bindings,
+                actions,
+            );
         }
         for (key, binding) in bindings.retire_role(role.role()) {
             actions
@@ -471,12 +440,11 @@ where
 
     fn retire_role(
         &self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
-        queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
+        mut queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
         mut actions: KeyedActions<
             Role,
             W,
@@ -489,11 +457,11 @@ where
             Lifecycle,
         >,
     ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
-        self.publish(&role, PoolLifecycleChange::RoleRetired, &mut actions);
-        self.close_role(&mut operating.bindings, &role, queue, &mut actions);
+        self.publish(&role, RoleChange::Retired, &mut actions);
+        self.close_role(&mut operating.bindings, &role, &mut queue, &mut actions);
         operating.roles.insert(
             position,
             RoleCell {
@@ -502,8 +470,7 @@ where
                     recoveries,
                     state: MemberState::Retired,
                 },
-                queue: BTreeMap::new(),
-                capacity,
+                queue,
             },
         );
         (operating, actions)
@@ -516,7 +483,6 @@ where
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         source: Source,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
         mut actions: KeyedActions<
             Role,
             W,
@@ -529,14 +495,7 @@ where
             Lifecycle,
         >,
     ) -> (
-        RoleCell<
-            Role,
-            W,
-            P,
-            Job,
-            WorkerResult,
-            CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
-        >,
+        KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (ticket, request) = PrepareWorkers::new(source, role.clone(), Vec::new());
@@ -553,7 +512,6 @@ where
                     }),
                 },
                 queue,
-                capacity,
             },
             actions,
         )
@@ -561,20 +519,16 @@ where
 
     fn prepare_next_waiting(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let Some(position) = operating.waiting_recovery_position() else {
             return (operating, actions);
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -585,14 +539,7 @@ where
                 }),
         } = member
         else {
-            operating.roles.insert(
-                position,
-                RoleCell {
-                    member,
-                    queue,
-                    capacity,
-                },
-            );
+            operating.roles.insert(position, RoleCell { member, queue });
             return (operating, actions);
         };
         let Some(source) = self.recovery.claim_waiting_source() else {
@@ -607,26 +554,23 @@ where
                         ),
                     },
                     queue,
-                    capacity,
                 },
             );
             return (operating, actions);
         };
-        let (role, actions) = Self::request_preparation(
-            role, recoveries, previous, stopped, source, queue, capacity, actions,
-        );
+        let (role, actions) =
+            Self::request_preparation(role, recoveries, previous, stopped, source, queue, actions);
         operating.roles.insert(position, role);
         (operating, actions)
     }
 
     fn retire_unrecovered_worker(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
         mut actions: KeyedActions<
             Role,
             W,
@@ -639,19 +583,18 @@ where
             Lifecycle,
         >,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match self.recovery.failure() {
             PoolFailureReaction::RetireRole => {
-                let (operating, actions) = self.retire_role(
-                    operating, position, role, recoveries, queue, capacity, actions,
-                );
+                let (operating, actions) =
+                    self.retire_role(operating, position, role, recoveries, queue, actions);
                 let (operating, actions) = self.prepare_next_waiting(operating, actions);
                 (KeyedPoolState::Operating(operating), actions)
             }
             PoolFailureReaction::StopPool => {
-                self.publish(&role, PoolLifecycleChange::RoleRetired, &mut actions);
+                self.publish(&role, RoleChange::Retired, &mut actions);
                 operating.roles.insert(
                     position,
                     RoleCell {
@@ -661,7 +604,6 @@ where
                             state: MemberState::Retired,
                         },
                         queue,
-                        capacity,
                     },
                 );
                 self.begin_retirement(operating, actions)
@@ -671,7 +613,7 @@ where
 
     fn reject_preparation(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -680,9 +622,8 @@ where
         source: Source,
         error: WorkerPreparationError<Source::WorkerRejection, Source::SourceRejection>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (returned_source, error) = match self.recovery.restore_source(source) {
@@ -702,14 +643,12 @@ where
                     error,
                 }),
             )));
-        self.retire_unrecovered_worker(
-            operating, position, role, recoveries, queue, capacity, actions,
-        )
+        self.retire_unrecovered_worker(operating, position, role, recoveries, queue, actions)
     }
 
     fn reject_replacement(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -719,7 +658,6 @@ where
         returned_source: Option<Source>,
         error: WorkerReplacementError,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
         mut actions: KeyedActions<
             Role,
             W,
@@ -732,7 +670,7 @@ where
             Lifecycle,
         >,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         actions
@@ -748,14 +686,12 @@ where
                     error,
                 }),
             )));
-        self.retire_unrecovered_worker(
-            operating, position, role, recoveries, queue, capacity, actions,
-        )
+        self.retire_unrecovered_worker(operating, position, role, recoveries, queue, actions)
     }
 
     fn return_source_after_replacement_failure(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -765,9 +701,8 @@ where
         submission: WorkerSubmission<W, P>,
         error: WorkerReplacementError,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (returned_source, error) = match self.recovery.restore_source(source) {
@@ -785,27 +720,62 @@ where
             returned_source,
             error,
             queue,
-            capacity,
             Actions::cont(),
         )
     }
 
+    /// Apply the interruption policy to a job whose worker stopped.
+    ///
+    /// A job that may run again is returned. Any other fails to its customer.
+    fn interrupt(
+        &self,
+        customer: KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>,
+        bindings: &mut BindingTable<Key, Role>,
+        actions: &mut KeyedActions<
+            Role,
+            W,
+            P,
+            Source,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+        >,
+    ) -> Option<KeyedJob<Job, Role, W, Key, Job, WorkerResult>> {
+        let (customer, retained) = customer.exchange(());
+        match Policy::interrupted(retained) {
+            Interrupted::Retry(payload) => {
+                Some(customer.retried(payload, self.clock.renewed_deadline()))
+            }
+            Interrupted::Failed => {
+                let ReleasedCustomer { binding, route } = customer.customer.release(bindings);
+                actions
+                    .sends
+                    .customer_outcomes
+                    .append(InterpreterRequests::one(CustomerDelivery::outcome(
+                        route,
+                        KeyedOutcome::AssignedFailed {
+                            job: customer.id,
+                            binding,
+                            reason: KeyedAssignedReturnReason::WorkerStopped,
+                        },
+                    )));
+                None
+            }
+        }
+    }
+
     pub(super) fn recover_worker(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         previous: WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        interrupted: Option<
-            CustomerJob<
-                Job,
-                KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
-            >,
-        >,
+        interrupted: Option<KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>>,
         mut queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
         mut actions: KeyedActions<
             Role,
             W,
@@ -818,41 +788,25 @@ where
             Lifecycle,
         >,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
+        let retry = interrupted
+            .and_then(|customer| self.interrupt(customer, &mut operating.bindings, &mut actions));
         match self.recovery.decide(stop_kind(&stopped.outcome)) {
             WorkerRecoveryDecision::PrepareWorker(source) => {
-                if let Some(customer) = interrupted {
-                    match self.interruption {
-                        Interruption::Fail => Self::return_assigned(
-                            customer,
-                            KeyedAssignedReturnReason::WorkerStopped,
-                            &mut actions,
-                        ),
-                        Interruption::Retry => {
-                            queue.insert(customer.admitted, customer);
-                        }
-                    }
+                if let Some(retry) = retry {
+                    queue.requeue_front(retry.in_flow());
                 }
                 let (role, actions) = Self::request_preparation(
-                    role, recoveries, previous, stopped, source, queue, capacity, actions,
+                    role, recoveries, previous, stopped, source, queue, actions,
                 );
                 operating.roles.insert(position, role);
                 (KeyedPoolState::Operating(operating), actions)
             }
             WorkerRecoveryDecision::WaitForSource => {
-                if let Some(customer) = interrupted {
-                    match self.interruption {
-                        Interruption::Fail => Self::return_assigned(
-                            customer,
-                            KeyedAssignedReturnReason::WorkerStopped,
-                            &mut actions,
-                        ),
-                        Interruption::Retry => {
-                            queue.insert(customer.admitted, customer);
-                        }
-                    }
+                if let Some(retry) = retry {
+                    queue.requeue_front(retry.in_flow());
                 }
                 operating.roles.insert(
                     position,
@@ -868,35 +822,33 @@ where
                             ),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 (KeyedPoolState::Operating(operating), actions)
             }
             WorkerRecoveryDecision::RetireRole => {
-                if let Some(customer) = interrupted {
-                    let reason = match self.interruption {
-                        Interruption::Fail => KeyedAssignedReturnReason::WorkerStopped,
-                        Interruption::Retry => {
-                            KeyedAssignedReturnReason::RolePermanentlyUnavailable
-                        }
-                    };
-                    Self::return_assigned(customer, reason, &mut actions);
+                if let Some(retry) = retry {
+                    Self::return_assigned(
+                        retry,
+                        KeyedAssignedReturnReason::RolePermanentlyUnavailable,
+                        &mut operating.bindings,
+                        &mut actions,
+                    );
                 }
-                let (operating, actions) = self.retire_role(
-                    operating, position, role, recoveries, queue, capacity, actions,
-                );
+                let (operating, actions) =
+                    self.retire_role(operating, position, role, recoveries, queue, actions);
                 (KeyedPoolState::Operating(operating), actions)
             }
             WorkerRecoveryDecision::StopPool => {
-                if let Some(customer) = interrupted {
-                    let reason = match self.interruption {
-                        Interruption::Fail => KeyedAssignedReturnReason::WorkerStopped,
-                        Interruption::Retry => KeyedAssignedReturnReason::PoolShutdown,
-                    };
-                    Self::return_assigned(customer, reason, &mut actions);
+                if let Some(retry) = retry {
+                    Self::return_assigned(
+                        retry,
+                        KeyedAssignedReturnReason::PoolShutdown,
+                        &mut operating.bindings,
+                        &mut actions,
+                    );
                 }
-                self.publish(&role, PoolLifecycleChange::RoleRetired, &mut actions);
+                self.publish(&role, RoleChange::Retired, &mut actions);
                 operating.roles.insert(
                     position,
                     RoleCell {
@@ -906,7 +858,6 @@ where
                             state: MemberState::Retired,
                         },
                         queue,
-                        capacity,
                     },
                 );
                 self.begin_retirement(operating, actions)
@@ -920,22 +871,20 @@ where
     /// authorized after recovery has claimed the stopped worker.
     pub(super) fn recover_unready_worker(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         previous: WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        capacity: crate::pool::BacklogCapacity,
         actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (state, mut actions) = self.recover_worker(
-            operating, position, role, recoveries, previous, stopped, None, queue, capacity,
-            actions,
+            operating, position, role, recoveries, previous, stopped, None, queue, actions,
         );
         match state {
             KeyedPoolState::Operating(mut operating) => {
@@ -948,36 +897,25 @@ where
 
     pub(super) fn accept_worker_preparation_start(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
         ),
     > {
         let Some(position) = operating.preparation_start_position(&input) else {
             return Err((operating, input));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         match member.accept_preparation_start(input) {
             Ok(ControlFlow::Continue(member)) => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member,
-                        queue,
-                        capacity,
-                    },
-                );
+                operating.roles.insert(position, RoleCell { member, queue });
                 Ok((KeyedPoolState::Operating(operating), Actions::cont()))
             }
             Ok(ControlFlow::Break(failed)) => {
@@ -999,18 +937,10 @@ where
                     failed.source,
                     error,
                     queue,
-                    capacity,
                 ))
             }
             Err((member, input)) => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member,
-                        queue,
-                        capacity,
-                    },
-                );
+                operating.roles.insert(position, RoleCell { member, queue });
                 Err((operating, input))
             }
         }
@@ -1018,15 +948,15 @@ where
 
     pub(super) fn accept_worker_preparation_return(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: WorkerPreparation<Source, Role, W, P>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             WorkerPreparation<Source, Role, W, P>,
         ),
     > {
@@ -1038,11 +968,7 @@ where
         let Some(position) = operating.preparation_return_position(&input) else {
             return Err((operating, input));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let prepared = match member.accept_preparation_return(input) {
             Ok(WorkerRecoveryPreparation::Ready(prepared)) => prepared,
             Ok(WorkerRecoveryPreparation::Failed {
@@ -1055,18 +981,10 @@ where
             }) => {
                 return Ok(self.reject_preparation(
                     operating, position, role, recoveries, previous, stopped, source, error, queue,
-                    capacity,
                 ));
             }
             Err((member, input)) => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member,
-                        queue,
-                        capacity,
-                    },
-                );
+                operating.roles.insert(position, RoleCell { member, queue });
                 return Err((operating, input));
             }
         };
@@ -1104,7 +1022,7 @@ where
                         self.restarts = proposal.decline();
                         return Ok(self.return_source_after_replacement_failure(
                             operating, position, role, recoveries, previous, stopped, source,
-                            submission, error, queue, capacity,
+                            submission, error, queue,
                         ));
                     }
                 };
@@ -1121,7 +1039,6 @@ where
                         Some(source),
                         WorkerReplacementError::SourceStateCorrupt,
                         queue,
-                        capacity,
                         Actions::cont(),
                     ));
                 }
@@ -1130,7 +1047,7 @@ where
                 let mut actions = Self::no_effects();
                 self.publish(
                     &role,
-                    PoolLifecycleChange::RestartAdmitted { recovery },
+                    RoleChange::RestartAdmitted { recovery },
                     &mut actions,
                 );
                 match release {
@@ -1142,14 +1059,7 @@ where
                             previous.creation(),
                             creation,
                         );
-                        operating.roles.insert(
-                            position,
-                            RoleCell {
-                                member,
-                                queue,
-                                capacity,
-                            },
-                        );
+                        operating.roles.insert(position, RoleCell { member, queue });
                         actions.creates.extend([worker]);
                         actions
                             .sends
@@ -1173,7 +1083,6 @@ where
                                     ),
                                 },
                                 queue,
-                                capacity,
                             },
                         );
                         actions.sends.restart_schedules.send(timer.after(delay));
@@ -1195,7 +1104,6 @@ where
                     submission,
                     WorkerReplacementError::RestartDenied(reason),
                     queue,
-                    capacity,
                 ))
             }
         }
@@ -1203,26 +1111,22 @@ where
 
     pub(super) fn accept_restart_schedule(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         input: behavior::ActionItemResult<ScheduleAfter>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             behavior::ActionItemResult<ScheduleAfter>,
         ),
     > {
         let Some(position) = operating.restart_schedule_position(&input) else {
             return Err((operating, input));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -1238,7 +1142,6 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
             return Err((operating, input));
@@ -1254,7 +1157,6 @@ where
                             state: MemberState::Recovering(worker),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Ok((KeyedPoolState::Operating(operating), Actions::cont()))
@@ -1276,7 +1178,6 @@ where
                     None,
                     WorkerReplacementError::RestartScheduleReturned(settlement),
                     queue,
-                    capacity,
                     Actions::cont(),
                 ))
             }
@@ -1290,7 +1191,6 @@ where
                             state: MemberState::Recovering(worker),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 Err((operating, settlement))
@@ -1300,26 +1200,22 @@ where
 
     pub(super) fn accept_restart_timer(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
         elapsed: crate::TimerElapsed,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult>,
+            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
             KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult>,
+            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
             crate::TimerElapsed,
         ),
     > {
         let Some(position) = operating.restart_timer_position(&elapsed) else {
             return Err((operating, elapsed));
         };
-        let RoleCell {
-            member,
-            queue,
-            capacity,
-        } = operating.roles.remove(position);
+        let RoleCell { member, queue } = operating.roles.remove(position);
         let Member {
             role,
             recoveries,
@@ -1335,7 +1231,6 @@ where
                         state,
                     },
                     queue,
-                    capacity,
                 },
             );
             return Err((operating, elapsed));
@@ -1352,7 +1247,6 @@ where
                             state: MemberState::Recovering(worker),
                         },
                         queue,
-                        capacity,
                     },
                 );
                 return Err((operating, elapsed));
@@ -1375,21 +1269,13 @@ where
                 None,
                 WorkerReplacementError::WorkerCreationsExhausted,
                 queue,
-                capacity,
                 Actions::cont(),
             ));
         };
         let prepared = PreparedWorker { role, submission };
         let (member, worker, observation) =
             Member::begin_replacement(prepared, recoveries, previous.creation(), creation);
-        operating.roles.insert(
-            position,
-            RoleCell {
-                member,
-                queue,
-                capacity,
-            },
-        );
+        operating.roles.insert(position, RoleCell { member, queue });
         let mut actions = Self::no_effects();
         actions.creates.extend([worker]);
         actions

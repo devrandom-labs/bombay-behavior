@@ -77,8 +77,8 @@ direct-worker lifecycle values may be shared with KeyedPool only after the same
 law suite passes both consumers without modes, ignored outcomes, or weaker
 errors.
 
-The pool retains the canonical customer obligation and route. A worker receives
-only a moved assignment containing execution payload and affine completion
+The pool retains the customer obligation and route. A worker receives
+only a moved assignment containing the job payload and affine completion
 authority. Delivery settlement, completion, and exact worker exit form the
 four-way order-independent join owned by the aggregate; a generic settlement
 lane cannot replace it.
@@ -96,6 +96,19 @@ host retains the complete `ActionItemResult<ShutdownEstablished<...>>`, while
 the pool later receives only `EstablishedShutdownResolved<P>` and the exact
 `ChildStopped` input. Direct-worker state must not duplicate the emitted request
 or import StableProxy's private worker state.
+
+An assignment moves the job to the worker. `FailOnInterruption` keeps nothing,
+so it accepts a job that cannot be cloned and reports an interrupted one as
+`AssignedFailed` without a payload. `RetryOnInterruption` keeps a copy and runs
+the job again. A delivery that no worker accepted returns the original job under
+both policies.
+
+`Config::dwell` optionally limits how long an accepted job may wait; a job that
+reaches the limit returns as `DwellExceeded`, also while every worker is busy.
+Every submission states its `Admission`: when the caller submitted, and the flow
+it belongs to. Flows with waiting jobs take turns, so one caller's long backlog
+does not hold back the others. `Admission::at` uses the one shared flow, which is
+plain first-in, first-out.
 
 Permanent and transient recovery keep the source separate from their named
 choices:

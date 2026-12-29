@@ -392,8 +392,8 @@ mod tests {
         );
         let delivered = hold(&mut s, 2, 20);
         assert_eq!(delivered.sends.deliveries.len(), 1);
-        assert_eq!(s.state().watermark, Some(2));
-        assert_eq!(s.state().held(), 1);
+        assert_eq!(s.definition().state().watermark, Some(2));
+        assert_eq!(s.definition().state().held(), 1);
     }
     #[test]
     fn duplicate_and_stale_opening_are_atomic() {
@@ -422,6 +422,6 @@ mod tests {
             stale.sends.outcomes[0].message,
             OrderGateOutcome::StaleOpening { .. }
         ));
-        assert_eq!(s.state().held, 1);
+        assert_eq!(s.definition().state().held, 1);
     }
 }

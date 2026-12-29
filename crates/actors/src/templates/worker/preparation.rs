@@ -750,6 +750,7 @@ where
     Context: Send,
 {
     type Source = Self;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 #[cfg(test)]

@@ -57,6 +57,14 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        RuntimeAddr(0)
+    }
 }
 
 struct Worker;
@@ -335,9 +343,9 @@ async fn ready_proxy() -> (Active<StableProxy<Worker, Prepare>>, WorkerAttempt) 
         .expect("startup starts before it returns");
     assert!(admitted.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .expect("startup readiness opens service");
-    assert_eq!(proxy.phase(), ProxyPhase::Ready);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     assert_eq!(ready.sends.owner_outcomes.len(), 1);
     (proxy, worker)
 }
@@ -377,19 +385,19 @@ fn compare_activation_custody(
         let reports = actions.sends.owner_outcomes.into_requests();
         match prediction {
             Prediction::Wait => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
                 assert!(reports.is_empty());
             }
             Prediction::Reject => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
                 assert!(reports.is_empty());
             }
             Prediction::Stop => {
-                assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
                 match &reported_attempt {
@@ -461,7 +469,7 @@ async fn running_activation_follows(order: &[WorkerShutdownArrival]) {
         .pop()
         .expect("running startup shutdown emits one worker shutdown");
     let worker = startup.worker();
-    let returned = startup.start().await;
+    let returned = startup.start(Instant::now).await;
     compare_activation_custody(proxy, returned, shutdown.id, order, Some(worker));
 }
 
@@ -510,10 +518,10 @@ async fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {
         .expect("successor startup starts");
     assert!(admitted.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .expect("successor readiness waits for predecessor return");
     assert!(ready.sends.owner_outcomes.is_empty());
-    assert_eq!(proxy.phase(), ProxyPhase::Replacing);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
     let draining = proxy
         .on(ProxyControl::shutdown())
         .expect("owner shutdown begins successor departure");
@@ -547,17 +555,17 @@ async fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {
         };
         match prediction {
             Prediction::Wait => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
             }
             Prediction::Reject => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
             }
             Prediction::Stop => {
-                assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
             }
@@ -629,17 +637,17 @@ fn initialization_follows(order: &[WorkerShutdownArrival]) {
         };
         match prediction {
             Prediction::Wait => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
             }
             Prediction::Reject => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
             }
             Prediction::Stop => {
-                assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
             }
@@ -688,17 +696,17 @@ async fn compare(order: &[Arrival]) {
         };
         match prediction {
             Prediction::Wait => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
             }
             Prediction::Reject => {
-                assert_eq!(proxy.phase(), ProxyPhase::ShuttingDown);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
             }
             Prediction::Stop => {
-                assert_eq!(proxy.phase(), ProxyPhase::Stopped);
+                assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
             }

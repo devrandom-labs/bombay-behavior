@@ -489,10 +489,17 @@ mod tests {
                             if evicted.message == (BufferOutcome::Evicted { value: 10 })
                                 && accepted.message == (BufferOutcome::Accepted { depth: 2 })
                     ));
-                    assert!(buffer.state().queued().map(|item| item.value).eq([11, 12]));
+                    assert!(
+                        buffer
+                            .definition()
+                            .state()
+                            .queued()
+                            .map(|item| item.value)
+                            .eq([11, 12])
+                    );
                 }
             }
-            assert_eq!(buffer.state().len(), 2);
+            assert_eq!(buffer.definition().state().len(), 2);
         }
     }
 }

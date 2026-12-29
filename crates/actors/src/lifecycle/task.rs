@@ -228,7 +228,7 @@ mod tests {
         assert!(completed.sends == vec![Delivery::new(reply, TaskResult::Completed(7))]);
         assert!(completed.creates.is_empty());
         assert!(matches!(completed.become_, Step::Stop(_)));
-        assert_eq!(task.state(), TaskState::Completed);
+        assert_eq!(task.definition().state(), TaskState::Completed);
         let rejection = task.receive(
             MailAddr(9),
             TaskMessage::Complete {
@@ -251,7 +251,7 @@ mod tests {
             .unwrap();
         assert!(cancelled.sends == vec![Delivery::new(reply, TaskResult::Cancelled)]);
         assert!(matches!(cancelled.become_, Step::Stop(_)));
-        assert_eq!(task.state(), TaskState::Cancelled);
+        assert_eq!(task.definition().state(), TaskState::Cancelled);
         let rejection = task.receive(
             MailAddr(9),
             TaskMessage::Complete {

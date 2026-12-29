@@ -394,7 +394,7 @@ mod tests {
             })
         ));
         assert_eq!(
-            health.components(),
+            health.definition().components(),
             [ComponentHealthState::Present(ComponentHealth {
                 component: 1,
                 version: ObservationVersion(3),

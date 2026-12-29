@@ -32,6 +32,13 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &InvoiceEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddress(endpoint.0)
+    }
 }
 
 struct Invoice {

@@ -259,7 +259,7 @@ mod tests {
             Err(ConfigurationError::ConflictingVersion { value: 21, .. })
         ));
         assert_eq!(
-            subject.state(),
+            subject.definition().state(),
             &ConfigurationState::Configured {
                 version: ConfigurationVersion(2),
                 value: 20

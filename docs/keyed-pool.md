@@ -71,12 +71,23 @@ behavior_actors::pool::router::new(
         recovery,
         backlog,
         bindings,
+        dwell,
         interruption,
         shutdown,
         diagnostics,
     },
 )
 ```
+
+`interruption` selects `FailOnInterruption` or `RetryOnInterruption`. Only the
+second needs a job that can be cloned, because it keeps a copy while a worker
+holds the job. The first reports `AssignedFailed`, which carries no payload.
+`dwell` optionally limits how long an accepted job may wait; a job that reaches
+the limit returns as `DwellExceeded`, also while every worker is busy. Every
+submission therefore states its `Admission`: when the caller submitted it.
+
+The selector implements `SelectRole<Key, Role>`. A closure does; a named type is
+useful when the selection has state or the pool's type must be written.
 
 Preparation refusal returns the original configuration and selector alongside
 the factory, prepared prefix, refused role and reason, and untouched suffix.
@@ -172,6 +183,9 @@ effects already emitted.
   `StopPool`. When one creation result fails several roles under `StopPool`,
   only the first of them in declaration order publishes it. Its failure starts
   pool shutdown, which settles the rest.
+- `BindingEvicted { generation }`: a pool at binding capacity gave this idle
+  binding's place to a new key. A FIFO pool has no bindings and never publishes
+  it.
 
 `recovery` counts the replacements admitted for that role, starting at one. It
 keeps counting when the restart window moves. Pool shutdown retires every

@@ -168,7 +168,7 @@ proptest! {
                 },
             }
 
-            match (actual.state(), held) {
+            match (actual.definition().state(), held) {
                 (LeaseState::Vacant { .. }, None) => {}
                 (LeaseState::Held { holder: actual_holder, generation, .. }, Some((modeled_holder, modeled_generation))) => {
                     prop_assert_eq!(*actual_holder, modeled_holder);

@@ -190,6 +190,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
 fn logical_reply<P>(mut replies: Vec<ReplyDelivery<Delivery<P>, EstablishedDelivery<P>>>) -> P::Msg
@@ -271,6 +278,7 @@ fn fixed_supervisor_preserves_an_owned_proxy_diagnostic_under_terminal_policy() 
                 phase: ProxyPhase::Creating,
                 stopped: returned_worker,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the configured disposition accepts the exact report"));
     assert!(actions.creates.is_empty());
@@ -283,7 +291,7 @@ fn fixed_supervisor_preserves_an_owned_proxy_diagnostic_under_terminal_policy() 
     assert!(actions.sends.status_replies.as_slice().is_empty());
     assert!(actions.sends.capability_replies.as_slice().is_empty());
     let returned = terminal_unexpected(actions.sends.diagnostics.into_requests());
-    let FixedSupervisorEvent::ProxyDiagnosed(ChildReport { child, report }) = returned else {
+    let FixedSupervisorEvent::ProxyDiagnosed(ChildReport { child, report, .. }) = returned else {
         panic!("the diagnostic keeps its parent-report event and child occurrence")
     };
     assert_eq!(child, proxy);
@@ -635,7 +643,7 @@ async fn ready_search_proxy(
 ) {
     let (mut proxy, startup) = starting_search_proxy(control);
     let outcome = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|_| panic!("startup readiness completes startup"))
         .sends
         .owner_outcomes
@@ -757,7 +765,7 @@ async fn ready_tracked_proxy_outcome(
         .unwrap_or_else(|_| panic!("tracked startup begins once"));
     assert!(started.sends.owner_outcomes.is_empty());
     proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|_| panic!("tracked readiness completes startup"))
         .sends
         .owner_outcomes
@@ -807,6 +815,7 @@ fn fixed_event_adapters_recover_exact_values_and_return_foreign_events() {
             phase: ProxyPhase::Dormant,
             command: SearchCommand::Find("event recovery".to_owned()),
         },
+        Instant::now(),
     );
     let event = <SearchSupervisorEvent as InjectEvent<
         ChildReport<ProxyOutcome<SearchWorker, SearchStartup>>,
@@ -1319,7 +1328,7 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
         .try_into()
         .unwrap_or_else(|_| panic!("the proxy returns one failed birth"));
     let waiting = failed
-        .on(ChildReport::from((creation, report)))
+        .on(ChildReport::from((creation, report, Instant::now())))
         .unwrap_or_else(|_| panic!("the genuine failure waits for its receipt"));
     assert!(matches!(waiting.become_, Step::Continue));
     assert!(waiting.sends.diagnostics.is_empty());
@@ -1377,7 +1386,7 @@ async fn recovery_source_veto_returns_the_waiting_worker_stop_without_reviving_i
     let attempt = attempt.clone();
     let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
     let retained = fixed
-        .on(ChildReport::new(child, ready))
+        .on(ChildReport::new(child, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("Index waits for its receipt"));
     assert!(retained.sends.lifecycle.is_empty());
     let previous = begin_recovery(&mut fixed, &search);
@@ -1391,7 +1400,7 @@ async fn recovery_source_veto_returns_the_waiting_worker_stop_without_reviving_i
         .try_into()
         .unwrap_or_else(|_| panic!("the proxy reports the original Index stop"));
     let waiting = fixed
-        .on(ChildReport::from((child, report)))
+        .on(ChildReport::from((child, report, Instant::now())))
         .unwrap_or_else(|_| panic!("the stop waits for the original receipt"));
     assert!(waiting.sends.diagnostics.is_empty());
     let joined = fixed
@@ -1417,6 +1426,7 @@ async fn recovery_source_veto_returns_the_waiting_worker_stop_without_reviving_i
                                     worker,
                                     stopped: returned,
                                 },
+                            ..
                         }),
                 },
             ..
@@ -1479,7 +1489,7 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
     let attempt = attempt.clone();
     let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
     let retained = fixed
-        .on(ChildReport::new(creation, ready))
+        .on(ChildReport::new(creation, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact input is accepted"));
     assert!(retained.sends.lifecycle.is_empty());
     let (mut foreign, operation) = single_proxy_dispatched(492);
@@ -1533,6 +1543,7 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
                 worker: wrong.clone(),
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("return the mismatched stop"));
     let diagnostics: [_; 1] = mismatch
@@ -1553,6 +1564,7 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
                                     worker,
                                     stopped: returned,
                                 },
+                            ..
                         }),
                 },
             ..
@@ -1573,7 +1585,11 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
         .try_into()
         .unwrap_or_else(|_| panic!("the proxy reports the exact departure once"));
     let waiting = fixed
-        .on(ChildReport::new(creation, report.into_inner()))
+        .on(ChildReport::new(
+            creation,
+            report.into_inner(),
+            Instant::now(),
+        ))
         .unwrap_or_else(|_| panic!("the exact input is accepted"));
     assert!(waiting.sends.lifecycle.is_empty());
     assert!(waiting.sends.worker_preparations.is_empty());
@@ -1615,6 +1631,7 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
                 worker: attempt,
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the consumed stop returns as stale"));
     assert!(duplicate.sends.worker_preparations.is_empty());
@@ -1634,7 +1651,11 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
             ItemSettlement::Accepted(receipt),
         ));
         let outcome = ready_proxy_outcome(control).await;
-        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(creation, outcome));
+        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(
+            creation,
+            outcome,
+            Instant::now(),
+        ));
         let [first, second] = match order {
             StartupArrival::Receipt => [receipt, report],
             StartupArrival::Report => [report, receipt],
@@ -1693,7 +1714,7 @@ async fn exact_ready_proxy_report_releases_capacity_for_the_next_role() {
     assert_eq!(accepted.sends.proxy_operations.len(), 0);
     let outcome = ready_proxy_outcome(control).await;
     let released = fixed
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact initial ready outcome advances the member"));
     let NoSends = released.sends.lifecycle;
     let creations = released
@@ -1739,6 +1760,7 @@ fn exact_non_ready_proxy_report_transfers_one_terminal_diagnostic_and_stops() {
                     phase: ProxyPhase::Creating,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("terminal diagnostic policy accepts the complete failure"));
 
@@ -1891,6 +1913,7 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
                     phase: ProxyPhase::Creating,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact initial failure stops the supervisor"));
     assert!(matches!(stopped.become_, Step::Stop(_)));
@@ -2010,7 +2033,7 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
         .unwrap_or_else(|_| panic!("the tracked initial input is accepted"));
     assert!(matches!(accepted.become_, Step::Continue));
     let online = fixed
-        .on(ChildReport::new(route, ready))
+        .on(ChildReport::new(route, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the tracked proxy opens its role"));
     assert!(matches!(online.become_, Step::Continue));
 
@@ -2021,6 +2044,7 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
                 worker: attempt.clone(),
                 stopped: ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact tracked stop starts recovery"));
     let request = match preparing
@@ -2090,6 +2114,7 @@ async fn routed_non_ready_report_delivers_diagnostic_and_retires_after_proxy_exi
                     phase: ProxyPhase::Creating,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("routed failure starts exact proxy retirement"));
     assert!(matches!(failing.become_, Step::Continue));
@@ -2233,6 +2258,7 @@ fn routed_initial_failure_stops_the_complete_supervisor() {
                     phase: ProxyPhase::Creating,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact failure begins complete supervisor shutdown"));
     assert!(matches!(failed.become_, Step::Continue));
@@ -2282,6 +2308,7 @@ async fn replacement_outcome_cannot_satisfy_initial_startup() {
                 phase: ProxyPhase::Ready,
             },
         },
+        Instant::now(),
     );
     let unexpected = fixed
         .on(wrong)
@@ -2302,7 +2329,7 @@ async fn replacement_outcome_cannot_satisfy_initial_startup() {
 
     let outcome = ready_proxy_outcome(control).await;
     let exact = fixed
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("wrong-kind input did not consume initial startup"));
     assert_eq!(exact.sends.proxy_operations.len(), 1);
 }
@@ -2581,7 +2608,7 @@ where
         .unwrap_or_else(|_| panic!("the initial proxy input is accepted"));
     assert!(matches!(accepted.become_, Step::Continue));
     let online = fixed
-        .on(ChildReport::new(route, ready))
+        .on(ChildReport::new(route, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact ready outcome opens the role"));
     assert!(matches!(online.become_, Step::Continue));
     (
@@ -2711,7 +2738,7 @@ where
         .unwrap_or_else(|_| panic!("the initial proxy input is accepted"));
     assert!(accepted.sends.lifecycle.is_empty());
     let online = fixed
-        .on(ChildReport::new(route, ready))
+        .on(ChildReport::new(route, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact ready outcome opens the role"));
     assert_eq!(online.sends.lifecycle.len(), 1);
     assert!(matches!(
@@ -2779,7 +2806,7 @@ async fn logical_lifecycle_route_publishes_exact_started_event() {
     assert!(accepted.sends.lifecycle.is_empty());
 
     let online = fixed
-        .on(ChildReport::new(route, ready))
+        .on(ChildReport::new(route, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact ready outcome opens the role"));
     let mut deliveries = online.sends.lifecycle;
     assert_eq!(deliveries.len(), 1);
@@ -2968,7 +2995,7 @@ where
     assert!(settled.sends.proxy_operations.is_empty());
     assert!(settled.sends.diagnostics.is_empty());
     let opened = fixed
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("each ready result enters the roster"));
     assert!(opened.creates.is_empty());
     assert!(opened.sends.proxy_observations.is_empty());
@@ -3130,6 +3157,7 @@ async fn coordinated_preparation(
                 worker: trigger.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact middle-role stop selects one recovery"));
     let request = match actions
@@ -3458,6 +3486,7 @@ async fn rest_for_one_classifies_every_distinct_second_worker_stop() {
                         worker: second_member.worker.clone(),
                         stopped: second_stop,
                     },
+                    Instant::now(),
                 ))
                 .unwrap_or_else(|_| panic!("every exact second worker stop is classified"));
 
@@ -3630,6 +3659,7 @@ async fn three_disjoint_recoveries_keep_exact_correlation_in_every_lawful_order(
                                     },
                                 },
                             },
+                            Instant::now(),
                         )))
                     }
                 }
@@ -3782,6 +3812,7 @@ async fn one_for_all_with_dispatched_initial_peers() -> (
                 worker: search.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("dispatched initial peers are eligible for coordination"));
     assert!(selected.creates.is_empty());
@@ -3840,6 +3871,7 @@ where
                 worker: member.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact stop starts one disjoint recovery"));
     assert!(selected.creates.is_empty());
@@ -4121,6 +4153,7 @@ async fn preparing_recovery_maps_a_dispatched_peer_only_from_its_proxy() {
                 phase: ProxyPhase::Starting,
                 command: SearchCommand::Find("pending initial worker".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the pending peer retains its stable proxy"));
     assert!(matches!(unavailable.become_, Step::Continue));
@@ -4174,6 +4207,7 @@ async fn preparing_recovery_maps_a_dispatched_peer_only_from_its_proxy() {
                 phase: ProxyPhase::Starting,
                 command: SearchCommand::Find("outside roster".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the unowned child report becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -4213,6 +4247,7 @@ async fn preparing_recovery_maps_an_online_peer_only_from_its_proxy() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("online recovery peer".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the online peer retains its stable proxy"));
     assert!(matches!(unavailable.become_, Step::Continue));
@@ -4261,6 +4296,7 @@ async fn preparing_recovery_maps_an_online_peer_only_from_its_proxy() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("outside online roster".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the unowned child report becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -4420,6 +4456,7 @@ async fn waiting_peer_stop_requires_its_proxy_and_worker() {
                 worker: exact_worker,
                 stopped: exact_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the waiting peer accepts its exact stop"));
     assert!(matches!(accepted.become_, Step::Continue));
@@ -4437,6 +4474,7 @@ async fn waiting_peer_stop_requires_its_proxy_and_worker() {
                 worker: proxy_worker.clone(),
                 stopped: proxy_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the wrong proxy returns one diagnostic"));
     let returned = match terminal_unexpected(wrong_proxy.sends.diagnostics.into_requests()) {
@@ -4468,6 +4506,7 @@ async fn waiting_peer_stop_requires_its_proxy_and_worker() {
                 worker: wrong_worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the wrong worker returns one diagnostic"));
     let returned = match terminal_unexpected(wrong_worker.sends.diagnostics.into_requests()) {
@@ -4535,6 +4574,7 @@ async fn coordinated_peer_restarts_when_replacement_outcome_precedes_worker_stop
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact outcome waits for the predecessor stop"));
     assert!(outcome_first.sends.lifecycle.is_empty());
@@ -4551,6 +4591,7 @@ async fn coordinated_peer_restarts_when_replacement_outcome_precedes_worker_stop
                 worker: predecessor,
                 stopped: predecessor_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact predecessor stop completes the restart"));
     assert_eq!(completed.sends.lifecycle.len(), 2);
@@ -4647,6 +4688,7 @@ async fn replacement_outcome_releases_capacity_while_predecessor_stop_is_pending
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact outcome releases its startup slot"));
     let next = match outcome_first
@@ -4679,6 +4721,7 @@ async fn replacement_outcome_releases_capacity_while_predecessor_stop_is_pending
                 worker: predecessor,
                 stopped: predecessor_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the predecessor stop completes the first restart"));
     assert_eq!(completed.sends.lifecycle.len(), 2);
@@ -4726,6 +4769,7 @@ async fn coordinated_peer_restarts_when_worker_stop_precedes_replacement_outcome
                 worker: predecessor.clone(),
                 stopped: predecessor_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact predecessor stop waits for replacement"));
     assert!(stop_first.sends.lifecycle.is_empty());
@@ -4746,6 +4790,7 @@ async fn coordinated_peer_restarts_when_worker_stop_precedes_replacement_outcome
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact replacement outcome completes the restart"));
     assert_eq!(completed.sends.lifecycle.len(), 2);
@@ -4825,6 +4870,7 @@ async fn rest_for_one_rejects_returned_trigger_while_its_suffix_is_still_recover
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the trigger returns independently"));
     assert_eq!(returned.sends.lifecycle.len(), 2);
@@ -4837,6 +4883,7 @@ async fn rest_for_one_rejects_returned_trigger_while_its_suffix_is_still_recover
                 worker: successor,
                 stopped: successor_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the overlapping stop becomes a diagnostic"));
     let returned = match terminal_unexpected(unexpected.sends.diagnostics.into_requests()) {
@@ -4905,6 +4952,7 @@ async fn returned_rest_for_one_suffix_can_begin_disjoint_recovery() {
                     Instant::now(),
                 ),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the Spellcheck predecessor stop is retained"));
     assert!(stopped.sends.lifecycle.is_empty());
@@ -4920,6 +4968,7 @@ async fn returned_rest_for_one_suffix_can_begin_disjoint_recovery() {
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("Spellcheck returns while Index remains recovering"));
     assert_eq!(returned.sends.lifecycle.len(), 2);
@@ -4998,6 +5047,7 @@ async fn released_capacity_authorizes_waiting_recoveries_in_roster_order() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("waiting for startup capacity".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("a waiting replacement retains its live proxy"));
     assert!(matches!(waiting_unavailable.become_, Step::Continue));
@@ -5041,6 +5091,7 @@ async fn released_capacity_authorizes_waiting_recoveries_in_roster_order() {
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the first replacement releases capacity"));
     let next = match released
@@ -5077,6 +5128,7 @@ async fn rest_for_one_returns_the_stop_when_its_suffix_is_already_recovering() {
                 worker: members[2].worker.clone(),
                 stopped: spellcheck_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the final role starts its own recovery"));
     assert_eq!(first_recovery.sends.worker_preparations.len(), 1);
@@ -5093,6 +5145,7 @@ async fn rest_for_one_returns_the_stop_when_its_suffix_is_already_recovering() {
                 worker: members[1].worker.clone(),
                 stopped: index_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the overlapping stop becomes a diagnostic"));
     let returned = match terminal_unexpected(unexpected.sends.diagnostics.into_requests()) {
@@ -5539,7 +5592,11 @@ async fn shutdown_joins_an_early_startup_report_after_proxy_exit() {
             )))
             .unwrap_or_else(|_| panic!("the different shutdown operation settles independently"));
         assert!(matches!(settled.become_, Step::Continue));
-        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(creation, outcome));
+        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(
+            creation,
+            outcome,
+            Instant::now(),
+        ));
         let exit = FixedSupervisorEvent::ProxyStopped(ChildStopped::new(
             creation,
             Ok(Exit::Normal),
@@ -5639,7 +5696,7 @@ fn shutdown_settles_the_receipt_when_the_proxy_owns_the_terminal_startup() {
         .unwrap_or_else(|_| panic!("the startup receipt settles independently"));
     assert!(matches!(pending.become_, Step::Continue));
     let stopped = fixed
-        .on(ChildReport::new(creation, custody))
+        .on(ChildReport::new(creation, custody, Instant::now()))
         .unwrap_or_else(|_| {
             panic!("actual terminal custody closes the graph without an original outcome")
         });
@@ -5697,6 +5754,7 @@ async fn shutdown_retains_emitted_initial_input_and_its_late_outcome() {
                 phase: ProxyPhase::Ready,
             },
         },
+        Instant::now(),
     );
     let unexpected = fixed
         .on(wrong)
@@ -5716,7 +5774,11 @@ async fn shutdown_retains_emitted_initial_input_and_its_late_outcome() {
     }
 
     let outcome_retained = fixed
-        .on(ChildReport::new(initial_route, initial_outcome))
+        .on(ChildReport::new(
+            initial_route,
+            initial_outcome,
+            Instant::now(),
+        ))
         .unwrap_or_else(|_| panic!("the exact initial outcome remains admissible"));
     assert!(matches!(outcome_retained.become_, Step::Continue));
 
@@ -5807,6 +5869,7 @@ async fn temporary_worker_stop_leaves_one_empty_member_with_a_live_proxy() {
                 worker: member.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("temporary policy accepts the exact worker stop"));
     assert!(matches!(left_empty.become_, Step::Continue));
@@ -5820,6 +5883,7 @@ async fn temporary_worker_stop_leaves_one_empty_member_with_a_live_proxy() {
                 worker: member.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the duplicate stop becomes a diagnostic"));
     let duplicate = match terminal_unexpected(unexpected.sends.diagnostics.into_requests()) {
@@ -5896,6 +5960,7 @@ async fn transient_normal_stop_leaves_one_empty_member_with_a_live_proxy() {
                 worker: member.worker,
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("transient policy accepts the exact normal stop"));
     assert!(matches!(left_empty.become_, Step::Continue));
@@ -5945,6 +6010,7 @@ async fn configured_temporary_stop_publishes_exact_ineligible_lifecycle_once() {
                 worker: member.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("temporary policy accepts the exact worker stop"));
     assert!(matches!(left_empty.become_, Step::Continue));
@@ -5979,6 +6045,7 @@ async fn configured_temporary_stop_publishes_exact_ineligible_lifecycle_once() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("empty role".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the empty role still owns its live proxy"));
     assert_eq!(unavailable.sends.lifecycle.len(), 1);
@@ -6004,6 +6071,7 @@ async fn configured_temporary_stop_publishes_exact_ineligible_lifecycle_once() {
                 worker: member.worker,
                 stopped: duplicate_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the duplicate stop becomes a diagnostic"));
     let returned = match terminal_unexpected(unexpected.sends.diagnostics.into_requests()) {
@@ -6041,6 +6109,7 @@ async fn online_unavailable_command_requires_the_exact_proxy() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("foreign actors".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the foreign report becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -6075,6 +6144,7 @@ async fn online_unavailable_command_requires_the_exact_proxy() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("distributed actors".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact live proxy report is accepted"));
 
@@ -6124,6 +6194,7 @@ async fn exact_unavailable_command_uses_diagnostics_when_lifecycle_is_omitted() 
                 phase: ProxyPhase::Starting,
                 command: SearchCommand::Find("typed actors".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact live proxy report is accepted"));
 
@@ -6229,6 +6300,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
                 phase: ProxyPhase::Dormant,
                 command: SearchCommand::Find("waiting proxy".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("Index retains its proxy while awaiting authorization"));
     assert!(matches!(waiting.become_, Step::Continue));
@@ -6261,6 +6333,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
                 phase: ProxyPhase::Dormant,
                 command: SearchCommand::Find("dispatched proxy".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("Search retains its proxy while input is unsettled"));
     assert!(matches!(dispatched.become_, Step::Continue));
@@ -6298,6 +6371,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
                 phase: ProxyPhase::Starting,
                 command: SearchCommand::Find("unowned proxy".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the unowned report becomes one diagnostic"));
     assert!(matches!(unexpected.become_, Step::Continue));
@@ -6355,6 +6429,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
                 phase: ProxyPhase::Dormant,
                 command: SearchCommand::Find("awaiting initial outcome".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the settled initial input still owns one live proxy"));
     assert!(matches!(awaiting_outcome.become_, Step::Continue));
@@ -6409,6 +6484,7 @@ async fn preparing_recovery_accepts_unavailable_from_its_live_proxy() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("during recovery".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("recovery retains the exact live StableProxy"));
     assert!(matches!(unavailable.become_, Step::Continue));
@@ -6457,6 +6533,7 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
                 phase: ProxyPhase::Starting,
                 command: SearchCommand::Find("during replacement".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("an admitted replacement retains its live proxy"));
     assert!(matches!(unavailable.become_, Step::Continue));
@@ -6501,6 +6578,7 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
                 phase: ProxyPhase::Starting,
                 command: SearchCommand::Find("unowned proxy".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the unowned child report becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Continue));
@@ -6553,6 +6631,7 @@ async fn terminal_unavailable_diagnostic_stops_with_the_complete_command() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("terminal command".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact unavailable command enters terminal custody"));
 
@@ -6621,6 +6700,7 @@ fn unavailable_report_before_proxy_creation_returns_complete() {
                 phase: ProxyPhase::Creating,
                 command: SearchCommand::Find("not created".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the premature command becomes a diagnostic"));
     let returned = match terminal_unexpected(unexpected.sends.diagnostics.into_requests()) {
@@ -6690,6 +6770,7 @@ async fn shutdown_accepts_unavailable_until_the_exact_proxy_exit() {
                 phase: ProxyPhase::ShuttingDown,
                 command: SearchCommand::Find("foreign during shutdown".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the foreign report becomes a routed diagnostic"));
     assert!(matches!(foreign_report.become_, Step::Continue));
@@ -6742,6 +6823,7 @@ async fn shutdown_accepts_unavailable_until_the_exact_proxy_exit() {
                 phase: ProxyPhase::ShuttingDown,
                 command: SearchCommand::Find("during shutdown".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the still-live proxy report is accepted"));
     assert!(matches!(before_exit.become_, Step::Continue));
@@ -6782,6 +6864,7 @@ async fn shutdown_accepts_unavailable_until_the_exact_proxy_exit() {
                 phase: ProxyPhase::Stopped,
                 command: SearchCommand::Find("after exit".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the post-exit command becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Continue));
@@ -6851,6 +6934,7 @@ async fn eligible_worker_stop_emits_one_exact_preparation_request() {
                 worker: member.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("transient recovery accepts the exact abnormal worker stop"));
     let mut requests = recovering
@@ -6874,6 +6958,7 @@ async fn eligible_worker_stop_emits_one_exact_preparation_request() {
                 worker: member.worker.clone(),
                 stopped: worker_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the duplicate worker stop becomes a diagnostic"));
     let duplicate = match terminal_unexpected(unexpected.sends.diagnostics.into_requests()) {
@@ -7014,7 +7099,7 @@ async fn one_replacement_operation() -> (
         .unwrap_or_else(|_| panic!("the initial proxy input is accepted"));
     assert!(matches!(accepted.become_, Step::Continue));
     let online = fixed
-        .on(ChildReport::new(proxy, ready))
+        .on(ChildReport::new(proxy, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact ready outcome opens the role"));
     assert!(matches!(online.become_, Step::Continue));
     let previous = worker.clone();
@@ -7023,6 +7108,7 @@ async fn one_replacement_operation() -> (
         .on(ChildReport::new(
             proxy,
             ProxyOutcome::WorkerStopped { worker, stopped },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact stop starts preparation"));
     let request = match preparing
@@ -7097,6 +7183,7 @@ async fn a_replacement_outcome_may_precede_its_input_receipt() {
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the recovery retains its early outcome"));
     assert!(matches!(early.become_, Step::Continue));
@@ -7149,6 +7236,7 @@ async fn replacement_rejects_an_outcome_for_another_predecessor() {
                     startup: SearchStartup,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("another predecessor's outcome becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -7199,6 +7287,7 @@ async fn replacement_rejects_its_outcome_from_another_proxy() {
                     startup: SearchStartup,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("another proxy's outcome becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -7255,6 +7344,7 @@ async fn replacement_rejects_a_stop_for_another_predecessor() {
                 worker: foreign.clone(),
                 stopped: foreign_stop,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("another predecessor's stop becomes a diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -7342,6 +7432,7 @@ async fn accepted_replacement_receipt_keeps_shutdown_live_until_outcome_returns(
                     startup: SearchStartup,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact replacement outcome closes shutdown custody"));
     assert!(matches!(stopped.become_, Step::Stop(_)));
@@ -7423,6 +7514,7 @@ async fn retired_proxy_rejects_a_later_outcome_from_a_foreign_child() {
                     startup: SearchStartup,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the foreign late outcome becomes a terminal diagnostic"));
     assert!(matches!(unexpected.become_, Step::Stop(_)));
@@ -7481,6 +7573,7 @@ async fn ready_replacement_restores_the_role_before_the_next_worker_stop() {
                     },
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact ready replacement restores the role"));
     assert!(matches!(replaced.become_, Step::Continue));
@@ -7528,6 +7621,7 @@ async fn ready_replacement_restores_the_role_before_the_next_worker_stop() {
                 worker: successor,
                 stopped: ChildStopped::new(successor_creation, Ok(Exit::Normal), Instant::now()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the successor is the role's current worker"));
     assert_eq!(recovering_again.sends.worker_preparations.len(), 1);
@@ -7559,6 +7653,7 @@ async fn failed_replacement_outcome_enters_terminal_custody_complete() {
                     startup: SearchStartup,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact failed replacement enters terminal custody"));
     assert!(matches!(failed.become_, Step::Stop(_)));
@@ -9546,6 +9641,7 @@ async fn routed_preparation_failure_retires_only_the_failed_member() {
                 phase: ProxyPhase::EmptyAfter,
                 command: SearchCommand::Find("retiring proxy".to_owned()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the retiring member retains its exact proxy"));
     assert!(matches!(unavailable.become_, Step::Continue));
@@ -9790,6 +9886,7 @@ async fn exact_proxy_retirement_publishes_the_topology_change_once() {
                 worker: member.worker,
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact worker stop starts preparation"));
     assert!(preparing.sends.lifecycle.is_empty());
@@ -10101,6 +10198,7 @@ where
                 worker: member.worker,
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact stop starts preparation"));
     let request = match preparing
@@ -10740,6 +10838,7 @@ async fn management_queries_project_coordinated_recovery_and_empty_roles() {
                 worker: member.worker,
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("temporary recovery leaves the role empty"));
     assert!(matches!(emptied.become_, Step::Continue));
@@ -10835,7 +10934,8 @@ async fn selected_initial_peer_accepts_original_receipt_and_report() {
         let receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
             ItemSettlement::Accepted(receipt),
         ));
-        let report = FixedSupervisorEvent::ProxyReported(ChildReport::new(child, report));
+        let report =
+            FixedSupervisorEvent::ProxyReported(ChildReport::new(child, report, Instant::now()));
         let inputs = match order {
             StartupArrival::Receipt => [receipt, report],
             StartupArrival::Report => [report, receipt],
@@ -10894,7 +10994,7 @@ async fn denied_coordinated_recovery_returns_the_exact_stopped_initial_peer() {
     let attempt = attempt.clone();
     let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
     let pending = fixed
-        .on(ChildReport::new(child, ready))
+        .on(ChildReport::new(child, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("Index's original receipt is held"));
     assert!(pending.sends.lifecycle.is_empty());
     let request = begin_recovery(&mut fixed, &search);
@@ -10908,7 +11008,7 @@ async fn denied_coordinated_recovery_returns_the_exact_stopped_initial_peer() {
         .try_into()
         .unwrap_or_else(|_| panic!("the proxy publishes its exact worker stop"));
     let selected = fixed
-        .on(ChildReport::from((child, report)))
+        .on(ChildReport::from((child, report, Instant::now())))
         .unwrap_or_else(|_| panic!("the selected peer still owns its initial startup"));
     let preparation = complete_coordinated_preparation(start_fixed_preparation!(fixed, request));
     let denied = fixed
@@ -10940,6 +11040,7 @@ async fn denied_coordinated_recovery_returns_the_exact_stopped_initial_peer() {
                 worker: attempt.clone(),
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("a duplicate returns through diagnostics"));
     assert!(replay.sends.lifecycle.is_empty());
@@ -10948,8 +11049,7 @@ async fn denied_coordinated_recovery_returns_the_exact_stopped_initial_peer() {
         diagnostic: FixedDiagnostic::UnexpectedInput {
             input: FixedSupervisorEvent::ProxyReported(ChildReport {
                 child: route,
-                report: ProxyOutcome::WorkerStopped { worker: returned, stopped: departure },
-            }),
+                report: ProxyOutcome::WorkerStopped { worker: returned, stopped: departure }, .. }),
         }, ..
     }] if *route == child && returned == &attempt && departure == &stopped)
     );
@@ -10976,7 +11076,7 @@ async fn admitted_recovery_uses_the_original_ready_worker_as_predecessor() {
     );
     let (mut proxy, ready) = ready_search_proxy(control).await;
     let waiting = fixed
-        .on(ChildReport::new(child, ready))
+        .on(ChildReport::new(child, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the admitted peer takes its original report"));
     assert!(waiting.sends.proxy_operations.is_empty());
     assert!(waiting.sends.diagnostics.is_empty());

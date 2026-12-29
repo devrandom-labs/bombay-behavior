@@ -12,8 +12,8 @@ use behavior_actors::pool::router::{
     BindingCapacity, KeyedCommand, KeyedEvent, KeyedOutcome, KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, BacklogCapacity, CustomerDelivery, Interruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
+    RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerInitializationOutcome};
 use behavior_actors::{Activate, ChildStopped, EstablishedShutdownResolved, Exit, StopOnShutdown};
@@ -64,7 +64,8 @@ async fn rejected_assignments_wait_for_worker_shutdown_before_returning_to_custo
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -101,7 +102,7 @@ async fn rejected_assignments_wait_for_worker_shutdown_before_returning_to_custo
             .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
         assert!(started.sends.worker_assignments.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.sends.worker_assignments.is_empty());
     }
@@ -117,6 +118,7 @@ async fn rejected_assignments_wait_for_worker_shutdown_before_returning_to_custo
                 Account(2),
                 SearchJob(10),
                 primary_customer,
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("primary assignment failed: {error}"));
@@ -135,6 +137,7 @@ async fn rejected_assignments_wait_for_worker_shutdown_before_returning_to_custo
                 Account(2),
                 SearchJob(11),
                 Recipient::global(RuntimeAddr(91)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("primary queue admission failed: {error}"));
@@ -148,6 +151,7 @@ async fn rejected_assignments_wait_for_worker_shutdown_before_returning_to_custo
                 Account(3),
                 SearchJob(20),
                 Recipient::global(RuntimeAddr(92)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("replica assignment failed: {error}"));
@@ -309,7 +313,8 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -346,7 +351,7 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
             .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
         assert!(started.sends.worker_assignments.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.sends.worker_assignments.is_empty());
     }
@@ -359,6 +364,7 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
                 Account(2),
                 SearchJob(10),
                 Recipient::global(RuntimeAddr(91)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("primary assignment failed: {error}"));
@@ -419,6 +425,7 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
                 Account(3),
                 SearchJob(20),
                 Recipient::global(RuntimeAddr(92)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("replica assignment failed: {error}"));
@@ -464,6 +471,7 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
         .on(behavior::ChildReport::new(
             workers[1],
             replica_assignment.complete(SearchResult(120)).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("replica completion failed: {error}"));
     assert!(replica_completed.sends.diagnostics.is_empty());
@@ -500,6 +508,7 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
         .on(behavior::ChildReport::new(
             workers[0],
             primary_assignment.complete(SearchResult(110)).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("primary completion failed: {error}"));
     assert!(primary_completed.sends.diagnostics.is_empty());

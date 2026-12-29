@@ -312,7 +312,7 @@ mod tests {
                 assert_eq!(a.sends.assignments[0].message, value);
             }
         }
-        assert_eq!(s.state().queued(), 1);
+        assert_eq!(s.definition().state().queued(), 1);
         let a = s
             .receive(
                 MailAddr(0),
@@ -340,6 +340,6 @@ mod tests {
                 reason: WorkQueueRejection::Full
             }
         ));
-        assert_eq!(s.state().queued(), 0);
+        assert_eq!(s.definition().state().queued(), 0);
     }
 }

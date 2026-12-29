@@ -105,10 +105,6 @@ pub(in crate::templates) enum RestartDenial {
         requested: NonZeroUsize,
         maximum: u32,
     },
-    ClockRegressed {
-        previous: Instant,
-        observed: Instant,
-    },
     RecoveryCountExhausted {
         admitted: u32,
     },
@@ -209,17 +205,12 @@ impl RestartBudget {
         observed_at: Instant,
         replacements: NonZeroUsize,
     ) -> BudgetCheck {
-        if let Some(previous) = self.charges.last().map(|charge| charge.observed_at) {
-            match observed_at.cmp(&previous) {
-                Ordering::Less => {
-                    return BudgetCheck::Denied(RestartDenial::ClockRegressed {
-                        previous,
-                        observed: observed_at,
-                    });
-                }
-                Ordering::Equal | Ordering::Greater => {}
-            }
-        }
+        // Each worker stamps its own stop, so stops may be reported out of
+        // order. One reported after a later stamp is charged at that stamp.
+        let observed_at = self
+            .charges
+            .last()
+            .map_or(observed_at, |latest| latest.observed_at.max(observed_at));
 
         let cutoff = observed_at.checked_sub(limit.window);
         let first_active = cutoff.map_or(0, |cutoff| {
@@ -332,6 +323,8 @@ impl RestartRelease {
     }
 
     /// Increase delay exponentially from a positive initial value up to a maximum.
+    ///
+    /// Growth beyond every representable duration also yields the maximum.
     pub fn exponential(initial: Duration, maximum: Duration) -> Result<Self, RestartReleaseError> {
         let (initial, maximum) = Self::growth(initial, maximum)?;
         Ok(Self {
@@ -348,10 +341,10 @@ impl RestartRelease {
             }
             RestartReleaseSchedule::Exponential { initial, maximum } => {
                 let shift = ordinal.get() - 1;
-                let factor = 1_u128
+                1_u128
                     .checked_shl(shift)
-                    .ok_or(RestartReleaseFailure::DurationOverflow)?;
-                multiply(initial, factor)?.min(maximum)
+                    .and_then(|factor| multiply(initial, factor).ok())
+                    .map_or(maximum, |delay| delay.min(maximum))
             }
         };
         Ok(RecoveryRelease::Delayed(delayed))
@@ -494,6 +487,58 @@ mod tests {
     }
 
     #[test]
+    fn unrepresentable_exponential_growth_releases_at_the_maximum() {
+        // One second doubled 64 times exceeds a duration's seconds, and the
+        // 129th recovery shifts the factor out of its integer.
+        let release = RestartRelease::exponential(Duration::from_secs(1), Duration::from_secs(5))
+            .expect("valid release policy");
+        let delays = delays(release, 130);
+        assert_eq!(delays[..3], [1, 2, 4].map(Duration::from_secs));
+        assert_eq!(delays[3..], [Duration::from_secs(5); 127]);
+    }
+
+    #[test]
+    fn stop_reported_after_a_later_one_is_charged_at_the_later_time() {
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_secs(10);
+        let limit = RestartLimit::new(2, Duration::from_secs(10));
+        let mut count = RecoveryCount::new();
+        let mut budget = RestartBudget::empty();
+        for observed in [later, earlier] {
+            let RestartAdmission::Proposed(proposal) = admit_restart(
+                &mut count,
+                budget,
+                limit,
+                RestartRelease::immediate(),
+                observed,
+                workers(1),
+            ) else {
+                panic!("two restarts within the limit are proposed")
+            };
+            budget = proposal.accept();
+            assert_eq!(budget.latest(), Some((later, charge(1))));
+        }
+        let RestartAdmission::Denied { reason, .. } = admit_restart(
+            &mut count,
+            budget,
+            limit,
+            RestartRelease::immediate(),
+            earlier,
+            workers(1),
+        ) else {
+            panic!("the reordered stop still counts against the limit")
+        };
+        assert_eq!(
+            reason,
+            RestartDenial::RestartLimitReached {
+                active: 2,
+                requested: workers(1),
+                maximum: 2,
+            }
+        );
+    }
+
+    #[test]
     fn count_budget_and_release_commit_together() {
         let observed = Instant::now();
         let mut count = RecoveryCount::new();
@@ -546,7 +591,7 @@ mod tests {
     fn release_failure_does_not_commit_count_or_budget() {
         let observed = Instant::now();
         let mut count = RecoveryCount::from_admitted(95);
-        let release = RestartRelease::exponential(Duration::from_nanos(2), Duration::MAX)
+        let release = RestartRelease::linear(Duration::from_secs(u64::MAX / 2), Duration::MAX)
             .expect("valid release policy");
         let RestartAdmission::Denied { budget, reason } = admit_restart(
             &mut count,

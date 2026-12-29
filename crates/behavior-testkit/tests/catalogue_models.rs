@@ -140,7 +140,7 @@ proptest! {
                 .map(|delivery| (delivery.to.address(), delivery.message)).collect::<Vec<_>>();
             prop_assert_eq!(actual_deliveries, expected_deliveries);
             prop_assert_eq!(actual_outcomes, [(reply_destination, expected_outcome)]);
-            prop_assert_eq!(actual.state(), SequencerState::Active {
+            prop_assert_eq!(actual.definition().state(), SequencerState::Active {
                 expected: Sequence(oracle.expected),
                 buffered: oracle.waiting.len(),
             });
@@ -222,7 +222,7 @@ proptest! {
             prop_assert_eq!(actual_deliveries, expected_deliveries);
             prop_assert_eq!(actual_outcomes, [(reply_destination, expected_outcome)]);
             prop_assert_eq!(
-                actual.state().retained().to_vec(),
+                actual.definition().state().retained().to_vec(),
                 retained.iter().copied().collect::<Vec<_>>()
             );
         }
@@ -289,7 +289,7 @@ proptest! {
                 .map(|delivery| (delivery.to.address(), delivery.message)).collect::<Vec<_>>();
             prop_assert_eq!(actual_deliveries, expected_deliveries);
             prop_assert_eq!(actual_outcomes, [(reply_destination, expected_outcome)]);
-            let state = actual.state();
+            let state = actual.definition().state();
             prop_assert_eq!(state.watermark, watermark);
             prop_assert_eq!(state.held(), held.len());
         }

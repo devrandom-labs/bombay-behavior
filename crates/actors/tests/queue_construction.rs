@@ -17,8 +17,8 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
-    pool_worker,
+    Assignment, BacklogCapacity, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
+    RetryOnInterruption, pool_worker,
 };
 use behavior_actors::worker::{
     ImmediateStartup, InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease,
@@ -54,6 +54,13 @@ impl EndpointAddress for RuntimeAddr {
         B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 
@@ -115,7 +122,8 @@ fn initial_workers_preserve_roster_order_and_fresh_creation() {
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -174,7 +182,8 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
             startup: activation,
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(route),
         },
@@ -199,7 +208,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
         PoolRecovery::temporary(PoolFailureReaction::RetireRole)
     );
     assert_eq!(rejection.config.backlog, BacklogCapacity::new(4));
-    assert_eq!(rejection.config.interruption, Interruption::Retry);
+    assert_eq!(rejection.config.interruption, RetryOnInterruption);
     assert_eq!(
         rejection.config.shutdown,
         ActorDrainPolicy::WaitForActorGraph
@@ -234,7 +243,8 @@ fn single_role_and_cloned_role_factory_infer_borrowed_role_without_duplicate_clo
                 },
             ),
             backlog: BacklogCapacity::new(2),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

@@ -1,6 +1,7 @@
 {
   "floors": {
-    "crates/actors/src/discovery/pub_sub.rs::<impl Behavior for PubSub<A, K, P, Route>>::transition": 1
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::accept_refusal": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::accept_settlement": 1
   },
   "known_zero_viable": []
 }

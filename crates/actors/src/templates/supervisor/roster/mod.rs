@@ -5,6 +5,7 @@ use crate::composition::replies::ReplyRoutes;
 use core::marker::PhantomData;
 use core::mem;
 use core::ops::ControlFlow;
+use std::time::Instant;
 
 use crate::{DeliveryRoute, DiagnosticAction, DiagnosticDisposition, ObserveChild, ScheduleAfter};
 use behavior::{
@@ -37,7 +38,7 @@ pub use config::{
 };
 
 use crate::templates::worker::{
-    PrepareWorkers, WorkerPreparation, WorkerPreparationExpectation, WorkerSource,
+    PrepareWorkers, StopKind, WorkerPreparation, WorkerPreparationExpectation, WorkerSource,
 };
 pub use diagnostic::{
     FixedDiagnostic, ProxyInputFailure, ProxyOutcomeFailure, RecoveryDenied,
@@ -54,11 +55,13 @@ pub use restart::RecoveryDenialReason;
 use member::{OnlineMember, RosterOwner};
 use proxy::{FixedRoster, InitialProxyDecision, ProxyExit, start_prepared_workers};
 use recovery::{
-    AcceptedWorkerStop, InitialPreparation, PreparationAcceptance, PreparedRecoveryDecision,
-    ReadinessPublication, RecoveryChoice, RecoveryFailure, RecoveryTicket, ReplacementCompletion,
-    RestartScheduleAdmission, SupervisorRecovery, UnrecoveredMember, WorkerPreparationRetirement,
-    WorkerSourceCustody, WorkerStopDecision, accept_initial_preparation,
+    AcceptedWorkerStop, InitialPreparation, PeerConflict, PreparationAcceptance,
+    PreparedRecoveryDecision, ReadinessPublication, RecoveryChoice, RecoveryFailure,
+    RecoveryTicket, ReplacementCompletion, RestartScheduleAdmission, SupervisorRecovery,
+    UnrecoveredMember, WorkerPreparationRetirement, WorkerSourceCustody, WorkerStopDecision,
+    accept_initial_preparation,
 };
+use role::RosterPosition;
 use shutdown::FixedShutdown;
 
 /// One preparation request that carries the live proxies of its roster.
@@ -82,12 +85,30 @@ pub enum Strategy {
     RestForOne,
 }
 
+impl Strategy {
+    /// Whether a stop at `trigger` also recovers the peer declared at `peer`.
+    fn recovers_peer(self, trigger: RosterPosition, peer: RosterPosition) -> bool {
+        match self {
+            Self::OneForOne => false,
+            Self::OneForAll => true,
+            Self::RestForOne => peer > trigger,
+        }
+    }
+}
+
 /// Member selection, restart allowance, and delay for automatic recovery.
 ///
 /// These choices are independent of the worker source and eligibility selected
 /// by [`Recovery::permanent`] or [`Recovery::transient`]. Each delay has already
 /// been validated by [`RestartRelease`]; constructing this product performs no
 /// work, starts no worker, and changes no restart budget.
+///
+/// A crashed worker never returns to the ready roster. While the worker source
+/// is busy, or a selected peer is already being replaced, its recovery waits. A
+/// selected peer whose own recovery was admitted but not yet issued joins the
+/// new recovery instead, and its replacement is prepared and admitted again. A
+/// normal stop waits only for the source under [`Strategy::OneForOne`]; any
+/// other overlap returns the exact stop as a diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryPolicy {
     /// Select the ordered roles that participate in a recovery.
@@ -387,8 +408,8 @@ where
                         InitialProxyDecision::Ready(member, Some(stopped)) => self.accept_initial_worker_stop(
                             AcceptedWorkerStop::new(owners, member, stopped),
                         )?,
-                        InitialProxyDecision::Failed { child, role, outcome } =>
-                            self.accept_initial_failure(owners, child, role, outcome)?,
+                        InitialProxyDecision::Failed { role, report } =>
+                            self.accept_initial_failure(owners, role, report)?,
                         InitialProxyDecision::Ready(_, None) => unreachable!("ready worker was published"),
                     };
                     sends.append(actions.sends);
@@ -441,7 +462,15 @@ where
         schedule: Option<ScheduleAfter>,
     ) -> BehaviorActed<Self> {
         self.recovery = recovery;
-        let mut actions = self.authorize_waiting(roster)?;
+        self.roster = roster;
+        // A waiting crash may select these replacements before they are issued.
+        let mut actions = self.recover_waiting(Ok(Actions::cont()))?;
+        if matches!(actions.become_, Step::Continue) {
+            let roster = mem::replace(&mut self.roster, FixedRoster::Stopped);
+            let authorized = self.authorize_waiting(roster)?;
+            actions.sends.append(authorized.sends);
+            actions.become_ = authorized.become_;
+        }
         if let Some(schedule) = schedule {
             actions.sends.restart_schedules.send(schedule);
         }
@@ -772,6 +801,7 @@ where
         let behavior::ChildReport {
             child,
             report: outcome,
+            at,
         } = report;
         let report = match outcome {
             crate::proxy::ProxyOutcome::Unavailable {
@@ -779,9 +809,9 @@ where
                 phase,
                 command,
             } => {
-                return self.accept_unavailable(roster, child, sender, phase, command);
+                return self.accept_unavailable(roster, child, at, sender, phase, command);
             }
-            outcome => behavior::ChildReport::new(child, outcome),
+            outcome => behavior::ChildReport::new(child, outcome, at),
         };
         match roster {
             FixedRoster::ShuttingDown(shutdown) => match shutdown.accept_outcome(report) {
@@ -812,7 +842,7 @@ where
                 };
                 match report.report {
                     outcome @ crate::proxy::ProxyOutcome::WorkerStopped { .. } => {
-                        let report = behavior::ChildReport::new(report.child, outcome);
+                        let report = behavior::ChildReport::new(report.child, outcome, report.at);
                         match roster.accept_worker_stop(report) {
                             WorkerStopDecision::Accepted(stopped) => {
                                 self.accept_worker_stop(stopped, ReadinessPublication::Published)
@@ -840,6 +870,7 @@ where
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
         child: CreationId,
+        at: Instant,
         sender: BehaviorAddr<Worker>,
         phase: crate::proxy::ProxyPhase,
         command: <Worker::Protocol as behavior::Protocol>::Msg,
@@ -856,6 +887,7 @@ where
                             phase,
                             command,
                         },
+                        at,
                     )),
                 });
             }
@@ -1132,13 +1164,27 @@ where
                     }
                 }
             }
-            RecoveryChoice::SourceUnavailable(recovery) => {
+            RecoveryChoice::SourceUnavailable { recovery, strategy } => {
                 self.recovery = recovery;
-                let (roster, report) = stopped.reject(publication);
-                self.roster = roster;
-                Err(FixedSupervisorError::InputRejected {
-                    input: FixedSupervisorEvent::ProxyReported(report),
-                })
+                match (stopped.kind(), publication, strategy) {
+                    (StopKind::Abnormal, _, _)
+                    | (
+                        StopKind::Normal,
+                        ReadinessPublication::Published,
+                        Strategy::OneForOne,
+                    ) => {
+                        self.roster = stopped.await_recovery();
+                        Ok(Actions::cont())
+                    }
+                    (
+                        StopKind::Normal,
+                        ReadinessPublication::Published,
+                        Strategy::OneForAll | Strategy::RestForOne,
+                    )
+                    | (StopKind::Normal, ReadinessPublication::Pending, _) => {
+                        self.return_worker_stop(stopped.reject())
+                    }
+                }
             }
             RecoveryChoice::Prepare(preparation) => match stopped.begin_recovery(preparation) {
                 Ok((recovery, roster, request)) => {
@@ -1150,16 +1196,62 @@ where
                     requests.worker_preparations = worker_preparations;
                     Ok(Actions::send(requests))
                 }
-                Err((stopped, preparation)) => {
+                Err((stopped, preparation, conflict)) => {
                     self.recovery = preparation.restore();
-                    let (roster, report) = stopped.reject(publication);
-                    self.roster = roster;
-                    Err(FixedSupervisorError::InputRejected {
-                        input: FixedSupervisorEvent::ProxyReported(report),
-                    })
+                    match (stopped.kind(), conflict, publication) {
+                        (StopKind::Abnormal, PeerConflict::Replacing, _) => {
+                            self.roster = stopped.await_recovery();
+                            Ok(Actions::cont())
+                        }
+                        (StopKind::Abnormal, PeerConflict::Unrecoverable, _)
+                        | (StopKind::Normal, _, ReadinessPublication::Pending) => {
+                            self.return_worker_stop(stopped.reject())
+                        }
+                        (StopKind::Normal, _, ReadinessPublication::Published) => {
+                            self.return_worker_stop(stopped.decline())
+                        }
+                    }
                 }
             },
         }
+    }
+
+    fn return_worker_stop(
+        &mut self,
+        (roster, report): (
+            FixedRoster<Role, Worker, Plan>,
+            behavior::ChildReport<crate::proxy::ProxyOutcome<Worker, Plan>>,
+        ),
+    ) -> BehaviorActed<Self> {
+        self.roster = roster;
+        Err(FixedSupervisorError::InputRejected {
+            input: FixedSupervisorEvent::ProxyReported(report),
+        })
+    }
+
+    /// Start waiting recoveries while the worker source is available.
+    fn recover_waiting(&mut self, acted: BehaviorActed<Self>) -> BehaviorActed<Self> {
+        let mut actions = acted?;
+        while let (Step::Continue, Some(strategy)) =
+            (&actions.become_, self.recovery.available_strategy())
+        {
+            let roster = mem::replace(&mut self.roster, FixedRoster::Stopped);
+            let stopped = match roster.take_waiting_stop(strategy) {
+                Ok(stopped) => stopped,
+                Err(roster) => {
+                    self.roster = roster;
+                    break;
+                }
+            };
+            let recovering = match self.accept_worker_stop(stopped, ReadinessPublication::Published)
+            {
+                Err(FixedSupervisorError::InputRejected { input }) => self.unexpected_input(input),
+                acted => acted,
+            }?;
+            actions.sends.append(recovering.sends);
+            actions.become_ = recovering.become_;
+        }
+        Ok(actions)
     }
 
     fn apply_failed_preparation(
@@ -1358,10 +1450,14 @@ where
     fn accept_initial_failure(
         &mut self,
         owners: Vec<RosterOwner<Role, Worker, Plan>>,
-        child: CreationId,
         role: RoleName<Role>,
-        outcome: crate::proxy::ProxyOutcome<Worker, Plan>,
+        report: behavior::ChildReport<crate::proxy::ProxyOutcome<Worker, Plan>>,
     ) -> BehaviorActed<Self> {
+        let behavior::ChildReport {
+            child,
+            report: outcome,
+            at,
+        } = report;
         match (&self.diagnostics, self.failure_reaction) {
             (DiagnosticDisposition::Terminate, _) => {
                 self.roster = FixedRoster::Terminating {
@@ -1386,7 +1482,7 @@ where
                     Err(roster) => {
                         self.roster = roster;
                         return Err(FixedSupervisorError::InitialOutcomeContradiction {
-                            report: behavior::ChildReport::new(child, outcome),
+                            report: behavior::ChildReport::new(child, outcome, at),
                         });
                     }
                 };
@@ -1408,7 +1504,7 @@ where
                     Err(roster) => {
                         self.roster = roster;
                         return Err(FixedSupervisorError::InitialOutcomeContradiction {
-                            report: behavior::ChildReport::new(child, outcome),
+                            report: behavior::ChildReport::new(child, outcome, at),
                         });
                     }
                 };
@@ -1653,9 +1749,10 @@ where
                 self.accept_command(roster, from, message)
             }
         };
-        match acted {
+        let acted = match acted {
             Err(FixedSupervisorError::InputRejected { input }) => self.unexpected_input(input),
             acted => acted,
-        }
+        };
+        self.recover_waiting(acted)
     }
 }

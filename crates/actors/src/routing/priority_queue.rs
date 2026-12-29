@@ -421,7 +421,10 @@ mod tests {
         definition.next = Some(u64::MAX);
         let mut subject = (definition).initialize().unwrap().behavior;
         offer(&mut subject, 1, 0);
-        assert_eq!(subject.state(), PriorityQueueState::Exhausted { queued: 1 });
+        assert_eq!(
+            subject.definition().state(),
+            PriorityQueueState::Exhausted { queued: 1 }
+        );
         let rejected = subject
             .receive(
                 MailAddr(0),

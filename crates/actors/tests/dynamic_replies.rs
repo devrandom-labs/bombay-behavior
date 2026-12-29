@@ -43,6 +43,13 @@ impl EndpointAddress for DocumentAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &DocumentEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        DocumentAddress(endpoint.0)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]

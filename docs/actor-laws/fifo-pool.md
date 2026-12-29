@@ -57,13 +57,16 @@ The model must falsify designs that make any of these claims false:
 7. Every worker has at most one assignment. Only an exact ready incarnation is
    eligible.
 8. No queued job coexists with an eligible idle worker after a completed fold.
-9. Jobs leave the queue in admission order. Worker choice starts at one
+9. Jobs of one flow leave the queue in admission order, and flows with waiting
+   jobs take turns. All jobs share one flow unless the submission names
+   another, so an unnamed flow is plain FIFO. Worker choice starts at one
    circular declaration-order cursor and advances after each assignment.
 10. A completion must match its opaque authority, assignment, creator-local
     child nonce, private worker-birth evidence, role, and active phase. It
     resolves one customer outcome.
 11. A matching worker stop resolves its active assignment once before recovery.
-    `Retry` is at-least-once execution and preserves FIFO admission order.
+    `RetryOnInterruption` is at-least-once execution and preserves the
+    admission order of each flow.
 12. Assignment delivery, completion, and worker stop may arrive in any order.
     Their join cannot duplicate a retry, terminal customer outcome, or recovery
     decision.
@@ -158,8 +161,9 @@ FifoPoolDefinition = {
     activation_limit: PositiveMaximum,
     recovery: RecoveryPolicy,
     backlog_capacity: NonNegativeMaximum,
-    interruption: Fail | Retry,
-    distribution: FIFO,
+    queue_dwell: None | Some(PositiveDuration),
+    interruption: FailOnInterruption | RetryOnInterruption,
+    distribution: RoundRobinOverFlows { FIFO within a flow },
     actor_drain: ActorDrainPolicy,
     diagnostics: DeliverTo { route } | Terminate,
 }
@@ -232,12 +236,13 @@ terminal custody. A real interpreter still has to prove transfer of the
 never inserted, removed, or reordered. `Retired` remains as a terminal cell so
 cursor order and late-fact classification do not depend on sequence arithmetic.
 
-The backlog owns jobs in original admission order. `backlog_capacity` is the
+The backlog owns the jobs of each flow in original admission order and serves
+flows round-robin, as RFC 970 describes for gateway hosts. `backlog_capacity` is the
 new-admission waiting bound: a submission may queue only while the current
-backlog length is below it. An interrupted already-accepted assignment under
-`Retry` may re-enter even when that admission bound is full. Reinsertion is by
-its immutable `AdmissionOrdinal`, before every later-admitted queued job and
-after every earlier-admitted queued job; it is not unconditional front
+backlog length is below it. A refused assignment, or an interrupted one under
+`RetryOnInterruption`, may re-enter even when that admission bound is full. Reinsertion is by
+its immutable `AdmissionOrdinal`, before every later-admitted queued job of its
+flow and after every earlier-admitted one; it is not unconditional front
 insertion. The absolute queue bound is therefore
 `backlog_capacity + roles.len()`, because each role can contribute at most its
 one formerly active assignment. There is no unbounded overflow and no second
@@ -260,17 +265,19 @@ forbidden.
 CustomerObligation = {
     job: JobId,
     admitted_at: AdmissionOrdinal,
+    expires_at: None | Some(Instant),
     customer: CustomerRoute,
-    retained_payload,
 }
 
 QueuedJob = {
     obligation: CustomerObligation,
+    payload,
     assigned_role: None | Some(Role),
 }
 
 AssignedJob = {
     obligation: CustomerObligation,
+    retained: InterruptionPolicy::Retained,
     assignment: AssignmentId,
     completion: CompletionCorrelation,
     worker: WorkerIncarnation,
@@ -278,7 +285,7 @@ AssignedJob = {
 }
 
 AssignmentCommand = {
-    execution_payload,
+    payload,
     completion: CompletionAuthority,
 }
 ```
@@ -287,11 +294,14 @@ The queue owns `QueuedJob`. One busy member owns `AssignedJob`. The worker owns
 only the moved `AssignmentCommand`; it never owns the customer route or the
 canonical customer obligation.
 
-Both `Fail` and `Retry` require a retained canonical payload while a cloned
-execution payload is sent to the worker. Clone preparation occurs before the
-candidate transition commits. If application cloning unwinds, no next state or
-`Actions` exists; the model does not promise to reconstruct a value already
-moved into a panicking fold.
+A job has one holder. Assignment moves the payload to the worker, and the pool
+keeps only what its interruption policy retains: nothing under
+`FailOnInterruption`, which therefore accepts a job that cannot be cloned, and
+one copy under `RetryOnInterruption`. A delivery that no worker accepted returns
+the original payload under both policies. The copy is made before the candidate
+transition commits. If application cloning unwinds, no next state or `Actions`
+exists; the model does not promise to reconstruct a value already moved into a
+panicking fold.
 
 The customer protocol is one closed sum:
 
@@ -303,6 +313,7 @@ AdmissionOutcome =
 TerminalCustomerOutcome =
     Completed { job: JobId, role: Role, result }
   | ReturnedQueued { job: JobId, payload, reason: QueuedReturnReason }
+  | AssignedFailed { job: JobId, role: Role, reason: AssignedReturnReason }
   | ReturnedAssigned { job: JobId, role: Role, payload, reason: AssignedReturnReason }
 ```
 
@@ -838,7 +849,7 @@ ticket. Late readiness after stop is stale and never restores eligibility.
 4. if an `Idle` member exists, reserve one fresh `DispatchCorrelation`;
    rejection emits `DispatchCorrelationUnavailable` and does not fall back to
    queue admission;
-5. prepare the retained execution clone and exact assignment action; unwind
+5. prepare the retained value and exact assignment action; unwind
    produces no transition;
 6. commit `Busy`, advance the cursor, emit
    `Accepted { request, job }`, then emit the assignment; or
@@ -882,17 +893,38 @@ keeping global pool admission open:
 `fill_fifo` is a pure finite transition applied after readiness, completion,
 retry insertion, assignment return, or member retirement:
 
-1. maintain the queue sorted by immutable `AdmissionOrdinal`; a newly retried
-   job is inserted after all smaller ordinals and before all larger ordinals;
-2. while both the queue and an exact `Idle` member exist, inspect the smallest
-   ordinal and the first idle role at or after the cursor;
-3. prepare its execution clone and reserve a fresh assignment/completion pair;
+1. maintain each flow sorted by immutable `AdmissionOrdinal`; a requeued job is
+   inserted after all smaller ordinals and before all larger ordinals of its
+   flow;
+2. while both the queue and an exact `Idle` member exist, first return every
+   expired job (below), then inspect the smallest ordinal of the front flow and
+   the first idle role at or after the cursor;
+3. reserve a fresh assignment/completion pair and prepare the retained value;
 4. on success, remove that head, commit the member to `Busy`, advance the
    cursor, and append one assignment action;
 5. on correlation exhaustion/collision, remove that head and emit exactly one
    terminal outcome selected by its origin—`ReturnedQueued` for
    `NeverAssigned`, or `ReturnedAssigned` for `Retried`—then continue; and
 6. on no idle member or empty queue, stop.
+
+## Queue dwell
+
+A submission carries the instant at which the caller submitted. With a
+configured dwell, its job expires at that instant plus the limit. The pool reads
+no clock. It keeps the latest instant that any event has shown it, which is a
+lower bound of the present, and returns a waiting job as
+`ReturnedQueued { DwellExceeded }` once that instant reaches the job's expiry.
+
+- An expired job is never assigned.
+- The pool keeps one timer armed for the earliest expiry. When it fires, that
+  expiry has passed, so it is shown. A waiting customer is therefore released
+  while every worker is busy or stuck.
+- Arming for another expiry issues a new timer generation. A fire of an older
+  generation belongs to the pool and changes nothing.
+- A refused dwell timer is diagnosed and not requested again for the same
+  expiry. Expired jobs still leave at the next fill.
+- An assigned job does not expire. If it returns to the queue after its expiry,
+  it leaves as `DwellExceeded`.
 
 Returning a job on correlation failure is necessary because leaving it at the
 head beside an idle worker would violate the maintained invariant and could
@@ -921,8 +953,10 @@ cross-path order. `AssignmentJoin` consumes them as follows:
   `later_completion`; stop remains the winning terminal ordering.
 - `CompletionBeforeDelivery + Accepted` resolves `Completed`, then evaluates
   its retained later stop once when present.
-- `StopBeforeDelivery + Accepted` applies `Fail | Retry` once, diagnoses any
+- `StopBeforeDelivery + Accepted` applies the interruption policy once, diagnoses any
   retained later completion as stale, then evaluates recovery once.
+- An exact `Unattempted` or `Corrupt` settlement returns the same request, so it
+  follows the `Rejected` branch. `Corrupt` also diagnoses its interpreter fault.
 - Any exact `Rejected` settlement first attempts affine `AuthorityReunion`.
   With no retained completion it safely reinserts the proven-unaccepted job by
   `AdmissionOrdinal` with
@@ -959,8 +993,9 @@ An exact stop of `Idle` makes the role unavailable and evaluates recovery.
 An exact stop after accepted delivery removes the active completion
 correlation:
 
-- `Fail` emits `ReturnedAssigned { WorkerStopped }` once;
-- `Retry` retains the canonical obligation and reinserts it by immutable
+- `FailOnInterruption` emits `AssignedFailed { WorkerStopped }` once. It carries
+  no payload: the worker held the only one, and the job may have run;
+- `RetryOnInterruption` puts its copy back with the obligation, by immutable
   `AdmissionOrdinal` with
   its prior assigned role; the next dispatch
   reserves fresh authority only when an exact idle worker is available; and
@@ -1005,7 +1040,9 @@ The first `Shutdown` atomically:
 2. removes every queued obligation in FIFO order and emits one
    `ReturnedQueued { PoolShutdown }` for each;
 3. removes every assigned correlation and emits one
-   `ReturnedAssigned { PoolShutdown }` for each;
+   `AssignedFailed { PoolShutdown }` for each under `FailOnInterruption`, or one
+   `ReturnedAssigned { PoolShutdown }` with its copy under
+   `RetryOnInterruption`;
 4. disables retry, recovery admission, readiness publication, and successor
    dispatch;
 5. cancels un-emitted prepared replacement and restart-timer ownership;
@@ -1130,7 +1167,7 @@ complete `RejectedPoolFact` through the selected diagnostic disposition.
 | `FP-ADMIT` | complete customer submission, bounded queue, zero-capacity rule, typed reservation failure, accepted/rejected split |
 | `FP-ASSIGN` | private affine authority, one busy assignment, exact circular cursor, maintained no-idle-with-backlog invariant |
 | `FP-COMPLETE` | nonce plus private birth evidence, affine reunion, order-independent settlement/completion/stop join, one terminal result |
-| `FP-INTERRUPT` | fail/retry sum, admission-ordinal reinsertion, at-least-once law, no duplicated stop fact |
+| `FP-INTERRUPT` | sealed fail/retry policy, admission-ordinal reinsertion, at-least-once law, no duplicated stop fact |
 | `FP-FAILURE` | one-role retirement, surviving dispatch, complete stranded-work return, separate diagnostics |
 | `FP-RETENTION` | accepted-job customer obligations plus assignment-only completion correlation and bounded action-settlement joins, no permanent tombstones |
 | `FP-SHUTDOWN` | admission closure, exact queued/assigned extraction, pending creation, direct worker drain, forced residual transfer |
@@ -1161,7 +1198,7 @@ At minimum it must cover:
   completion with result preservation;
 - assignment settlement before stop, stop before settlement, and replay of
   each side;
-- completion-before-stop and stop-before-completion under `Fail` and `Retry`;
+- completion-before-stop and stop-before-completion under both interruption policies;
 - ordered reinsertion for two or more interrupted workers and immediate
   reassignment to another idle worker;
 - permanent/transient/temporary recovery for normal and abnormal stop, budget

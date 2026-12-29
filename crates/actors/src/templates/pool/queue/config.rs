@@ -9,7 +9,9 @@ use behavior::{Behavior, BehaviorAddr, EndpointAddress};
 use super::{AcceptedJobSequence, AssignmentSequence, FifoPool, PoolState, ShutdownSequence};
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
-use crate::templates::pool::{Assignment, BacklogCapacity, Interruption, PoolRecovery};
+use crate::templates::pool::{
+    Assignment, BacklogCapacity, DwellClock, InterruptionPolicy, PoolRecovery, QueueDwell,
+};
 use crate::templates::worker::{
     InitialWorkerPreparation, InitialWorkerRejection, prepare_initial_workers,
 };
@@ -31,20 +33,23 @@ use crate::worker::{OrderedRoles, StartupLimit};
 ///         behavior_actors::pool::PoolFailureReaction::RetireRole,
 ///     ),
 ///     backlog: behavior_actors::pool::BacklogCapacity::new(4),
-///     interruption: behavior_actors::pool::Interruption::Retry,
+///     dwell: None,
+///     interruption: behavior_actors::pool::RetryOnInterruption,
 ///     shutdown: behavior_actors::lifecycle::ActorDrainPolicy::WaitForActorGraph,
 ///     diagnostics: behavior_actors::diagnostic::DiagnosticDisposition::terminate(),
 /// };
 /// ```
-pub struct Config<Source, DiagnosticRoute> {
+pub struct Config<Source, DiagnosticRoute, Policy> {
     /// Bound concurrent worker startup.
     pub startup: StartupLimit,
     /// Select eligibility, worker source and recovery failure policy.
     pub recovery: PoolRecovery<Source>,
     /// Bound waiting jobs in the shared admission-order backlog.
     pub backlog: BacklogCapacity,
-    /// Select whether interrupted jobs are returned or retried.
-    pub interruption: Interruption,
+    /// Bound how long an accepted job may wait for a worker, if at all.
+    pub dwell: Option<QueueDwell>,
+    /// Select whether interrupted jobs fail or run again.
+    pub interruption: Policy,
     /// Select how the worker graph drains during shutdown.
     pub shutdown: ActorDrainPolicy,
     /// Deliver complete diagnostics through a typed route or terminate.
@@ -61,12 +66,13 @@ pub struct FifoConstructionRejected<
     Source,
     DiagnosticRoute,
     Replies,
+    Policy,
     Lifecycle = Infallible,
 > {
     /// Complete initial-worker rejection.
     pub workers: InitialWorkerRejection<Factory, Role, W, P, Rejection>,
     /// Complete named choices, unchanged from construction.
-    pub config: Config<Source, DiagnosticRoute>,
+    pub config: Config<Source, DiagnosticRoute, Policy>,
     /// Lifecycle route given to [`FifoBuilder::publish_lifecycle`], if any.
     pub lifecycle: Option<Lifecycle>,
     replies: PhantomData<fn() -> Replies>,
@@ -76,10 +82,18 @@ pub struct FifoConstructionRejected<
 ///
 /// Construction performs no work. The selected reply family fixes the eventual
 /// command and send capabilities without a caller-supplied route marker.
-pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycle = Infallible> {
+pub struct FifoBuilder<
+    Factory,
+    Role,
+    Source,
+    DiagnosticRoute,
+    Replies,
+    Policy,
+    Lifecycle = Infallible,
+> {
     factory: Factory,
     roles: OrderedRoles<Role>,
-    config: Config<Source, DiagnosticRoute>,
+    config: Config<Source, DiagnosticRoute, Policy>,
     lifecycle: Option<Lifecycle>,
     replies: PhantomData<fn() -> Replies>,
 }
@@ -89,11 +103,11 @@ pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycl
 /// The factory accepts a borrowed role. Its parameter and return types are
 /// inferred here; preparation runs only when [`FifoBuilder::build`] is called.
 #[must_use]
-pub fn new<Factory, Role, Source, DiagnosticRoute, Preparation>(
+pub fn new<Factory, Role, Source, DiagnosticRoute, Policy, Preparation>(
     factory: Factory,
     roles: OrderedRoles<Role>,
-    config: Config<Source, DiagnosticRoute>,
-) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies>
+    config: Config<Source, DiagnosticRoute, Policy>,
+) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies, Policy>
 where
     Factory: FnMut(&Role) -> Preparation,
 {
@@ -106,8 +120,8 @@ where
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Replies>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies>
+impl<Factory, Role, Source, DiagnosticRoute, Replies, Policy>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Policy>
 {
     /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
     /// one typed route.
@@ -117,7 +131,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies>
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Route> {
+    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Policy, Route> {
         FifoBuilder {
             factory: self.factory,
             roles: self.roles,
@@ -128,8 +142,8 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies>
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Lifecycle>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies, Lifecycle>
+impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies, Policy, Lifecycle>
 {
     /// Accept actor addresses as well as direct recipients for customer replies.
     ///
@@ -138,7 +152,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Lifecycle>
     #[must_use]
     pub fn replies_by_address(
         self,
-    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, MixedReplies, Lifecycle> {
+    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, MixedReplies, Policy, Lifecycle> {
         FifoBuilder {
             factory: self.factory,
             roles: self.roles,
@@ -149,8 +163,8 @@ impl<Factory, Role, Source, DiagnosticRoute, Lifecycle>
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Lifecycle>
+impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Policy, Lifecycle>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Policy, Lifecycle>
 {
     /// Prepare every worker in declaration order or return complete custody.
     ///
@@ -164,7 +178,18 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
         self,
     ) -> Result<
-        FifoPool<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Replies, Lifecycle>,
+        FifoPool<
+            Role,
+            W,
+            P,
+            Source,
+            DiagnosticRoute,
+            Job,
+            WorkerResult,
+            Replies,
+            Policy,
+            Lifecycle,
+        >,
         FifoConstructionRejected<
             Factory,
             Role,
@@ -174,6 +199,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
             Source,
             DiagnosticRoute,
             Replies,
+            Policy,
             Lifecycle,
         >,
     >
@@ -187,6 +213,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
             behavior::SendInput<behavior::ReportToParent<super::Completion<WorkerResult>>, Path>,
         WorkerResult: Send,
         BehaviorAddr<W>: EndpointAddress,
+        Policy: InterruptionPolicy<Job>,
     {
         let Self {
             factory,
@@ -210,7 +237,8 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
             startup,
             recovery,
             backlog,
-            interruption,
+            dwell,
+            interruption: _,
             shutdown: actor_drain,
             diagnostics,
         } = config;
@@ -220,7 +248,8 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Lifecycle>
             recovery: recovery.into(),
             restarts: crate::templates::restart::RestartBudget::empty(),
             backlog,
-            interruption,
+            interruption: PhantomData,
+            clock: DwellClock::new(dwell),
             actor_drain,
             diagnostics,
             lifecycle,

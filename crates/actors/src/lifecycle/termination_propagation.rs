@@ -584,7 +584,10 @@ mod tests {
             assert!(actions.sends.inner.is_empty());
             assert!(actions.creates.is_empty());
             assert!(matches!(actions.become_, Step::Stop(_)));
-            assert_eq!(active.state(), TerminalPropagationState::Propagated);
+            assert_eq!(
+                active.definition().state(),
+                TerminalPropagationState::Propagated
+            );
 
             let duplicate = ChildStopped::new(worker, outcome, Instant::now());
             let rejected = active.transition(EventLayer::Owned(duplicate));
@@ -616,7 +619,10 @@ mod tests {
 
             assert!(actions.sends.owned.reports.is_empty());
             assert!(matches!(actions.become_, Step::Continue));
-            assert_eq!(active.state(), TerminalPropagationState::Discharged);
+            assert_eq!(
+                active.definition().state(),
+                TerminalPropagationState::Discharged
+            );
         }
     }
 
@@ -637,7 +643,10 @@ mod tests {
                 report,
             }) if report == unrelated
         ));
-        assert_eq!(active.state(), TerminalPropagationState::Observing);
+        assert_eq!(
+            active.definition().state(),
+            TerminalPropagationState::Observing
+        );
 
         let delegated = active
             .transition(EventLayer::Inner(User::new(MailAddr(3), 6)))
@@ -675,7 +684,7 @@ mod tests {
             }) if report == foreign
         ));
         assert_eq!(
-            initialized.behavior.state(),
+            initialized.behavior.definition().state(),
             TerminalPropagationState::Observing
         );
 
@@ -693,7 +702,7 @@ mod tests {
         assert!(actions.creates.is_empty());
         assert!(matches!(actions.become_, behavior::Step::Stop(_)));
         assert_eq!(
-            initialized.behavior.state(),
+            initialized.behavior.definition().state(),
             TerminalPropagationState::Propagated
         );
     }

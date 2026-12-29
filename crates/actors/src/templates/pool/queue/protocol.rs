@@ -4,7 +4,7 @@ use crate::composition::replies::ReplyRoutes;
 
 use std::sync::Arc;
 
-use behavior::{Address, BehaviorAddr, EndpointAddress, MessageProtocol};
+use behavior::{Address, BehaviorAddr, EndpointAddress, InterpreterFault, MessageProtocol};
 
 use crate::ChildStopped;
 use crate::templates::roster::RoleName;
@@ -13,7 +13,7 @@ use super::{FifoEvent, PrepareWorkers};
 use crate::templates::pool::worker::{
     CurrentWorker, WorkerPreparationError, WorkerReplacementError,
 };
-use crate::templates::pool::{Assignment, JobId, SubmissionId};
+use crate::templates::pool::{Admission, Assignment, JobId, SubmissionId};
 use crate::templates::worker::{WorkerStartupGrant, WorkerStartupOutcome};
 use crate::worker::{
     StartupPermit, StartupPlan, WorkerAttempt, WorkerCreationRejection, WorkerSubmission,
@@ -37,6 +37,7 @@ pub enum AdmissionRejection {
 
 /// Exact reason a queued job returned without assignment completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum QueuedReturnReason {
     /// Every direct worker retired without a recoverable successor.
     NoRecoverableWorkers,
@@ -46,12 +47,16 @@ pub enum QueuedReturnReason {
     Cancelled,
     /// Pool shutdown extracted the waiting job.
     PoolShutdown,
+    /// The job waited for the configured [`QueueDwell`](crate::pool::QueueDwell),
+    /// or the runtime refused the timer that would have ended its wait. The
+    /// refusal is also reported as a diagnostic.
+    DwellExceeded,
 }
 
-/// Exact reason an assigned job returned without a completed result.
+/// Exact reason an assigned job ended without a completed result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AssignedReturnReason {
-    /// The exact assigned worker stopped and interruption policy selected failure.
+    /// The exact assigned worker stopped before completing the job.
     WorkerStopped,
     /// A retried job could not reserve fresh assignment authority.
     RetryPreparationRejected,
@@ -87,6 +92,11 @@ enum CustomerOutcome<Role, Job, WorkerResult> {
         payload: Job,
         reason: AssignedReturnReason,
     },
+    AssignedFailed {
+        job: JobId,
+        role: RoleName<Role>,
+        reason: AssignedReturnReason,
+    },
 }
 
 /// Customer-visible alternative selected by one FIFO outcome.
@@ -97,6 +107,7 @@ pub enum FifoOutcomeKind {
     Completed,
     ReturnedQueued,
     ReturnedAssigned,
+    AssignedFailed,
 }
 
 /// Complete customer-visible progress or terminal outcome for FIFO work.
@@ -174,6 +185,16 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
         }
     }
 
+    pub(super) const fn assigned_failed(
+        job: JobId,
+        role: RoleName<Role>,
+        reason: AssignedReturnReason,
+    ) -> Self {
+        Self {
+            outcome: CustomerOutcome::AssignedFailed { job, role, reason },
+        }
+    }
+
     /// Identify the customer-visible alternative without consuming it.
     #[must_use]
     pub const fn kind(&self) -> FifoOutcomeKind {
@@ -183,6 +204,7 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
             CustomerOutcome::Completed { .. } => FifoOutcomeKind::Completed,
             CustomerOutcome::ReturnedQueued { .. } => FifoOutcomeKind::ReturnedQueued,
             CustomerOutcome::ReturnedAssigned { .. } => FifoOutcomeKind::ReturnedAssigned,
+            CustomerOutcome::AssignedFailed { .. } => FifoOutcomeKind::AssignedFailed,
         }
     }
 
@@ -191,7 +213,8 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
     pub fn role(&self) -> Option<&Role> {
         match &self.outcome {
             CustomerOutcome::Completed { role, .. }
-            | CustomerOutcome::ReturnedAssigned { role, .. } => Some(role.role()),
+            | CustomerOutcome::ReturnedAssigned { role, .. }
+            | CustomerOutcome::AssignedFailed { role, .. } => Some(role.role()),
             CustomerOutcome::Accepted { .. }
             | CustomerOutcome::Rejected { .. }
             | CustomerOutcome::ReturnedQueued { .. } => None,
@@ -205,7 +228,9 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
             CustomerOutcome::Rejected { payload, .. }
             | CustomerOutcome::ReturnedQueued { payload, .. }
             | CustomerOutcome::ReturnedAssigned { payload, .. } => Some(payload),
-            CustomerOutcome::Accepted { .. } | CustomerOutcome::Completed { .. } => None,
+            CustomerOutcome::Accepted { .. }
+            | CustomerOutcome::Completed { .. }
+            | CustomerOutcome::AssignedFailed { .. } => None,
         }
     }
 
@@ -217,7 +242,8 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
             CustomerOutcome::Accepted { .. }
             | CustomerOutcome::Rejected { .. }
             | CustomerOutcome::ReturnedQueued { .. }
-            | CustomerOutcome::ReturnedAssigned { .. } => None,
+            | CustomerOutcome::ReturnedAssigned { .. }
+            | CustomerOutcome::AssignedFailed { .. } => None,
         }
     }
 
@@ -281,6 +307,18 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
             outcome => Err(Self { outcome }),
         }
     }
+
+    /// Consume the outcome of a job that a worker held when the worker stopped
+    /// or the pool shut down.
+    ///
+    /// The worker held the only copy, so there is no payload to return, and the
+    /// pool cannot prove that the job did not run.
+    pub fn into_assigned_failed(self) -> core::result::Result<(JobId, AssignedReturnReason), Self> {
+        match self.outcome {
+            CustomerOutcome::AssignedFailed { job, reason, .. } => Ok((job, reason)),
+            outcome => Err(Self { outcome }),
+        }
+    }
 }
 
 /// Immediate reply to one [`FifoCommand::Cancel`] request.
@@ -338,6 +376,8 @@ where
         payload: Job,
         /// Temporary typed customer capability.
         customer: Replies::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
+        /// Submission instant and scheduling flow.
+        admission: Admission,
     },
     /// Cancel one waiting accepted job before worker assignment. A successful
     /// cancellation removes one backlog entry. New work can queue only while
@@ -359,7 +399,12 @@ where
 {
     /// Construct one complete submission without exposing pool internals.
     #[must_use]
-    pub fn submit<Route>(submission: SubmissionId, payload: Job, customer: Route) -> Self
+    pub fn submit<Route>(
+        submission: SubmissionId,
+        payload: Job,
+        customer: Route,
+        admission: Admission,
+    ) -> Self
     where
         Route: Into<Replies::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>>,
     {
@@ -367,6 +412,7 @@ where
             submission,
             payload,
             customer: customer.into(),
+            admission,
         }
     }
 
@@ -421,6 +467,10 @@ where
         rejection: WorkerCreationRejection<W>,
         startup: P,
         stopped: Option<crate::ChildStopped<BehaviorAddr<W>>>,
+    },
+    AssignmentCorrupt {
+        role: RoleName<Role>,
+        fault: InterpreterFault,
     },
     WorkersReturned(behavior::CreationsSettled<BehaviorAddr<W>, crate::StopOnShutdown<W>>),
     UnusedStartup {
@@ -512,6 +562,7 @@ where
     pub fn role(&self) -> Option<&Role> {
         match &self.cause {
             FifoDiagnosticCause::WorkerCreationRejected { role, .. }
+            | FifoDiagnosticCause::AssignmentCorrupt { role, .. }
             | FifoDiagnosticCause::UnusedStartup { role, .. }
             | FifoDiagnosticCause::StoppedWorkerEstablished { role, .. }
             | FifoDiagnosticCause::WorkerStartupReturned { role, .. }
@@ -611,14 +662,15 @@ mod live_startup_correlation {
     use crate::composition::replies::MixedReplies;
     use crate::lifecycle::ActorDrainPolicy;
     use crate::pool::{
-        BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, SubmissionId,
+        Admission, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
+        RetryOnInterruption, SubmissionId,
     };
-    use crate::templates::pool::ShutdownSequence;
     use crate::templates::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
     use crate::templates::pool::worker::startup_pool_correlation::{
         StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, initialized_startup,
     };
     use crate::templates::pool::worker::{CurrentWorker, Member, MemberState, Worker, WorkerPhase};
+    use crate::templates::pool::{DwellClock, FairQueue, ShutdownSequence};
     use crate::templates::restart::RecoveryCount;
     use crate::templates::restart::RestartBudget;
     use crate::templates::roster::RoleName;
@@ -630,7 +682,7 @@ mod live_startup_correlation {
     };
     use behavior::{Actions, CreationSequence, EstablishedActor, Never, Recipient, Step};
     use core::convert::Infallible;
-    use std::collections::BTreeMap;
+    use core::marker::PhantomData;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -665,17 +717,19 @@ mod live_startup_correlation {
             u8,
             u16,
             MixedReplies,
+            RetryOnInterruption,
         > = FifoPool {
             state: PoolState::Operating(FifoOperating {
                 members: workers.into(),
-                backlog: BTreeMap::new(),
+                backlog: FairQueue::new(BacklogCapacity::new(1)),
                 cursor: 0,
             }),
             startup: StartupLimit::new(1).expect("one startup slot is valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
             restarts: RestartBudget::empty(),
             backlog: BacklogCapacity::new(1),
-            interruption: Interruption::Retry,
+            interruption: PhantomData,
+            clock: DwellClock::new(None),
             actor_drain: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
             lifecycle: None,
@@ -699,7 +753,12 @@ mod live_startup_correlation {
             let submitted = pool
                 .receive(
                     StartupAddress(7),
-                    FifoCommand::submit(SubmissionId::new(submission), payload, customer),
+                    FifoCommand::submit(
+                        SubmissionId::new(submission),
+                        payload,
+                        customer,
+                        Admission::at(Instant::now()),
+                    ),
                 )
                 .expect("submission settles");
             assert_eq!(submitted.sends.worker_assignments.len(), assignments);
@@ -786,8 +845,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -813,17 +875,19 @@ mod live_startup_correlation {
                 u8,
                 u16,
                 MixedReplies,
+                FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
                     members: vec![member],
-                    backlog: BTreeMap::new(),
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
                     cursor: 0,
                 }),
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -887,11 +951,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let PoolState::Operating(operating) = &pool.state else {
+                let PoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.is_empty());
+                assert!(operating.backlog.len() == 0);
                 assert_eq!(operating.cursor, 0);
                 let member = &operating.members[0];
                 let role = member.role.clone().into_role();
@@ -914,7 +978,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -940,8 +1004,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -967,17 +1034,19 @@ mod live_startup_correlation {
                 u8,
                 u16,
                 MixedReplies,
+                FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
                     members: vec![member],
-                    backlog: BTreeMap::new(),
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
                     cursor: 0,
                 }),
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -1041,11 +1110,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let PoolState::Operating(operating) = &pool.state else {
+                let PoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.is_empty());
+                assert!(operating.backlog.len() == 0);
                 assert_eq!(operating.cursor, 0);
                 let member = &operating.members[0];
                 let role = member.role.clone().into_role();
@@ -1073,7 +1142,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -1098,8 +1167,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -1125,17 +1197,19 @@ mod live_startup_correlation {
                 u8,
                 u16,
                 MixedReplies,
+                FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
                     members: vec![member],
-                    backlog: BTreeMap::new(),
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
                     cursor: 0,
                 }),
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -1199,11 +1273,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let PoolState::Operating(operating) = &pool.state else {
+                let PoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.is_empty());
+                assert!(operating.backlog.len() == 0);
                 assert_eq!(operating.cursor, 0);
                 let member = &operating.members[0];
                 let role = member.role.clone().into_role();
@@ -1226,7 +1300,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -1252,8 +1326,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                foreign.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                foreign.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -1279,17 +1356,19 @@ mod live_startup_correlation {
                 u8,
                 u16,
                 MixedReplies,
+                FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
                     members: vec![member],
-                    backlog: BTreeMap::new(),
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
                     cursor: 0,
                 }),
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
                 backlog: BacklogCapacity::new(2),
-                interruption: Interruption::Fail,
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
                 lifecycle: None,
@@ -1353,11 +1432,11 @@ mod live_startup_correlation {
                 assert_eq!(input.worker(), worker);
                 assert!(input.attempt() == &foreign_attempt);
                 returned = input;
-                let PoolState::Operating(operating) = &pool.state else {
+                let PoolState::Operating(operating) = &pool.definition().state else {
                     panic!("foreign startup must not retire the original pool")
                 };
                 assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.is_empty());
+                assert!(operating.backlog.len() == 0);
                 assert_eq!(operating.cursor, 0);
                 let member = &operating.members[0];
                 let role = member.role.clone().into_role();
@@ -1385,7 +1464,7 @@ mod live_startup_correlation {
             assert!(returned_attempt == foreign_attempt);
             match (report, outcome) {
                 (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready(()), WorkerStartupOutcome::Ready(())) => {}
+                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
                 _ => panic!("the original complete startup outcome is preserved"),
             }
         }
@@ -1424,17 +1503,19 @@ mod live_startup_correlation {
             u8,
             u16,
             MixedReplies,
+            RetryOnInterruption,
         > = FifoPool {
             state: PoolState::Operating(FifoOperating {
                 members: vec![member],
-                backlog: BTreeMap::new(),
+                backlog: FairQueue::new(BacklogCapacity::new(2)),
                 cursor: 0,
             }),
             startup: StartupLimit::new(1).expect("one actual startup slot"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
             restarts: RestartBudget::empty(),
             backlog: BacklogCapacity::new(2),
-            interruption: Interruption::Fail,
+            interruption: PhantomData,
+            clock: DwellClock::new(None),
             actor_drain: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
             lifecycle: None,
@@ -1452,8 +1533,11 @@ mod live_startup_correlation {
                 WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
             ),
             (
-                original.start().await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready(()),
+                original.start(Instant::now).await,
+                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
+                    readiness: (),
+                    at: Instant::now(),
+                },
             ),
         ];
         for (input, report) in inputs {
@@ -1492,11 +1576,11 @@ mod live_startup_correlation {
             assert!(diagnostics.is_empty());
             assert!(creates.is_empty());
             assert!(matches!(become_, Step::Continue));
-            let PoolState::Operating(operating) = &pool.state else {
+            let PoolState::Operating(operating) = &pool.definition().state else {
                 panic!("original startup leaves the pool operating")
             };
             assert_eq!(operating.members.len(), 1);
-            assert!(operating.backlog.is_empty());
+            assert!(operating.backlog.len() == 0);
             assert_eq!(operating.cursor, 0);
             let member = &operating.members[0];
             let actual_role = member.role.clone().into_role();
@@ -1517,7 +1601,7 @@ mod live_startup_correlation {
                 ) => {
                     assert!(attempt == &original_attempt);
                 }
-                (WorkerStartupOutcome::Ready(()), WorkerPhase::Idle) => {}
+                (WorkerStartupOutcome::Ready { .. }, WorkerPhase::Idle) => {}
                 _ => panic!("actual Started enters Starting and actual Ready enters Idle"),
             }
         }

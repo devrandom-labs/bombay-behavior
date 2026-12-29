@@ -196,6 +196,7 @@ recursive_reply_case!(
     super::RateLimiter<
         super::MailAddr,
         u8,
+        u8,
         super::Recipient<super::Target>,
         super::Recipient<Reply>
     >
@@ -288,7 +289,7 @@ fn every_reply_template_accepts_a_pure_message_protocol() {
     assert_behavior::<Presence<MailAddr, u8, Recipient<PresenceReplyProtocol>>>();
     assert_behavior::<PriorityQueue<MailAddr, u8, u8, Recipient<Target>, Recipient<PriorityReply>>>(
     );
-    assert_behavior::<RateLimiter<MailAddr, u8, Recipient<Target>, Recipient<RateReply>>>();
+    assert_behavior::<RateLimiter<MailAddr, u8, u8, Recipient<Target>, Recipient<RateReply>>>();
     assert_behavior::<Readiness<MailAddr, u8, Recipient<ReadinessReply>>>();
     assert_behavior::<Registry<MailAddr, u8, Target, Recipient<RegistryReply>>>();
     assert_behavior::<Resolver<MailAddr, u8, Target, Recipient<ResolverReply>>>();
@@ -322,12 +323,11 @@ fn every_send_only_destination_accepts_an_ordinary_nominal_protocol() {
     assert_behavior::<PriorityQueue<MailAddr, u8, u8, Recipient<Bytes>, Recipient<PriorityReply>>>(
     );
     assert_behavior::<WorkQueue<MailAddr, u8, Recipient<Bytes>, Recipient<QueueReply>>>();
-    assert_behavior::<RateLimiter<MailAddr, u8, Recipient<Bytes>, Recipient<RateReply>>>();
+    assert_behavior::<RateLimiter<MailAddr, u8, u8, Recipient<Bytes>, Recipient<RateReply>>>();
     assert_behavior::<Sequencer<MailAddr, u8, Recipient<Bytes>, Recipient<SequenceReply>>>();
     assert_behavior::<Deduplicator<MailAddr, u8, u8, Recipient<Bytes>, Recipient<DedupReply>>>();
     assert_behavior::<Router<MailAddr, Recipient<Bytes>, RoundRobin>>();
     assert_behavior::<Topic<MailAddr, u8, Recipient<Bytes>>>();
-    assert_behavior::<PubSub<MailAddr, u8, u8, Recipient<Bytes>>>();
     assert_behavior::<Registry<MailAddr, u8, Bytes, Recipient<RegistryReply>>>();
     assert_behavior::<Resolver<MailAddr, u8, Bytes, Recipient<ResolverReply>>>();
     assert_behavior::<Barrier<MailAddr, u8, Recipient<BarrierReply>>>();

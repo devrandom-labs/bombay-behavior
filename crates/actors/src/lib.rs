@@ -59,6 +59,8 @@
 mod activation;
 mod inputs;
 mod retention;
+#[cfg(test)]
+mod runtime_address;
 mod templates;
 pub use templates::{ZeroCapacity, diagnostic, pool, proxy, supervisor, worker};
 pub mod composition;
@@ -81,10 +83,12 @@ pub use activation::{Activate, Active, Initialized};
 pub use composition::{DeliveryRoute, MessageAdapter, ReplyDeliveries, ReplyDelivery, ReplyRoute};
 pub(crate) use diagnostic::{DiagnosticAction, DiagnosticDisposition, DiagnosticRoute};
 pub use discovery::{
-    Presence, PresenceEntry, PresenceError, PresenceMessage, PresenceOutcome, PresencePhase,
-    PresenceReply, PresenceReport, PresenceSends, PresenceVersion, PubSub, PubSubError,
-    PubSubMessage, Registry, RegistryError, RegistryMessage, RegistryResult, Resolution, Resolver,
-    ResolverConfigError, ResolverMessage, Topic, TopicError, TopicMembership, TopicMessage,
+    OfferedPublication, Presence, PresenceEntry, PresenceError, PresenceMessage, PresenceOutcome,
+    PresencePhase, PresenceReply, PresenceReport, PresenceSends, PresenceVersion, PruneReason,
+    PubSub, PubSubEvent, PubSubLifecycle, PubSubLimit, PubSubLimits, PubSubMessage, PubSubOutcome,
+    PubSubSends, Publication, PublicationId, Registry, RegistryError, RegistryMessage,
+    RegistryResult, ReplySink, Resolution, Resolver, ResolverConfigError, ResolverMessage,
+    SlowSubscriber, Topic, TopicError, TopicMessage,
 };
 pub(crate) use lifecycle::ActorDrainPolicy;
 pub use lifecycle::{
@@ -133,22 +137,24 @@ pub(crate) use proxy::{
 pub use retention::{InputLimit, InputRetention};
 pub use routing::{
     AcknowledgementError, AcknowledgementInput, AcknowledgementMessage, AcknowledgementOutcome,
-    AcknowledgementRecord, AcknowledgementState, Acknowledgements, BreakerAttempt,
-    BreakerCompletion, BreakerConfigError, BreakerError, BreakerMessage, BreakerOutcome,
-    BreakerPhase, BreakerRejection, BreakerSends, Buffer, BufferConfigError, BufferConfiguration,
-    BufferMessage, BufferOutcome, BufferRejection, BufferState, Buffered, CircuitBreaker,
-    ClosedPhase, ConsistentHash, CorrelationResult, CorrelationState, Correlator, CorrelatorError,
-    CorrelatorMessage, Deduplicator, DeduplicatorConfigError, DeduplicatorMessage,
-    DeduplicatorOutcome, DeduplicatorState, DeliveryOutcomes, LeastLoaded, Load, LoadEvidence,
-    LoadObservation, LoadVersion, MemberEvidenceError, MemberToken, MemberTokenEvidence,
-    MemberTokenObservation, MemberTokenVersion, OrderGate, OrderGateMessage, OrderGateOutcome,
-    OrderGateState, OverflowPolicy, PriorityQueue, PriorityQueueConfigError, PriorityQueueMessage,
-    PriorityQueueOutcome, PriorityQueueRejection, PriorityQueueState, ProbePhase,
-    RateLimitRejection, RateLimiter, RateLimiterConfigError, RateLimiterMessage,
-    RateLimiterOutcome, RateLimiterState, RendezvousHash, RoundRobin, RouteKey, Router,
-    RouterError, RouterMessage, RoutingObservationRejection, RoutingStrategy, Sequence, Sequencer,
-    SequencerMessage, SequencerOutcome, SequencerState, TokenCount, WorkQueue, WorkQueueMessage,
-    WorkQueueOutcome, WorkQueueRejection, WorkQueueSends, WorkQueueState,
+    AcknowledgementRecord, AcknowledgementState, Acknowledgements, Batch, BatchLimits, BatchToken,
+    Batcher, BatcherEvent, BatcherLifecycle, BatcherMessage, BatcherOutcome, BatcherRejection,
+    BatcherSends, BreakerAttempt, BreakerCompletion, BreakerConfigError, BreakerError,
+    BreakerMessage, BreakerOutcome, BreakerPhase, BreakerRejection, BreakerSends, Buffer,
+    BufferConfigError, BufferConfiguration, BufferMessage, BufferOutcome, BufferRejection,
+    BufferState, Buffered, CircuitBreaker, ClosedPhase, ConsistentHash, CorrelationResult,
+    CorrelationState, Correlator, CorrelatorError, CorrelatorMessage, Deduplicator,
+    DeduplicatorConfigError, DeduplicatorMessage, DeduplicatorOutcome, DeduplicatorState,
+    DeliveryOutcomes, FlushCause, LeastLoaded, Load, LoadEvidence, LoadObservation, LoadVersion,
+    MemberEvidenceError, MemberToken, MemberTokenEvidence, MemberTokenObservation,
+    MemberTokenVersion, OrderGate, OrderGateMessage, OrderGateOutcome, OrderGateState,
+    OverflowPolicy, PriorityQueue, PriorityQueueConfigError, PriorityQueueMessage,
+    PriorityQueueOutcome, PriorityQueueRejection, PriorityQueueState, ProbePhase, RateLimiter,
+    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy, RendezvousHash,
+    RoundRobin, RouteKey, Router, RouterError, RouterMessage, RoutingObservationRejection,
+    RoutingStrategy, Sequence, Sequencer, SequencerMessage, SequencerOutcome, SequencerState,
+    WorkQueue, WorkQueueMessage, WorkQueueOutcome, WorkQueueRejection, WorkQueueSends,
+    WorkQueueState,
 };
 pub use shutdown::{FinalizeOnShutdown, ShutdownEvent, ShutdownReaction, StopOnShutdown};
 pub use stash::{Stash, StashRoute, StashSends, StashStatus, StaticallyInfallible, UnlimitedStash};

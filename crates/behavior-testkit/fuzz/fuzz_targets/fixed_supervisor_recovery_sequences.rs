@@ -7,7 +7,7 @@ mod proxy_control;
 mod stable_proxy;
 
 use core::ops::ControlFlow;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
 use behavior_actors::supervisor::roster::{
@@ -171,11 +171,13 @@ fn exercise(inputs: &[u8]) {
                 None => continue,
             },
             RecoveryInput::OutcomeReturned => match outcome.take() {
-                Some(outcome) => supervisor.on(ChildReport::new(proxy_id, outcome)),
+                Some(outcome) => supervisor.on(ChildReport::new(proxy_id, outcome, Instant::now())),
                 None => continue,
             },
             RecoveryInput::WrongProxyOutcome => match outcome.take() {
-                Some(outcome) => supervisor.on(ChildReport::new(wrong_proxy, outcome)),
+                Some(outcome) => {
+                    supervisor.on(ChildReport::new(wrong_proxy, outcome, Instant::now()))
+                }
                 None => continue,
             },
             RecoveryInput::DuplicateWorkerStop => supervisor.on(ChildReport::new(
@@ -184,6 +186,7 @@ fn exercise(inputs: &[u8]) {
                     worker: previous.clone(),
                     stopped: worker_stopped(previous.creation()),
                 },
+                Instant::now(),
             )),
         }
         .unwrap_or_else(|_| panic!("every modeled recovery input is total"));

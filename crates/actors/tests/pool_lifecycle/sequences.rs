@@ -7,6 +7,7 @@
 
 use core::ops::ControlFlow;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use behavior::{
     ChildReport, CreationId, EstablishedRecipient, ItemSettlement, Protocol, SettledItem,
@@ -204,6 +205,9 @@ impl<P: RunningPool> Runtime<P> {
     fn record(&mut self, published: Published, restarted: Option<Published>) {
         assert_eq!(self.service, Service::Open, "{published:?} after shutdown");
         match published {
+            Published::Evicted(generation) => {
+                panic!("binding {generation} was evicted below binding capacity")
+            }
             Published::Admitted(role, recovery) => {
                 let ledger = self.role_ledger(role);
                 assert_eq!(ledger.employment, Employment::Serving);
@@ -353,7 +357,10 @@ impl<P: RunningPool> Runtime<P> {
                         (Err(StartupRefusal::IndexMissing), None)
                     }
                 };
-                self.apply(Input::Startup(grant.resolve(reply)), restarted);
+                self.apply(
+                    Input::Startup(grant.resolve(reply, Instant::now())),
+                    restarted,
+                );
             }
             StartRequest::BeginPreparation(preparation) => {
                 let (receipt, starting) = preparation.start();
@@ -433,7 +440,10 @@ impl<P: RunningPool> Runtime<P> {
                         .map(|worker| worker.id)
                         .find(|worker| worker_recipient(*worker) == target)
                         .unwrap_or_else(|| panic!("every job reaches a created worker"));
-                    self.apply(Input::Completed(ChildReport::new(worker, completion)), None);
+                    self.apply(
+                        Input::Completed(ChildReport::new(worker, completion, Instant::now())),
+                        None,
+                    );
                 }
             }
             RuntimeStep::Shutdown => {

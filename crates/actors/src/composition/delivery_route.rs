@@ -4,10 +4,12 @@ use behavior::{
     ActionItem, ActionItemResult, Delivery, EndpointAddress, EstablishedDelivery,
     EstablishedRecipient, EventPath, InterpretItem, InterpretSends, Interpretation,
     InterpretationProgress, ItemSettlement, Own, Protocol, Recipient, RecipientAddress,
-    SendEffects, SendInput, SendSettlements, SendsFor, SettledItem, SourceCustody, SourceProgress,
-    SourceSettlementCustody,
+    SendEffects, SendInput, SendSettlements, SendsFor, SettledItem, SourceActions, SourceCustody,
+    SourceProgress, SourceSettlementCustody,
 };
 use core::future::Future;
+
+pub use behavior::ReplyRoute;
 
 mod sealed {
     pub trait DeliveryRoute {}
@@ -54,6 +56,23 @@ pub trait DeliveryRoute: sealed::DeliveryRoute + Sized {
 
     /// Consume the capability into one explicit ordered delivery product.
     fn deliver(self, message: <Self::Protocol as Protocol>::Msg) -> Self::Sends;
+
+    /// Return the destination address without resolving it.
+    fn address(&self) -> <Self::Protocol as Protocol>::Addr;
+}
+
+/// A destination whose delivery results return to the emitting actor.
+///
+/// The sends product has one [`SourceActions`] lane per kind of delivery the
+/// route can select, so a refused message is an input of the emitter instead of
+/// a runtime diagnostic.
+#[doc(hidden)]
+pub trait SettledDeliveryRoute: DeliveryRoute {
+    /// The concrete sends product with returned results.
+    type SettledSends: SendEffects;
+
+    /// Consume the capability into one delivery with a returned result.
+    fn deliver_settled(self, message: <Self::Protocol as Protocol>::Msg) -> Self::SettledSends;
 }
 
 impl<P: Protocol> sealed::DeliveryRoute for Recipient<P> {}
@@ -63,6 +82,20 @@ impl<P: Protocol> DeliveryRoute for Recipient<P> {
 
     fn deliver(self, message: P::Msg) -> Self::Sends {
         vec![Delivery::new(self, message)]
+    }
+
+    fn address(&self) -> P::Addr {
+        Self::address(*self)
+    }
+}
+
+impl<P: Protocol<Addr: Send, Msg: Send>> SettledDeliveryRoute for Recipient<P> {
+    type SettledSends = SourceActions<Delivery<P>>;
+
+    fn deliver_settled(self, message: P::Msg) -> Self::SettledSends {
+        let mut lane = SourceActions::empty();
+        lane.send(Delivery::new(self, message));
+        lane
     }
 }
 
@@ -83,74 +116,23 @@ where
     fn deliver(self, message: P::Msg) -> Self::Sends {
         vec![EstablishedDelivery::new(self, message)]
     }
-}
 
-/// One customer capability that truthfully retains logical or exact routing.
-///
-/// This closed sum is useful when one running actor must serve both stable
-/// logical customers and exact external customers through the same protocol.
-/// Selecting a variant does not resolve, weaken, or otherwise convert the
-/// enclosed capability. Address types without an established endpoint family
-/// continue to use `Recipient<P>` directly as their route parameter.
-pub enum ReplyRoute<P>
-where
-    P: Protocol,
-    P::Addr: EndpointAddress,
-{
-    /// Resolve the logical name when the delivery is interpreted.
-    Logical(Recipient<P>),
-    /// Deliver to this one installed incarnation without name resolution.
-    Established(EstablishedRecipient<P>),
-}
-
-impl<P> Clone for ReplyRoute<P>
-where
-    P: Protocol,
-    P::Addr: EndpointAddress,
-{
-    fn clone(&self) -> Self {
-        match self {
-            Self::Logical(recipient) => Self::Logical(*recipient),
-            Self::Established(recipient) => Self::Established(recipient.clone()),
-        }
+    fn address(&self) -> P::Addr {
+        Self::address(self)
     }
 }
 
-impl<P> ReplyRoute<P>
+impl<P> SettledDeliveryRoute for EstablishedRecipient<P>
 where
-    P: Protocol,
-    P::Addr: EndpointAddress,
+    P: Protocol<Addr: EndpointAddress, Msg: Send>,
+    <P::Addr as RecipientAddress>::Established<P>: Send,
 {
-    /// Preserve one logical customer capability.
-    #[must_use]
-    pub const fn logical(recipient: Recipient<P>) -> Self {
-        Self::Logical(recipient)
-    }
+    type SettledSends = SourceActions<EstablishedDelivery<P>>;
 
-    /// Preserve one exact installed customer capability.
-    #[must_use]
-    pub const fn established(recipient: EstablishedRecipient<P>) -> Self {
-        Self::Established(recipient)
-    }
-}
-
-impl<P> From<Recipient<P>> for ReplyRoute<P>
-where
-    P: Protocol,
-    P::Addr: EndpointAddress,
-{
-    fn from(recipient: Recipient<P>) -> Self {
-        Self::logical(recipient)
-    }
-}
-
-impl<P> From<EstablishedRecipient<P>> for ReplyRoute<P>
-where
-    P: Protocol,
-    P::Addr: EndpointAddress,
-{
-    fn from(recipient: EstablishedRecipient<P>) -> Self {
-        Self::established(recipient)
+    fn deliver_settled(self, message: P::Msg) -> Self::SettledSends {
+        let mut lane = SourceActions::empty();
+        lane.send(EstablishedDelivery::new(self, message));
+        lane
     }
 }
 
@@ -633,5 +615,40 @@ where
             }
         };
         ReplyDeliveries::new(vec![delivery])
+    }
+
+    fn address(&self) -> P::Addr {
+        Self::address(self)
+    }
+}
+
+/// Deliveries of a [`ReplyRoute`] whose results return to the emitter.
+///
+/// One delivery occupies one lane, so the lanes impose no order between two
+/// messages for the same recipient.
+#[doc(hidden)]
+#[derive(behavior_macros::Sends)]
+pub struct SettledReplySends<Logical, Established> {
+    pub logical: Logical,
+    pub established: Established,
+}
+
+impl<P> SettledDeliveryRoute for ReplyRoute<P>
+where
+    P: Protocol<Addr: EndpointAddress + Send, Msg: Send>,
+    <P::Addr as RecipientAddress>::Established<P>: Send,
+{
+    type SettledSends =
+        SettledReplySends<SourceActions<Delivery<P>>, SourceActions<EstablishedDelivery<P>>>;
+
+    fn deliver_settled(self, message: P::Msg) -> Self::SettledSends {
+        let mut sends = Self::SettledSends::empty();
+        match self {
+            Self::Logical(recipient) => sends.logical.send(Delivery::new(recipient, message)),
+            Self::Established(recipient) => sends
+                .established
+                .send(EstablishedDelivery::new(recipient, message)),
+        }
+        sends
     }
 }

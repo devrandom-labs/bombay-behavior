@@ -52,6 +52,13 @@ impl EndpointAddress for ModelAddr {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(endpoint: &ModelEndpoint<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        ModelAddr(endpoint.0)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

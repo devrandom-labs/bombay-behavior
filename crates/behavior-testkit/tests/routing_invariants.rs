@@ -1,16 +1,18 @@
 //! Adversarial sequence invariants for ownership-carrying routing actors.
 
-use core::num::{NonZeroU16, NonZeroU64};
-use std::collections::VecDeque;
+use core::num::{NonZeroU16, NonZeroU32};
+use core::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 use behavior_actors::{
     Activate as _, Active, Buffer, BufferConfiguration, BufferMessage, BufferOutcome,
     BufferRejection, ConsistentHash, LeastLoaded, Load, LoadEvidence, LoadObservation, LoadVersion,
     MemberEvidenceError, MemberToken, MemberTokenEvidence, MemberTokenObservation,
     MemberTokenVersion, OverflowPolicy, PriorityQueue, PriorityQueueMessage, PriorityQueueOutcome,
-    PriorityQueueRejection, RateLimitRejection, RateLimiter, RateLimiterMessage,
-    RateLimiterOutcome, RendezvousHash, RoundRobin, RouteKey, Router, RouterError, RouterMessage,
-    RoutingStrategy, TokenCount, WorkQueue, WorkQueueMessage, WorkQueueOutcome, WorkQueueRejection,
+    PriorityQueueRejection, RateLimiter, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
+    RendezvousHash, RoundRobin, RouteKey, Router, RouterError, RouterMessage, RoutingStrategy,
+    WorkQueue, WorkQueueMessage, WorkQueueOutcome, WorkQueueRejection,
 };
 
 use behavior_core::{MailAddr, MessageProtocol, Recipient, Step};
@@ -61,7 +63,7 @@ type TestBuffer = Buffer<
 >;
 type TestPriority =
     PriorityQueue<MailAddr, u8, u8, Recipient<PriorityTarget>, Recipient<PriorityReply>>;
-type TestRate = RateLimiter<MailAddr, u8, Recipient<RateTarget>, Recipient<RateReply>>;
+type TestRate = RateLimiter<MailAddr, u8, u8, Recipient<RateTarget>, Recipient<RateReply>>;
 type TestQueue = WorkQueue<MailAddr, OwnedQueueWork, Recipient<QueueWorker>, Recipient<QueueReply>>;
 type TestRouter = Router<MailAddr, Recipient<PriorityTarget>, RoundRobin>;
 type TestLeastLoaded = Router<MailAddr, Recipient<PriorityTarget>, LeastLoaded>;
@@ -84,12 +86,6 @@ enum BufferTurn {
 enum PriorityTurn {
     Offer { value: u8, priority: u8 },
     Release,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum RateTurn {
-    Acquire { amount: u64, value: u8 },
-    Refill { amount: u64 },
 }
 
 fn overflow(tag: u8) -> OverflowPolicy {
@@ -177,9 +173,9 @@ proptest! {
                 }
             }
 
-            let retained = actual.state().queued().map(|entry| entry.value).collect::<Vec<_>>();
+            let retained = actual.definition().state().queued().map(|entry| entry.value).collect::<Vec<_>>();
             prop_assert_eq!(retained, expected.iter().copied().collect::<Vec<_>>());
-            prop_assert!(actual.state().len() <= capacity);
+            prop_assert!(actual.definition().state().len() <= capacity);
         }
     }
 
@@ -236,7 +232,7 @@ proptest! {
             prop_assert_eq!(actions.sends.outcomes[0].to, reply);
             prop_assert!(actions.creates.is_empty());
             prop_assert!(matches!(actions.become_, behavior_core::Step::Continue));
-            let queued = match actual.state() {
+            let queued = match actual.definition().state() {
                 behavior_actors::PriorityQueueState::Active { queued, .. }
                 | behavior_actors::PriorityQueueState::Exhausted { queued } => queued,
             };
@@ -245,60 +241,55 @@ proptest! {
     }
 
     #[test]
-    fn rate_limiter_matches_saturating_token_arithmetic(
-        capacity in 1_u64..32,
-        initial_seed in 0_u64..64,
-        operations in vec(prop_oneof![
-            (1_u64..48, any::<u8>()).prop_map(|(amount, value)| RateTurn::Acquire { amount, value }),
-            (1_u64..48).prop_map(|amount| RateTurn::Refill { amount }),
-        ], 0..200),
+    fn rate_limiter_never_admits_more_than_a_window_replenishes(
+        burst in 1_u32..6,
+        turns in vec((0_u8..3, 0_u64..4_000, any::<u8>()), 1..120),
     ) {
-        let initial = initial_seed % (capacity + 1);
-        let capacity_tokens = TokenCount::new(NonZeroU64::new(capacity).unwrap());
-        let mut actual = TestRate::new(capacity_tokens, initial).unwrap().initialize().unwrap().behavior;
-        let mut available = initial;
+        const PERIOD_MICROS: u64 = 1_000;
+        let policy = RatePolicy::new(
+            NonZeroU32::new(burst).unwrap(),
+            Duration::from_micros(PERIOD_MICROS),
+        ).unwrap();
+        let mut actual = TestRate::new(policy).initialize().unwrap().behavior;
+        let origin = Instant::now();
         let reply = Recipient::global(MailAddr(1));
         let target = Recipient::global(MailAddr(2));
+        let mut elapsed = 0;
+        let mut admitted: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
 
-        for turn in operations {
-            match turn {
-                RateTurn::Acquire { amount, value } => {
-                    let tokens = TokenCount::new(NonZeroU64::new(amount).unwrap());
-                    let actions = actual.receive(MailAddr(9), RateLimiterMessage::Acquire {
-                        cost: tokens, value, to: target, reply_to: reply,
-                    }).unwrap();
-                    if amount > capacity {
-                        let matched = matches!(actions.sends.outcomes[0].message,
-                            RateLimiterOutcome::Rejected { cost: returned_cost, value: returned, reason: RateLimitRejection::ExceedsCapacity }
-                                if returned == value && returned_cost == tokens);
-                        prop_assert!(matched);
-                        prop_assert!(actions.sends.deliveries.is_empty());
-                    } else if amount > available {
-                        let matched = matches!(actions.sends.outcomes[0].message,
-                            RateLimiterOutcome::Rejected { cost: returned_cost, value: returned, reason: RateLimitRejection::InsufficientTokens }
-                                if returned == value && returned_cost == tokens);
-                        prop_assert!(matched);
-                        prop_assert!(actions.sends.deliveries.is_empty());
-                    } else {
-                        available -= amount;
-                        prop_assert_eq!(actions.sends.deliveries[0].message, value);
-                        prop_assert_eq!(&actions.sends.outcomes[0].message, &RateLimiterOutcome::Admitted { remaining: available });
+        for (partition, advance, value) in turns {
+            elapsed += advance;
+            let actions = actual.receive(MailAddr(9), RateLimiterMessage::Acquire {
+                partition,
+                at: origin + Duration::from_micros(elapsed),
+                value,
+                to: target,
+                reply_to: reply,
+            }).unwrap();
+            prop_assert_eq!(actions.sends.outcomes.len(), 1);
+            match &actions.sends.outcomes[0].message {
+                RateLimiterOutcome::Admitted => {
+                    prop_assert_eq!(actions.sends.deliveries.len(), 1);
+                    prop_assert_eq!(actions.sends.deliveries[0].message, value);
+                    let instants = admitted.entry(partition).or_default();
+                    instants.push(elapsed);
+                    for (position, start) in instants.iter().enumerate() {
+                        let inside = u64::try_from(instants.len() - position).unwrap();
+                        prop_assert!(
+                            inside <= u64::from(burst) + (elapsed - start) / PERIOD_MICROS
+                        );
                     }
                 }
-                RateTurn::Refill { amount } => {
-                    let tokens = TokenCount::new(NonZeroU64::new(amount).unwrap());
-                    let refilled = actual
-                        .receive(MailAddr(9), RateLimiterMessage::Refill { tokens })
-                        .unwrap();
-                    prop_assert!(refilled.sends.deliveries.is_empty());
-                    prop_assert!(refilled.sends.outcomes.is_empty());
-                    prop_assert!(refilled.creates.is_empty());
-                    prop_assert!(matches!(refilled.become_, behavior_core::Step::Continue));
-                    available = available.saturating_add(amount).min(capacity);
+                RateLimiterOutcome::Throttled { value: returned, retry_after } => {
+                    prop_assert!(actions.sends.deliveries.is_empty());
+                    prop_assert_eq!(*returned, value);
+                    prop_assert!(*retry_after > Duration::ZERO);
+                    prop_assert!(*retry_after <= Duration::from_micros(PERIOD_MICROS));
+                }
+                RateLimiterOutcome::PartitionsExhausted { .. } => {
+                    prop_assert!(false, "three partitions fit the standard limit");
                 }
             }
-            prop_assert_eq!(actual.state().available(), available);
-            prop_assert!(available <= capacity);
         }
     }
 
@@ -372,7 +363,7 @@ proptest! {
             }
             prop_assert!(actions.creates.is_empty());
             prop_assert!(matches!(actions.become_, behavior_core::Step::Continue));
-            let state = actual.state();
+            let state = actual.definition().state();
             prop_assert_eq!(state.available(), available.make_contiguous());
             prop_assert_eq!(state.queued(), waiting.len());
             prop_assert!(waiting.len() <= capacity);
@@ -434,7 +425,7 @@ proptest! {
                     next = Some(members[(index + 1) % members.len()]);
                 }
             }
-            prop_assert_eq!(actual.recipients(), members.as_slice());
+            prop_assert_eq!(actual.definition().recipients(), members.as_slice());
         }
     }
 }
@@ -581,7 +572,7 @@ fn check_least_loaded_trace(turns: impl IntoIterator<Item = LoadInstruction>) ->
             .iter()
             .map(|entry| load_recipient(entry.id))
             .collect::<Vec<_>>();
-        prop_assert_eq!(router.recipients(), recipients.as_slice());
+        prop_assert_eq!(router.definition().recipients(), recipients.as_slice());
         for member in 0..6 {
             let expected = members
                 .iter()
@@ -593,7 +584,10 @@ fn check_least_loaded_trace(turns: impl IntoIterator<Item = LoadInstruction>) ->
                     },
                     None => LoadEvidence::Unknown,
                 });
-            prop_assert_eq!(router.load_evidence(&load_recipient(member)), expected);
+            prop_assert_eq!(
+                router.definition().load_evidence(&load_recipient(member)),
+                expected
+            );
         }
     }
     Ok(())
@@ -733,8 +727,8 @@ proptest! {
         prop_assert!(added.sends.is_empty());
         prop_assert!(added.creates.is_empty());
         prop_assert_eq!(added.become_, Step::Continue);
-        prop_assert_eq!(router.recipients(), recipients.as_slice());
-        prop_assert_eq!(router.member_token_evidence(&recipients[3]), Some(MemberTokenEvidence::Unknown));
+        prop_assert_eq!(router.definition().recipients(), recipients.as_slice());
+        prop_assert_eq!(router.definition().member_token_evidence(&recipients[3]), Some(MemberTokenEvidence::Unknown));
         for ((index, key), owner) in keys.iter().copied().enumerate().zip(before.iter().copied()) {
             let routed = route_keyed(&mut router, key, u8::try_from(index).unwrap())?;
             prop_assert_eq!(routed, owner);
@@ -759,10 +753,10 @@ proptest! {
         prop_assert!(removed.sends.is_empty());
         prop_assert!(removed.creates.is_empty());
         prop_assert_eq!(removed.become_, Step::Continue);
-        prop_assert_eq!(router.recipients(), &[recipients[0], recipients[2], recipients[3]]);
-        prop_assert_eq!(router.member_token_evidence(&recipients[1]), None);
+        prop_assert_eq!(router.definition().recipients(), &[recipients[0], recipients[2], recipients[3]]);
+        prop_assert_eq!(router.definition().member_token_evidence(&recipients[1]), None);
         for member in [0, 2, 3] {
-            prop_assert_eq!(router.member_token_evidence(&recipients[member]), Some(MemberTokenEvidence::Observed {
+            prop_assert_eq!(router.definition().member_token_evidence(&recipients[member]), Some(MemberTokenEvidence::Observed {
                 version: MemberTokenVersion(0),
                 token: MemberToken(tokens[member]),
             }));
@@ -809,8 +803,8 @@ proptest! {
         prop_assert!(added.sends.is_empty());
         prop_assert!(added.creates.is_empty());
         prop_assert_eq!(added.become_, Step::Continue);
-        prop_assert_eq!(router.recipients(), recipients.as_slice());
-        prop_assert_eq!(router.member_token_evidence(&recipients[3]), Some(MemberTokenEvidence::Unknown));
+        prop_assert_eq!(router.definition().recipients(), recipients.as_slice());
+        prop_assert_eq!(router.definition().member_token_evidence(&recipients[3]), Some(MemberTokenEvidence::Unknown));
         for ((index, key), owner) in keys.iter().copied().enumerate().zip(before.iter().copied()) {
             let routed = route_keyed(&mut router, key, u8::try_from(index).unwrap())?;
             prop_assert_eq!(routed, owner);
@@ -852,10 +846,10 @@ proptest! {
         prop_assert!(removed.sends.is_empty());
         prop_assert!(removed.creates.is_empty());
         prop_assert_eq!(removed.become_, Step::Continue);
-        prop_assert_eq!(router.recipients(), &[recipients[0], recipients[2], recipients[3]]);
-        prop_assert_eq!(router.member_token_evidence(&recipients[1]), None);
+        prop_assert_eq!(router.definition().recipients(), &[recipients[0], recipients[2], recipients[3]]);
+        prop_assert_eq!(router.definition().member_token_evidence(&recipients[1]), None);
         for member in [0, 2, 3] {
-            prop_assert_eq!(router.member_token_evidence(&recipients[member]), Some(MemberTokenEvidence::Observed {
+            prop_assert_eq!(router.definition().member_token_evidence(&recipients[member]), Some(MemberTokenEvidence::Observed {
                 version: MemberTokenVersion(0),
                 token: MemberToken(tokens[member]),
             }));

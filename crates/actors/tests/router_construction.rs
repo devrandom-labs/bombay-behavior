@@ -7,7 +7,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::router;
 use behavior_actors::pool::router::{BindingCapacity, KeyRetentionPolicy};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, pool_worker,
+    Assignment, BacklogCapacity, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
+    pool_worker,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
@@ -40,6 +41,13 @@ impl EndpointAddress for RuntimeAddr {
         B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 
@@ -86,7 +94,8 @@ fn initial_workers_preserve_roster_order_and_fresh_creation() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(3).expect("three retained bindings"),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -163,7 +172,8 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(3).expect("three retained bindings"),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(route),
         },
@@ -196,7 +206,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
         rejection.config.bindings,
         BindingCapacity::new(3).expect("three retained bindings")
     );
-    assert_eq!(rejection.config.interruption, Interruption::Retry);
+    assert_eq!(rejection.config.interruption, RetryOnInterruption);
     assert_eq!(
         rejection.config.shutdown,
         ActorDrainPolicy::WaitForActorGraph

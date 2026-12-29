@@ -26,7 +26,7 @@ struct Subscription;
 struct Phase;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ExactAddr(u8);
+struct ExactAddr(u64);
 
 impl Address for ExactAddr {
     type Nonce = u64;
@@ -48,6 +48,13 @@ impl EndpointAddress for ExactAddr {
         B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
     {
         *installed.endpoint()
+    }
+
+    fn address<P>(endpoint: &u64) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        ExactAddr(*endpoint)
     }
 }
 
@@ -101,11 +108,10 @@ type CacheProtocol = Cache<MailAddr, Key, Value, CacheReply>;
 type ResolverReply = Recipient<MessageProtocol<MailAddr, Resolution<Key, Destination>>>;
 type ResolverProtocol = Resolver<MailAddr, Key, Destination, ResolverReply>;
 type TopicProtocol = Topic<MailAddr, Publication, Subscription>;
-type PubSubProtocol = PubSub<MailAddr, Key, Publication, Subscription>;
+type Subscriber = MessageProtocol<ExactAddr, behavior_actors::Publication<Key, Publication>>;
+type PubSubProtocol = PubSub<Key, Subscriber, Subscription>;
 type TopicBaseProtocol =
     Topic<MailAddr, Publication, Recipient<MessageProtocol<MailAddr, Publication>>>;
-type PubSubBaseProtocol =
-    PubSub<MailAddr, Key, Publication, Recipient<MessageProtocol<MailAddr, Publication>>>;
 type MachineProtocol = Machine<MailAddr, (), Publication, Phase, ()>;
 type ConfigurationReply = Recipient<MessageProtocol<MailAddr, ConfigurationState<Value>>>;
 type ConfigurationProtocol = Configuration<MailAddr, Value, ConfigurationReply>;
@@ -156,7 +162,11 @@ fn protocol_identity_does_not_require_transition_or_construction_bounds() {
     accepts_protocol::<CacheProtocol>();
     accepts_protocol::<ResolverProtocol>();
     accepts_message::<TopicProtocol, TopicMessage<Publication, Subscription>>();
-    accepts_message::<PubSubProtocol, PubSubMessage<Key, Publication, Subscription>>();
+    accepts_message_at::<
+        ExactAddr,
+        PubSubProtocol,
+        PubSubMessage<Key, Publication, Subscriber, Subscription>,
+    >();
     accepts_message::<MachineProtocol, Publication>();
     accepts_message::<ConfigurationProtocol, ConfigurationMessage<Value, ConfigurationReply>>();
     accepts_message::<HealthProtocol, HealthMessage<Key, HealthReply>>();
@@ -215,7 +225,7 @@ fn router_accepts_an_owned_noncloning_policy_observation() {
     assert!(actions.sends.is_empty());
     assert!(actions.creates.is_empty());
     assert_eq!(actions.become_, Step::Continue);
-    assert_eq!(router.strategy().accepted, vec![7]);
+    assert_eq!(router.definition().strategy().accepted, vec![7]);
 }
 
 #[test]
@@ -226,7 +236,7 @@ fn base_projection_does_not_require_transition_or_construction_bounds() {
     accepts_base::<ReadinessProtocol>();
     accepts_base::<MachineProtocol>();
     accepts_base::<TopicBaseProtocol>();
-    accepts_base::<PubSubBaseProtocol>();
+    accepts_base::<PubSubProtocol>();
     accepts_base::<PresenceProtocol>();
     accepts_base::<LeaseProtocol>();
     accepts_base::<BarrierProtocol>();

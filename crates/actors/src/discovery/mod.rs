@@ -13,7 +13,11 @@ pub use presence::{
     Presence, PresenceEntry, PresenceError, PresenceMessage, PresenceOutcome, PresencePhase,
     PresenceReply, PresenceReport, PresenceSends, PresenceVersion,
 };
-pub use pub_sub::{PubSub, PubSubError, PubSubMessage, TopicMembership};
+pub use pub_sub::{
+    OfferedPublication, PruneReason, PubSub, PubSubEvent, PubSubLifecycle, PubSubLimit,
+    PubSubLimits, PubSubMessage, PubSubOutcome, PubSubSends, Publication, PublicationId, ReplySink,
+    SlowSubscriber,
+};
 pub use registry::{Registry, RegistryError, RegistryMessage, RegistryResult};
 pub use resolver::{Resolution, Resolver, ResolverConfigError, ResolverMessage};
 pub use topic::{Topic, TopicError, TopicMessage};

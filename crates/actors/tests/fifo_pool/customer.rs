@@ -4,13 +4,13 @@ use behavior::{Delivery, EstablishedDelivery};
 
 use super::assignment_delivery::accepted_assignment;
 use super::direct_pool_customer::{
-    CustomerDesk, DeskInput, DeskJob, DeskNotice, DeskReturn, WorkEnding, input_orders,
+    CustomerDesk, DeskFailure, DeskInput, DeskJob, DeskNotice, WorkEnding, input_orders,
 };
 use super::{
-    AssignedReturnReason, BacklogCapacity, ChildReport, ChildStopped, Exit, FifoCommand, FifoEvent,
-    FifoOutcome, FifoOutcomeKind, Interruption, ItemSettlement, MessageProtocol, Never,
-    OrderedRoles, PoolFailureReaction, PoolRecovery, Recipient, ReplyDelivery, Role, RuntimeAddr,
-    SettledItem, SubmissionId, ready_search_pool,
+    Admission, AssignedReturnReason, BacklogCapacity, ChildReport, ChildStopped, Exit,
+    FailOnInterruption, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, ItemSettlement,
+    MessageProtocol, Never, OrderedRoles, PoolFailureReaction, PoolRecovery, Recipient,
+    ReplyDelivery, Role, RuntimeAddr, SettledItem, SubmissionId, ready_search_pool,
 };
 
 fn fifo_customer_notice(
@@ -47,18 +47,18 @@ fn fifo_customer_notice(
                 worker_result,
             }
         }
-        FifoOutcomeKind::ReturnedAssigned => {
+        FifoOutcomeKind::AssignedFailed => {
             assert_eq!(outcome.role(), Some(&Role::Search));
-            let (job, payload, reason) = outcome
-                .into_returned_assigned()
-                .unwrap_or_else(|_| panic!("assigned return retains its job"));
-            DeskNotice::Returned {
+            assert_eq!(outcome.payload(), None);
+            let (job, reason) = outcome
+                .into_assigned_failed()
+                .unwrap_or_else(|_| panic!("a failed assignment names its job"));
+            DeskNotice::Failed {
                 customer,
                 job: job.get(),
-                payload,
                 reason: match reason {
-                    AssignedReturnReason::WorkerStopped => DeskReturn::WorkerExited,
-                    AssignedReturnReason::PoolShutdown => DeskReturn::PoolClosed,
+                    AssignedReturnReason::WorkerStopped => DeskFailure::WorkerExited,
+                    AssignedReturnReason::PoolShutdown => DeskFailure::PoolClosed,
                     AssignedReturnReason::RetryPreparationRejected
                     | AssignedReturnReason::ContradictoryAssignmentSettlement => {
                         panic!("the selected scenario cannot produce this return")
@@ -66,7 +66,9 @@ fn fifo_customer_notice(
                 },
             }
         }
-        FifoOutcomeKind::Rejected | FifoOutcomeKind::ReturnedQueued => {
+        FifoOutcomeKind::Rejected
+        | FifoOutcomeKind::ReturnedQueued
+        | FifoOutcomeKind::ReturnedAssigned => {
             panic!("one ready worker accepts and assigns the model job")
         }
     }
@@ -80,7 +82,7 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
         let ready = ready_search_pool(
             roles,
             BacklogCapacity::new(0),
-            Interruption::Fail,
+            FailOnInterruption,
             PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         )
         .await;
@@ -93,7 +95,12 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
         let submitted = pool
             .receive(
                 RuntimeAddr(7),
-                FifoCommand::submit(SubmissionId::new(40), 29, customer),
+                FifoCommand::submit(
+                    SubmissionId::new(40),
+                    29,
+                    customer,
+                    Admission::at(Instant::now()),
+                ),
             )
             .unwrap_or_else(|error| panic!("FIFO submission failed: {error}"));
         let initial = submitted
@@ -111,12 +118,12 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
             .unwrap_or_else(|| panic!("ready worker receives the accepted job"));
         let (receipt, delivery) = accepted_assignment(assignment);
         let assignment = delivery.message;
-        let completion = ChildReport::new(worker, assignment.complete(58).into_inner());
+        let completion =
+            ChildReport::new(worker, assignment.complete(58).into_inner(), Instant::now());
         let job = DeskJob {
             customer: 88,
             submission: 40,
             job: 1,
-            payload: 29,
         };
         let (mut desk, accepted) = CustomerDesk::accepted(job);
         let mut expected = vec![accepted];

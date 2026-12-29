@@ -4,9 +4,10 @@ use crate::pool::router;
 use crate::pool::router::{BindingCapacity, BindingEvidence};
 use crate::pool::router::{KeyedEvent, KeyedPool, KeyedPoolState};
 use crate::pool::{
-    Assignment, BacklogCapacity, CustomerDelivery, Interruption, JobId, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, Assignment, BacklogCapacity, CustomerDelivery, JobId, PoolFailureReaction,
+    PoolRecovery, RetryOnInterruption, SubmissionId,
 };
+use crate::templates::pool::assignment::AdmissionOrdinal;
 use crate::templates::pool::worker::{MemberState, RetirementStatus};
 use crate::worker::{
     OrderedRoles, StartupLimit, StartupPlan, WorkerCreationRejection, WorkerSubmission,
@@ -44,6 +45,13 @@ impl EndpointAddress for SearchAddress {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         *installed
+    }
+
+    fn address<P>(endpoint: &SearchEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        SearchAddress(endpoint.0)
     }
 }
 
@@ -118,6 +126,7 @@ type SearchPool = KeyedPool<
     u64,
     SearchJob,
     usize,
+    RetryOnInterruption,
 >;
 type SearchActions =
     Actions<SearchAddress, Never, <SearchPool as Behavior>::Sends, <SearchPool as Behavior>::Birth>;
@@ -140,7 +149,8 @@ fn search_pool_with_roles(
             recovery: PoolRecovery::temporary(policy),
             backlog: BacklogCapacity::new(2),
             bindings: BindingCapacity::new(2).expect("both accepted keys have binding capacity"),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -257,7 +267,7 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     let definition = child.into_inner();
     let definition_allocation = definition.definition.as_ptr();
     let primary = CreateChild::birth(id, StopOnShutdown::new(definition));
-    let (activation_allocation, replica_activation_allocation) = match &pool.state {
+    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             let MemberState::Creating(primary) = &operating.roles[0].member.state else {
                 panic!("primary Creating");
@@ -286,6 +296,7 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("primary admission"),
@@ -302,6 +313,7 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(91)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("replica admission"),
@@ -375,14 +387,14 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     assert_eq!(key, 2);
     assert_eq!(binding.generation(), primary_binding.generation());
     assert_eq!(binding.role(), primary_binding.role());
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("replica remains operational");
     };
     assert!(matches!(
         operating.roles[0].member.state,
         MemberState::Retired
     ));
-    assert!(operating.roles[0].queue.is_empty());
+    assert_eq!(operating.roles[0].queue.len(), 0);
     assert!(operating.bindings.binding(&2).is_none());
     assert_eq!(
         operating
@@ -402,8 +414,7 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     );
     let replica_queued = operating.roles[1]
         .queue
-        .values()
-        .next()
+        .get(AdmissionOrdinal::from_job(&replica_job))
         .expect("untouched replica queue");
     assert_eq!(replica_queued.id, replica_job);
     assert_eq!(replica_queued.payload.0.as_ptr(), replica_allocation);
@@ -441,7 +452,7 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
     let worker = child.into_inner();
     let definition_allocation = worker.definition.as_ptr();
     let primary = CreateChild::birth(id, StopOnShutdown::new(worker));
-    let (activation_allocation, replica_activation_allocation) = match &pool.state {
+    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             let MemberState::Creating(primary) = &operating.roles[0].member.state else {
                 panic!("primary Creating");
@@ -470,6 +481,7 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("primary admission"),
@@ -486,6 +498,7 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(91)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("replica admission"),
@@ -580,7 +593,7 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
         assert_eq!(binding.generation(), expected.generation());
         assert_eq!(binding.role(), expected.role());
     }
-    let KeyedPoolState::Retiring { workers, .. } = &pool.state else {
+    let KeyedPoolState::Retiring { workers, .. } = &pool.definition().state else {
         panic!("pending sibling remains retirement custody");
     };
     let primary_retired = workers
@@ -646,7 +659,7 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
     let replica = requests.next().expect("replica request");
     let primary_id = primary.id();
     let replica_id = replica.id();
-    let (activation_allocation, replica_activation_allocation) = match &pool.state {
+    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             let MemberState::Creating(primary) = &operating.roles[0].member.state else {
                 panic!("primary Creating");
@@ -673,6 +686,7 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("genuine accepted primary job"),
@@ -727,7 +741,7 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
         );
     }
     drop(input);
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("neither unrelated receipt selects recovery");
     };
     assert_eq!(
@@ -748,8 +762,7 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
     );
     let queued = operating.roles[0]
         .queue
-        .values()
-        .next()
+        .get(AdmissionOrdinal::from_job(&job))
         .expect("original queued job");
     assert_eq!(queued.id, job);
     assert_eq!(queued.payload.0.as_ptr(), payload_allocation);
@@ -803,7 +816,7 @@ fn settled_creation_failure_replay_returns_complete_original_input_twice() {
         );
     }
     drop(input);
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("replay cannot retire pool");
     };
     assert!(matches!(
@@ -836,7 +849,7 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
         .expect("public shutdown reaches AwaitingCreation");
     assert!(retired.sends.worker_shutdowns.is_empty());
     assert!(matches!(retired.become_, Step::Continue));
-    let (activation_allocation, replica_activation_allocation) = match &pool.state {
+    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
         KeyedPoolState::Retiring { workers, .. } => {
             let RetirementStatus::AwaitingCreation(primary) = &workers[0].state else {
                 panic!("unestablished primary");
@@ -886,7 +899,7 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
     assert_eq!(startup.authorization.as_ptr(), activation_allocation);
     assert_eq!(&*startup.authorization, &[47, 53]);
     assert_eq!(original, Some(stopped));
-    let KeyedPoolState::Retiring { workers, .. } = &pool.state else {
+    let KeyedPoolState::Retiring { workers, .. } = &pool.definition().state else {
         panic!("pending replica remains owned");
     };
     assert_eq!(workers.len(), 1);
@@ -925,7 +938,7 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
     let (_, child, kind) = primary.into_parts();
     let worker = child.into_inner();
     let allocation = worker.definition.as_ptr();
-    let primary_id = match &pool.state {
+    let primary_id = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -942,7 +955,7 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
             .expect("real primary role"),
         _ => panic!("public operating state"),
     };
-    let activation_allocation = match &pool.state {
+    let activation_allocation = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1022,7 +1035,7 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
                 .pop()
                 .expect("independent committed sibling initialization");
             assert_eq!(initialization.worker().creation(), replica_id);
-            let KeyedPoolState::Operating(operating) = &pool.state else {
+            let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                 panic!("sibling remains operating");
             };
             let replica = operating
@@ -1047,7 +1060,7 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
                 expected_initializations,
                 "an already emitted independent initialization stays in the prefix"
             );
-            let KeyedPoolState::Retiring { workers, .. } = &pool.state else {
+            let KeyedPoolState::Retiring { workers, .. } = &pool.definition().state else {
                 panic!("committed sibling retained until actual retirement");
             };
             let primary = workers
@@ -1101,7 +1114,7 @@ fn matching_namespace_batch_failure_preserves_both_creating_workers() {
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.state {
+    let activation_allocations: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1182,7 +1195,7 @@ fn matching_namespace_batch_failure_preserves_both_creating_workers() {
     assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("explicit RetireRole policy retains pool");
     };
     assert!(
@@ -1199,7 +1212,7 @@ fn matching_corrupt_batch_failure_preserves_both_creating_workers() {
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.state {
+    let activation_allocations: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1281,7 +1294,7 @@ fn matching_corrupt_batch_failure_preserves_both_creating_workers() {
     assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("explicit RetireRole policy retains pool");
     };
     assert!(
@@ -1298,7 +1311,7 @@ fn matching_namespace_batch_failure_stops_pool_with_complete_original_workers() 
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.state {
+    let activation_allocations: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1379,7 +1392,7 @@ fn matching_namespace_batch_failure_stops_pool_with_complete_original_workers() 
     assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
-    assert!(matches!(pool.state, KeyedPoolState::Stopped));
+    assert!(matches!(pool.definition().state, KeyedPoolState::Stopped));
     assert!(matches!(acted.become_, Step::Stop(_)));
 }
 
@@ -1389,7 +1402,7 @@ fn matching_corrupt_batch_failure_stops_pool_with_complete_original_workers() {
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.state {
+    let activation_allocations: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1471,7 +1484,7 @@ fn matching_corrupt_batch_failure_stops_pool_with_complete_original_workers() {
     assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
-    assert!(matches!(pool.state, KeyedPoolState::Stopped));
+    assert!(matches!(pool.definition().state, KeyedPoolState::Stopped));
     assert!(matches!(acted.become_, Step::Stop(_)));
 }
 
@@ -1539,6 +1552,7 @@ fn unrelated_batch(
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("existing complete accepted customer obligation"),
@@ -1575,7 +1589,7 @@ fn unrelated_batch(
             StopOnShutdown::new(replica_worker),
         ),
     };
-    let activation_allocations: Vec<_> = match &pool.state {
+    let activation_allocations: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1639,7 +1653,7 @@ fn unrelated_batch(
         input = settle(requests);
     }
     drop(input);
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("invalid batch cannot select StopPool");
     };
     assert_eq!(
@@ -1652,8 +1666,7 @@ fn unrelated_batch(
     );
     let queued = operating.roles[0]
         .queue
-        .values()
-        .next()
+        .get(AdmissionOrdinal::from_job(&job))
         .expect("valid first role preserves original queue");
     assert_eq!(queued.id, job);
     assert_eq!(queued.payload.0.as_ptr(), payload_allocation);
@@ -1722,7 +1735,7 @@ fn replay_batch(
         .iter()
         .map(|request| (request.id(), request.kind()))
         .collect();
-    let activation_allocations: Vec<_> = match &pool.state {
+    let activation_allocations: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
@@ -1804,7 +1817,7 @@ fn replay_batch(
         input = settle(requests);
     }
     drop(input);
-    let KeyedPoolState::Operating(operating) = &pool.state else {
+    let KeyedPoolState::Operating(operating) = &pool.definition().state else {
         panic!("replay cannot stop current pool");
     };
     assert!(
@@ -1846,7 +1859,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     let id = primary.id();
     let kind = primary.kind();
     let replica_id = replica.id();
-    let (authorization, replica_authorization) = match &pool.state {
+    let (authorization, replica_authorization) = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             let MemberState::Creating(primary) = &operating.roles[0].member.state else {
                 panic!("actual primary Creating");
@@ -1875,6 +1888,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("actual primary obligation"),
@@ -1891,6 +1905,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
                 Recipient::<
                     MessageProtocol<SearchAddress, KeyedOutcome<u64, SearchRole, SearchJob, usize>>,
                 >::global(SearchAddress(91)),
+                Admission::at(Instant::now()),
             ),
         )
         .expect("actual replica obligation"),
@@ -2036,14 +2051,14 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     drop(input);
     match policy {
         PoolFailureReaction::RetireRole => {
-            let KeyedPoolState::Operating(operating) = &pool.state else {
+            let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                 panic!("independent sibling remains operating");
             };
             assert!(matches!(
                 operating.roles[0].member.state,
                 MemberState::Retired
             ));
-            assert!(operating.roles[0].queue.is_empty());
+            assert_eq!(operating.roles[0].queue.len(), 0);
             assert!(operating.bindings.binding(&2).is_none());
             assert_eq!(
                 operating
@@ -2055,8 +2070,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
             );
             let queued = operating.roles[1]
                 .queue
-                .values()
-                .next()
+                .get(AdmissionOrdinal::from_job(&replica_job))
                 .expect("unaffected sibling job");
             assert_eq!(queued.id, replica_job);
             assert_eq!(queued.payload.0.as_ptr(), replica_allocation);
@@ -2074,7 +2088,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
             assert_eq!(settled.sends.worker_initializations.len(), 1);
         }
         PoolFailureReaction::StopPool => {
-            let KeyedPoolState::Retiring { workers, .. } = &pool.state else {
+            let KeyedPoolState::Retiring { workers, .. } = &pool.definition().state else {
                 panic!("original pending sibling retirement custody");
             };
             let sibling = workers

@@ -34,6 +34,14 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        RuntimeAddress(0)
+    }
 }
 
 enum SearchRole {

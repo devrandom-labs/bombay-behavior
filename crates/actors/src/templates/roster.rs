@@ -1,5 +1,6 @@
 //! Non-empty immutable worker-role order shared by atomic rosters.
 
+use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub(crate) struct RoleName<Role> {
@@ -82,6 +83,18 @@ where
     }
 }
 
+impl OrderedRoles<usize> {
+    /// Construct the roles `0..count` in ascending order.
+    ///
+    /// Consecutive integers are distinct, so this constructor cannot fail.
+    #[must_use]
+    pub fn consecutive(count: NonZeroUsize) -> Self {
+        Self {
+            declared: (0..count.get()).collect(),
+        }
+    }
+}
+
 impl<Role> OrderedRoles<Role> {
     /// Construct a single-role roster without fallible uniqueness validation.
     #[must_use]
@@ -93,5 +106,20 @@ impl<Role> OrderedRoles<Role> {
 
     pub(crate) fn into_roles(self) -> Vec<Role> {
         self.declared
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OrderedRoles;
+    use core::num::NonZeroUsize;
+
+    #[test]
+    fn consecutive_roles_equal_the_validated_ascending_roster() {
+        for count in [1, 2, 3, 64] {
+            let consecutive =
+                OrderedRoles::consecutive(NonZeroUsize::new(count).expect("the count is positive"));
+            assert_eq!(OrderedRoles::new(0, 1..count), Ok(consecutive));
+        }
     }
 }

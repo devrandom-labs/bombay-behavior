@@ -6,8 +6,8 @@ use behavior_actors::Activate as _;
 
 use super::{
     ActorDrainPolicy, BacklogCapacity, ChildStopped, DiagnosticDisposition,
-    EstablishedShutdownResolved, Exit, FifoCommand, FifoEvent, Interruption, ItemSettlement, Never,
-    OrderedRoles, PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection,
+    EstablishedShutdownResolved, Exit, FailOnInterruption, FifoCommand, FifoEvent, ItemSettlement,
+    Never, OrderedRoles, PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection,
     SearchWorker, SettledItem, StartupLimit, Step, TimerElapsed, TimerScheduled,
     WorkerInitializationOutcome, WorkerSubmission, created_worker, queue,
 };
@@ -291,7 +291,8 @@ async fn compare_sequence(sequence: &[DeskInput]) {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::RetireActorGraphAfter {
                 deadline: Duration::from_secs(2),
             },
@@ -335,7 +336,7 @@ async fn compare_sequence(sequence: &[DeskInput]) {
         .unwrap_or_else(|error| panic!("startup start failed: {error}"));
     assert!(activation_started.sends.worker_assignments.is_empty());
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(ready.sends.worker_assignments.is_empty());
 

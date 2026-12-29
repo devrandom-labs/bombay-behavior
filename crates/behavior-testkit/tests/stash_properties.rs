@@ -141,7 +141,7 @@ proptest! {
             .filter(|(_, message)| route(message) == StashRoute::Stash)
             .count();
         prop_assert_eq!(
-            behavior.held(),
+            behavior.definition().held(),
             expected_held,
             "held count differs: loss or duplication"
         );
@@ -167,7 +167,7 @@ fn stash_filter_holds_through_the_driver() {
         trace.behavior.base().seen,
         [(MailAddr(2), 3), (MailAddr(3), 7)]
     );
-    assert_eq!(trace.behavior.held(), 2);
+    assert_eq!(trace.behavior.definition().held(), 2);
     assert_eq!(trace.pending, 0);
     assert_eq!(trace.transitions, 5);
 }
@@ -239,7 +239,7 @@ fn stash_exhaustive_sequences_match_the_filter_model() {
             }
             assert_eq!(behavior.base().seen, expected, "sequence {residues:?}");
             assert_eq!(
-                behavior.held(),
+                behavior.definition().held(),
                 residues.iter().filter(|r| **r == 2).count(),
                 "held mismatch for sequence {residues:?}"
             );
@@ -313,5 +313,5 @@ fn stash_filter_with_a_stopping_inner_matches_the_prefix_model() {
         }
     }
     assert_eq!(behavior.base().seen, expected);
-    assert_eq!(behavior.held(), expected_held);
+    assert_eq!(behavior.definition().held(), expected_held);
 }

@@ -20,8 +20,8 @@ use behavior_actors::pool::router::{
     KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, BacklogCapacity, CustomerDelivery, Interruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, FailOnInterruption,
+    PoolFailureReaction, PoolRecovery, RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::WorkerSource;
 use behavior_actors::worker::{
@@ -109,7 +109,8 @@ fn construction_rejection_returns_the_worker_roster() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(4).unwrap_or_else(|_| panic!("four bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -246,7 +247,8 @@ async fn concurrent_worker_failures_claim_one_recovery_source() {
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -283,7 +285,7 @@ async fn concurrent_worker_failures_claim_one_recovery_source() {
             .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
         assert!(started.sends.worker_preparations.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.sends.worker_preparations.is_empty());
     }
@@ -323,6 +325,7 @@ async fn concurrent_worker_failures_claim_one_recovery_source() {
                 Account(3),
                 SearchJob(30),
                 Recipient::global(RuntimeAddr(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("waiting-role submission failed: {error}"));
@@ -392,7 +395,8 @@ async fn nonzero_role_delayed_recovery_requires_the_exact_schedule_and_timer() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -444,7 +448,7 @@ async fn nonzero_role_delayed_recovery_requires_the_exact_schedule_and_timer() {
         assert!(activation_started.sends.worker_shutdowns.is_empty());
         assert!(activation_started.sends.diagnostics.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.creates.is_empty());
         assert!(ready.sends.worker_observations.is_empty());
@@ -581,7 +585,8 @@ async fn shutdown_cancels_a_replacement_waiting_for_its_restart_timer() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -621,7 +626,7 @@ async fn shutdown_cancels_a_replacement_waiting_for_its_restart_timer() {
         .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
     assert!(started.creates.is_empty());
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(ready.creates.is_empty());
     assert_eq!(initial_drops.load(Ordering::SeqCst), 1);
@@ -721,7 +726,8 @@ async fn preparation_failures_and_restart_denial_obey_the_unavailable_role_polic
                     backlog: BacklogCapacity::new(1),
                     bindings: BindingCapacity::new(1)
                         .unwrap_or_else(|_| panic!("one binding is valid")),
-                    interruption: Interruption::Retry,
+                    dwell: None,
+                    interruption: RetryOnInterruption,
                     shutdown: ActorDrainPolicy::WaitForActorGraph,
                     diagnostics: DiagnosticDisposition::terminate(),
                 },
@@ -762,7 +768,7 @@ async fn preparation_failures_and_restart_denial_obey_the_unavailable_role_polic
             assert!(activation_started.creates.is_empty());
             assert!(activation_started.sends.worker_preparations.is_empty());
             let ready = pool
-                .on(startup.start().await)
+                .on(startup.start(Instant::now).await)
                 .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
             assert!(ready.creates.is_empty());
             assert!(ready.sends.worker_preparations.is_empty());
@@ -857,7 +863,7 @@ async fn preparation_failures_and_restart_denial_obey_the_unavailable_role_polic
                     });
                     assert!(started.creates.is_empty());
                     let ready = pool
-                        .on(startup.start().await)
+                        .on(startup.start(Instant::now).await)
                         .unwrap_or_else(|error| panic!("replacement readiness failed: {error}"));
                     assert!(ready.creates.is_empty());
 
@@ -937,7 +943,8 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -977,7 +984,7 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
         .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
     assert!(activation_started.creates.is_empty());
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(ready.creates.is_empty());
 
@@ -1019,7 +1026,8 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1059,7 +1067,7 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
         .unwrap_or_else(|error| panic!("foreign startup start failed: {error}"));
     assert!(foreign_started.creates.is_empty());
     let foreign_ready = foreign_pool
-        .on(foreign_activation.start().await)
+        .on(foreign_activation.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("foreign worker readiness failed: {error}"));
     assert!(foreign_ready.creates.is_empty());
     let foreign_stopped = foreign_pool
@@ -1128,7 +1136,8 @@ async fn rejected_restart_schedule_retires_the_role_and_returns_its_queue() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1168,7 +1177,7 @@ async fn rejected_restart_schedule_retires_the_role_and_returns_its_queue() {
         .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
     assert!(activation_started.creates.is_empty());
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(ready.creates.is_empty());
 
@@ -1208,6 +1217,7 @@ async fn rejected_restart_schedule_retires_the_role_and_returns_its_queue() {
                 Account(8),
                 SearchJob(31),
                 Recipient::global(RuntimeAddr(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("recovering role rejected queued work: {error}"));
@@ -1281,7 +1291,8 @@ async fn shutdown_retains_an_inflight_restart_schedule_until_it_returns() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1321,7 +1332,7 @@ async fn shutdown_retains_an_inflight_restart_schedule_until_it_returns() {
         .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
     assert!(activation_started.creates.is_empty());
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
     assert!(ready.creates.is_empty());
 
@@ -1399,7 +1410,8 @@ async fn ready_worker_drains_only_its_role_queue() {
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1421,7 +1433,13 @@ async fn ready_worker_drains_only_its_role_queue() {
     let queued = pool
         .receive(
             RuntimeAddr(7),
-            KeyedCommand::submit(SubmissionId::new(1), Account(2), SearchJob(9), customer),
+            KeyedCommand::submit(
+                SubmissionId::new(1),
+                Account(2),
+                SearchJob(9),
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|error| panic!("primary submission failed: {error}"));
     assert!(queued.sends.worker_assignments.is_empty());
@@ -1474,7 +1492,8 @@ async fn ready_worker_drains_only_its_role_queue() {
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1544,7 +1563,7 @@ async fn ready_worker_drains_only_its_role_queue() {
     assert_eq!(duplicate_start.sends.diagnostics.len(), 1);
     assert!(duplicate_start.sends.worker_assignments.is_empty());
     let replica_ready = pool
-        .on(replica_activation.start().await)
+        .on(replica_activation.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("replica readiness failed: {error}"));
     assert!(replica_ready.sends.worker_assignments.is_empty());
 
@@ -1571,7 +1590,7 @@ async fn ready_worker_drains_only_its_role_queue() {
         .unwrap_or_else(|error| panic!("primary startup start failed: {error}"));
     assert!(primary_started.sends.worker_assignments.is_empty());
     let primary_ready = pool
-        .on(primary_activation.start().await)
+        .on(primary_activation.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("primary readiness failed: {error}"));
     let queued_assignment = primary_ready
         .sends
@@ -1587,6 +1606,7 @@ async fn ready_worker_drains_only_its_role_queue() {
         .on(behavior::ChildReport::new(
             primary_worker,
             queued_assignment.complete(SearchResult(109)).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("completion-before-receipt failed: {error}"));
     assert!(completion_before_receipt.sends.customer_outcomes.is_empty());
@@ -1635,6 +1655,7 @@ async fn ready_worker_drains_only_its_role_queue() {
                 Account(2),
                 SearchJob(10),
                 Recipient::global(RuntimeAddr(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("follow-up primary submission failed: {error}"));
@@ -1657,6 +1678,7 @@ async fn ready_worker_drains_only_its_role_queue() {
         .on(behavior::ChildReport::new(
             primary_worker,
             followup_assignment.complete(SearchResult(110)).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("completion-after-receipt failed: {error}"));
     let followup_outcome = followup_completed
@@ -1692,6 +1714,7 @@ async fn ready_worker_drains_only_its_role_queue() {
                 Account(3),
                 SearchJob(20),
                 Recipient::global(RuntimeAddr(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("replica submission failed: {error}"));
@@ -1718,6 +1741,7 @@ async fn ready_worker_drains_only_its_role_queue() {
                 Account(2),
                 SearchJob(11),
                 Recipient::global(RuntimeAddr(90)),
+                Admission::at(Instant::now()),
             ),
         )
         .unwrap_or_else(|error| panic!("interrupted primary submission failed: {error}"));
@@ -1739,6 +1763,7 @@ async fn ready_worker_drains_only_its_role_queue() {
         .on(behavior::ChildReport::new(
             primary_worker,
             replica_assignment.complete(SearchResult(120)).into_inner(),
+            Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("foreign completion failed: {error}"));
     assert!(foreign_completion.sends.customer_outcomes.is_empty());
@@ -1857,7 +1882,8 @@ async fn shutdown_retains_a_worker_waiting_for_activation_capacity() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1923,7 +1949,7 @@ async fn shutdown_retains_a_worker_waiting_for_activation_capacity() {
         .unwrap_or_else(|error| panic!("primary startup start failed: {error}"));
     assert!(started.sends.worker_startups.is_empty());
     let ready = pool
-        .on(primary_activation.start().await)
+        .on(primary_activation.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("primary startup completion failed: {error}"));
     assert!(ready.sends.worker_startups.is_empty());
     assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
@@ -1985,7 +2011,8 @@ async fn shutdown_cancels_a_worker_waiting_for_the_recovery_source() {
             ),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -2023,7 +2050,7 @@ async fn shutdown_cancels_a_worker_waiting_for_the_recovery_source() {
         assert!(started.creates.is_empty());
         assert!(started.sends.worker_preparations.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.creates.is_empty());
         assert!(ready.sends.worker_preparations.is_empty());
@@ -2091,7 +2118,8 @@ async fn shutdown_keeps_pending_workers_until_the_runtime_returns_them() {
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -2178,7 +2206,8 @@ async fn initialization_stop_completes_the_worker_shutdown_join() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -2242,7 +2271,8 @@ async fn activation_start_remains_a_receipt_during_shutdown() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -2294,7 +2324,7 @@ async fn activation_start_remains_a_receipt_during_shutdown() {
     assert!(matches!(started.become_, Step::Continue));
 
     let ready = pool
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|error| panic!("startup completion failed: {error}"));
     assert_eq!(ready.sends.diagnostics.len(), 1);
     assert!(matches!(ready.become_, Step::Continue));
@@ -2339,7 +2369,8 @@ async fn shutdown_retains_every_failed_worker_preparation_return() {
                 backlog: BacklogCapacity::new(1),
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
-                interruption: Interruption::Retry,
+                dwell: None,
+                interruption: RetryOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -2379,7 +2410,7 @@ async fn shutdown_retains_every_failed_worker_preparation_return() {
             .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
         assert!(started.creates.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.creates.is_empty());
 
@@ -2472,7 +2503,8 @@ async fn shutdown_retains_every_failed_restart_schedule_return() {
                 backlog: BacklogCapacity::new(1),
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
-                interruption: Interruption::Retry,
+                dwell: None,
+                interruption: RetryOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -2512,7 +2544,7 @@ async fn shutdown_retains_every_failed_restart_schedule_return() {
             .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
         assert!(started.creates.is_empty());
         let ready = pool
-            .on(startup.start().await)
+            .on(startup.start(Instant::now).await)
             .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
         assert!(ready.creates.is_empty());
 
@@ -2606,7 +2638,8 @@ async fn shutdown_settlement_and_worker_exit_are_order_independent() {
                     backlog: BacklogCapacity::new(1),
                     bindings: BindingCapacity::new(1)
                         .unwrap_or_else(|_| panic!("one binding is valid")),
-                    interruption: Interruption::Retry,
+                    dwell: None,
+                    interruption: RetryOnInterruption,
                     shutdown: ActorDrainPolicy::WaitForActorGraph,
                     diagnostics: DiagnosticDisposition::terminate(),
                 },
@@ -2646,7 +2679,7 @@ async fn shutdown_settlement_and_worker_exit_are_order_independent() {
                 .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
             assert!(started.creates.is_empty());
             let ready = pool
-                .on(startup.start().await)
+                .on(startup.start(Instant::now).await)
                 .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
             assert!(ready.creates.is_empty());
 
@@ -2737,7 +2770,8 @@ fn forced_retirement_keeps_a_pending_worker_until_the_pool_is_dropped() {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::RetireActorGraphAfter {
                 deadline: Duration::from_secs(2),
             },

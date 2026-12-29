@@ -316,6 +316,74 @@ where
     },
 }
 
+impl<W, P> ProxyShutdown<W, P>
+where
+    W: Behavior,
+    P: StartupPlan,
+    BehaviorAddr<W>: EndpointAddress,
+{
+    /// Settle the predecessor's shutdown if `resolved` names it and the
+    /// successor is still starting.
+    ///
+    /// Once the successor has a result, [`Self::ReturningSuccessor`] and
+    /// [`Self::WaitingForPredecessor`] keep the resolution themselves.
+    pub(super) fn settle_predecessor(self, resolved: ShutdownId) -> Result<Self, Self> {
+        let settle = |kind| match kind {
+            WorkerStartKind::Replacement {
+                replaces,
+                predecessor_shutdown: PredecessorShutdown::Awaiting { id },
+            } if id == resolved => Ok(WorkerStartKind::Replacement {
+                replaces,
+                predecessor_shutdown: PredecessorShutdown::Settled,
+            }),
+            kind => Err(kind),
+        };
+        match self {
+            Self::WaitingForCreation(WorkerStart { kind, phase }) => match settle(kind) {
+                Ok(kind) => Ok(Self::WaitingForCreation(WorkerStart { kind, phase })),
+                Err(kind) => Err(Self::WaitingForCreation(WorkerStart { kind, phase })),
+            },
+            Self::ReturningWorkerStart {
+                kind,
+                departure,
+                failure,
+            } => match settle(kind) {
+                Ok(kind) => Ok(Self::ReturningWorkerStart {
+                    kind,
+                    departure,
+                    failure,
+                }),
+                Err(kind) => Err(Self::ReturningWorkerStart {
+                    kind,
+                    departure,
+                    failure,
+                }),
+            },
+            Self::Initializing {
+                kind,
+                initialization,
+            } => match settle(kind) {
+                Ok(kind) => Ok(Self::Initializing {
+                    kind,
+                    initialization,
+                }),
+                Err(kind) => Err(Self::Initializing {
+                    kind,
+                    initialization,
+                }),
+            },
+            Self::Starting { kind, startup } => match settle(kind) {
+                Ok(kind) => Ok(Self::Starting { kind, startup }),
+                Err(kind) => Err(Self::Starting { kind, startup }),
+            },
+            shutdown @ (Self::ReturningWorker(_)
+            | Self::ReturningPredecessor { .. }
+            | Self::ReturningSuccessor { .. }
+            | Self::WaitingForPredecessor { .. }) => Err(shutdown),
+        }
+    }
+}
+
 pub(super) enum PredecessorReturn<W>
 where
     W: Behavior,

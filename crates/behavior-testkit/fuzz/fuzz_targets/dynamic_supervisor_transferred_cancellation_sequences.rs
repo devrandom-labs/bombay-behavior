@@ -146,6 +146,7 @@ fuzz_target!(|input: &[u8]| {
                             phase: ProxyPhase::Ready,
                         },
                     },
+                    Instant::now(),
                 ))
             }
         };

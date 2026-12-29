@@ -51,6 +51,7 @@ pub struct DeliveryOutcomes<Deliveries, OutcomeSends> {
 }
 
 mod acknowledgements;
+mod batcher;
 mod buffer;
 mod circuit_breaker;
 mod correlator;
@@ -65,6 +66,10 @@ mod work_queue;
 pub use acknowledgements::{
     AcknowledgementError, AcknowledgementInput, AcknowledgementMessage, AcknowledgementOutcome,
     AcknowledgementRecord, AcknowledgementState, Acknowledgements,
+};
+pub use batcher::{
+    Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle, BatcherMessage,
+    BatcherOutcome, BatcherRejection, BatcherSends, FlushCause,
 };
 pub use buffer::{
     Buffer, BufferConfigError, BufferConfiguration, BufferMessage, BufferOutcome, BufferRejection,
@@ -88,8 +93,7 @@ pub use priority_queue::{
     PriorityQueueRejection, PriorityQueueState,
 };
 pub use rate_limiter::{
-    RateLimitRejection, RateLimiter, RateLimiterConfigError, RateLimiterMessage,
-    RateLimiterOutcome, RateLimiterState, TokenCount,
+    RateLimiter, RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
 };
 pub use router::{
     ConsistentHash, LeastLoaded, Load, LoadEvidence, LoadObservation, LoadVersion,

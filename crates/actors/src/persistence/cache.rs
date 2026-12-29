@@ -354,6 +354,7 @@ mod tests {
         ));
         assert!(
             cache
+                .definition()
                 .state()
                 .entries()
                 .iter()
@@ -372,6 +373,7 @@ mod tests {
         );
         assert!(
             cache
+                .definition()
                 .state()
                 .entries()
                 .iter()
@@ -410,6 +412,6 @@ mod tests {
             removed.sends.as_slice(),
             [delivery] if delivery.message == (CacheResult::Removed { key: 1, value: 11 })
         ));
-        assert!(cache.state().is_empty());
+        assert!(cache.definition().state().is_empty());
     }
 }

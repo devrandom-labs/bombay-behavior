@@ -5,8 +5,8 @@ use crate::lifecycle::ActorDrainPolicy;
 use crate::pool::queue;
 use crate::pool::queue::{FifoCommand, FifoOutcome};
 use crate::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId,
 };
 use crate::worker::{
     OrderedRoles, StartupLimit, StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome,
@@ -47,6 +47,13 @@ impl EndpointAddress for RuntimeAddr {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         *installed.endpoint()
+    }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
     }
 }
 #[derive(Debug)]
@@ -139,7 +146,8 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
                 startup: StartupLimit::new(2).unwrap(),
                 recovery: PoolRecovery::temporary(reaction),
                 backlog: BacklogCapacity::new(4),
-                interruption: Interruption::Fail,
+                dwell: None,
+                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
@@ -187,7 +195,7 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
             .pop()
             .unwrap();
         let started = pool.on(startup.started()).unwrap();
-        let ready = pool.on(startup.start().await).unwrap();
+        let ready = pool.on(startup.start(Instant::now).await).unwrap();
         for actions in [started, ready] {
             assert!(actions.creates.is_empty());
             assert!(matches!(actions.become_, Step::Continue));
@@ -278,7 +286,7 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
             PoolFailureReaction::RetireRole => {
                 assert!(returned.sends.worker_shutdowns.is_empty());
                 assert!(matches!(returned.become_, Step::Continue));
-                let accepted=pool.receive(RuntimeAddr(7),FifoCommand::submit(SubmissionId::new(9),55,Recipient::<MessageProtocol<RuntimeAddr,FifoOutcome<Role,u8,u16>>>::global(RuntimeAddr(90)))).unwrap();
+                let accepted=pool.receive(RuntimeAddr(7),FifoCommand::submit(SubmissionId::new(9),55,Recipient::<MessageProtocol<RuntimeAddr,FifoOutcome<Role,u8,u16>>>::global(RuntimeAddr(90)), Admission::at(Instant::now()))).unwrap();
                 assert_eq!(accepted.sends.worker_assignments.len(), 1);
             }
             PoolFailureReaction::StopPool => {

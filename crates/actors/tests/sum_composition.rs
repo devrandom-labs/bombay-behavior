@@ -238,6 +238,7 @@ struct LookupOwner;
 
 impl SourceAction for Lookup {
     type Source = LookupOwner;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 /// An audit note emitted beside a lookup by the generated product branch.

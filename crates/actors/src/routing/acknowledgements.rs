@@ -554,7 +554,7 @@ mod tests {
             AcknowledgementOutcome::Cancelled { key: 1 }
         ));
         assert!(matches!(
-            subject.records()[0].state,
+            subject.definition().records()[0].state,
             AcknowledgementState::Cancelled
         ));
     }

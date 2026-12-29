@@ -1,7 +1,9 @@
 use behavior::{Recipient, initialize};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::{BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery};
+use behavior_actors::pool::{
+    BacklogCapacity, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
+};
 use behavior_actors::pool::{queue, router};
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
@@ -30,7 +32,8 @@ fn fifo_accepts_named_completion_with_business_sends_without_structural_types() 
             startup: StartupLimit::new(1).expect("one clerk startup"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -57,7 +60,8 @@ fn keyed_accepts_the_same_worker_and_infers_its_completion_result() {
             startup: StartupLimit::new(1).expect("one clerk startup"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
             bindings: router::BindingCapacity::new(2).expect("two bindings"),

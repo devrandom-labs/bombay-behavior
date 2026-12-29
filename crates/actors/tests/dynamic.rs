@@ -93,6 +93,14 @@ impl EndpointAddress for SearchAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &SearchEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        SearchAddress(0)
+    }
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -177,6 +185,7 @@ fn overlapping_initial_report(
                 phase: ProxyPhase::Ready,
             },
         },
+        Instant::now(),
     )
 }
 
@@ -224,7 +233,7 @@ async fn ready_search_proxy(
         .unwrap_or_else(|_| panic!("startup starts"));
     assert!(started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|_| panic!("startup completes"));
     let outcome = ready
         .sends
@@ -319,7 +328,7 @@ async fn cancellation_returns_the_exact_stop_with_the_original_startup_in_flight
     let worker = attempt.clone();
     let stopped = ChildStopped::new(worker.creation(), Ok(Exit::Normal), Instant::now());
     let waiting = supervisor
-        .on(ChildReport::new(child, ready))
+        .on(ChildReport::new(child, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the first report waits for its receipt"));
     assert!(waiting.sends.lifecycle.is_empty());
     let departing = proxy
@@ -332,7 +341,7 @@ async fn cancellation_returns_the_exact_stop_with_the_original_startup_in_flight
         .pop()
         .unwrap();
     let waiting = supervisor
-        .on(ChildReport::from((child, report)))
+        .on(ChildReport::from((child, report, Instant::now())))
         .unwrap_or_else(|_| panic!("the stop joins the saved readiness"));
     assert!(waiting.sends.lifecycle.is_empty());
     let cancelling = supervisor
@@ -379,7 +388,7 @@ async fn cancellation_returns_the_exact_stop_with_the_original_startup_in_flight
         diagnostic: DynamicDiagnostic::RejectedProxyOutcome {
             report: ChildReport { child: route, report: ProxyOutcome::WorkerStopped {
                 worker: reported, stopped: departure,
-            }},
+            }, .. },
         }, ..
     }] if *route == child && reported == &worker && departure == &stopped)
     );
@@ -425,7 +434,7 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
         .try_into()
         .unwrap_or_else(|_| panic!("the proxy returns one failed birth"));
     let waiting = failed
-        .on(ChildReport::from((creation, report)))
+        .on(ChildReport::from((creation, report, Instant::now())))
         .unwrap_or_else(|_| panic!("the genuine failure waits for its receipt"));
     assert!(waiting.sends.lifecycle.is_empty());
     assert!(waiting.sends.diagnostics.is_empty());
@@ -461,7 +470,7 @@ async fn shutdown_keeps_readiness_reported_before_the_original_receipt() {
     };
     let attempt = attempt.clone();
     let retained = supervisor
-        .on(ChildReport::new(child, ready))
+        .on(ChildReport::new(child, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("this report waits for its original receipt"));
     assert!(retained.sends.lifecycle.is_empty());
 
@@ -549,7 +558,7 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
     let worker = attempt.clone();
     let stopped = ChildStopped::new(worker.creation(), Ok(Exit::Normal), Instant::now());
     let retained = supervisor
-        .on(ChildReport::new(creation, ready))
+        .on(ChildReport::new(creation, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact input is accepted"));
     assert!(retained.sends.lifecycle.is_empty());
     let (mut foreign, _, operation) = dispatched_search_start();
@@ -585,13 +594,13 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
                 worker: wrong.clone(),
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("return the mismatched stop"));
     assert!(
         matches!(mismatch.sends.diagnostics.as_slice(), [DiagnosticAction::Deliver {
         diagnostic: DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport {
-            child, report: ProxyOutcome::WorkerStopped { worker, stopped: returned },
-        }}, ..
+            child, report: ProxyOutcome::WorkerStopped { worker, stopped: returned }, .. }}, ..
     }] if *child == creation && worker == &wrong && returned == &stopped)
     );
 
@@ -605,7 +614,11 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
         .try_into()
         .unwrap_or_else(|_| panic!("the proxy reports the exact departure once"));
     let waiting = supervisor
-        .on(ChildReport::new(creation, report.into_inner()))
+        .on(ChildReport::new(
+            creation,
+            report.into_inner(),
+            Instant::now(),
+        ))
         .unwrap_or_else(|_| panic!("the exact input is accepted"));
     assert!(waiting.sends.lifecycle.is_empty());
     let joined = supervisor
@@ -636,6 +649,7 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
         .on(ChildReport::new(
             creation,
             ProxyOutcome::WorkerStopped { worker, stopped },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the consumed stop returns as stale"));
     assert!(duplicate.sends.lifecycle.is_empty());
@@ -656,7 +670,11 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
         assert_eq!(target, creation);
         let (_proxy, outcome) = ready_search_proxy(control).await;
         let receipt = DynamicSupervisorEvent::ProxyInputSettled(accepted_search_input(receipt));
-        let report = DynamicSupervisorEvent::ProxyReported(ChildReport::new(creation, outcome));
+        let report = DynamicSupervisorEvent::ProxyReported(ChildReport::new(
+            creation,
+            outcome,
+            Instant::now(),
+        ));
         let [first, second] = match order {
             StartupArrival::Receipt => [receipt, report],
             StartupArrival::Report => [report, receipt],
@@ -705,8 +723,7 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
                                 outcome: InitialWorkerOutcome::Overlap {
                                     worker: SearchWorker, startup: SearchStartup, phase: ProxyPhase::Ready,
                                 },
-                            },
-                        },
+                            }, .. },
                     },
                     ..
                 }] if *child == creation
@@ -869,6 +886,7 @@ fn dynamic_supervisor_routes_the_complete_proxy_diagnostic() {
                 phase: ProxyPhase::Creating,
                 stopped: returned_worker,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the configured diagnostic route accepts the report"));
     assert!(actions.creates.is_empty());
@@ -886,7 +904,7 @@ fn dynamic_supervisor_routes_the_complete_proxy_diagnostic() {
         DiagnosticAction::Deliver {
             diagnostic:
                 DynamicDiagnostic::ProxyDiagnosticReported {
-                    report: ChildReport { child, report },
+                    report: ChildReport { child, report, .. },
                 },
             ..
         },
@@ -1131,7 +1149,7 @@ fn role_first_construction_returns_the_complete_behavior() {
         B::LogicalHosts: Same<Expected>,
     {
     }
-    exact(&*supervisor);
+    exact(supervisor.definition());
     drop(supervisor);
 }
 
@@ -2211,7 +2229,7 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
     assert!(accepted.sends.lifecycle.is_empty());
     let (_proxy, outcome) = ready_search_proxy(control).await;
     let started = supervisor
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the initial worker makes the service ready"));
     assert!(matches!(
         &started.sends.lifecycle[0].message,
@@ -2358,7 +2376,7 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
     };
     let previous_creation = previous.creation();
     let started = supervisor
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the initial worker makes the service ready"));
     assert!(matches!(
         &started.sends.lifecycle[0].message,
@@ -2410,6 +2428,7 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
                     startup: SearchStartup,
                 },
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the exact late replacement report is retained"));
     assert!(reported.sends.lifecycle.is_empty());
@@ -2498,7 +2517,7 @@ async fn global_shutdown_retires_an_available_service_once() {
     assert!(accepted.sends.lifecycle.is_empty());
     let (_proxy, outcome) = ready_search_proxy(control).await;
     let started = supervisor
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the service becomes available"));
     assert!(matches!(
         &started.sends.lifecycle[0].message,
@@ -2798,7 +2817,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
             _ => panic!("the proxy reports its ready worker"),
         };
         let started = supervisor
-            .on(ChildReport::new(creation, outcome))
+            .on(ChildReport::new(creation, outcome, Instant::now()))
             .unwrap_or_else(|_| panic!("the proxy readiness makes the service available"));
         assert!(matches!(
             &started.sends.lifecycle[0].message,
@@ -2865,6 +2884,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         startup: SearchStartup,
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("contradictory replacement evidence is diagnosed"));
         assert!(rejected.sends.lifecycle.is_empty());
@@ -2878,8 +2898,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                             report: ProxyOutcome::Replacement {
                                 outcome: ReplacementOutcome::WorkerAttemptsExhausted { .. }
                             },
-                            ..
-                        }
+                            .. }
                     }
                 )
         ));
@@ -2894,6 +2913,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         startup: SearchStartup,
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the completed replacement failure is accepted"));
         assert!(matches!(
@@ -2987,6 +3007,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         },
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the pre-birth failure is accepted"));
         assert!(matches!(
@@ -3035,6 +3056,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         },
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the exact ready replacement is accepted"));
         assert!(matches!(
@@ -3059,6 +3081,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         Instant::now(),
                     ),
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the exact successor stop is accepted"));
         assert!(matches!(
@@ -3099,6 +3122,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         },
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the post-birth failure is accepted"));
         assert!(matches!(
@@ -3120,6 +3144,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         startup: SearchStartup,
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the pre-birth predecessor is now stale"));
         assert!(stale.sends.lifecycle.is_empty());
@@ -3134,6 +3159,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         startup: SearchStartup,
                     },
                 },
+                Instant::now(),
             ))
             .unwrap_or_else(|_| panic!("the post-birth worker remains exact"));
         assert!(matches!(
@@ -3367,7 +3393,7 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
         _ => panic!("the proxy reports one ready worker"),
     };
     let available = supervisor
-        .on(ChildReport::new(proxy_creation, ready))
+        .on(ChildReport::new(proxy_creation, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact ready worker makes the service available"));
     assert!(matches!(
         &available.sends.lifecycle[0].message,
@@ -3382,6 +3408,7 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
                 worker,
                 stopped: ChildStopped::new(worker_creation, Ok(Exit::Normal), Instant::now()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("retire policy accepts the exact unexpected worker stop"));
     assert!(matches!(
@@ -3483,7 +3510,7 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
     assert!(accepted.sends.lifecycle.is_empty());
     let (worker_proxy, ready) = ready_search_proxy(control).await;
     let started = supervisor
-        .on(ChildReport::new(proxy_creation, ready))
+        .on(ChildReport::new(proxy_creation, ready, Instant::now()))
         .unwrap_or_else(|_| panic!("the ready worker makes the service available"));
     assert!(matches!(
         &started.sends.lifecycle[0].message,
@@ -3662,7 +3689,11 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
     assert!(search_input_accepted.sends.lifecycle.is_empty());
     let (search_proxy, search_ready) = ready_search_proxy(search_control).await;
     let search_started = supervisor
-        .on(ChildReport::new(search_proxy_creation, search_ready))
+        .on(ChildReport::new(
+            search_proxy_creation,
+            search_ready,
+            Instant::now(),
+        ))
         .unwrap_or_else(|_| panic!("the search worker makes its service ready"));
     assert!(matches!(
         &search_started.sends.lifecycle[0].message,
@@ -3717,7 +3748,11 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
     };
     let cache_worker_creation = cache_worker.creation();
     let cache_started = supervisor
-        .on(ChildReport::new(cache_proxy_creation, cache_ready))
+        .on(ChildReport::new(
+            cache_proxy_creation,
+            cache_ready,
+            Instant::now(),
+        ))
         .unwrap_or_else(|_| panic!("the cache worker makes its service ready"));
     assert!(matches!(
         &cache_started.sends.lifecycle[0].message,
@@ -3734,6 +3769,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
                 worker: cache_worker,
                 stopped: ChildStopped::new(cache_worker_creation, Ok(Exit::Normal), Instant::now()),
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("the foreign worker stop is returned as a diagnostic"));
     assert!(rejected.sends.lifecycle.is_empty());
@@ -3743,8 +3779,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
             diagnostic: DynamicDiagnostic::RejectedProxyOutcome {
                 report: ChildReport {
                     child,
-                    report: ProxyOutcome::WorkerStopped { worker, stopped },
-                },
+                    report: ProxyOutcome::WorkerStopped { worker, stopped }, .. },
             },
             ..
         } if *child == search_proxy_creation
@@ -4325,7 +4360,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
     assert!(activation_started.creates.is_empty());
     assert!(activation_started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start().await)
+        .on(startup.start(Instant::now).await)
         .unwrap_or_else(|_| panic!("startup completes"));
     let outcome = ready
         .sends
@@ -4336,7 +4371,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
         .unwrap_or_else(|| panic!("the proxy reports readiness"))
         .into_inner();
     let started = supervisor
-        .on(ChildReport::new(creation, outcome))
+        .on(ChildReport::new(creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the exact proxy readiness advances its service"));
     assert_eq!(started.sends.lifecycle.len(), 1);
     match &started.sends.lifecycle[0].message {
@@ -4542,7 +4577,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
     assert!(accepted.sends.lifecycle.is_empty());
     let (proxy, outcome) = ready_search_proxy(control).await;
     let started = supervisor
-        .on(ChildReport::new(service_creation, outcome))
+        .on(ChildReport::new(service_creation, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("the service becomes available"));
     assert!(matches!(
         &started.sends.lifecycle[0].message,
@@ -5302,7 +5337,7 @@ fn cancel_held_search_startup(
         .on(startup.started())
         .unwrap_or_else(|_| panic!("the exact startup is admitted"));
     assert!(started.sends.owner_outcomes.is_empty());
-    let mut work = pin!(startup.start());
+    let mut work = pin!(startup.start(Instant::now));
     let mut context = Context::from_waker(Waker::noop());
     let held = work.as_mut().poll(&mut context);
     assert!(held.is_pending());
@@ -5470,7 +5505,11 @@ fn cancel_held_search_startup(
         .unwrap_or_else(|_| panic!("the proxy retires after its late report"));
     assert!(stopped.sends.lifecycle.is_empty());
     let retired = supervisor
-        .on(ChildReport::new(creation, report.into_inner()))
+        .on(ChildReport::new(
+            creation,
+            report.into_inner(),
+            Instant::now(),
+        ))
         .unwrap_or_else(|_| panic!("the proxy report completes the original cancellation"));
     assert!(retired.sends.diagnostics.is_empty());
     let retired = match initial_receipt {
@@ -5699,7 +5738,7 @@ fn cancellation_closes_when_the_proxy_keeps_the_original_startup() {
         .unwrap_or_else(|_| panic!("the original receipt arrives after proxy exit"));
     assert!(waiting.sends.lifecycle.is_empty());
     let closed = supervisor
-        .on(ChildReport::from((child, custody)))
+        .on(ChildReport::from((child, custody, Instant::now())))
         .unwrap_or_else(|_| panic!("terminal custody settles without a second startup report"));
     assert!(closed.sends.diagnostics.is_empty());
     assert!(

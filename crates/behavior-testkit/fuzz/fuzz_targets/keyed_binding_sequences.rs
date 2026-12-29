@@ -15,7 +15,7 @@ use behavior_actors::pool::router::{
     BindingReply, BindingRequestId, KeyedCommand, KeyedPool,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
+    Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
 };
 use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, Active, ReplyDelivery, StopOnShutdown};
@@ -56,6 +56,14 @@ impl EndpointAddress for RuntimeAddress {
     {
         installed.endpoint().clone()
     }
+
+    fn address<P>(_: &WorkerEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        RuntimeAddress(0)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -64,7 +72,7 @@ enum Role {
     Replica,
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Account(u8);
 
 struct SearchWorker;
@@ -80,6 +88,7 @@ type BindingPool = Active<
         Account,
         u8,
         u16,
+        FailOnInterruption,
     >,
 >;
 type BindingReplyDelivery = ReplyDelivery<
@@ -136,7 +145,8 @@ fn pool() -> (
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).expect("one binding is valid"),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

@@ -18,8 +18,8 @@ use behavior_actors::pool::queue::{
     FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, FailOnInterruption,
+    PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -61,6 +61,13 @@ impl EndpointAddress for RuntimeAddr {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(endpoint: &Endpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        RuntimeAddr(endpoint.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,7 +104,17 @@ impl Behavior for Worker {
     }
 }
 
-type Pool = FifoPool<Role, Worker, ImmediateStartup, Never, Infallible, Box<str>, u16, MixedReplies>;
+type Pool = FifoPool<
+    Role,
+    Worker,
+    ImmediateStartup,
+    Never,
+    Infallible,
+    Box<str>,
+    u16,
+    MixedReplies,
+    FailOnInterruption,
+>;
 type Customer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, Box<str>, u16>>;
 
 fn prepare_worker(_: &Role) -> Result<WorkerSubmission<Worker, ImmediateStartup>, Never> {
@@ -134,11 +151,14 @@ async fn ready_pool() -> (Active<Pool>, CreationId) {
             startup: StartupLimit::new(1).expect("one worker may activate"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
-    ).replies_by_address().build()
+    )
+    .replies_by_address()
+    .build()
     .unwrap_or_else(|_| panic!("the declared worker constructs the pool"));
     let initialized = pool.initialize().expect("pool initialization");
     let mut pool = initialized.behavior;
@@ -167,7 +187,9 @@ async fn ready_pool() -> (Active<Pool>, CreationId) {
         .expect("worker startup request");
     let started = pool.on(startup.started()).expect("startup starts");
     assert!(started.sends.worker_assignments.is_empty());
-    let ready = pool.on(startup.start().await).expect("worker ready");
+    let ready = pool
+        .on(startup.start(Instant::now).await)
+        .expect("worker ready");
     assert!(ready.sends.worker_assignments.is_empty());
     (pool, worker)
 }
@@ -180,7 +202,12 @@ fn submitted_assignment(
     let submitted = pool
         .receive(
             RuntimeAddr(7),
-            FifoCommand::submit(SubmissionId::new(9), payload, customer),
+            FifoCommand::submit(
+                SubmissionId::new(9),
+                payload,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .expect("ready pool accepts customer work");
     submitted
@@ -283,7 +310,7 @@ async fn accepted_assignment_returns_its_receipt_before_completion() {
     };
     assert_eq!(host.endpoints, [Endpoint(40 + worker.get())]);
     assert_eq!(host.payloads.len(), 1);
-    assert_ne!(host.payloads[0], identity);
+    assert_eq!(host.payloads[0], identity);
     assert_eq!(host.payload_texts, ["accepted"]);
     let accepted: ActionItemResult<AssignWorker<Worker, Box<str>>> =
         SettledItem::Attempted(settlement);
@@ -302,7 +329,7 @@ async fn accepted_assignment_returns_its_receipt_before_completion() {
         .try_into()
         .unwrap_or_else(|_| panic!("one accepted delivery transfers the assignment to one worker"));
     let completed = pool
-        .on(ChildReport::new(worker, completion))
+        .on(ChildReport::new(worker, completion, Instant::now()))
         .expect("separate completion reaches the pool");
     let [outcome]: [_; 1] = completed
         .sends
@@ -347,8 +374,8 @@ async fn concurrent_same_typed_assignments_return_receipts_to_their_own_pools() 
         settlement.into_settlement()
     };
     assert_eq!(host.endpoints.len(), 2);
-    assert_ne!(host.payloads[0], second_identity);
-    assert_ne!(host.payloads[1], first_identity);
+    assert_eq!(host.payloads[0], second_identity);
+    assert_eq!(host.payloads[1], first_identity);
     assert_eq!(host.payload_texts, ["second", "first"]);
     let [second_completion, first_completion]: [_; 2] = host
         .completions
@@ -372,10 +399,18 @@ async fn concurrent_same_typed_assignments_return_receipts_to_their_own_pools() 
 
     for finished in [
         first
-            .on(ChildReport::new(first_worker, first_completion))
+            .on(ChildReport::new(
+                first_worker,
+                first_completion,
+                Instant::now(),
+            ))
             .expect("first worker completion"),
         second
-            .on(ChildReport::new(second_worker, second_completion))
+            .on(ChildReport::new(
+                second_worker,
+                second_completion,
+                Instant::now(),
+            ))
             .expect("second worker completion"),
     ] {
         assert!(finished.sends.diagnostics.is_empty());
@@ -411,7 +446,7 @@ async fn rejected_assignment_returns_original_customer_job_after_quarantine() {
     };
     assert_eq!(host.endpoints, [Endpoint(40 + worker.get())]);
     assert_eq!(host.payloads.len(), 1);
-    assert_ne!(host.payloads[0], identity);
+    assert_eq!(host.payloads[0], identity);
     assert_eq!(host.payload_texts, ["rejected"]);
     assert!(host.completions.is_empty());
     let rejected: ActionItemResult<AssignWorker<Worker, Box<str>>> =

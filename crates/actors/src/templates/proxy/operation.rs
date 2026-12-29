@@ -2,6 +2,7 @@
 
 use core::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Instant;
 
 use behavior::{
     ActionItem, ActionItemResult, Address, Behavior, BehaviorAddr, ChildInputReason, CreationId,
@@ -67,6 +68,8 @@ where
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in crate::templates) outcome: InitialWorkerOutcome<Worker, Plan>,
+    /// When the report of `outcome` was stamped.
+    pub(in crate::templates) at: Instant,
     pub(in crate::templates) stopped: Option<(WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
 }
 
@@ -87,6 +90,7 @@ where
     pub(in crate::templates) fn retain_report(
         &mut self,
         report: ProxyOutcome<Worker, Plan>,
+        at: Instant,
     ) -> Result<(), ProxyOutcome<Worker, Plan>> {
         if self.rejected() {
             return Err(report);
@@ -95,6 +99,7 @@ where
             (initial @ InitialProxyOutcome::Awaiting, ProxyOutcome::Initial { outcome }) => {
                 *initial = InitialProxyOutcome::Received(InitialProxyReport {
                     outcome,
+                    at,
                     stopped: None,
                 });
                 Ok(())
@@ -106,6 +111,7 @@ where
                             result: WorkerStartResult::Ready { attempt, .. },
                         },
                     stopped: departure @ None,
+                    ..
                 }),
                 ProxyOutcome::WorkerStopped { worker, stopped },
             ) if *attempt == worker && stopped.child == worker.creation() => {
@@ -224,6 +230,7 @@ where
                         result: WorkerStartResult::Ready { attempt, readiness },
                     },
                 stopped,
+                ..
             } => (attempt, readiness, stopped.map(|(_, stopped)| stopped)),
             _ => unreachable!("the exact retained report supplies readiness"),
         })
@@ -795,6 +802,7 @@ where
     EstablishedActor<StableProxy<Worker, Plan>>: Send,
 {
     type Source = Source;
+    type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
 #[cfg(test)]
@@ -817,6 +825,7 @@ mod tests {
 
     use super::super::{ProxyCommand, ProxyEvent};
     use super::*;
+    use crate::templates::pool::FlowId;
     use crate::templates::pool::assignment::{
         AcceptedJobSequence, AssignWorker, AssignedJob, Assignment, AssignmentReceipt,
         AssignmentSequence, CorrelationMatch, CustomerJob,
@@ -876,6 +885,13 @@ mod tests {
             B: Behavior<Protocol: Protocol<Addr = Self>>,
         {
             installed.endpoint
+        }
+
+        fn address<P>(endpoint: &Endpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            RuntimeAddr(endpoint.0)
         }
     }
 
@@ -1555,6 +1571,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -1660,6 +1678,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -1751,6 +1771,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -1862,6 +1884,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -1967,6 +1991,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -2059,6 +2085,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -2226,6 +2254,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -2336,6 +2366,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -2442,6 +2474,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -2555,6 +2589,8 @@ mod tests {
             CustomerJob {
                 id: job_id,
                 admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
                 payload: 7,
                 customer: 9,
             },
@@ -2681,6 +2717,8 @@ mod tests {
                 CustomerJob {
                     id: job_id,
                     admitted,
+                    flow: FlowId::SHARED,
+                    expires_at: None,
                     payload: 7,
                     customer: 9,
                 },
@@ -2838,6 +2876,8 @@ mod tests {
                 CustomerJob {
                     id: job_id,
                     admitted,
+                    flow: FlowId::SHARED,
+                    expires_at: None,
                     payload: 7,
                     customer: 9,
                 },

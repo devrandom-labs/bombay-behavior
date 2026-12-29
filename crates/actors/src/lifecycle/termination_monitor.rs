@@ -661,7 +661,10 @@ mod tests {
             Creations::one(CreateChild::birth(worker_creation(), ()))
         );
         assert!(matches!(actions.become_, Step::Continue));
-        assert_eq!(active.observation(), TerminationObservation::Observed);
+        assert_eq!(
+            active.definition().observation(),
+            TerminationObservation::Observed
+        );
 
         let duplicate = PeerStopped::new(MailAddr(4), Err(Crash::Panicked));
         assert!(matches!(
@@ -707,7 +710,10 @@ mod tests {
         assert!(actions.sends.owned.is_empty());
         assert!(actions.creates.is_empty());
         assert!(matches!(actions.become_, Step::Continue));
-        assert_eq!(active.observation(), TerminationObservation::Observed);
+        assert_eq!(
+            active.definition().observation(),
+            TerminationObservation::Observed
+        );
 
         let duplicate = PeerStopped::new(MailAddr(4), Err(Crash::CapabilityFailed));
         let rejected = active.on_path(duplicate.clone());

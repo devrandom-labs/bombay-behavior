@@ -19,8 +19,8 @@ use behavior_actors::pool::queue::{
     FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, Interruption, JobId,
-    PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion, JobId,
+    PoolFailureReaction, PoolRecovery, RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -72,6 +72,14 @@ impl EndpointAddress for RuntimeAddress {
     {
         *installed.endpoint()
     }
+
+    fn address<P>(_: &WorkerEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        // Every endpoint of this fixture belongs to one actor.
+        RuntimeAddress(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +91,17 @@ enum Role {
 struct SearchWorker;
 
 type SearchPool = Active<
-    FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, MixedReplies>,
+    FifoPool<
+        Role,
+        SearchWorker,
+        ImmediateStartup,
+        Never,
+        Infallible,
+        u8,
+        u16,
+        MixedReplies,
+        RetryOnInterruption,
+    >,
 >;
 
 impl Protocol for SearchWorker {
@@ -146,7 +164,8 @@ fn ready_pool() -> (SearchPool, CreationId) {
             startup: StartupLimit::new(1).expect("one startup is valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -187,7 +206,7 @@ fn ready_pool() -> (SearchPool, CreationId) {
         .on(startup.started())
         .unwrap_or_else(|_| panic!("worker startup starts"));
     assert!(started.sends.worker_assignments.is_empty());
-    let mut future = core::pin::pin!(startup.start());
+    let mut future = core::pin::pin!(startup.start(Instant::now));
     let mut context = Context::from_waker(Waker::noop());
     let ready = match future.as_mut().poll(&mut context) {
         Poll::Ready(ready) => ready,
@@ -212,7 +231,12 @@ fn submit_work(pool: &mut SearchPool, submission: u64, payload: u8) -> AcceptedW
     let acted = pool
         .receive(
             RuntimeAddress(7),
-            FifoCommand::submit(SubmissionId::new(submission), payload, customer),
+            FifoCommand::submit(
+                SubmissionId::new(submission),
+                payload,
+                customer,
+                Admission::at(Instant::now()),
+            ),
         )
         .unwrap_or_else(|_| panic!("ready worker accepts one job"));
     assert_eq!(acted.sends.customer_outcomes.as_slice().len(), 1);
@@ -365,6 +389,7 @@ impl Scenario {
                         pool.on(ChildReport::new(
                             worker,
                             assignment.complete(result).into_inner(),
+                            Instant::now(),
                         )),
                     )),
                 )
@@ -395,6 +420,7 @@ impl Scenario {
                         pool.on(ChildReport::new(
                             worker,
                             assignment.complete(result).into_inner(),
+                            Instant::now(),
                         )),
                     )),
                 )
@@ -429,7 +455,7 @@ impl Scenario {
                     delivery,
                     Some((
                         CustomerEmission::MustWait,
-                        pool.on(ChildReport::new(worker, completion)),
+                        pool.on(ChildReport::new(worker, completion, Instant::now())),
                     )),
                 ),
                 None => (delivery, None),
@@ -624,6 +650,9 @@ impl Scenario {
                         AssignedReturnReason::WorkerStopped | AssignedReturnReason::PoolShutdown
                     ));
                     returned
+                }
+                FifoOutcomeKind::AssignedFailed => {
+                    panic!("a pool that retries interrupted jobs retains their payload")
                 }
                 FifoOutcomeKind::Accepted | FifoOutcomeKind::Rejected => {
                     panic!("no later admission command was sent")

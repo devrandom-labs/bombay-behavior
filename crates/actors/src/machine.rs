@@ -191,7 +191,9 @@ impl<A: Address, S, M, P: Copy + PartialEq, E, R> Machine<A, S, M, P, E, R> {
                 Ok(Move::Goto(next)) => {
                     let previous = core::mem::replace(&mut self.phase, next);
                     if next != previous {
-                        inputs.unread.append(inputs.held);
+                        // Every reheld input arrived before every unread one.
+                        inputs.held.append(&mut inputs.unread);
+                        core::mem::swap(inputs.held, &mut inputs.unread);
                     }
                 }
             }
