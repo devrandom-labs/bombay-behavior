@@ -10,7 +10,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "bombay-behavior"
-version = "0.37.0"
+version = "0.37.1"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior-actors"
-version = "0.37.0"
+version = "0.37.1"
 dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",
