@@ -1348,4 +1348,54 @@ mod tests {
         assert!(value != other_message);
         assert!(value != both_different);
     }
+
+    #[test]
+    fn offers_settled_partitions_admitted_and_refused_in_order_and_reply_routes_preserve_addresses()
+    {
+        let logical_route = ReplyRoute::from(Recipient::<LocalProtocol>::global(LocalAddr(3)));
+        let established_route = ReplyRoute::from(EstablishedRecipient::<LocalProtocol>::issued(
+            LocalEndpoint {
+                token: Rc::new(()),
+                protocol: PhantomData,
+            },
+        ));
+        assert!(logical_route.clone().address() == LocalAddr(3));
+        assert!(established_route.clone().address() == LocalAddr(0));
+
+        let first = OfferOutcome {
+            to: MailAddr(1),
+            result: Ok(()),
+        };
+        let settled = OffersSettled::<Inbox, u8> {
+            tag: 9,
+            outcomes: vec![
+                Clone::clone(&first),
+                OfferOutcome {
+                    to: MailAddr(2),
+                    result: Err(OfferRejection::RecipientFull),
+                },
+                OfferOutcome {
+                    to: MailAddr(3),
+                    result: Ok(()),
+                },
+                OfferOutcome {
+                    to: MailAddr(4),
+                    result: Err(OfferRejection::ClosedRecipient),
+                },
+            ],
+        };
+
+        assert_eq!(settled.tag, 9);
+        assert_eq!(
+            settled.admitted().collect::<Vec<_>>(),
+            vec![MailAddr(1), MailAddr(3)]
+        );
+        assert_eq!(
+            settled.refused().collect::<Vec<_>>(),
+            vec![
+                (MailAddr(2), OfferRejection::RecipientFull),
+                (MailAddr(4), OfferRejection::ClosedRecipient),
+            ]
+        );
+    }
 }
