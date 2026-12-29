@@ -11,7 +11,7 @@ use crate::{StableProxy, WorkerAttempt, WorkerSubmission};
 use super::StartupPlan;
 use super::protocol::{MemberStatus, UnavailablePhase};
 use super::proxy::{ProxyCustody, ProxyStartingMember, ProxyStoppingMember, RetiredProxyMember};
-use super::recovery::{EmptyMember, RecoveryRosterOwner, UnrecoveredMember};
+use super::recovery::{EmptyMember, RecoveryRosterOwner, StoppedMember, UnrecoveredMember};
 use super::role::{MemberRole, RosterPosition};
 use super::shutdown::FixedProxyOwnership;
 
@@ -152,6 +152,9 @@ where
     Stopping(ProxyStoppingMember<Role, Worker, Plan>),
     Online(OnlineMember<Role, Worker, Plan>),
     Empty(EmptyMember<Role, Worker, Plan>),
+    /// The worker stopped, and its recovery waits for the worker source or for a
+    /// peer that is already being replaced.
+    AwaitingRecovery(StoppedMember<Role, Worker, Plan>),
     Recovery(RecoveryRosterOwner<Role, Worker, Plan>),
     Unrecovered(UnrecoveredMember<Role, Worker, Plan>),
     /// The proxy is gone; `ownership` still settles the input it left behind.
@@ -186,6 +189,10 @@ where
             Self::Empty(member) => {
                 members.push((member.position(), UnavailablePhase::Empty.status()));
             }
+            Self::AwaitingRecovery(member) => members.push((
+                member.role.position(),
+                UnavailablePhase::Recovering.status(),
+            )),
             Self::Recovery(recovery) => recovery.append_status(members),
             Self::Unrecovered(member) => {
                 members.push((member.position(), UnavailablePhase::Stopping.status()))
@@ -211,6 +218,9 @@ where
             Self::Stopping(member) => (member.role(), Err(UnavailablePhase::Stopping)),
             Self::Online(member) => (member.role.role(), Ok(member.proxy.recipient())),
             Self::Empty(member) => (member.role(), Err(UnavailablePhase::Empty)),
+            Self::AwaitingRecovery(member) => {
+                (member.role.role(), Err(UnavailablePhase::Recovering))
+            }
             Self::Recovery(recovery) => {
                 return recovery
                     .find_role(expected)
@@ -228,6 +238,7 @@ where
             Self::Stopping(member) => member.live_proxy_role(child),
             Self::Online(member) if member.creation == child => Some(member.role.name()),
             Self::Empty(member) => member.live_proxy_role(child),
+            Self::AwaitingRecovery(member) => member.live_proxy_role(child),
             Self::Recovery(recovery) => recovery.live_proxy_role(child),
             Self::Unrecovered(member) => member.live_proxy_role(child),
             Self::Online(_) | Self::Retired { .. } => None,
@@ -239,6 +250,7 @@ where
             Self::Starting(member) => member.live_proxy().into_iter().collect(),
             Self::Online(member) => vec![(&member.role, &member.proxy)],
             Self::Empty(member) => vec![(&member.role, &member.proxy)],
+            Self::AwaitingRecovery(member) => vec![(&member.role, &member.proxy)],
             Self::Recovery(recovery) => recovery.live_proxies(),
             Self::Stopping(_) | Self::Unrecovered(_) | Self::Retired { .. } => Vec::new(),
         }
@@ -250,6 +262,7 @@ where
             Self::Stopping(member) => Some(member.position()),
             Self::Online(member) => Some(member.role.position()),
             Self::Empty(member) => Some(member.role.position()),
+            Self::AwaitingRecovery(member) => Some(member.role.position()),
             Self::Recovery(recovery) => recovery.first_roster_position(),
             Self::Unrecovered(member) => Some(member.position()),
             Self::Retired { proxy, .. } => Some(proxy.position()),
@@ -262,6 +275,7 @@ where
             Self::Stopping(member) => Some(member.position()),
             Self::Online(member) => Some(member.role.position()),
             Self::Empty(member) => Some(member.role.position()),
+            Self::AwaitingRecovery(member) => Some(member.role.position()),
             Self::Recovery(recovery) => recovery.last_roster_position(),
             Self::Unrecovered(member) => Some(member.position()),
             Self::Retired { proxy, .. } => Some(proxy.position()),
@@ -308,6 +322,7 @@ where
             }),
             Self::Online(member) => Ok(member.into_custody(None)),
             Self::Empty(member) => Ok(member.into_custody(None)),
+            Self::AwaitingRecovery(member) => Ok(member.retain_stop().into_custody(None)),
             owner @ (Self::Starting(
                 ProxyStartingMember::CreatingProxy { .. }
                 | ProxyStartingMember::CreatingDormantProxy { .. }

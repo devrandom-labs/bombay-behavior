@@ -276,7 +276,7 @@ fn fsm_self_goto_does_not_drain() {
 }
 
 #[test]
-fn deferred_input_rejoins_after_the_remaining_drain_batch() {
+fn deferred_input_rejoins_before_the_remaining_drain_batch() {
     #[derive(Clone, Copy, PartialEq)]
     enum DrainPhase {
         Closed,
@@ -323,6 +323,6 @@ fn deferred_input_rejoins_after_the_remaining_drain_batch() {
         .unwrap();
     assert_continue(&replayed);
 
-    assert_eq!(machine.definition().state(), &['c', 'a']);
+    assert_eq!(machine.definition().state(), &['a', 'c']);
     assert_eq!(machine.definition().held(), 0);
 }

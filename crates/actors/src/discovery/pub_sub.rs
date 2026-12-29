@@ -272,7 +272,11 @@ pub enum PubSubLifecycle<K, A> {
         /// The configured limit.
         consecutive_refusals: NonZeroU32,
     },
-    /// Removed from every topic because its recipient is gone.
+    /// Removed because its recipient is gone.
+    ///
+    /// A stop removes the topics joined through the stopped route; another
+    /// route at the same address keeps its own. A refused offer names only an
+    /// address and removes every topic joined there.
     Pruned {
         /// Address of the removed subscriber.
         subscriber: A,
@@ -410,9 +414,37 @@ struct Membership<Sub: Protocol<Addr: EndpointAddress>> {
     first_publication: Option<PublicationId>,
 }
 
-struct Peer<K, Sub: Protocol> {
+/// One recipient and the topics it joined.
+///
+/// An address can be reused, so a logical name and each exact endpoint there
+/// are different peers with their own observations.
+struct Peer<K, Sub: Protocol<Addr: EndpointAddress>> {
+    route: ReplyRoute<Sub>,
     topics: Vec<K>,
     observation: PeerObservation<Sub>,
+}
+
+impl<K, Sub: Protocol<Addr: EndpointAddress>> Peer<K, Sub> {
+    /// Whether `route`, given at this peer's address, reaches this peer.
+    fn is_reached_by(&self, route: &ReplyRoute<Sub>) -> bool
+    where
+        <Sub::Addr as RecipientAddress>::Established<Sub>: PartialEq,
+    {
+        match (&self.route, route) {
+            (ReplyRoute::Logical(_), ReplyRoute::Logical(_)) => true,
+            (ReplyRoute::Established(known), ReplyRoute::Established(given)) => known == given,
+            (ReplyRoute::Logical(_), ReplyRoute::Established(_))
+            | (ReplyRoute::Established(_), ReplyRoute::Logical(_)) => false,
+        }
+    }
+
+    fn is_observed_as(&self, observation: ObservationId) -> bool {
+        match &self.observation {
+            PeerObservation::Logical => false,
+            PeerObservation::Requested(id) => *id == observation,
+            PeerObservation::Observed(authority) => authority.relationship().id() == observation,
+        }
+    }
 }
 
 enum PeerObservation<Sub: Protocol> {
@@ -441,16 +473,18 @@ type Members<Sub> = LinkedHashMap<<Sub as Protocol>::Addr, Membership<Sub>, Rand
 /// every topic.
 ///
 /// Logical subscribers are observed by address, exact subscribers through their
-/// own endpoint. The hub stores one route per membership and drops it when the
-/// membership ends, so it never keeps a departed subscriber's mailbox open.
+/// own endpoint. An exact subscriber that reuses an address is a new subscriber:
+/// a late stop of the logical name or of an earlier endpoint there does not
+/// remove it. The hub drops a subscriber's routes with its memberships, so it
+/// never keeps a departed subscriber's mailbox open.
 ///
 /// The bounds, the eviction rule, and offering instead of delivering are Bombay
 /// policy; keyed publication is a derived construction over ordinary sends.
 pub struct PubSub<K, Sub: Protocol<Addr: EndpointAddress>, Sink, Lifecycle = Infallible> {
     limits: PubSubLimits,
     topics: LinkedHashMap<K, Members<Sub>, RandomState>,
-    /// The topics of each subscribed address, so pruning costs only those.
-    peers: LinkedHashMap<Sub::Addr, Peer<K, Sub>, RandomState>,
+    /// The peers at each subscribed address, so pruning costs only their topics.
+    peers: HashMap<Sub::Addr, Vec<Peer<K, Sub>>, RandomState>,
     /// Exact observations carry no address; this names the peer of each.
     observations: HashMap<ObservationId, Sub::Addr, RandomState>,
     /// `None` once every id is issued.
@@ -473,7 +507,7 @@ where
         Self {
             limits,
             topics: LinkedHashMap::default(),
-            peers: LinkedHashMap::default(),
+            peers: HashMap::default(),
             observations: HashMap::default(),
             next_observation: Some(0),
             next_publication: Some(PublicationId(NonZeroU64::MIN)),
@@ -524,6 +558,7 @@ where
     K: Clone + Eq + Hash,
     P: Clone,
     Sub: Protocol<Addr: EndpointAddress + Hash, Msg = Publication<K, P>>,
+    <Sub::Addr as RecipientAddress>::Established<Sub>: PartialEq,
     Sink: ReplySink<PubSubOutcome<K, P>>,
     Lifecycle: LifecycleRoute<PubSubLifecycle<K, Sub::Addr>, Sub::Addr> + Clone,
 {
@@ -549,7 +584,12 @@ where
         if occupied >= most.get() {
             return PubSubOutcome::SubscriptionRefused { topic, limit };
         }
-        if let Some(peer) = self.peers.get_mut(&address) {
+        let known = self.peers.get_mut(&address).and_then(|peers| {
+            peers
+                .iter_mut()
+                .find(|peer| peer.is_reached_by(&subscriber))
+        });
+        if let Some(peer) = known {
             peer.topics.push(topic.clone());
         } else {
             let observation = match &subscriber {
@@ -573,13 +613,11 @@ where
                     PeerObservation::Requested(id)
                 }
             };
-            self.peers.insert(
-                address,
-                Peer {
-                    topics: vec![topic.clone()],
-                    observation,
-                },
-            );
+            self.peers.entry(address).or_default().push(Peer {
+                route: subscriber.clone(),
+                topics: vec![topic.clone()],
+                observation,
+            });
         }
         // `Entry::or_insert_with` would move a live topic to the back.
         let members = match self.topics.entry(topic.clone()) {
@@ -654,13 +692,31 @@ where
         sends: &mut HubSends<K, Sub, Sink::Sends, Lifecycle::Sends>,
     ) -> Option<Membership<Sub>> {
         let membership = self.remove_member(topic, subscriber)?;
-        let peer = self.peers.get_mut(&subscriber)?;
+        let peer = self
+            .peers
+            .get_mut(&subscriber)?
+            .iter_mut()
+            .find(|peer| peer.topics.contains(topic))?;
         peer.topics.retain(|joined| joined != topic);
-        if peer.topics.is_empty() {
-            let peer = self.peers.remove(&subscriber)?;
+        if let Some(peer) = self.take_peer(subscriber, |peer| peer.topics.is_empty()) {
             self.end_observation(subscriber, peer.observation, sends);
         }
         Some(membership)
+    }
+
+    /// Take the one peer at an address that `selects` names.
+    fn take_peer(
+        &mut self,
+        subscriber: Sub::Addr,
+        selects: impl Fn(&Peer<K, Sub>) -> bool,
+    ) -> Option<Peer<K, Sub>> {
+        let peers = self.peers.get_mut(&subscriber)?;
+        let position = peers.iter().position(selects)?;
+        let peer = peers.swap_remove(position);
+        if peers.is_empty() {
+            self.peers.remove(&subscriber);
+        }
+        Some(peer)
     }
 
     /// Remove one row and the topic it leaves empty.
@@ -694,15 +750,15 @@ where
         }
     }
 
-    /// Remove a peer from every topic. The caller owns its observation.
+    /// Remove taken peers from their topics. The caller owns their observations.
     fn prune(
         &mut self,
         subscriber: Sub::Addr,
+        peers: &[Peer<K, Sub>],
         reason: PruneReason,
         sends: &mut HubSends<K, Sub, Sink::Sends, Lifecycle::Sends>,
-    ) -> Option<PeerObservation<Sub>> {
-        let peer = self.peers.remove(&subscriber)?;
-        for topic in &peer.topics {
+    ) {
+        for topic in peers.iter().flat_map(|peer| &peer.topics) {
             drop(self.remove_member(topic, subscriber));
         }
         publish(
@@ -710,7 +766,6 @@ where
             || PubSubLifecycle::Pruned { subscriber, reason },
             &mut sends.lifecycle,
         );
-        Some(peer.observation)
     }
 
     fn accept_refusal(
@@ -755,8 +810,11 @@ where
                 return;
             }
         };
-        if let Some(observation) = self.prune(subscriber, reason, sends) {
-            self.end_observation(subscriber, observation, sends);
+        if let Some(peers) = self.peers.remove(&subscriber) {
+            self.prune(subscriber, &peers, reason, sends);
+            for peer in peers {
+                self.end_observation(subscriber, peer.observation, sends);
+            }
         }
     }
 
@@ -793,10 +851,12 @@ where
     ) {
         match observation {
             EstablishedObservation::Started { authority } => {
+                let id = authority.relationship().id();
                 let peer = self
                     .observations
-                    .get(&authority.relationship().id())
-                    .and_then(|subscriber| self.peers.get_mut(subscriber));
+                    .get(&id)
+                    .and_then(|subscriber| self.peers.get_mut(subscriber))
+                    .and_then(|peers| peers.iter_mut().find(|peer| peer.is_observed_as(id)));
                 match peer {
                     Some(peer) => peer.observation = PeerObservation::Observed(authority),
                     // The peer left while its observation was being requested.
@@ -806,8 +866,11 @@ where
                 }
             }
             EstablishedObservation::Stopped { relationship, .. } => {
-                if let Some(subscriber) = self.observations.remove(&relationship.id()) {
-                    drop(self.prune(subscriber, PruneReason::PeerStopped, sends));
+                let id = relationship.id();
+                if let Some(subscriber) = self.observations.remove(&id)
+                    && let Some(peer) = self.take_peer(subscriber, |peer| peer.is_observed_as(id))
+                {
+                    self.prune(subscriber, &[peer], PruneReason::PeerStopped, sends);
                 }
             }
             // The row left with the membership that ended the observation.
@@ -819,16 +882,17 @@ where
         }
     }
 
+    /// Only a logical peer is observed by address, so only that peer stopped.
     fn accept_peer_stop(
         &mut self,
         subscriber: Sub::Addr,
         sends: &mut HubSends<K, Sub, Sink::Sends, Lifecycle::Sends>,
     ) {
-        match self.prune(subscriber, PruneReason::PeerStopped, sends) {
-            None | Some(PeerObservation::Logical) => {}
-            Some(observation @ (PeerObservation::Requested(_) | PeerObservation::Observed(_))) => {
-                self.end_observation(subscriber, observation, sends)
-            }
+        let stopped = self.take_peer(subscriber, |peer| {
+            matches!(peer.observation, PeerObservation::Logical)
+        });
+        if let Some(peer) = stopped {
+            self.prune(subscriber, &[peer], PruneReason::PeerStopped, sends);
         }
     }
 }
@@ -858,7 +922,7 @@ where
     P: Clone,
     Sub: Protocol<Addr: EndpointAddress + Hash + Send, Msg = Publication<K, P>>,
     Sub::Msg: Send,
-    <Sub::Addr as RecipientAddress>::Established<Sub>: Send,
+    <Sub::Addr as RecipientAddress>::Established<Sub>: PartialEq + Send,
     Sink: ReplySink<PubSubOutcome<K, P>>,
     Sink::Sends: behavior::SendsFor<PubSubEvent<K, P, Sub, Sink>>,
     Lifecycle: LifecycleRoute<PubSubLifecycle<K, Sub::Addr>, Sub::Addr> + Clone,
@@ -929,6 +993,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ObservationRelationship;
     use crate::runtime_address::{RuntimeAddr, exact};
     use crate::{Activate as _, Active, Exit};
     use behavior::{InterpreterFault, MessageProtocol, OfferOutcome};
@@ -1443,13 +1508,20 @@ mod tests {
         assert!(mailbox.upgrade().is_none());
     }
 
-    /// Subscribe one exact recipient and return its observation request.
+    /// Subscribe a new exact recipient and return its observation request.
     fn subscribe_exact(
         hub: &mut Active<Hub>,
         topic: u32,
         address: RuntimeAddr,
     ) -> Option<ObserveEstablished<Feed>> {
-        let (recipient, _) = exact::<Feed>(address.0);
+        subscribe_recipient(hub, topic, exact(address.0).0)
+    }
+
+    fn subscribe_recipient(
+        hub: &mut Active<Hub>,
+        topic: u32,
+        recipient: EstablishedRecipient<Feed>,
+    ) -> Option<ObserveEstablished<Feed>> {
         let (outcome, mut effects) =
             subscribe_route(hub, topic, ReplyRoute::Established(recipient));
         assert_eq!(outcome, PubSubOutcome::Subscribed { topic });
@@ -1469,8 +1541,10 @@ mod tests {
     #[test]
     fn established_stop_prunes_by_observation_id() {
         let mut hub = hub(PubSubLimits::standard());
-        let request = subscribe_exact(&mut hub, 0, A).expect("the first topic observes");
-        let observed = subscribe_exact(&mut hub, 1, A).is_none();
+        let (recipient, _) = exact::<Feed>(A.0);
+        let request =
+            subscribe_recipient(&mut hub, 0, recipient.clone()).expect("the first topic observes");
+        let observed = subscribe_recipient(&mut hub, 1, recipient).is_none();
         assert!(observed);
         let other = subscribe_exact(&mut hub, 1, B).expect("another peer is observed");
         assert_ne!(request.id(), other.id());
@@ -1502,6 +1576,89 @@ mod tests {
         assert_eq!(members(&hub, 1), [B]);
         let observed = turn(&mut hub, stop()).lifecycle.is_empty();
         assert!(observed);
+    }
+
+    fn stopped(relationship: ObservationRelationship<Feed>) -> HubEvent {
+        PubSubEvent::Observation(EstablishedObservation::stopped(
+            relationship,
+            Ok(Exit::Normal),
+            Instant::now(),
+        ))
+    }
+
+    #[test]
+    fn each_endpoint_at_a_reused_address_stops_alone() {
+        let mut hub = hub(PubSubLimits::standard());
+        let [first, second] = [0, 1].map(|topic| {
+            let request = subscribe_exact(&mut hub, topic, A).expect("each endpoint is observed");
+            let authority = ObservationAuthority::issued(request);
+            let relationship = authority.relationship().clone();
+            let _: Turn = turn(
+                &mut hub,
+                PubSubEvent::Observation(EstablishedObservation::started(authority)),
+            );
+            relationship
+        });
+        assert_ne!(first.id(), second.id());
+        let pruned = [PubSubLifecycle::Pruned {
+            subscriber: A,
+            reason: PruneReason::PeerStopped,
+        }];
+        let effects = turn(&mut hub, stopped(first));
+        assert_eq!(effects.lifecycle, pruned);
+        assert!(effects.cancelled.is_empty());
+        assert!(members(&hub, 0).is_empty());
+        assert_eq!(members(&hub, 1), [A]);
+        let effects = turn(&mut hub, stopped(second));
+        assert_eq!(effects.lifecycle, pruned);
+        assert!(hub.definition().peers.is_empty());
+        assert!(hub.definition().observations.is_empty());
+    }
+
+    #[test]
+    fn a_logical_stop_keeps_the_exact_subscriber_at_its_address() {
+        let mut hub = hub(PubSubLimits::standard());
+        join(&mut hub, 0, A);
+        let request = subscribe_exact(&mut hub, 1, A).expect("the endpoint is observed");
+        let _: Turn = started(&mut hub, request);
+        let stop = || PubSubEvent::PeerStopped(PeerStopped::new(A, Ok(Exit::Normal)));
+        let effects = turn(&mut hub, stop());
+        assert_eq!(effects.lifecycle.len(), 1);
+        assert!(effects.cancelled.is_empty());
+        assert!(members(&hub, 0).is_empty());
+        assert_eq!(members(&hub, 1), [A]);
+        let effects = turn(&mut hub, stop());
+        assert!(effects.lifecycle.is_empty());
+        assert_eq!(members(&hub, 1), [A]);
+    }
+
+    #[test]
+    fn a_closed_recipient_prunes_every_route_at_its_address_once() {
+        let mut hub = hub(PubSubLimits::standard());
+        join(&mut hub, 0, A);
+        let request = subscribe_exact(&mut hub, 1, A).expect("the endpoint is observed");
+        let requested = request.id();
+        let _: Turn = started(&mut hub, request);
+        let offers = offered(&mut hub, 1, 0);
+        let effects = settle(&mut hub, offers, &[(A, OfferRejection::ClosedRecipient)]);
+        assert_eq!(
+            effects.lifecycle,
+            [PubSubLifecycle::Pruned {
+                subscriber: A,
+                reason: PruneReason::ClosedRecipient
+            }]
+        );
+        assert_eq!(
+            effects
+                .cancelled
+                .iter()
+                .map(CancelObservation::id)
+                .collect::<Vec<_>>(),
+            [requested]
+        );
+        assert_eq!(effects.released, [A]);
+        assert_eq!(hub.definition().topics().count(), 0);
+        assert!(hub.definition().peers.is_empty());
     }
 
     #[test]

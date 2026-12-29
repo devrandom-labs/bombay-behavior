@@ -55,7 +55,6 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    #[expect(dead_code, reason = "retained until supervisor retirement")]
     Ready {
         worker: WorkerAttempt,
         readiness: Plan::Ready,
@@ -463,6 +462,22 @@ where
                     )),
                 }
             }
+            (
+                Self::Ready {
+                    worker,
+                    readiness,
+                    prepared,
+                },
+                ProxyOutcome::WorkerStopped {
+                    worker: reported,
+                    stopped,
+                },
+            ) if reported == worker => Ok(Self::WorkerStopped {
+                worker,
+                readiness,
+                stopped: Some(stopped),
+                prepared,
+            }),
             (ownership, outcome) => Err((ownership, outcome)),
         }
     }

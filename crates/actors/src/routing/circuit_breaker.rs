@@ -10,11 +10,19 @@ use behavior::{
 };
 use thiserror::Error;
 
-use crate::{DeliveryRoute, ScheduleAfter, TimedEvent, TimerGeneration, TimerId};
+use crate::{DeliveryRoute, ScheduleAfter, TimedEvent, TimerElapsed, TimerGeneration, TimerId};
 
 /// Identity of one admitted operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BreakerAttempt(pub u64);
+
+/// Time one admitted operation may take before it counts as failed.
+///
+/// This is an engineering default without an external source.
+const STANDARD_ATTEMPT_LEASE: Duration = Duration::from_secs(30);
+
+/// First generation reserved for attempt leases. Resets stay below it.
+const FIRST_LEASE_GENERATION: u64 = 1 << 63;
 
 /// Closed-state subphase; only one operation may own the breaker at a time.
 pub enum ClosedPhase<Route> {
@@ -60,6 +68,9 @@ pub enum BreakerConfigError {
     /// Reset delay must be non-zero.
     #[error("circuit-breaker reset delay must be non-zero")]
     ZeroResetDelay,
+    /// A zero lease would fail every operation as it is admitted.
+    #[error("circuit-breaker attempt lease must be non-zero")]
+    ZeroAttemptLease,
 }
 
 /// Why an admission request was declined.
@@ -87,7 +98,8 @@ pub enum BreakerOutcome {
     Rejected(BreakerRejection),
     /// The admitted operation succeeded and closed the circuit.
     Succeeded { attempt: BreakerAttempt },
-    /// Failure was recorded while the circuit remained closed.
+    /// Failure was recorded while the circuit remained closed. An operation
+    /// that outlives its lease fails as well, here and in [`Self::Opened`].
     FailureRecorded {
         attempt: BreakerAttempt,
         consecutive_failures: u32,
@@ -117,7 +129,8 @@ impl BreakerCompletion {
 /// Typed transition failure that retains an unowned completion command.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerError {
-    #[error("completion does not belong to the operation currently admitted")]
+    /// The completion names an attempt this breaker never admitted.
+    #[error("completion does not belong to any admitted operation")]
     UnexpectedCompletion(BreakerCompletion),
 }
 
@@ -131,13 +144,17 @@ pub enum BreakerMessage<Route> {
     Failed { attempt: BreakerAttempt },
 }
 
-/// Named output lanes for circuit facts and reset scheduling.
+/// Named output lanes for circuit facts, reset scheduling and attempt leases.
 #[derive(behavior_macros::Sends)]
 pub struct BreakerSends<ReplySends, Schedules> {
     /// Admission and completion facts.
     pub replies: ReplySends,
     /// Relative reset requests interpreted by Bombay Timers.
     pub schedules: Schedules,
+    /// One relative lease request for each admitted operation. It carries the
+    /// breaker's timer identity with a generation that no reset and no other
+    /// lease uses.
+    pub attempt_leases: Schedules,
 }
 
 type BreakerEvent<A, Route> = TimedEvent<User<A, BreakerMessage<Route>>>;
@@ -151,8 +168,14 @@ type BreakerActions<A, ReplySends> =
 /// timing or adjacency. Consecutive closed failures open the circuit at the
 /// configured threshold; matching reset evidence makes exactly one probe
 /// available. Probe success closes the breaker and probe failure reopens it
-/// with a fresh generation. A stale or duplicate application completion is
-/// returned as [`BreakerError::UnexpectedCompletion`]; stale timer evidence is
+/// with a fresh generation.
+///
+/// Every admission leases the breaker for a bounded time. If the lease elapses
+/// first, the operation has failed exactly as if its caller had reported it, so
+/// a caller that vanishes cannot keep the breaker busy. The completion of an
+/// operation that already ended is consumed without effect, because its caller
+/// may lose that race; a completion naming an attempt never admitted is returned
+/// as [`BreakerError::UnexpectedCompletion`]. Stale timer evidence is
 /// consumed as correlation evidence without changing state. Empty
 /// initialization, single-flight policy, failure counting, and reset ordering
 /// are Bombay policy. Timer scheduling is interpreted by Bombay Timers; the
@@ -164,6 +187,7 @@ where
 {
     threshold: NonZeroU32,
     reset_after: Duration,
+    attempt_lease: Duration,
     timer_id: TimerId,
     next_attempt: u64,
     phase: BreakerPhase<Route>,
@@ -175,7 +199,7 @@ where
     A: Address,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>> + Clone,
 {
-    /// Construct a closed breaker.
+    /// Construct a closed breaker whose operations are leased for 30 seconds.
     ///
     /// # Errors
     ///
@@ -192,12 +216,28 @@ where
         Ok(Self {
             threshold,
             reset_after,
+            attempt_lease: STANDARD_ATTEMPT_LEASE,
             timer_id,
             next_attempt: 0,
             phase: BreakerPhase::Closed(ClosedPhase::Idle {
                 consecutive_failures: 0,
             }),
             marker: core::marker::PhantomData,
+        })
+    }
+
+    /// Select how long one admitted operation may take before it has failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BreakerConfigError::ZeroAttemptLease`] for a zero duration.
+    pub fn with_attempt_lease(self, lease: Duration) -> Result<Self, BreakerConfigError> {
+        if lease.is_zero() {
+            return Err(BreakerConfigError::ZeroAttemptLease);
+        }
+        Ok(Self {
+            attempt_lease: lease,
+            ..self
         })
     }
 
@@ -211,44 +251,122 @@ where
         Actions::send(BreakerSends {
             replies: reply_to.deliver(outcome),
             schedules: InterpreterRequests::empty(),
+            attempt_leases: InterpreterRequests::empty(),
         })
     }
 
+    /// Name the lease of one awaited operation.
+    ///
+    /// The lease shares its timer identity with resets, and either may elapse
+    /// after the breaker stopped waiting for it. Every lease therefore owns a
+    /// generation at or above [`FIRST_LEASE_GENERATION`], where no reset
+    /// reaches, and no two attempts share one.
+    const fn lease_of(attempt: BreakerAttempt) -> TimerGeneration {
+        TimerGeneration(FIRST_LEASE_GENERATION | attempt.0)
+    }
+
+    /// Reserve the next attempt while it still names a lease of its own.
+    fn issue_attempt(&mut self) -> Option<BreakerAttempt> {
+        let attempt = self.next_attempt;
+        let next = attempt
+            .checked_add(1)
+            .filter(|next| *next <= FIRST_LEASE_GENERATION)?;
+        self.next_attempt = next;
+        Some(BreakerAttempt(attempt))
+    }
+
+    /// Admit the awaited operation for no longer than its lease.
+    fn lease(
+        &self,
+        reply_to: Route,
+        attempt: BreakerAttempt,
+        outcome: BreakerOutcome,
+    ) -> BreakerActions<A, Route::Sends> {
+        Actions::send(BreakerSends {
+            replies: reply_to.deliver(outcome),
+            schedules: InterpreterRequests::empty(),
+            attempt_leases: InterpreterRequests::one(ScheduleAfter::new(
+                self.timer_id,
+                Self::lease_of(attempt),
+                self.attempt_lease,
+            )),
+        })
+    }
+
+    const fn awaited(&self) -> Option<BreakerAttempt> {
+        match &self.phase {
+            BreakerPhase::Closed(ClosedPhase::Awaiting { attempt, .. })
+            | BreakerPhase::Probing {
+                phase: ProbePhase::Awaiting { attempt, .. },
+                ..
+            } => Some(*attempt),
+            BreakerPhase::Closed(ClosedPhase::Idle { .. })
+            | BreakerPhase::Probing {
+                phase: ProbePhase::Available,
+                ..
+            }
+            | BreakerPhase::Open { .. }
+            | BreakerPhase::Exhausted => None,
+        }
+    }
+
+    fn elapse(
+        &mut self,
+        elapsed: TimerElapsed,
+    ) -> Result<BreakerActions<A, Route::Sends>, BreakerError> {
+        if elapsed.id != self.timer_id {
+            return Ok(Actions::cont());
+        }
+        if let Some(attempt) = self.awaited() {
+            return if elapsed.generation == Self::lease_of(attempt) {
+                self.complete(BreakerCompletion::Failed { attempt })
+            } else {
+                Ok(Actions::cont())
+            };
+        }
+        if let BreakerPhase::Open { generation } = self.phase
+            && elapsed.generation == generation
+        {
+            self.phase = BreakerPhase::Probing {
+                generation,
+                phase: ProbePhase::Available,
+            };
+        }
+        Ok(Actions::cont())
+    }
+
     fn admit(&mut self, reply_to: Route) -> BreakerActions<A, Route::Sends> {
-        let attempt = BreakerAttempt(self.next_attempt);
         match &self.phase {
             BreakerPhase::Closed(ClosedPhase::Idle {
                 consecutive_failures,
             }) => {
-                let Some(next) = self.next_attempt.checked_add(1) else {
+                let failures = *consecutive_failures;
+                let Some(attempt) = self.issue_attempt() else {
                     self.phase = BreakerPhase::Exhausted;
                     return Self::reply(
                         reply_to,
                         BreakerOutcome::Rejected(BreakerRejection::Exhausted),
                     );
                 };
-                let failures = *consecutive_failures;
-                self.next_attempt = next;
                 self.phase = BreakerPhase::Closed(ClosedPhase::Awaiting {
                     consecutive_failures: failures,
                     attempt,
                     reply_to: reply_to.clone(),
                 });
-                Self::reply(reply_to, BreakerOutcome::Admitted { attempt })
+                self.lease(reply_to, attempt, BreakerOutcome::Admitted { attempt })
             }
             BreakerPhase::Probing {
                 generation,
                 phase: ProbePhase::Available,
             } => {
-                let Some(next) = self.next_attempt.checked_add(1) else {
+                let generation = *generation;
+                let Some(attempt) = self.issue_attempt() else {
                     self.phase = BreakerPhase::Exhausted;
                     return Self::reply(
                         reply_to,
                         BreakerOutcome::Rejected(BreakerRejection::Exhausted),
                     );
                 };
-                let generation = *generation;
-                self.next_attempt = next;
                 self.phase = BreakerPhase::Probing {
                     generation,
                     phase: ProbePhase::Awaiting {
@@ -256,7 +374,7 @@ where
                         reply_to: reply_to.clone(),
                     },
                 };
-                Self::reply(reply_to, BreakerOutcome::ProbeAdmitted { attempt })
+                self.lease(reply_to, attempt, BreakerOutcome::ProbeAdmitted { attempt })
             }
             BreakerPhase::Open { generation } => Self::reply(
                 reply_to,
@@ -294,6 +412,9 @@ where
             _ => None,
         };
         let Some((reply_to, failures, probe_generation)) = ownership else {
+            if attempt.0 < self.next_attempt {
+                return Ok(Actions::cont());
+            }
             return Err(BreakerError::UnexpectedCompletion(completion));
         };
         if matches!(completion, BreakerCompletion::Succeeded { .. }) {
@@ -316,7 +437,11 @@ where
             ));
         }
         let next_generation = match probe_generation {
-            Some(generation) => generation.0.checked_add(1).map(TimerGeneration),
+            Some(generation) => generation
+                .0
+                .checked_add(1)
+                .filter(|next| *next < FIRST_LEASE_GENERATION)
+                .map(TimerGeneration),
             None => Some(TimerGeneration(0)),
         };
         let Some(generation) = next_generation else {
@@ -337,6 +462,7 @@ where
                 generation,
                 self.reset_after,
             )),
+            attempt_leases: InterpreterRequests::empty(),
         }))
     }
 }
@@ -384,18 +510,7 @@ where
                     self.complete(BreakerCompletion::Failed { attempt })
                 }
             },
-            EventLayer::Owned(elapsed) => {
-                if let BreakerPhase::Open { generation } = self.phase
-                    && elapsed.id == self.timer_id
-                    && elapsed.generation == generation
-                {
-                    self.phase = BreakerPhase::Probing {
-                        generation,
-                        phase: ProbePhase::Available,
-                    };
-                }
-                Ok(Actions::cont())
-            }
+            EventLayer::Owned(elapsed) => self.elapse(elapsed),
         }
     }
 }
@@ -403,7 +518,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Activate as _, TimerElapsed};
+    use crate::Activate as _;
     use behavior::MailAddr;
 
     struct Reply;
@@ -536,6 +651,159 @@ mod tests {
         assert!(matches!(
             success.sends.replies[0].message,
             BreakerOutcome::Succeeded { .. }
+        ));
+    }
+
+    /// Admit one operation and return it with its lease request.
+    fn leased(
+        subject: &mut crate::Active<CircuitBreaker<MailAddr, Recipient<Reply>>>,
+    ) -> (BreakerAttempt, ScheduleAfter) {
+        let actions = subject
+            .receive(MailAddr(0), BreakerMessage::Admit { reply_to: reply() })
+            .unwrap();
+        assert!(actions.sends.schedules.is_empty());
+        let (BreakerOutcome::Admitted { attempt } | BreakerOutcome::ProbeAdmitted { attempt }) =
+            actions.sends.replies[0].message
+        else {
+            unreachable!("test expected admission")
+        };
+        let [lease] = actions.sends.attempt_leases.as_slice() else {
+            panic!("one admission has one lease")
+        };
+        (attempt, *lease)
+    }
+
+    fn elapse(
+        subject: &mut crate::Active<CircuitBreaker<MailAddr, Recipient<Reply>>>,
+        timer: ScheduleAfter,
+    ) -> (Vec<BreakerOutcome>, Vec<ScheduleAfter>) {
+        let actions = subject
+            .on_path(TimerElapsed::new(timer.id, timer.generation))
+            .unwrap();
+        assert!(actions.sends.attempt_leases.is_empty());
+        let outcomes = actions
+            .sends
+            .replies
+            .into_iter()
+            .map(|delivery| delivery.message)
+            .collect();
+        (outcomes, actions.sends.schedules.into_requests())
+    }
+
+    #[test]
+    fn elapsed_leases_fail_abandoned_operations_until_the_circuit_recovers() {
+        let mut subject = breaker()
+            .with_attempt_lease(Duration::from_secs(5))
+            .unwrap()
+            .initialize()
+            .unwrap()
+            .behavior;
+        let (first, lease) = leased(&mut subject);
+        assert_eq!(lease.after, Duration::from_secs(5));
+        let recorded = elapse(&mut subject, lease);
+        assert_eq!(
+            recorded,
+            (
+                vec![BreakerOutcome::FailureRecorded {
+                    attempt: first,
+                    consecutive_failures: 1,
+                }],
+                Vec::new(),
+            )
+        );
+        // The same evidence is accepted once.
+        let repeated = elapse(&mut subject, lease);
+        assert_eq!(repeated, (Vec::new(), Vec::new()));
+
+        let (second, lease) = leased(&mut subject);
+        let reset = ScheduleAfter::new(TimerId(8), TimerGeneration(0), Duration::from_secs(1));
+        let opened = elapse(&mut subject, lease);
+        assert_eq!(
+            opened,
+            (
+                vec![BreakerOutcome::Opened {
+                    attempt: second,
+                    generation: TimerGeneration(0),
+                }],
+                vec![reset],
+            )
+        );
+        let half_opened = elapse(&mut subject, reset);
+        assert_eq!(half_opened, (Vec::new(), Vec::new()));
+
+        let (probe, lease) = leased(&mut subject);
+        let (outcomes, resets) = elapse(&mut subject, lease);
+        assert_eq!(
+            outcomes,
+            [BreakerOutcome::Opened {
+                attempt: probe,
+                generation: TimerGeneration(1),
+            }]
+        );
+        assert_eq!(resets[0].generation, TimerGeneration(1));
+    }
+
+    #[test]
+    fn elapsed_lease_never_serves_as_the_reset_its_operation_opened() {
+        let mut subject = CircuitBreaker::<MailAddr, Recipient<Reply>>::new(
+            NonZeroU32::MIN,
+            Duration::from_secs(1),
+            TimerId(8),
+        )
+        .unwrap()
+        .initialize()
+        .unwrap()
+        .behavior;
+        // Attempt zero opens reset zero, and probe one reopens as reset one.
+        for generation in [0, 1].map(TimerGeneration) {
+            let (attempt, lease) = leased(&mut subject);
+            let failed = subject
+                .receive(MailAddr(0), BreakerMessage::Failed { attempt })
+                .unwrap();
+            let reset = failed.sends.schedules.as_slice()[0];
+            assert_eq!(reset.generation, generation);
+            let late_lease = elapse(&mut subject, lease);
+            assert_eq!(late_lease, (Vec::new(), Vec::new()));
+            assert!(matches!(
+                *subject.definition().phase(),
+                BreakerPhase::Open { generation: open } if open == generation
+            ));
+            let half_opened = elapse(&mut subject, reset);
+            assert_eq!(half_opened, (Vec::new(), Vec::new()));
+        }
+    }
+
+    #[test]
+    fn completion_after_the_lease_changes_nothing() {
+        let mut subject = subject();
+        let (late, lease) = leased(&mut subject);
+        let (outcomes, _) = elapse(&mut subject, lease);
+        assert_eq!(outcomes.len(), 1);
+        let (current, _) = leased(&mut subject);
+        for message in [
+            BreakerMessage::Succeeded { attempt: late },
+            BreakerMessage::Failed { attempt: late },
+        ] {
+            let actions = subject.receive(MailAddr(0), message).unwrap();
+            assert!(actions.sends.replies.is_empty());
+            assert!(actions.sends.schedules.is_empty());
+            assert!(actions.sends.attempt_leases.is_empty());
+            assert!(matches!(
+                *subject.definition().phase(),
+                BreakerPhase::Closed(ClosedPhase::Awaiting {
+                    consecutive_failures: 1,
+                    attempt,
+                    ..
+                }) if attempt == current
+            ));
+        }
+    }
+
+    #[test]
+    fn zero_attempt_lease_is_rejected() {
+        assert!(matches!(
+            breaker().with_attempt_lease(Duration::ZERO),
+            Err(BreakerConfigError::ZeroAttemptLease)
         ));
     }
 

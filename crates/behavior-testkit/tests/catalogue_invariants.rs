@@ -7,8 +7,8 @@ use behavior_actors::{
     ComponentHealth, ComponentHealthState, Configuration, ConfigurationError, ConfigurationMessage,
     ConfigurationState, ConfigurationVersion, Health, HealthError, HealthEvidence, HealthMessage,
     HealthStatus, ObservationVersion, Readiness, ReadinessError, ReadinessEvidence,
-    ReadinessMessage, ReadinessStatus, Registry, RegistryError, RegistryMessage, RegistryResult,
-    Topic, TopicError, TopicMessage,
+    ReadinessMessage, ReadinessStatus, Registry, RegistryMessage, RegistryResult, Topic,
+    TopicMessage,
 };
 
 use behavior_core::{MailAddr, MessageProtocol, Recipient, Step};
@@ -311,13 +311,10 @@ proptest! {
                 0 => {
                     let result = actual.receive(MailAddr(9), RegistryMessage::Bind { key, recipient });
                     if expected.iter().any(|(candidate, _)| *candidate == key) {
-                        let current = expected
-                            .iter()
-                            .find(|(candidate, _)| *candidate == key)
-                            .expect("the independent model found the binding")
-                            .1;
-                        let matched = matches!(result, Err(RegistryError::AlreadyBound { key: returned, recipient: returned_recipient, current: returned_current }) if returned == key && returned_recipient == recipient && returned_current == current);
-                        prop_assert!(matched);
+                        let actions = result.expect("duplicate bind must not fail shared registry behavior");
+                        prop_assert!(actions.sends.is_empty());
+                        prop_assert!(actions.creates.is_empty());
+                        prop_assert!(matches!(actions.become_, Step::Continue));
                     } else {
                         let actions = result.expect("the independent model accepted this binding");
                         prop_assert!(actions.sends.is_empty());
@@ -331,12 +328,16 @@ proptest! {
                     let result = actual.receive(MailAddr(9), RegistryMessage::Unbind { key, recipient });
                     match position {
                         None => {
-                            let matched = matches!(result, Err(RegistryError::NotBound { key: returned, recipient: returned_recipient }) if returned == key && returned_recipient == recipient);
-                            prop_assert!(matched);
+                            let actions = result.expect("absent unbind must not fail shared registry behavior");
+                            prop_assert!(actions.sends.is_empty());
+                            prop_assert!(actions.creates.is_empty());
+                            prop_assert!(matches!(actions.become_, Step::Continue));
                         }
                         Some(index) if expected[index].1 != recipient => {
-                            let matched = matches!(result, Err(RegistryError::StaleBinding { key: returned, recipient: returned_recipient, current }) if returned == key && returned_recipient == recipient && current == expected[index].1);
-                            prop_assert!(matched);
+                            let actions = result.expect("stale unbind must not fail shared registry behavior");
+                            prop_assert!(actions.sends.is_empty());
+                            prop_assert!(actions.creates.is_empty());
+                            prop_assert!(matches!(actions.become_, Step::Continue));
                         }
                         Some(index) => {
                             let actions = result.expect("the independent model removed this binding");
@@ -404,9 +405,12 @@ proptest! {
                     expected.retain(|candidate| *candidate != subscriber);
                 }
                 _ if expected.is_empty() => {
-                    let result = actual.receive(MailAddr(9), TopicMessage::Publish(value));
-                    let matched = matches!(result, Err(TopicError::NoSubscribers(returned)) if returned == value);
-                    prop_assert!(matched);
+                    let actions = actual
+                        .receive(MailAddr(9), TopicMessage::Publish(value))
+                        .expect("empty topic publish must not fail shared topic behavior");
+                    prop_assert!(actions.sends.is_empty());
+                    prop_assert!(actions.creates.is_empty());
+                    prop_assert!(matches!(actions.become_, Step::Continue));
                 }
                 _ => {
                     let actions = actual.receive(MailAddr(9), TopicMessage::Publish(value)).unwrap();

@@ -728,6 +728,7 @@ where
     ///
     /// A job that may run again is returned. Any other fails to its customer.
     fn interrupt(
+        &self,
         customer: KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>,
         bindings: &mut BindingTable<Key, Role>,
         actions: &mut KeyedActions<
@@ -744,7 +745,9 @@ where
     ) -> Option<KeyedJob<Job, Role, W, Key, Job, WorkerResult>> {
         let (customer, retained) = customer.exchange(());
         match Policy::interrupted(retained) {
-            Interrupted::Retry(payload) => Some(customer.exchange(payload).0),
+            Interrupted::Retry(payload) => {
+                Some(customer.retried(payload, self.clock.renewed_deadline()))
+            }
             Interrupted::Failed => {
                 let ReleasedCustomer { binding, route } = customer.customer.release(bindings);
                 actions
@@ -789,7 +792,7 @@ where
         KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let retry = interrupted
-            .and_then(|customer| Self::interrupt(customer, &mut operating.bindings, &mut actions));
+            .and_then(|customer| self.interrupt(customer, &mut operating.bindings, &mut actions));
         match self.recovery.decide(stop_kind(&stopped.outcome)) {
             WorkerRecoveryDecision::PrepareWorker(source) => {
                 if let Some(retry) = retry {

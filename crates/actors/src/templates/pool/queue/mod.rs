@@ -2309,7 +2309,7 @@ where
                     ));
             }
             Interrupted::Retry(payload) => {
-                let (customer, ()) = customer.exchange(payload);
+                let customer = customer.retried(payload, self.clock.renewed_deadline());
                 operating.backlog.requeue_front(
                     QueuedJob {
                         customer,

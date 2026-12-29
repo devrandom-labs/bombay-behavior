@@ -2334,6 +2334,18 @@ where
         shutdown: ProxyShutdown<W, P>,
         resolution: EstablishedShutdownResolved<W::Protocol>,
     ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        let shutdown = match shutdown.settle_predecessor(resolution.id()) {
+            Ok(shutdown) => {
+                return (
+                    StableProxy {
+                        state: ProxyState::ShuttingDown(shutdown),
+                        creations,
+                    },
+                    Actions::cont(),
+                );
+            }
+            Err(shutdown) => shutdown,
+        };
         match shutdown {
             ProxyShutdown::ReturningWorker(departure) => {
                 match departure.shutdown_resolved(resolution) {
@@ -2769,7 +2781,28 @@ where
                     }
                 }
             }
-            shutdown => {
+            ProxyShutdown::WaitingForCreation(WorkerStart { kind, phase }) => {
+                match Self::admit_pre_ready_stop(phase, stopped) {
+                    Ok(phase) => (
+                        StableProxy {
+                            state: ProxyState::ShuttingDown(ProxyShutdown::WaitingForCreation(
+                                WorkerStart { kind, phase },
+                            )),
+                            creations,
+                        },
+                        Actions::cont(),
+                    ),
+                    Err((phase, stopped)) => Self::unexpected_stop(
+                        creations,
+                        ProxyState::ShuttingDown(ProxyShutdown::WaitingForCreation(WorkerStart {
+                            kind,
+                            phase,
+                        })),
+                        stopped,
+                    ),
+                }
+            }
+            shutdown @ ProxyShutdown::WaitingForPredecessor { .. } => {
                 Self::unexpected_stop(creations, ProxyState::ShuttingDown(shutdown), stopped)
             }
         }

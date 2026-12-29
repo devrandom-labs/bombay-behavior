@@ -298,7 +298,8 @@ where
                     | ProxyStartingMember::DormantProxy { .. },
                 )
                 | RosterOwner::Online(_)
-                | RosterOwner::Empty(_)) => match owner.into_custody() {
+                | RosterOwner::Empty(_)
+                | RosterOwner::AwaitingRecovery(_)) => match owner.into_custody() {
                     Ok(custody) => live.push(custody),
                     Err(_) => unreachable!("every independent member owns a live proxy"),
                 },

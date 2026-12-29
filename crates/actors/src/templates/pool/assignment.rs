@@ -696,6 +696,18 @@ impl<Job, Customer> CustomerJob<Job, Customer> {
         }
     }
 
+    /// Queue the job again after its worker stopped, to wait until `expires_at`.
+    pub(in crate::templates) fn retried<Other>(
+        self,
+        payload: Other,
+        expires_at: Option<Instant>,
+    ) -> CustomerJob<Other, Customer> {
+        CustomerJob {
+            expires_at,
+            ..self.exchange(payload).0
+        }
+    }
+
     /// Put `payload` in place of the held one and return the latter.
     pub(in crate::templates) fn exchange<Other>(
         self,

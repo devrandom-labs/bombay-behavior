@@ -55,6 +55,15 @@ impl<P: Protocol> Clone for BoundedEndpoint<P> {
     }
 }
 
+/// Two endpoints are equal exactly when they share one mailbox.
+impl<P: Protocol> PartialEq for BoundedEndpoint<P> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.mailbox, &other.mailbox)
+    }
+}
+
+impl<P: Protocol> Eq for BoundedEndpoint<P> {}
+
 impl<P: Protocol> BoundedEndpoint<P> {
     fn mailbox(&self) -> MutexGuard<'_, BoundedMailbox<P::Msg>> {
         self.mailbox.lock().unwrap_or_else(PoisonError::into_inner)

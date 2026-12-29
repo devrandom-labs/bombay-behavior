@@ -9,6 +9,7 @@ use behavior::{
 use thiserror::Error;
 
 use crate::DeliveryRoute;
+use crate::diagnostic::{DiagnosticDisposition, DiagnosticIgnore, RejectionDiagnostics};
 
 /// The complete lookup result returned by [`Registry`].
 pub enum RegistryResult<K, D: Protocol> {
@@ -119,18 +120,21 @@ impl<K: core::fmt::Debug, D: Protocol> core::fmt::Debug for RegistryError<K, D> 
 /// State is a sequence of unique key/recipient bindings. Inputs are
 /// [`RegistryMessage`] values and lookup outputs are one typed
 /// [`behavior::Delivery`]. Initialization is empty. Duplicate bind, absent
-/// unbind, and stale unbind are explicit errors and leave state unchanged.
-/// Lookups never fail: absence is a factual [`RegistryResult::Missing`]. The
+/// unbind, and stale unbind leave state unchanged and never fail the registry,
+/// because one caller's mistake must not retire an actor that others share.
+/// Each such [`RegistryError`] is dropped unless [`Self::with_diagnostics`]
+/// selects where the complete rejection goes. Lookups never fail: absence is a factual [`RegistryResult::Missing`]. The
 /// actor does not terminate by policy. Ordering and conflict behavior are
 /// deliberate Bombay policy; endpoint generation and delivery are interpreted
 /// by Bombay Address and Communication.
-pub struct Registry<A, K, D, Route>
+pub struct Registry<A, K, D, Route, Diagnostics = DiagnosticIgnore>
 where
     A: Address,
     D: Protocol<Addr = A>,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = RegistryResult<K, D>>>,
 {
     bindings: Vec<(K, Recipient<D>)>,
+    diagnostics: Diagnostics,
     address: core::marker::PhantomData<fn() -> (A, Route)>,
 }
 
@@ -145,10 +149,31 @@ where
     pub const fn new() -> Self {
         Self {
             bindings: Vec::new(),
+            diagnostics: DiagnosticIgnore,
             address: core::marker::PhantomData,
         }
     }
 
+    /// Report every rejected mutation through `diagnostics`.
+    #[must_use]
+    pub fn with_diagnostics<Rejections>(
+        self,
+        diagnostics: DiagnosticDisposition<Rejections>,
+    ) -> Registry<A, K, D, Route, DiagnosticDisposition<Rejections>> {
+        Registry {
+            bindings: self.bindings,
+            diagnostics,
+            address: self.address,
+        }
+    }
+}
+
+impl<A, K, D, Route, Diagnostics> Registry<A, K, D, Route, Diagnostics>
+where
+    A: Address,
+    D: Protocol<Addr = A>,
+    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = RegistryResult<K, D>>>,
+{
     /// Current bindings in establishment order.
     #[must_use]
     pub fn bindings(&self) -> &[(K, Recipient<D>)] {
@@ -167,7 +192,7 @@ where
     }
 }
 
-impl<A, K, D, Route> BehaviorBase for Registry<A, K, D, Route>
+impl<A, K, D, Route, Diagnostics> BehaviorBase for Registry<A, K, D, Route, Diagnostics>
 where
     A: Address,
     D: Protocol<Addr = A>,
@@ -180,7 +205,7 @@ where
     }
 }
 
-impl<A, K, D, Route> behavior::Protocol for Registry<A, K, D, Route>
+impl<A, K, D, Route, Diagnostics> behavior::Protocol for Registry<A, K, D, Route, Diagnostics>
 where
     A: Address,
     D: Protocol<Addr = A>,
@@ -190,47 +215,51 @@ where
     type Msg = RegistryMessage<K, D, Route>;
 }
 
-impl<A, K, D, Route> Behavior for Registry<A, K, D, Route>
+impl<A, K, D, Route, Diagnostics> Behavior for Registry<A, K, D, Route, Diagnostics>
 where
     A: Address,
     K: Clone + Eq,
     D: Protocol<Addr = A>,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = RegistryResult<K, D>>>,
-    Route::Sends: behavior::SendsFor<User<A, RegistryMessage<K, D, Route>>>,
+    Diagnostics: RejectionDiagnostics<Route::Sends, RegistryError<K, D>>,
+    Diagnostics::Sends: behavior::SendsFor<User<A, RegistryMessage<K, D, Route>>>,
 {
     type Protocol = Self;
     type Event = User<A, behavior::BehaviorMessage<Self>>;
-    type Sends = Route::Sends;
+    type Sends = Diagnostics::Sends;
     type Ph = Never;
-    type Error = RegistryError<K, D>;
+    type Error = Never;
     type Birth = NoBirths;
 
     fn transition(&mut self, _: behavior::ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event.message {
+        Ok(match event.message {
             RegistryMessage::Bind { key, recipient } => {
                 if let Some((_, current)) = self.bindings.iter().find(|(bound, _)| *bound == key) {
-                    return Err(RegistryError::AlreadyBound {
+                    let rejection = RegistryError::AlreadyBound {
                         key,
                         recipient,
                         current: *current,
-                    });
+                    };
+                    return Ok(Actions::send(self.diagnostics.rejected(rejection)));
                 }
                 self.bindings.push((key, recipient));
-                Ok(Actions::cont())
+                Actions::cont()
             }
             RegistryMessage::Unbind { key, recipient } => {
                 let Some(index) = self.bindings.iter().position(|(bound, _)| *bound == key) else {
-                    return Err(RegistryError::NotBound { key, recipient });
+                    let rejection = RegistryError::NotBound { key, recipient };
+                    return Ok(Actions::send(self.diagnostics.rejected(rejection)));
                 };
                 if self.bindings[index].1 != recipient {
-                    return Err(RegistryError::StaleBinding {
+                    let rejection = RegistryError::StaleBinding {
                         key,
                         recipient,
                         current: self.bindings[index].1,
-                    });
+                    };
+                    return Ok(Actions::send(self.diagnostics.rejected(rejection)));
                 }
                 self.bindings.remove(index);
-                Ok(Actions::cont())
+                Actions::cont()
             }
             RegistryMessage::Lookup { key, reply_to } => {
                 let result = self
@@ -244,9 +273,9 @@ where
                             recipient: *recipient,
                         },
                     );
-                Ok(Actions::send(reply_to.deliver(result)))
+                Actions::send(Diagnostics::delivered(reply_to.deliver(result)))
             }
-        }
+        })
     }
 }
 
@@ -254,6 +283,7 @@ where
 mod tests {
     use super::*;
     use crate::Activate as _;
+    use crate::diagnostic::DiagnosticAction;
     use behavior::{MailAddr, Step};
 
     #[derive(PartialEq, Eq)]
@@ -299,7 +329,98 @@ mod tests {
     type TestRegistry = Registry<MailAddr, u8, Destination, Recipient<Reply>>;
 
     #[test]
-    fn mutations_are_atomic_and_stale_unbind_is_typed() {
+    fn wired_diagnostics_return_each_complete_rejection() {
+        let one = Recipient::<Destination>::global(MailAddr(1));
+        let two = Recipient::<Destination>::global(MailAddr(2));
+        let mut registry = TestRegistry::new()
+            .with_diagnostics(DiagnosticDisposition::terminate())
+            .initialize()
+            .unwrap()
+            .behavior;
+        for (message, expected) in [
+            (
+                RegistryMessage::Unbind {
+                    key: 4,
+                    recipient: one,
+                },
+                Some(RegistryError::NotBound {
+                    key: 4,
+                    recipient: one,
+                }),
+            ),
+            (
+                RegistryMessage::Bind {
+                    key: 4,
+                    recipient: one,
+                },
+                None,
+            ),
+            (
+                RegistryMessage::Bind {
+                    key: 4,
+                    recipient: two,
+                },
+                Some(RegistryError::AlreadyBound {
+                    key: 4,
+                    recipient: two,
+                    current: one,
+                }),
+            ),
+            (
+                RegistryMessage::Unbind {
+                    key: 4,
+                    recipient: two,
+                },
+                Some(RegistryError::StaleBinding {
+                    key: 4,
+                    recipient: two,
+                    current: one,
+                }),
+            ),
+        ] {
+            let actions = registry.receive(MailAddr(9), message).unwrap();
+            assert!(actions.sends.deliveries.is_empty());
+            assert!(actions.creates.is_empty());
+            assert_eq!(actions.become_, Step::Continue);
+            let rejections: Vec<_> = actions
+                .sends
+                .diagnostics
+                .into_requests()
+                .into_iter()
+                .map(|action| match action {
+                    DiagnosticAction::Terminal { diagnostic } => diagnostic,
+                    DiagnosticAction::Deliver { route, .. } => match route {},
+                })
+                .collect();
+            assert!(rejections == Vec::from_iter(expected));
+        }
+        assert!(registry.definition().bindings() == [(4, one)]);
+
+        let reply = Recipient::<Reply>::global(MailAddr(8));
+        let found = registry
+            .receive(
+                MailAddr(9),
+                RegistryMessage::Lookup {
+                    key: 4,
+                    reply_to: reply,
+                },
+            )
+            .unwrap();
+        assert!(found.sends.diagnostics.is_empty());
+        assert!(
+            found.sends.deliveries
+                == [Delivery::new(
+                    reply,
+                    RegistryResult::Found {
+                        key: 4,
+                        recipient: one,
+                    },
+                )]
+        );
+    }
+
+    #[test]
+    fn rejected_mutations_leave_the_registry_unchanged() {
         let one = Recipient::<Destination>::global(MailAddr(1));
         let two = Recipient::<Destination>::global(MailAddr(2));
         let mut registry = (TestRegistry::new()).initialize().unwrap().behavior;
@@ -317,34 +438,26 @@ mod tests {
         assert!(bound.creates.is_empty());
         assert!(matches!(bound.become_, Step::Continue));
 
-        let rejection = registry.receive(
-            MailAddr(9),
+        for rejected in [
             RegistryMessage::Bind {
                 key: 4,
                 recipient: two,
             },
-        );
-        assert!(matches!(
-            rejection,
-            Err(RegistryError::AlreadyBound { key: 4, recipient, current })
-                if recipient == two && current == one
-        ));
-        let rejection = registry.receive(
-            MailAddr(9),
             RegistryMessage::Unbind {
                 key: 4,
                 recipient: two,
             },
-        );
-        assert!(matches!(
-            rejection,
-            Err(RegistryError::StaleBinding {
-                key: 4,
-                recipient,
-                current,
-            }) if recipient == two && current == one
-        ));
-        assert!(registry.definition().bindings() == [(4, one)]);
+            RegistryMessage::Unbind {
+                key: 5,
+                recipient: one,
+            },
+        ] {
+            let actions = registry.receive(MailAddr(9), rejected).unwrap();
+            assert!(actions.sends.is_empty());
+            assert!(actions.creates.is_empty());
+            assert_eq!(actions.become_, Step::Continue);
+            assert!(registry.definition().bindings() == [(4, one)]);
+        }
 
         let unbound = registry
             .receive(

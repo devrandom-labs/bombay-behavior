@@ -4,9 +4,9 @@ use core::marker::PhantomData;
 
 use behavior::{
     Actions, Address, Behavior, BirthMode, ChildChoice, ChildHead, ChildOccurrenceMember,
-    ChildOccurrenceProduct, ChildOccurrenceShape, ChildOccurrences, ChildTail, CreationId,
-    CreationKind, EventLayer, InterpreterRequests, Never, ResolveChildOccurrence, SendEffects,
-    SendLayer, Step,
+    ChildOccurrenceProduct, ChildOccurrenceShape, ChildOccurrences, ChildTail, CreateChild,
+    CreationId, CreationKind, Creations, EventLayer, InterpreterRequests, Never,
+    ResolveChildOccurrence, SendEffects, SendLayer, Step,
 };
 
 use super::shutdown_coordinator::heterogeneous;
@@ -32,7 +32,7 @@ pub enum ChildCreationExpectation {
     },
     /// A successful result has already established this child route.
     Established { creation: CreationId },
-    /// Every required route was established and the plan was already reported.
+    /// Every observed creation settled and the current plan was reported.
     PlanReported,
 }
 
@@ -42,7 +42,7 @@ pub enum ChildShutdownPlanError<E, A: Address> {
     /// The application rejected its own transition.
     #[error("application behavior rejected the transition")]
     Behavior(#[source] E),
-    /// More than one creation was emitted for a role that denotes one child.
+    /// Initialization emitted more than one creation for one declared role.
     #[error("more than one configured creation was emitted for child position {position}")]
     DuplicateCreation { position: usize },
     /// Initialization did not stage the child declared by this role.
@@ -77,8 +77,7 @@ mod tests {
     use crate::{Activate as _, ShutdownCoordinatorError, StopOnShutdown};
     use behavior::{
         BehaviorActed, BehaviorBase, Births, ChildOccurrence, ChildRole, Children, CreateChild,
-        CreationSequence, Creations, DeclaredChildOccurrence, Here, Inside, MailAddr, NoBirths,
-        NoSends, User,
+        CreationSequence, DeclaredChildOccurrence, Here, Inside, MailAddr, NoBirths, NoSends, User,
     };
 
     struct Store;
@@ -159,6 +158,12 @@ mod tests {
         },
     }
 
+    /// Ask the running application to create one more store.
+    struct StoreCreation {
+        creation: CreationId,
+        kind: CreationKind,
+    }
+
     struct Application(InitialChildren);
 
     impl Application {
@@ -185,7 +190,7 @@ mod tests {
     }
     impl Protocol for Application {
         type Addr = MailAddr;
-        type Msg = Never;
+        type Msg = StoreCreation;
     }
 
     impl BehaviorBase for Application {
@@ -216,7 +221,7 @@ mod tests {
 
     impl Behavior for Application {
         type Protocol = Self;
-        type Event = User<MailAddr, Never>;
+        type Event = User<MailAddr, StoreCreation>;
         type Sends = NoSends;
         type Ph = Never;
         type Error = Never;
@@ -255,7 +260,142 @@ mod tests {
             _: behavior::ActiveTurn,
             event: Self::Event,
         ) -> BehaviorActed<Self> {
-            match event.message {}
+            let StoreCreation { creation, kind } = event.message;
+            let store = ChildChoice::Tail(ChildChoice::Head(StopOnShutdown::new(Store)));
+            Ok(Actions::create(Creations::one(match kind {
+                CreationKind::Birth => CreateChild::birth(creation, store),
+                CreationKind::Replacement { previous } => {
+                    CreateChild::replacement(creation, previous, store)
+                }
+            })))
+        }
+    }
+
+    /// Create one store after the initial plan and return the reported phases.
+    fn phases_after_store_creation(
+        children: ApplicationChildren,
+        kind: CreationKind,
+        resolved: CreationResolved<MailAddr>,
+    ) -> Result<Option<Vec<Vec<CreationId>>>, ChildShutdownPlanError<Never, MailAddr>> {
+        let mut active = shutdown_after_children(Application::complete(children))
+            .shutdown_phase(StoreRole)
+            .shutdown_phase(GatewayRole)
+            .finish()
+            .initialize()
+            .unwrap()
+            .behavior;
+        let first = active
+            .on_path::<_, Inside<Inside<Here>>>(CreationResolved::birth(
+                children.store,
+                MailAddr(101),
+            ))
+            .unwrap();
+        assert!(first.sends.inner.inner.inner.owned.as_slice().is_empty());
+        let complete = active
+            .on_path::<_, Inside<Here>>(CreationResolved::birth(children.gateway, MailAddr(102)))
+            .unwrap();
+        assert_eq!(complete.sends.inner.inner.inner.owned.len(), 1);
+
+        let creation = children.alternate_store;
+        let created = active
+            .receive(MailAddr(1), StoreCreation { creation, kind })
+            .unwrap();
+        assert_eq!(created.creates.len(), 1);
+        let observations = created.sends.inner.inner.owned.as_slice();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].creation, creation);
+
+        let settled = active
+            .on_path::<_, Inside<Inside<Here>>>(resolved)
+            .map_err(|error| match error {
+                ShutdownCoordinatorError::Behavior(error) => error,
+                error => panic!("the plan itself must decide: {error:?}"),
+            })?;
+        Ok(settled
+            .sends
+            .inner
+            .inner
+            .inner
+            .owned
+            .into_requests()
+            .pop()
+            .map(|report| {
+                report
+                    .plan()
+                    .phases()
+                    .iter()
+                    .map(|phase| {
+                        phase
+                            .iter()
+                            .map(heterogeneous::Selection::creation)
+                            .collect()
+                    })
+                    .collect()
+            }))
+    }
+
+    #[test]
+    fn a_later_child_joins_its_role_and_a_replacement_takes_its_place() {
+        let children = ApplicationChildren::issue();
+        let ApplicationChildren {
+            store,
+            gateway,
+            alternate_store,
+        } = children;
+        let born = CreationResolved::birth(alternate_store, MailAddr(103));
+        assert_eq!(
+            phases_after_store_creation(children, CreationKind::Birth, born),
+            Ok(Some(vec![vec![store, alternate_store], vec![gateway]]))
+        );
+        for resolved in [
+            CreationResolved::replacement(alternate_store, store, MailAddr(103)),
+            born,
+        ] {
+            assert_eq!(
+                phases_after_store_creation(children, CreationKind::replacement(store), resolved),
+                Ok(Some(vec![vec![alternate_store], vec![gateway]]))
+            );
+        }
+    }
+
+    #[test]
+    fn a_replacement_of_another_child_is_returned() {
+        let children = ApplicationChildren::issue();
+        let kind = CreationKind::replacement(children.store);
+        let observed = CreationResolved::replacement(
+            children.alternate_store,
+            children.gateway,
+            MailAddr(103),
+        );
+        assert_eq!(
+            phases_after_store_creation(children, kind, observed),
+            Err(ChildShutdownPlanError::UnexpectedCreationResult {
+                position: 1,
+                expected: ChildCreationExpectation::Awaiting {
+                    creation: children.alternate_store,
+                    kind,
+                },
+                observed,
+            })
+        );
+    }
+
+    #[test]
+    fn a_rejected_later_creation_keeps_the_reported_plan() {
+        let children = ApplicationChildren::issue();
+        for kind in [
+            CreationKind::Birth,
+            CreationKind::replacement(children.store),
+        ] {
+            let rejected = CreationResolved::rejected(
+                children.alternate_store,
+                kind,
+                behavior::CreationRejection::EnvironmentFailed,
+            );
+            assert_eq!(
+                phases_after_store_creation(children, kind, rejected),
+                Ok(None)
+            );
         }
     }
 
@@ -692,7 +832,10 @@ where
     where
         ChildShutdownPlan<B, Phases>: Behavior<Protocol = B::Protocol>,
     {
-        HeterogeneousShutdownCoordinator::awaiting_plan(ChildShutdownPlan::new(self.application))
+        HeterogeneousShutdownCoordinator::over_children(
+            ChildShutdownPlan::new(self.application),
+            ChildShutdownPlan::accept_child_stop,
+        )
     }
 }
 
@@ -808,33 +951,82 @@ impl<Position: PositionNumber> PositionNumber for ChildTail<Position> {
     const INDEX: usize = Position::INDEX + 1;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChildStatus {
-    NotRequested,
-    Awaiting {
-        creation: CreationId,
-        kind: CreationKind,
-    },
-    Established {
-        creation: CreationId,
-    },
+/// Whether a role ever owned a child, which outlives each of its children.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RoleEstablishment {
+    #[default]
+    Pending,
+    Established,
 }
 
-impl ChildStatus {
-    fn expectation(self) -> ChildCreationExpectation {
-        match self {
-            Self::NotRequested => ChildCreationExpectation::NotRequested,
-            Self::Awaiting { creation, kind } => {
-                ChildCreationExpectation::Awaiting { creation, kind }
+/// The live children one declared role created and has not replaced.
+#[derive(Clone, Default)]
+struct RoleChildren {
+    establishment: RoleEstablishment,
+    established: Vec<CreationId>,
+    /// Observed creations whose committed results have not arrived.
+    awaiting: Vec<(CreationId, CreationKind)>,
+    /// Awaited children that already stopped.
+    early_exits: Vec<CreationId>,
+}
+
+impl RoleChildren {
+    /// Forget a child that stopped, or return nothing if it is not this role's.
+    fn accept_stop(&mut self, child: CreationId) -> Option<CreationId> {
+        if let Some(position) = self.established.iter().position(|live| *live == child) {
+            return Some(self.established.remove(position));
+        }
+        self.awaiting
+            .iter()
+            .any(|(awaited, _)| *awaited == child && !self.early_exits.contains(&child))
+            .then(|| {
+                self.early_exits.push(child);
+                child
+            })
+    }
+
+    /// Settle one awaited creation, whose child may already have stopped.
+    fn establish(&mut self, child: CreationId) {
+        self.establishment = RoleEstablishment::Established;
+        match self.early_exits.iter().position(|exit| *exit == child) {
+            Some(position) => {
+                self.early_exits.remove(position);
             }
-            Self::Established { creation } => ChildCreationExpectation::Established { creation },
+            None => self.established.push(child),
         }
     }
 }
 
 enum Planning {
-    Collecting(Vec<ChildStatus>),
-    Reported,
+    Collecting(Vec<RoleChildren>),
+    /// The current plan names every live child of every role.
+    Reported(Vec<RoleChildren>),
+}
+
+impl Planning {
+    fn roles_mut(&mut self) -> &mut Vec<RoleChildren> {
+        match self {
+            Self::Collecting(roles) | Self::Reported(roles) => roles,
+        }
+    }
+
+    fn expectation(&self, position: usize) -> ChildCreationExpectation {
+        let (roles, settled) = match self {
+            Self::Collecting(roles) => (roles, None),
+            Self::Reported(roles) => (roles, Some(ChildCreationExpectation::PlanReported)),
+        };
+        let Some(role) = roles.get(position) else {
+            return ChildCreationExpectation::UnknownPosition;
+        };
+        match (role.awaiting.first(), settled, role.established.last()) {
+            (Some(&(creation, kind)), _, _) => {
+                ChildCreationExpectation::Awaiting { creation, kind }
+            }
+            (None, Some(reported), _) => reported,
+            (None, None, Some(&creation)) => ChildCreationExpectation::Established { creation },
+            (None, None, None) => ChildCreationExpectation::NotRequested,
+        }
+    }
 }
 
 enum PlannedEvent<E, A: Address> {
@@ -846,7 +1038,16 @@ enum PlannedEvent<E, A: Address> {
 }
 
 /// Internal application composition that observes child creations and reports
-/// one existing heterogeneous shutdown plan to its outer coordinator.
+/// its heterogeneous shutdown plan to its outer coordinator.
+///
+/// The first plan follows the last required initial birth. Every child the
+/// application creates later joins its role's phase in an updated plan, and an
+/// established replacement takes the place of the child it supersedes. A
+/// rejected later creation established no child and changes no plan.
+///
+/// Its coordinator reports each child stop, which removes the child from its
+/// role. A role whose children all stopped keeps an empty phase, so later births
+/// still join it.
 pub struct ChildShutdownPlan<B: Behavior, Phases> {
     application: B,
     planning: Planning,
@@ -860,6 +1061,14 @@ impl<B: Behavior, Phases> ChildShutdownPlan<B, Phases> {
             planning: Planning::Collecting(Vec::new()),
             phases: PhantomData,
         }
+    }
+
+    /// Forget a child that stopped, or return nothing if no role owns it.
+    fn accept_child_stop(&mut self, child: CreationId) -> Option<CreationId> {
+        self.planning
+            .roles_mut()
+            .iter_mut()
+            .find_map(|role| role.accept_stop(child))
     }
 }
 
@@ -1043,13 +1252,13 @@ where
 
 trait BuildShutdownPlan<B: Behavior, Targets> {
     fn build(
-        children: &[ChildStatus],
+        children: &[RoleChildren],
     ) -> Result<Vec<Vec<Targets>>, ChildShutdownPlanError<B::Error, behavior::BehaviorAddr<B>>>;
 }
 
 impl<B: Behavior, Targets> BuildShutdownPlan<B, Targets> for NoPhases {
     fn build(
-        _: &[ChildStatus],
+        _: &[RoleChildren],
     ) -> Result<Vec<Vec<Targets>>, ChildShutdownPlanError<B::Error, behavior::BehaviorAddr<B>>>
     {
         Ok(Vec::new())
@@ -1070,15 +1279,23 @@ where
     Earlier: BuildShutdownPlan<B, Targets>,
 {
     fn build(
-        children: &[ChildStatus],
+        children: &[RoleChildren],
     ) -> Result<Vec<Vec<Targets>>, ChildShutdownPlanError<B::Error, behavior::BehaviorAddr<B>>>
     {
         let mut phases = Earlier::build(children)?;
         let position = <<B as ResolveChildOccurrence<Role>>::Position as PositionNumber>::INDEX;
-        let Some(ChildStatus::Established { creation }) = children.get(position) else {
+        let Some(role) = children
+            .get(position)
+            .filter(|role| role.establishment == RoleEstablishment::Established)
+        else {
             return Err(ChildShutdownPlanError::ChildNotEstablished { position });
         };
-        phases.push(vec![Targets::shutdown_target_at(*creation)]);
+        phases.push(
+            role.established
+                .iter()
+                .map(|creation| Targets::shutdown_target_at(*creation))
+                .collect(),
+        );
         Ok(phases)
     }
 }
@@ -1163,53 +1380,71 @@ where
             let phases = Phases::build(&[])?;
             let plan = HeterogeneousShutdownPlan::new(phases)
                 .map_err(ChildShutdownPlanError::InvalidPlan)?;
-            self.planning = Planning::Reported;
+            self.planning = Planning::Reported(Vec::new());
             InterpreterRequests::one(crate::ReportShutdownPlan::new(plan))
         } else {
             InterpreterRequests::empty()
         };
         let base = SendLayer::new(reports, sends);
         let mut planned = Shape::empty_sends(base);
-        let mut requested = Vec::new();
-        for creation in &creates {
-            Shape::observe(
-                creation.child(),
-                creation.id(),
-                creation.kind(),
-                &mut planned,
-                &mut requested,
-            );
-        }
+        let requested = Self::observe_creations(&creates, &mut planned);
         if Shape::COUNT != 0 {
-            let mut next = vec![ChildStatus::NotRequested; Shape::COUNT];
+            let mut roles = vec![RoleChildren::default(); Shape::COUNT];
             for (position, creation, kind) in requested {
-                let Some(state) = next.get_mut(position) else {
+                let Some(role) = roles
+                    .get_mut(position)
+                    .filter(|role| role.awaiting.is_empty())
+                else {
                     return Err(ChildShutdownPlanError::DuplicateCreation { position });
                 };
-                if !matches!(state, ChildStatus::NotRequested) {
-                    return Err(ChildShutdownPlanError::DuplicateCreation { position });
-                }
-                *state = ChildStatus::Awaiting { creation, kind };
+                role.awaiting.push((creation, kind));
             }
-            if let Some(position) = next
-                .iter()
-                .position(|child| matches!(child, ChildStatus::NotRequested))
-            {
+            if let Some(position) = roles.iter().position(|role| role.awaiting.is_empty()) {
                 return Err(ChildShutdownPlanError::MissingCreation { position });
             }
-            self.planning = Planning::Collecting(next);
+            self.planning = Planning::Collecting(roles);
         }
         Ok(Actions::new(planned, creates, become_))
     }
 
-    fn wrap_transition(&self, actions: Actions<A, Ph, Sends, Br>) -> Actions<A, Ph, Planned, Br> {
+    /// Request the committed result of each creation in one application turn.
+    fn observe_creations(
+        creates: &Creations<CreateChild<A, Node>>,
+        planned: &mut Planned,
+    ) -> Vec<(usize, CreationId, CreationKind)> {
+        let mut requested = Vec::new();
+        for creation in creates {
+            Shape::observe(
+                creation.child(),
+                creation.id(),
+                creation.kind(),
+                planned,
+                &mut requested,
+            );
+        }
+        requested
+    }
+
+    fn wrap_transition(
+        &mut self,
+        actions: Actions<A, Ph, Sends, Br>,
+    ) -> Actions<A, Ph, Planned, Br> {
         let Actions {
             sends,
             creates,
             become_,
         } = actions;
-        let base = SendLayer::new(InterpreterRequests::empty(), sends);
-        Actions::new(Shape::empty_sends(base), creates, become_)
+        let mut planned = Shape::empty_sends(SendLayer::new(InterpreterRequests::empty(), sends));
+        let requested = Self::observe_creations(&creates, &mut planned);
+        for (position, role) in self.planning.roles_mut().iter_mut().enumerate() {
+            role.awaiting.extend(
+                requested
+                    .iter()
+                    .filter(|(observed, _, _)| *observed == position)
+                    .map(|(_, creation, kind)| (*creation, *kind)),
+            );
+        }
+        Actions::new(planned, creates, become_)
     }
 
     fn creation_resolved(
@@ -1217,61 +1452,63 @@ where
         position: usize,
         result: CreationResolved<A>,
     ) -> Result<Actions<A, Ph, Planned, Br>, ChildShutdownPlanError<B::Error, A>> {
-        let Planning::Collecting(children) = &self.planning else {
+        let roles = self.planning.roles_mut();
+        // The observation request names only the creation, so a plain birth may
+        // answer a requested replacement. Any predecessor it names must match.
+        let Some((role, awaited, requested)) = roles.get(position).and_then(|role| {
+            let awaited = role.awaiting.iter().position(|(creation, kind)| {
+                *creation == result.creation
+                    && (result.kind == *kind || result.kind == CreationKind::Birth)
+            })?;
+            let (_, requested) = *role.awaiting.get(awaited)?;
+            Some((role, awaited, requested))
+        }) else {
             return Err(ChildShutdownPlanError::UnexpectedCreationResult {
                 position,
-                expected: ChildCreationExpectation::PlanReported,
+                expected: self.planning.expectation(position),
                 observed: result,
             });
         };
-        let Some(state) = children.get(position).copied() else {
-            return Err(ChildShutdownPlanError::UnexpectedCreationResult {
-                position,
-                expected: ChildCreationExpectation::UnknownPosition,
-                observed: result,
-            });
-        };
-        let ChildStatus::Awaiting { creation, kind } = state else {
-            return Err(ChildShutdownPlanError::UnexpectedCreationResult {
-                position,
-                expected: state.expectation(),
-                observed: result,
-            });
-        };
-        if result.creation != creation || result.kind != kind {
-            return Err(ChildShutdownPlanError::UnexpectedCreationResult {
-                position,
-                expected: ChildCreationExpectation::Awaiting { creation, kind },
-                observed: result,
-            });
-        }
-        let established = match result.result {
-            Ok(_) => ChildStatus::Established { creation },
-            Err(_) => {
+        let mut role = role.clone();
+        role.awaiting.remove(awaited);
+        match (result.result, requested) {
+            (Ok(_), CreationKind::Birth) => role.establish(result.creation),
+            (Ok(_), CreationKind::Replacement { previous }) => {
+                role.established.retain(|child| *child != previous);
+                role.establish(result.creation);
+            }
+            (Err(_), _)
+                if role.establishment == RoleEstablishment::Pending && role.awaiting.is_empty() =>
+            {
                 return Err(ChildShutdownPlanError::CreationRejected {
                     position,
                     observed: result,
                 });
             }
-        };
-        let mut next = children.clone();
-        next[position] = established;
-        if !next
+            (Err(_), _) => {
+                role.early_exits.retain(|exit| *exit != result.creation);
+                roles[position] = role;
+                return Ok(Actions::cont());
+            }
+        }
+        let mut next = roles.clone();
+        next[position] = role;
+        if next
             .iter()
-            .all(|child| matches!(child, ChildStatus::Established { .. }))
+            .any(|role| role.establishment == RoleEstablishment::Pending)
         {
             self.planning = Planning::Collecting(next);
             return Ok(Actions::cont());
         }
         let phases = Phases::build(&next)?;
-        let plan =
-            HeterogeneousShutdownPlan::new(phases).map_err(ChildShutdownPlanError::InvalidPlan)?;
+        let plan = HeterogeneousShutdownPlan::of_live_children(phases)
+            .map_err(ChildShutdownPlanError::InvalidPlan)?;
         let base = SendLayer::new(
             InterpreterRequests::one(crate::ReportShutdownPlan::new(plan)),
             B::Sends::empty(),
         );
         let sends = Shape::empty_sends(base);
-        self.planning = Planning::Reported;
+        self.planning = Planning::Reported(next);
         Ok(Actions::new(
             sends,
             behavior::Creations::empty(),

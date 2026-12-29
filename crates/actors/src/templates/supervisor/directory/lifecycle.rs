@@ -25,6 +25,8 @@ pub enum EntryRetirement {
     Stop,
     /// Global supervisor shutdown drained or proved absent this entry.
     Shutdown,
+    /// The stable proxy stopped although nothing had asked it to.
+    ProxyStopped,
 }
 
 /// Exact reason an admitted keyed-service stop could not complete normally.
@@ -92,6 +94,8 @@ pub enum WorkerChangeInterruption {
     },
     /// Supervisor shutdown interrupted the named worker-change kind.
     SupervisorShutdown { change: WorkerChange },
+    /// The stable proxy stopped before it finished the named worker change.
+    ProxyStopped { change: WorkerChange },
 }
 
 /// Complete worker-custody result of one cancelled management operation.

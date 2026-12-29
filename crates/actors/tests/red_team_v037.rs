@@ -84,7 +84,7 @@ impl Address for SimAddr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SimEndpoint {
     addr: SimAddr,
-    incarnation: u64,
+    epoch: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,13 +149,10 @@ fn logical_recipient<M>(id: u64) -> Recipient<MessageProtocol<SimAddr, M>> {
     Recipient::global(SimAddr(id))
 }
 
-fn exact_recipient<M>(
-    id: u64,
-    incarnation: u64,
-) -> EstablishedRecipient<MessageProtocol<SimAddr, M>> {
+fn exact_recipient<M>(id: u64, epoch: u64) -> EstablishedRecipient<MessageProtocol<SimAddr, M>> {
     EstablishedRecipient::issued(SimEndpoint {
         addr: SimAddr(id),
-        incarnation,
+        epoch,
     })
 }
 
@@ -176,6 +173,12 @@ enum OfferDisposition {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelRouteKind {
+    Logical,
+    Established(u64),
+}
+
 #[derive(Clone, Debug)]
 enum PubSubOp {
     SubscribeLogical {
@@ -185,7 +188,7 @@ enum PubSubOp {
     SubscribeExact {
         topic: u16,
         sub: u64,
-        incarnation: u64,
+        epoch: u64,
     },
     Unsubscribe {
         topic: u16,
@@ -210,7 +213,7 @@ enum PubSubOp {
 #[derive(Clone, Debug)]
 struct ModelSubEntry {
     addr: SimAddr,
-    is_exact: bool,
+    route_kind: ModelRouteKind,
     subscribed_at_pub_id: u64,
     next_ordinal: u64,
     consecutive_full: u32,
@@ -257,7 +260,7 @@ impl PubSubReferenceModel {
         &mut self,
         topic: u16,
         addr: SimAddr,
-        is_exact: bool,
+        route_kind: ModelRouteKind,
     ) -> (PubSubOutcome<u16, u32>, bool) {
         if let Some(subs) = self.topics.get(&topic) {
             if subs.iter().any(|s| s.addr == addr) {
@@ -289,14 +292,14 @@ impl PubSubReferenceModel {
         let since_pub = self.next_pub_id;
         self.topics.get_mut(&topic).unwrap().push(ModelSubEntry {
             addr,
-            is_exact,
+            route_kind,
             subscribed_at_pub_id: since_pub,
             next_ordinal: 1,
             consecutive_full: 0,
         });
 
         let mut expect_logical_observe = false;
-        if !is_exact {
+        if route_kind == ModelRouteKind::Logical {
             let count = self.logical_watch_count.entry(addr).or_insert(0);
             if *count == 0 {
                 expect_logical_observe = true;
@@ -311,7 +314,7 @@ impl PubSubReferenceModel {
         if let Some(subs) = self.topics.get_mut(&topic) {
             if let Some(pos) = subs.iter().position(|s| s.addr == addr) {
                 let removed = subs.remove(pos);
-                if !removed.is_exact {
+                if removed.route_kind == ModelRouteKind::Logical {
                     if let Some(c) = self.logical_watch_count.get_mut(&addr) {
                         *c -= 1;
                         if *c == 0 {
@@ -365,7 +368,45 @@ impl PubSubReferenceModel {
         )
     }
 
-    fn prune_subscriber(
+    fn prune_route(
+        &mut self,
+        addr: SimAddr,
+        route_kind: ModelRouteKind,
+        reason: PruneReason,
+    ) -> Vec<PubSubLifecycle<u16, SimAddr>> {
+        let mut found = false;
+        let topics_snapshot = self.topic_order.clone();
+        for t in topics_snapshot {
+            if let Some(subs) = self.topics.get_mut(&t) {
+                if let Some(pos) = subs
+                    .iter()
+                    .position(|s| s.addr == addr && s.route_kind == route_kind)
+                {
+                    let removed = subs.remove(pos);
+                    found = true;
+                    if removed.route_kind == ModelRouteKind::Logical {
+                        if let Some(c) = self.logical_watch_count.get_mut(&addr) {
+                            *c = c.saturating_sub(1);
+                            if *c == 0 {
+                                self.logical_watch_count.remove(&addr);
+                            }
+                        }
+                    }
+                }
+            }
+            self.remove_empty_topic(t);
+        }
+        if found {
+            vec![PubSubLifecycle::Pruned {
+                subscriber: addr,
+                reason,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn prune_all_at_address(
         &mut self,
         addr: SimAddr,
         reason: PruneReason,
@@ -377,7 +418,7 @@ impl PubSubReferenceModel {
                 if let Some(pos) = subs.iter().position(|s| s.addr == addr) {
                     let removed = subs.remove(pos);
                     found = true;
-                    if !removed.is_exact {
+                    if removed.route_kind == ModelRouteKind::Logical {
                         if let Some(c) = self.logical_watch_count.get_mut(&addr) {
                             *c = c.saturating_sub(1);
                             if *c == 0 {
@@ -433,7 +474,7 @@ impl PubSubReferenceModel {
                             if let Some(subs) = self.topics.get_mut(&tag.topic) {
                                 if let Some(pos) = subs.iter().position(|s| s.addr == addr) {
                                     let removed = subs.remove(pos);
-                                    if !removed.is_exact {
+                                    if removed.route_kind == ModelRouteKind::Logical {
                                         if let Some(c) = self.logical_watch_count.get_mut(&addr) {
                                             *c = c.saturating_sub(1);
                                             if *c == 0 {
@@ -460,7 +501,8 @@ impl PubSubReferenceModel {
                         .and_then(|subs| subs.iter().find(|s| s.addr == addr))
                         .is_some_and(|s| tag.publication.get() >= s.subscribed_at_pub_id);
                     if is_current {
-                        lifecycle.extend(self.prune_subscriber(addr, PruneReason::ClosedRecipient));
+                        lifecycle
+                            .extend(self.prune_all_at_address(addr, PruneReason::ClosedRecipient));
                     }
                 }
                 Err(OfferRejection::UnknownAddress) => {
@@ -470,7 +512,8 @@ impl PubSubReferenceModel {
                         .and_then(|subs| subs.iter().find(|s| s.addr == addr))
                         .is_some_and(|s| tag.publication.get() >= s.subscribed_at_pub_id);
                     if is_current {
-                        lifecycle.extend(self.prune_subscriber(addr, PruneReason::UnknownAddress));
+                        lifecycle
+                            .extend(self.prune_all_at_address(addr, PruneReason::UnknownAddress));
                     }
                 }
             }
@@ -505,7 +548,7 @@ fn pubsub_strategy() -> impl Strategy<Value = (PubSubLimits, Vec<PubSubOp>)> {
 
     let op_strat = prop_oneof![
         3 => (0u16..6, 1u64..7).prop_map(|(topic, sub)| PubSubOp::SubscribeLogical { topic, sub }),
-        2 => (0u16..6, 1u64..7, 1u64..4).prop_map(|(topic, sub, incarnation)| PubSubOp::SubscribeExact { topic, sub, incarnation }),
+        2 => (0u16..6, 1u64..7, 1u64..4).prop_map(|(topic, sub, epoch)| PubSubOp::SubscribeExact { topic, sub, epoch }),
         2 => (0u16..6, 1u64..7).prop_map(|(topic, sub)| PubSubOp::Unsubscribe { topic, sub }),
         4 => (0u16..6, 0u32..1000).prop_map(|(topic, value)| PubSubOp::Publish { topic, value }),
         4 => (any::<bool>(), prop::collection::vec(disp_strat, 1..=6))
@@ -575,7 +618,7 @@ proptest! {
 
         let mut model = PubSubReferenceModel::new(limits);
         let mut pending_offers: VecDeque<Offers<SubProto, OfferedPublication<u16>>> = VecDeque::new();
-        let mut exact_rels: BTreeMap<SimAddr, Vec<behavior_actors::ObservationRelationship<SubProto>>> =
+        let mut exact_rels: BTreeMap<SimAddr, Vec<(u64, behavior_actors::ObservationRelationship<SubProto>)>> =
             BTreeMap::new();
         let now = Instant::now();
 
@@ -595,7 +638,8 @@ proptest! {
                         )
                         .expect("infallible");
 
-                    let (expected_outcome, _expect_obs) = model.subscribe(topic, addr, false);
+                    let (expected_outcome, _expect_obs) =
+                        model.subscribe(topic, addr, ModelRouteKind::Logical);
                     prop_assert_eq!(acted.sends.outcomes.len(), 1);
                     prop_assert_eq!(&acted.sends.outcomes[0].message, &expected_outcome);
                     prop_assert_eq!(acted.become_, Step::Continue);
@@ -609,11 +653,11 @@ proptest! {
                         model.live_subscribers(topic)
                     );
                 }
-                PubSubOp::SubscribeExact { topic, sub, incarnation } => {
+                PubSubOp::SubscribeExact { topic, sub, epoch } => {
                     let addr = SimAddr(sub);
                     let route = ReplyRoute::established(exact_recipient::<Publication<u16, u32>>(
                         sub,
-                        incarnation,
+                        epoch,
                     ));
                     let acted = hub
                         .receive(
@@ -626,7 +670,8 @@ proptest! {
                         )
                         .expect("infallible");
 
-                    let (expected_outcome, _) = model.subscribe(topic, addr, true);
+                    let (expected_outcome, _) =
+                        model.subscribe(topic, addr, ModelRouteKind::Established(epoch));
                     prop_assert_eq!(acted.sends.outcomes.len(), 1);
                     prop_assert_eq!(&acted.sends.outcomes[0].message, &expected_outcome);
                     prop_assert_eq!(acted.become_, Step::Continue);
@@ -640,7 +685,7 @@ proptest! {
                             ))
                             .expect("infallible");
                         prop_assert!(started_acted.sends.lifecycle.is_empty());
-                        exact_rels.entry(addr).or_default().push(rel);
+                        exact_rels.entry(addr).or_default().push((epoch, rel));
                     }
 
                     prop_assert_eq!(
@@ -667,7 +712,7 @@ proptest! {
                     for cancel_req in acted.sends.subscriber_releases.into_requests() {
                         let cid = cancel_req.id();
                         if let Some(rels) = exact_rels.get_mut(&addr) {
-                            rels.retain(|r| r.id() != cid);
+                            rels.retain(|(_, r)| r.id() != cid);
                         }
                     }
                     let (expected_outcome, _) = model.unsubscribe(topic, addr);
@@ -744,7 +789,7 @@ proptest! {
                         for cancel_req in acted.sends.subscriber_releases.into_requests() {
                             let cid = cancel_req.id();
                             for rels in exact_rels.values_mut() {
-                                rels.retain(|r| r.id() != cid);
+                                rels.retain(|(_, r)| r.id() != cid);
                             }
                         }
                         let expected_lifecycle = model.apply_offer_settlement(&tag, &pairs);
@@ -774,10 +819,11 @@ proptest! {
                     for cancel_req in acted.sends.subscriber_releases.into_requests() {
                         let cid = cancel_req.id();
                         for rels in exact_rels.values_mut() {
-                            rels.retain(|r| r.id() != cid);
+                            rels.retain(|(_, r)| r.id() != cid);
                         }
                     }
-                    let expected_lifecycle = model.prune_subscriber(addr, PruneReason::PeerStopped);
+                    let expected_lifecycle =
+                        model.prune_route(addr, ModelRouteKind::Logical, PruneReason::PeerStopped);
                     let actual_lifecycle: Vec<PubSubLifecycle<u16, SimAddr>> =
                         acted.sends.lifecycle.into_iter().map(|d| d.message).collect();
                     prop_assert_eq!(
@@ -794,14 +840,17 @@ proptest! {
                 }
                 PubSubOp::ExactStopped { sub } => {
                     let addr = SimAddr(sub);
-                    if let Some(rel) = exact_rels.get_mut(&addr).and_then(Vec::pop) {
+                    if let Some((epoch, rel)) = exact_rels.get_mut(&addr).and_then(Vec::pop) {
                         let acted = hub
                             .transition(PubSubEvent::Observation(
                                 EstablishedObservation::stopped(rel, Ok(Exit::Normal), now),
                             ))
                             .expect("infallible");
-                        let expected_lifecycle =
-                            model.prune_subscriber(addr, PruneReason::PeerStopped);
+                        let expected_lifecycle = model.prune_route(
+                            addr,
+                            ModelRouteKind::Established(epoch),
+                            PruneReason::PeerStopped,
+                        );
                         let actual_lifecycle: Vec<PubSubLifecycle<u16, SimAddr>> =
                             acted.sends.lifecycle.into_iter().map(|d| d.message).collect();
                         prop_assert_eq!(actual_lifecycle, expected_lifecycle);
@@ -1885,7 +1934,7 @@ where
                 self.next_endpoint_id += 1;
                 let endpoint = SimEndpoint {
                     addr,
-                    incarnation: id.get(),
+                    epoch: id.get(),
                 };
                 self.worker_creation_by_addr.insert(addr, id);
                 let actor =
@@ -2201,7 +2250,7 @@ macro_rules! fifo_process {
                         $state.next_endpoint_id += 1;
                         let endpoint = SimEndpoint {
                             addr,
-                            incarnation: id.get(),
+                            epoch: id.get(),
                         };
                         $state.worker_creation_by_addr.insert(addr, id);
                         let actor = EstablishedActor::issued(SimInstalled {
@@ -2970,10 +3019,8 @@ fn keyed_pool_evict_idle_lru_adversarial_edge_cases() {
         PoolLifecycleEvent::BindingEvicted { generation: &gen2 },
         "after AssignedFailed, K2 must be idle and evictable"
     );
-    assert!(matches!(
-        harness.drain_outcomes().pop().unwrap(),
-        KeyedOutcome::Accepted { .. }
-    ));
+    let k3_admitted_out = harness.drain_outcomes().pop().unwrap();
+    assert!(matches!(k3_admitted_out, KeyedOutcome::Accepted { .. }));
 
     // Case 4: Rejection for ANOTHER reason (RoleBacklogFull) evicts NOTHING!
     // Complete K3 (role 1) so K3 is idle; keep K0 active on role 0 (the recovered worker) and fill role 0 backlog with K0 again.
@@ -2986,10 +3033,8 @@ fn keyed_pool_evict_idle_lru_adversarial_edge_cases() {
         AffineJob::new(7, "k0_fill_backlog"),
         t0 + Duration::from_millis(81),
     );
-    assert!(matches!(
-        harness.drain_outcomes().pop().unwrap(),
-        KeyedOutcome::Accepted { .. }
-    ));
+    let k0_backlog_out = harness.drain_outcomes().pop().unwrap();
+    assert!(matches!(k0_backlog_out, KeyedOutcome::Accepted { .. }));
     // Now K3 is IDLE, K0 fills role 0's backlog. Submit unbound K4 (role 0 = 4 % 2 -> RoleBacklogFull!).
     // Must reject with RoleBacklogFull AND evict NOTHING (K3 MUST stay bound)!
     harness.submit(
@@ -3058,8 +3103,9 @@ fn keyed_pool_evict_idle_lru_unknown_role_evicts_nothing_and_dwell_clears_active
         harness.drain_lifecycle().is_empty(),
         "UnknownSelectedRole rejection must not evict idle K1"
     );
+    let k99_out = harness.drain_outcomes().pop().unwrap();
     assert!(matches!(
-        harness.drain_outcomes().pop().unwrap(),
+        k99_out,
         KeyedOutcome::Rejected {
             reason: KeyedAdmissionRejection::UnknownSelectedRole,
             ..
@@ -3102,16 +3148,14 @@ fn keyed_pool_evict_idle_lru_unknown_role_evicts_nothing_and_dwell_clears_active
         lc[0].event(),
         PoolLifecycleEvent::BindingEvicted { generation: &gen1 }
     );
-    assert!(matches!(
-        harness.drain_outcomes().pop().unwrap(),
-        KeyedOutcome::Accepted { .. }
-    ));
+    let k2_evict_out = harness.drain_outcomes().pop().unwrap();
+    assert!(matches!(k2_evict_out, KeyedOutcome::Accepted { .. }));
 }
 
-// --- Pool Attack 2B: DwellExceeded Exact Boundary (`<` vs `>=`) & Timer Expiry ---
+// --- Pool Attack 2B: DwellExceeded Exact Threshold (`<` vs `>=`) & Timer Expiry ---
 
 #[test]
-fn pool_dwell_exceeded_exact_boundary_fifo_and_keyed() {
+fn pool_dwell_exceeded_exact_threshold_fifo_and_keyed() {
     assert_eq!(QueueDwell::new(Duration::ZERO), Err(ZeroDwell));
     let limit = Duration::from_millis(100);
     let dwell = QueueDwell::new(limit).unwrap();
@@ -4008,10 +4052,8 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         ReplyRoute::logical(logical_recipient(10)),
         Admission::at(t0),
     );
-    assert_eq!(
-        submit_cmd.into_payload(),
-        Some(AffineJob::new(42, "extract-me"))
-    );
+    let submit_extracted = submit_cmd.into_payload();
+    assert_eq!(submit_extracted, Some(AffineJob::new(42, "extract-me")));
 
     let rebal_cmd = KeyedCommand::<SimAddr, u16, usize, AffineJob, String>::rebalance(
         BindingRequestId::new(2),
@@ -4020,7 +4062,8 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         0,
         ReplyRoute::logical(logical_recipient(11)),
     );
-    assert_eq!(rebal_cmd.into_payload(), None);
+    let rebal_extracted = rebal_cmd.into_payload();
+    assert_eq!(rebal_extracted, None);
 
     let unbind_cmd = KeyedCommand::<SimAddr, u16, usize, AffineJob, String>::unbind(
         BindingRequestId::new(3),
@@ -4028,10 +4071,12 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         BindingExpectation::Absent,
         ReplyRoute::logical(logical_recipient(11)),
     );
-    assert_eq!(unbind_cmd.into_payload(), None);
+    let unbind_extracted = unbind_cmd.into_payload();
+    assert_eq!(unbind_extracted, None);
 
     let shut_cmd = KeyedCommand::<SimAddr, u16, usize, AffineJob, String>::shutdown();
-    assert_eq!(shut_cmd.into_payload(), None);
+    let shut_extracted = shut_cmd.into_payload();
+    assert_eq!(shut_extracted, None);
 
     // 2. FifoPool with FailOnInterruption + non-Clone AffineJob
     let (mut fifo_pool, mut fifo) = fifo_start!(
@@ -4080,7 +4125,8 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         .into_accepted()
         .ok()
         .expect("job 2 accepted");
-    assert!(adm.next().is_none());
+    let adm_tail = adm.next();
+    assert!(adm_tail.is_none());
 
     // Check Assignment::payload() borrows cleanly before crash
     let assigned_ref = &fifo.in_flight.values().next().unwrap().1;
@@ -6009,15 +6055,13 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
         )
         .unwrap();
     // ONLY the Release message itself ran; 0 held items ran; 0 refusals!
-    assert_eq!(
-        rel_unready
-            .sends
-            .actor
-            .into_iter()
-            .map(|d| d.message)
-            .collect::<Vec<_>>(),
-        vec![(SimAddr(10), 100)]
-    );
+    let unready_actor_msgs: Vec<_> = rel_unready
+        .sends
+        .actor
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(unready_actor_msgs, vec![(SimAddr(10), 100)]);
     assert!(rel_unready.sends.refusals.is_empty());
     assert_eq!(stash.stashed(), 3);
 
@@ -6033,13 +6077,14 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
             },
         )
         .unwrap();
+    let ready_actor_msgs: Vec<_> = rel_ready
+        .sends
+        .actor
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
     assert_eq!(
-        rel_ready
-            .sends
-            .actor
-            .into_iter()
-            .map(|d| d.message)
-            .collect::<Vec<_>>(),
+        ready_actor_msgs,
         vec![
             (SimAddr(11), 101),
             (SimAddr(1), 1),
@@ -6125,13 +6170,14 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
     )
     .unwrap();
     assert_eq!(rel_stop.become_, Step::Stop(Stopped));
+    let rel_stop_msgs: Vec<_> = rel_stop
+        .sends
+        .actor
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
     assert_eq!(
-        rel_stop
-            .sends
-            .actor
-            .into_iter()
-            .map(|d| d.message)
-            .collect::<Vec<_>>(),
+        rel_stop_msgs,
         vec![(SimAddr(9), 99), (SimAddr(2), 11), (SimAddr(3), 12)]
     );
     assert!(rel_stop.sends.refusals.is_empty());
@@ -6151,7 +6197,8 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
         vec![(SimAddr(1), 10), (SimAddr(4), 13), (SimAddr(5), 14)]
     );
     // Second take() is empty!
-    assert!(raw_stash.take().is_empty());
+    let second_raw_take = raw_stash.take();
+    assert!(second_raw_take.is_empty());
 
     // 3. Stop on releasing message itself -> ZERO held items replayed!
     let mut stop_rel = Stash::new(StashInner::new(out_to), 3, refuse_to, stash_route_policy);
@@ -6185,17 +6232,16 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
     )
     .unwrap();
     assert_eq!(stopped_on_rel.become_, Step::Stop(Stopped));
-    assert_eq!(
-        stopped_on_rel
-            .sends
-            .actor
-            .into_iter()
-            .map(|d| d.message)
-            .collect::<Vec<_>>(),
-        vec![(SimAddr(2), 2)]
-    );
+    let stopped_on_rel_msgs: Vec<_> = stopped_on_rel
+        .sends
+        .actor
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(stopped_on_rel_msgs, vec![(SimAddr(2), 2)]);
     assert_eq!(stop_rel.held(), 1);
-    assert_eq!(stop_rel.take().len(), 1);
+    let stop_rel_taken = stop_rel.take();
+    assert_eq!(stop_rel_taken.len(), 1);
 
     // 4. UnlimitedStash with non-Clone payload + take() idempotence!
     struct AffineInner {
@@ -6273,7 +6319,8 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
     let taken = unlim.take();
     assert_eq!(taken.len(), 2);
     assert_eq!(unlim.held(), 0);
-    assert!(unlim.take().is_empty());
+    let second_unlim_take = unlim.take();
+    assert!(second_unlim_take.is_empty());
 
     // Re-stash two more and release via Open -> exact FIFO delivery of non-Clone jobs!
     let u3 = behavior::delegate_transition(
@@ -6373,10 +6420,8 @@ fn keyed_pool_rebalance_while_active_and_evict_idle_lru_and_multi_role_dwell_tim
         PoolLifecycleEvent::BindingEvicted { generation } if generation == &g2 || generation == &g_k1
     );
     assert!(evicted_is_valid);
-    assert!(matches!(
-        keyed.drain_outcomes().pop().unwrap(),
-        KeyedOutcome::Accepted { .. }
-    ));
+    let keyed_admitted_out = keyed.drain_outcomes().pop().unwrap();
+    assert!(matches!(keyed_admitted_out, KeyedOutcome::Accepted { .. }));
 
     // Complete K0's old gen1 job on role 0 -> must succeed cleanly without underflow or panic!
     assert!(keyed.complete_worker(workers[0], |x| x, t0 + Duration::from_millis(15)));
@@ -6859,14 +6904,8 @@ fn stash_zero_limit_init_propagation_and_unlimited_stop_and_cascading_release() 
     )
     .unwrap();
     assert_eq!(u_rel.become_, Step::Stop(Stopped));
-    assert_eq!(
-        u_rel
-            .sends
-            .into_iter()
-            .map(|d| d.message.1)
-            .collect::<Vec<_>>(),
-        vec![20, 11]
-    );
+    let u_rel_tags: Vec<_> = u_rel.sends.into_iter().map(|d| d.message.1).collect();
+    assert_eq!(u_rel_tags, vec![20, 11]);
     // Remaining in take(): WaitStage2(10) (reheld prefix) + WaitStage1(12) (untouched suffix)
     let rem: Vec<CascadeMsg> = unlim.take().into_iter().map(|u| u.message).collect();
     assert_eq!(
@@ -8225,7 +8264,7 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
             cids.push(cid);
             let endpoint = SimEndpoint {
                 addr: SimAddr(next_id),
-                incarnation: cid.get(),
+                epoch: cid.get(),
             };
             next_id += 1;
             let actor =
@@ -9236,31 +9275,27 @@ fn loop2_reattack_fifo_pool_submit_presweep_full_vs_nonfull_and_rearm() {
     fifo_fire_due_timers!(fp, fs, t0 + Duration::from_millis(70));
     let nf_j3 = fs.drain_outcomes();
     assert_eq!(nf_j3.len(), 1);
-    assert_eq!(
-        nf_j3
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_returned_queued()
-            .ok()
-            .expect("j3 dwell")
-            .1,
-        30
-    );
+    let nf_j3_payload = nf_j3
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_returned_queued()
+        .ok()
+        .expect("j3 dwell")
+        .1;
+    assert_eq!(nf_j3_payload, 30);
     fifo_fire_due_timers!(fp, fs, t0 + Duration::from_millis(110));
     let nf_j4 = fs.drain_outcomes();
     assert_eq!(nf_j4.len(), 1);
-    assert_eq!(
-        nf_j4
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_returned_queued()
-            .ok()
-            .expect("j4 dwell")
-            .1,
-        40
-    );
+    let nf_j4_payload = nf_j4
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_returned_queued()
+        .ok()
+        .expect("j4 dwell")
+        .1;
+    assert_eq!(nf_j4_payload, 40);
 }
 
 #[test]
@@ -9421,17 +9456,15 @@ fn loop2_reattack_fifo_pool_cancel_rearm_exact_deadlines() {
     );
     let cancel_out = fcs.drain_outcomes();
     assert_eq!(cancel_out.len(), 1);
-    assert_eq!(
-        cancel_out
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_returned_queued()
-            .ok()
-            .expect("cancelled")
-            .2,
-        QueuedReturnReason::Cancelled
-    );
+    let cancel_reason = cancel_out
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_returned_queued()
+        .ok()
+        .expect("cancelled")
+        .2;
+    assert_eq!(cancel_reason, QueuedReturnReason::Cancelled);
 
     // At t0+50ms (original j2 timer fires!) and t0+59ms -> NEITHER j3 nor j4 expires early!
     fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(50));
@@ -9453,33 +9486,29 @@ fn loop2_reattack_fifo_pool_cancel_rearm_exact_deadlines() {
         1,
         "j3 must expire at exact deadline t0+60ms after j2 cancel!"
     );
-    assert_eq!(
-        out_60
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_returned_queued()
-            .ok()
-            .expect("j3 dwell")
-            .1,
-        300
-    );
+    let out_60_payload = out_60
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_returned_queued()
+        .ok()
+        .expect("j3 dwell")
+        .1;
+    assert_eq!(out_60_payload, 300);
 
     // At t0+70ms -> EXACTLY j4 expires!
     fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(70));
     let out_70 = fcs.drain_outcomes();
     assert_eq!(out_70.len(), 1, "j4 must expire at exact deadline t0+70ms!");
-    assert_eq!(
-        out_70
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_returned_queued()
-            .ok()
-            .expect("j4 dwell")
-            .1,
-        400
-    );
+    let out_70_payload = out_70
+        .into_iter()
+        .next()
+        .unwrap()
+        .into_returned_queued()
+        .ok()
+        .expect("j4 dwell")
+        .1;
+    assert_eq!(out_70_payload, 400);
 }
 
 #[test]

@@ -612,20 +612,38 @@ where
         phases: impl IntoIterator<Item = Vec<T>>,
     ) -> Result<Self, ShutdownPlanError<CreationId>> {
         let phases: Vec<_> = phases.into_iter().collect();
+        match phases.iter().position(Vec::is_empty) {
+            Some(phase) => Err(ShutdownPlanError::EmptyPhase { phase }),
+            None => Self::of_live_children(phases),
+        }
+    }
+
+    /// Validate global uniqueness while keeping each phase whose children all
+    /// stopped, so an updated plan has the phases of the plan it replaces.
+    pub(super) fn of_live_children(
+        phases: Vec<Vec<T>>,
+    ) -> Result<Self, ShutdownPlanError<CreationId>> {
         let mut seen = Vec::new();
-        for (phase, children) in phases.iter().enumerate() {
-            if children.is_empty() {
-                return Err(ShutdownPlanError::EmptyPhase { phase });
+        for child in phases.iter().flatten() {
+            let creation = heterogeneous::Selection::creation(child);
+            if seen.contains(&creation) {
+                return Err(ShutdownPlanError::DuplicateChild(creation));
             }
-            for child in children {
-                let creation = heterogeneous::Selection::creation(child);
-                if seen.contains(&creation) {
-                    return Err(ShutdownPlanError::DuplicateChild(creation));
-                }
-                seen.push(creation);
-            }
+            seen.push(creation);
         }
         Ok(Self { phases })
+    }
+
+    /// Remove a stopped child whose shutdown was not requested yet.
+    fn remove_unrequested(&mut self, child: CreationId, first: usize) -> Option<CreationId> {
+        self.phases.iter_mut().skip(first).find_map(|targets| {
+            let position = targets
+                .iter()
+                .position(|target| heterogeneous::Selection::creation(target) == child)?;
+            Some(heterogeneous::Selection::creation(
+                &targets.remove(position),
+            ))
+        })
     }
 
     #[must_use]
@@ -1104,7 +1122,11 @@ pub enum ShutdownCoordinatorError<E, A: Address, P> {
         child: CreationId,
         reason: ChildShutdownRejection,
     },
-    /// A plan was supplied after one had already been installed or completed.
+    /// This plan can no longer be installed.
+    ///
+    /// A homogeneous coordinator accepts one plan. A heterogeneous coordinator
+    /// accepts updated plans until its shutdown completes, but not a plan with
+    /// another number of phases once shutdown has begun.
     #[error("shutdown plan was already installed")]
     PlanAlreadyInstalled(P),
 }
@@ -1406,13 +1428,24 @@ where
 /// `ShutdownChild<C, Occurrence>` request. Phase completion consumes the shared
 /// creator-local creation ID because the child namespace is globally unique. This
 /// phased ordering is Bombay policy, not an actor-model guarantee.
+///
+/// A child that stops before its phase begins leaves the plan, so shutdown is
+/// requested only from children not known to have stopped. A request rejected as
+/// [`ChildShutdownRejection::NotEstablished`] lost the race with its child's stop
+/// and completes that child. A stop that names no child of the plan is returned
+/// as [`ShutdownCoordinatorError::UnexpectedChildStopped`].
 pub struct HeterogeneousShutdownCoordinator<B: Behavior, T>
 where
     T: heterogeneous::Selection<Addr = behavior::BehaviorAddr<B>>,
 {
     inner: B,
     state: ShutdownState<HeterogeneousShutdownPlan<T>, CreationId>,
+    /// Report a child stop to a wrapped behavior that plans its own children.
+    planned_child_stop: Option<PlannedChildStop<B>>,
 }
+
+/// Forget one stopped child, or return nothing if the behavior never planned it.
+type PlannedChildStop<B> = fn(&mut B, CreationId) -> Option<CreationId>;
 
 type HeterogeneousShutdownActions<B, T> = Actions<
     behavior::BehaviorAddr<B>,
@@ -1430,6 +1463,7 @@ where
         Self {
             inner,
             state: ShutdownState::Ready { plan },
+            planned_child_stop: None,
         }
     }
 
@@ -1439,6 +1473,16 @@ where
         Self {
             inner,
             state: ShutdownState::AwaitingPlan,
+            planned_child_stop: None,
+        }
+    }
+
+    /// Wrap a behavior that reports its own plan and learns of each child stop.
+    pub(super) const fn over_children(inner: B, child_stop: PlannedChildStop<B>) -> Self {
+        Self {
+            inner,
+            state: ShutdownState::AwaitingPlan,
+            planned_child_stop: Some(child_stop),
         }
     }
 
@@ -1474,36 +1518,76 @@ where
         &mut self,
         plan: HeterogeneousShutdownPlan<T>,
     ) -> ShutdownMove<HeterogeneousShutdownPlan<T>> {
-        if plan.phases.is_empty() {
-            self.state = ShutdownState::Completed;
-            return ShutdownMove::Stop;
-        }
-        let awaiting = Self::phase_creations(&plan, 0);
-        let selected = plan.clone();
-        self.state = ShutdownState::Stopping {
-            plan,
-            phase: 0,
-            awaiting,
-        };
-        ShutdownMove::StartPhase {
-            plan: selected,
-            phase: 0,
-        }
+        self.start_phase(plan, 0)
     }
 
-    fn install_plan(
+    /// Begin the first phase at or after `earliest` that still has children.
+    fn start_phase(
         &mut self,
         plan: HeterogeneousShutdownPlan<T>,
-    ) -> Result<ShutdownMove<HeterogeneousShutdownPlan<T>>, HeterogeneousShutdownPlan<T>> {
-        match self.state {
-            ShutdownState::AwaitingPlan => {
-                self.state = ShutdownState::Ready { plan };
-                Ok(ShutdownMove::None)
+        earliest: usize,
+    ) -> ShutdownMove<HeterogeneousShutdownPlan<T>> {
+        let populated = plan
+            .phases
+            .iter()
+            .enumerate()
+            .skip(earliest)
+            .find_map(|(phase, targets)| (!targets.is_empty()).then_some(phase));
+        let Some(phase) = populated else {
+            self.state = ShutdownState::Completed;
+            return ShutdownMove::Stop;
+        };
+        self.state = ShutdownState::Stopping {
+            awaiting: Self::phase_creations(&plan, phase),
+            plan: plan.clone(),
+            phase,
+        };
+        ShutdownMove::StartPhase { plan, phase }
+    }
+
+    /// Install the first plan, or the updated plan of a topology that changed.
+    ///
+    /// While shutdown runs, a child that the updated plan adds to the current or
+    /// an earlier phase is shut down at once and joins the current phase.
+    fn install_plan(
+        &mut self,
+        updated: HeterogeneousShutdownPlan<T>,
+    ) -> Result<HeterogeneousShutdownActions<B, T>, HeterogeneousShutdownPlan<T>> {
+        match &mut self.state {
+            ShutdownState::AwaitingPlan | ShutdownState::Ready { .. } => {
+                self.state = ShutdownState::Ready { plan: updated };
+                Ok(Actions::cont())
             }
-            ShutdownState::AwaitingPlanAfterShutdown => Ok(self.start_plan(plan)),
-            ShutdownState::Ready { .. }
-            | ShutdownState::Stopping { .. }
-            | ShutdownState::Completed => Err(plan),
+            ShutdownState::AwaitingPlanAfterShutdown => {
+                let next = self.start_plan(updated);
+                Ok(Self::move_actions(next))
+            }
+            ShutdownState::Stopping {
+                plan,
+                phase,
+                awaiting,
+            } if plan.phases.len() == updated.phases.len() => {
+                let begun = |plan: &HeterogeneousShutdownPlan<T>| -> Vec<T> {
+                    plan.phases
+                        .iter()
+                        .zip(0..=*phase)
+                        .flat_map(|(targets, _)| targets.iter().copied())
+                        .collect()
+                };
+                let requested: Vec<_> = begun(plan)
+                    .iter()
+                    .map(heterogeneous::Selection::creation)
+                    .collect();
+                let mut added = begun(&updated);
+                added.retain(|target| !requested.contains(&target.creation()));
+                awaiting.extend(added.iter().map(heterogeneous::Selection::creation));
+                *plan = updated;
+                Ok(Actions::send(SendLayer::new(
+                    HeterogeneousShutdownSends { requests: added },
+                    B::Sends::empty(),
+                )))
+            }
+            ShutdownState::Stopping { .. } | ShutdownState::Completed => Err(updated),
         }
     }
 
@@ -1521,7 +1605,35 @@ where
         ready.map_or(ShutdownMove::None, |plan| self.start_plan(plan))
     }
 
-    fn child_stopped(&mut self, child: CreationId) -> ShutdownMove<HeterogeneousShutdownPlan<T>> {
+    /// Accept one exact child stop, or return a stop that names no planned child.
+    fn child_stopped(
+        &mut self,
+        stopped: ChildStopped<behavior::BehaviorAddr<B>>,
+    ) -> Result<HeterogeneousShutdownActions<B, T>, ChildStopped<behavior::BehaviorAddr<B>>> {
+        let child = stopped.child;
+        let planned = self
+            .planned_child_stop
+            .and_then(|accept| accept(&mut self.inner, child));
+        let unrequested = match &mut self.state {
+            ShutdownState::Stopping { awaiting, .. } if awaiting.contains(&child) => {
+                return Ok(Self::move_actions(self.settle_child(child)));
+            }
+            ShutdownState::Stopping { plan, phase, .. } => phase
+                .checked_add(1)
+                .and_then(|next| plan.remove_unrequested(child, next)),
+            ShutdownState::Ready { plan } => plan.remove_unrequested(child, 0),
+            ShutdownState::AwaitingPlan
+            | ShutdownState::AwaitingPlanAfterShutdown
+            | ShutdownState::Completed => None,
+        };
+        unrequested
+            .or(planned)
+            .map(|_| Actions::cont())
+            .ok_or(stopped)
+    }
+
+    /// Complete one awaited child and begin the next phase after the last one.
+    fn settle_child(&mut self, child: CreationId) -> ShutdownMove<HeterogeneousShutdownPlan<T>> {
         let ShutdownState::Stopping {
             plan,
             phase,
@@ -1538,17 +1650,8 @@ where
             return ShutdownMove::None;
         }
         let next = *phase + 1;
-        if next == plan.phases.len() {
-            self.state = ShutdownState::Completed;
-            ShutdownMove::Stop
-        } else {
-            *phase = next;
-            *awaiting = Self::phase_creations(plan, next);
-            ShutdownMove::StartPhase {
-                plan: plan.clone(),
-                phase: next,
-            }
-        }
+        let plan = plan.clone();
+        self.start_phase(plan, next)
     }
 
     fn move_actions(
@@ -1607,23 +1710,22 @@ where
 
     fn transition(&mut self, _: behavior::ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         match event {
-            ShutdownCoordinatorEvent::Plan(installation) => {
-                let next = self
-                    .install_plan(installation.into_plan())
-                    .map_err(ShutdownCoordinatorError::PlanAlreadyInstalled)?;
-                Ok(Self::move_actions(next))
-            }
+            ShutdownCoordinatorEvent::Plan(installation) => self
+                .install_plan(installation.into_plan())
+                .map_err(ShutdownCoordinatorError::PlanAlreadyInstalled),
             ShutdownCoordinatorEvent::Requested(_) => {
                 let next = self.request_shutdown();
                 Ok(Self::move_actions(next))
             }
-            ShutdownCoordinatorEvent::ChildStopped(stopped) => {
-                let matching = matches!(&self.state, ShutdownState::Stopping { awaiting, .. } if awaiting.contains(&stopped.child));
-                if !matching {
-                    return Err(ShutdownCoordinatorError::UnexpectedChildStopped(stopped));
-                }
-                let next = self.child_stopped(stopped.child);
-                Ok(Self::move_actions(next))
+            ShutdownCoordinatorEvent::ChildStopped(stopped) => self
+                .child_stopped(stopped)
+                .map_err(ShutdownCoordinatorError::UnexpectedChildStopped),
+            // The child stopped first. Its own stop may already have settled it.
+            ShutdownCoordinatorEvent::ChildRejected(ChildShutdownRejected {
+                child,
+                reason: ChildShutdownRejection::NotEstablished,
+            }) if matches!(&self.state, ShutdownState::Stopping { .. }) => {
+                Ok(Self::move_actions(self.settle_child(child)))
             }
             ShutdownCoordinatorEvent::ChildRejected(rejected) => {
                 let matching = matches!(&self.state, ShutdownState::Stopping { awaiting, .. } if awaiting.contains(&rejected.child));
@@ -2325,6 +2427,60 @@ mod tests {
                 awaiting,
                 ..
             } if awaiting == &[children.pool, children.primary]
+        ));
+    }
+
+    #[test]
+    fn an_updated_heterogeneous_plan_covers_children_established_during_shutdown() {
+        type Worker = crate::StopOnShutdown<Probe>;
+        type Targets = ShutdownChoice<
+            Worker,
+            ShutdownChoice<Worker, ShutdownChoice<Worker, NoShutdownTargets<MailAddr>>>,
+        >;
+        let children = ApplicationCreations::issue();
+        let pool =
+            shutdown_target::<NamedParent, _, Targets>(NamedParentChild::Pool, children.pool);
+        let primary =
+            shutdown_target::<NamedParent, _, Targets>(NamedParentChild::Primary, children.primary);
+        let late =
+            shutdown_target::<NamedParent, _, Targets>(NamedParentChild::Pool, children.fallback);
+        let initial = HeterogeneousShutdownPlan::new([vec![pool], vec![primary]]).unwrap();
+        let updated = HeterogeneousShutdownPlan::new([vec![pool, late], vec![primary]]).unwrap();
+        let creations = |requests: &[Targets]| {
+            requests
+                .iter()
+                .map(heterogeneous::Selection::creation)
+                .collect::<Vec<_>>()
+        };
+
+        let mut active = HeterogeneousShutdownCoordinator::new(NamedParent, initial)
+            .initialize()
+            .unwrap()
+            .behavior;
+        let started = active.on_path(ShutdownRequested).unwrap();
+        assert_eq!(creations(&started.sends.owned.requests), [children.pool]);
+        let joined = active
+            .on_path(InstallShutdownPlan::new(updated.clone()))
+            .unwrap();
+        assert_eq!(creations(&joined.sends.owned.requests), [children.fallback]);
+
+        let waiting = active.on_path(stopped(children.pool)).unwrap();
+        assert!(waiting.sends.owned.requests.is_empty());
+        let advanced = active.on_path(stopped(children.fallback)).unwrap();
+        assert_eq!(
+            creations(&advanced.sends.owned.requests),
+            [children.primary]
+        );
+        let other_topology = HeterogeneousShutdownPlan::new([vec![primary]]).unwrap();
+        assert!(matches!(
+            active.on_path(InstallShutdownPlan::new(other_topology)),
+            Err(ShutdownCoordinatorError::PlanAlreadyInstalled(_))
+        ));
+        let completed = active.on_path(stopped(children.primary)).unwrap();
+        assert!(matches!(completed.become_, Step::Stop(_)));
+        assert!(matches!(
+            active.on_path(InstallShutdownPlan::new(updated)),
+            Err(ShutdownCoordinatorError::PlanAlreadyInstalled(_))
         ));
     }
 }

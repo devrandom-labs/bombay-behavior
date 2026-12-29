@@ -624,6 +624,7 @@ where
             Self::Stopping(_)
             | Self::Online(_)
             | Self::Empty(_)
+            | Self::AwaitingRecovery(_)
             | Self::Recovery(_)
             | Self::Unrecovered(_)
             | Self::Retired { .. } => false,
@@ -644,6 +645,7 @@ where
             Self::Stopping(_)
             | Self::Online(_)
             | Self::Empty(_)
+            | Self::AwaitingRecovery(_)
             | Self::Unrecovered(_)
             | Self::Retired { .. } => 0,
         }
@@ -687,7 +689,9 @@ where
                     Err((Self::Retired { proxy, ownership }, settlement))
                 }
             },
-            member @ Self::Online(_) | member @ Self::Empty(_) => Err((member, settlement)),
+            member @ (Self::Online(_) | Self::Empty(_) | Self::AwaitingRecovery(_)) => {
+                Err((member, settlement))
+            }
         }
     }
 
@@ -707,6 +711,7 @@ where
             member @ Self::Stopping(_)
             | member @ Self::Online(_)
             | member @ Self::Empty(_)
+            | member @ Self::AwaitingRecovery(_)
             | member @ Self::Unrecovered(_)
             | member @ Self::Retired { .. } => ProxyInputAuthorization::Continue(member),
         }

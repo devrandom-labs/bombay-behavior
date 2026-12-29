@@ -66,6 +66,7 @@ where
         creations: CreationSequence::new(),
         unexpected_exit,
         availability: SupervisorAvailability::Accepting(actor_drain),
+        early_exits: Vec::new(),
         lifecycle,
         diagnostics,
         replies: PhantomData,

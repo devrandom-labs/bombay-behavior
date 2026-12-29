@@ -2,7 +2,9 @@
 
 #[cfg(test)]
 use behavior::Recipient;
-use behavior::{Actions, Address, Behavior, BehaviorActed, BehaviorBase, Never, NoBirths, User};
+use behavior::{
+    Actions, Address, Behavior, BehaviorActed, BehaviorBase, Never, NoBirths, SendEffects, User,
+};
 use thiserror::Error;
 
 use crate::DeliveryRoute;
@@ -75,7 +77,8 @@ pub enum WorkflowState<K, Route> {
     },
     /// Explicit cancellation terminated the run.
     Cancelled {
-        /// Retained result route for typed rejection of later stale input.
+        /// Retained result route for typed rejection of later stale input: the
+        /// recipient that started the run, or the canceller if none had.
         reply_to: Route,
     },
 }
@@ -138,6 +141,10 @@ pub enum WorkflowMessage<K, Route> {
     /// Report failure of an active step.
     Fail { step: K },
     /// Cancel a ready or running workflow.
+    ///
+    /// Cancelling a running workflow reports [`WorkflowOutcome::Cancelled`] to
+    /// the recipient that started the run and to this one. A recipient at the
+    /// same address as the starter receives a single report.
     Cancel { reply_to: Route },
 }
 
@@ -203,6 +210,33 @@ where
         outcome: WorkflowOutcome<K>,
     ) -> Actions<A, Never, Route::Sends, NoBirths> {
         Actions::send(reply_to.deliver(outcome))
+    }
+
+    /// End an unfinished run and tell everyone who awaits its result.
+    fn cancel(&mut self, reply_to: Route) -> Actions<A, Never, Route::Sends, NoBirths> {
+        let starter = match &self.state {
+            WorkflowState::Ready => None,
+            WorkflowState::Running { reply_to, .. } => Some(reply_to.clone()),
+            WorkflowState::Succeeded { .. }
+            | WorkflowState::Failed { .. }
+            | WorkflowState::Cancelled { .. } => {
+                return Self::reply(
+                    reply_to,
+                    WorkflowOutcome::Rejected(WorkflowRejection::Terminal { step: None }),
+                );
+            }
+        };
+        self.state = WorkflowState::Cancelled {
+            reply_to: starter.clone().unwrap_or_else(|| reply_to.clone()),
+        };
+        let mut sends = Route::Sends::empty();
+        if let Some(starter) = starter
+            && starter.address() != reply_to.address()
+        {
+            sends.append(starter.deliver(WorkflowOutcome::Cancelled));
+        }
+        sends.append(reply_to.deliver(WorkflowOutcome::Cancelled));
+        Actions::send(sends)
     }
 
     fn start(&mut self, reply_to: Route) -> Actions<A, Never, Route::Sends, NoBirths> {
@@ -453,18 +487,7 @@ where
                 }
                 self.fail(step)
             }
-            WorkflowMessage::Cancel { reply_to } => match &self.state {
-                WorkflowState::Ready | WorkflowState::Running { .. } => {
-                    self.state = WorkflowState::Cancelled {
-                        reply_to: reply_to.clone(),
-                    };
-                    Self::reply(reply_to, WorkflowOutcome::Cancelled)
-                }
-                _ => Self::reply(
-                    reply_to,
-                    WorkflowOutcome::Rejected(WorkflowRejection::Terminal { step: None }),
-                ),
-            },
+            WorkflowMessage::Cancel { reply_to } => self.cancel(reply_to),
         })
     }
 }

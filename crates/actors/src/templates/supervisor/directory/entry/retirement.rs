@@ -47,6 +47,11 @@ pub(in super::super) enum ProxyInputPurpose<Ready> {
         operation: NonZeroU64,
         service: ServiceAvailability<Ready>,
     },
+    /// The proxy stopped unasked while this change's input was unsettled.
+    ProxyStopped {
+        operation: NonZeroU64,
+        change: WorkerChange,
+    },
 }
 
 pub(in super::super) enum ProxyInputCustody<Worker, Plan>
@@ -176,6 +181,27 @@ where
             },
             operation,
         )
+    }
+
+    /// Retire a proxy that stopped unasked while `pending` was unsettled.
+    ///
+    /// No shutdown is requested: there is no proxy left to receive it.
+    pub(in super::super) fn unrequested(
+        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+        operation: NonZeroU64,
+        change: WorkerChange,
+        pending: PendingProxyInput<Worker, Plan>,
+    ) -> Self {
+        Self {
+            proxy,
+            shutdown: ProxyShutdown::Rejected,
+            work: RetiringWork::Transferred {
+                purpose: ProxyInputPurpose::ProxyStopped { operation, change },
+                input: ProxyInputCustody::AwaitingSettlement(pending),
+            },
+            stopped: Some(stopped),
+        }
     }
 }
 

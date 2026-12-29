@@ -195,6 +195,10 @@ pub struct RateLimiter<
     /// Tracked partitions, each with the instant its burst is fully replenished:
     /// the theoretical arrival time that `cells` holds but does not show.
     partitions: HashMap<Part, Nanos, RandomState>,
+    /// No tracked partition is fully replenished before this instant; `None`
+    /// while no partition is tracked. Spending only postpones a replenishment,
+    /// so the bound holds until the next complete pass makes it exact.
+    earliest_replenishment: Option<Nanos>,
     acquires_until_sweep: usize,
     marker: core::marker::PhantomData<fn() -> (A, TargetRoute, ReplyRoute)>,
 }
@@ -221,6 +225,7 @@ where
             ),
             origin: None,
             partitions: HashMap::default(),
+            earliest_replenishment: None,
             acquires_until_sweep: SWEEP_INTERVAL,
             marker: core::marker::PhantomData,
         }
@@ -247,10 +252,18 @@ where
     /// Drop every partition whose burst is fully replenished at `now`.
     ///
     /// From its theoretical arrival time on, a partition admits exactly what a
-    /// new one would, so dropping it changes no answer.
+    /// new one would, so dropping it changes no answer. Before the earliest
+    /// replenishment there is nothing to drop and no partition is visited.
     fn drop_replenished(&mut self, now: Nanos) {
+        if self
+            .earliest_replenishment
+            .is_none_or(|earliest| now < earliest)
+        {
+            return;
+        }
         self.partitions
             .retain(|_, replenished_at| *replenished_at > now);
+        self.earliest_replenishment = self.partitions.values().copied().min();
         // `retain_recent` keeps arrival times later than one interval before
         // its clock. Reading one interval ahead makes that bound `now`, so it
         // drops exactly the partitions dropped above.
@@ -297,9 +310,12 @@ where
                 // At most `now` plus the full burst period, so the sum is
                 // representable. A refusal spends nothing and moves nothing.
                 let spent_from = replenished_at.map_or(now, |at| at.max(now));
-                self.partitions.insert(
-                    partition,
-                    spent_from + Nanos::from(self.policy.quota.replenish_interval()),
+                let replenished_at =
+                    spent_from + Nanos::from(self.policy.quota.replenish_interval());
+                self.partitions.insert(partition, replenished_at);
+                self.earliest_replenishment = Some(
+                    self.earliest_replenishment
+                        .map_or(replenished_at, |earliest| earliest.min(replenished_at)),
                 );
                 Ok(value)
             }
