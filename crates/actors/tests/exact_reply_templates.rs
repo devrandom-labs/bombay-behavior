@@ -126,6 +126,11 @@ fn every_non_owning_customer_seam_accepts_exact_and_mixed_capabilities() {
         CircuitBreaker<RuntimeAddr, EstablishedRecipient<BreakerReply>>,
         CircuitBreaker<RuntimeAddr, ReplyRoute<BreakerReply>>
     );
+    assert_both_routes!(
+        BreakerReply,
+        PartitionedCircuitBreaker<u8, RuntimeAddr, EstablishedRecipient<BreakerReply>>,
+        PartitionedCircuitBreaker<u8, RuntimeAddr, ReplyRoute<BreakerReply>>
+    );
 
     type ConfigurationReply = MessageProtocol<RuntimeAddr, ConfigurationState<u8>>;
     assert_both_routes!(

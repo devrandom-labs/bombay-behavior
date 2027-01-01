@@ -148,13 +148,13 @@ pub use routing::{
     DeliveryOutcomes, FlushCause, LeastLoaded, Load, LoadEvidence, LoadObservation, LoadVersion,
     MemberEvidenceError, MemberToken, MemberTokenEvidence, MemberTokenObservation,
     MemberTokenVersion, OrderGate, OrderGateMessage, OrderGateOutcome, OrderGateState,
-    OverflowPolicy, PriorityQueue, PriorityQueueConfigError, PriorityQueueMessage,
-    PriorityQueueOutcome, PriorityQueueRejection, PriorityQueueState, ProbePhase, RateLimiter,
-    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy, RendezvousHash,
-    RoundRobin, RouteKey, Router, RouterError, RouterMessage, RoutingObservationRejection,
-    RoutingStrategy, Sequence, Sequencer, SequencerMessage, SequencerOutcome, SequencerState,
-    WorkQueue, WorkQueueMessage, WorkQueueOutcome, WorkQueueRejection, WorkQueueSends,
-    WorkQueueState,
+    OverflowPolicy, PartitionedBreakerMessage, PartitionedCircuitBreaker, PriorityQueue,
+    PriorityQueueConfigError, PriorityQueueMessage, PriorityQueueOutcome, PriorityQueueRejection,
+    PriorityQueueState, ProbePhase, RateLimiter, RateLimiterConfigError, RateLimiterMessage,
+    RateLimiterOutcome, RatePolicy, RendezvousHash, RoundRobin, RouteKey, Router, RouterError,
+    RouterMessage, RoutingObservationRejection, RoutingStrategy, Sequence, Sequencer,
+    SequencerMessage, SequencerOutcome, SequencerState, WorkQueue, WorkQueueMessage,
+    WorkQueueOutcome, WorkQueueRejection, WorkQueueSends, WorkQueueState,
 };
 pub use shutdown::{FinalizeOnShutdown, ShutdownEvent, ShutdownReaction, StopOnShutdown};
 pub use stash::{Stash, StashRoute, StashSends, StashStatus, StaticallyInfallible, UnlimitedStash};

@@ -78,7 +78,7 @@ pub use buffer::{
 pub use circuit_breaker::{
     BreakerAttempt, BreakerCompletion, BreakerConfigError, BreakerError, BreakerMessage,
     BreakerOutcome, BreakerPhase, BreakerRejection, BreakerSends, CircuitBreaker, ClosedPhase,
-    ProbePhase,
+    PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase,
 };
 pub use correlator::{
     CorrelationResult, CorrelationState, Correlator, CorrelatorError, CorrelatorMessage,

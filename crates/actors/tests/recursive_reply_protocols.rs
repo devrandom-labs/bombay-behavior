@@ -133,6 +133,11 @@ recursive_reply_case!(
     super::CircuitBreaker<super::MailAddr, super::Recipient<Reply>>
 );
 recursive_reply_case!(
+    partitioned_circuit_breaker,
+    super::BreakerOutcome,
+    super::PartitionedCircuitBreaker<u8, super::MailAddr, super::Recipient<Reply>>
+);
+recursive_reply_case!(
     configuration,
     super::ConfigurationState<u8>,
     super::Configuration<super::MailAddr, u8, super::Recipient<Reply>>
@@ -278,6 +283,7 @@ fn every_reply_template_accepts_a_pure_message_protocol() {
     >();
     assert_behavior::<Cache<MailAddr, u8, u16, Recipient<CacheReply>>>();
     assert_behavior::<CircuitBreaker<MailAddr, Recipient<BreakerReply>>>();
+    assert_behavior::<PartitionedCircuitBreaker<u8, MailAddr, Recipient<BreakerReply>>>();
     assert_behavior::<Configuration<MailAddr, u8, Recipient<ConfigurationReply>>>();
     assert_behavior::<Correlator<MailAddr, u8, u16, Recipient<CorrelatorReply>>>();
     assert_behavior::<

@@ -11,10 +11,10 @@ use behavior::{
 use behavior_actors::{
     BreakerOutcome, ChildShutdownRejected, ChildStopped, CircuitBreaker, CreationResolved,
     Deadline, InstallShutdownPlan, Lease, LeaseOutcome, ObserveChild, ObserveCreation, ObservePeer,
-    OneShot, OwnedScheduleAfter, OwnedScheduleAt, OwnedTimerElapsed, PeerStopped, Periodic,
-    Presence, PresenceReply, ReceiveTimeout, ScheduleAfter, ScheduleAt, ShutdownChild,
-    ShutdownCoordinator, ShutdownCoordinatorEvent, ShutdownPlan, ShutdownRequested, StopOnShutdown,
-    TerminationMonitor, TimerElapsed, Watch, WatchEvent,
+    OneShot, OwnedScheduleAfter, OwnedScheduleAt, OwnedTimerElapsed, PartitionedCircuitBreaker,
+    PeerStopped, Periodic, Presence, PresenceReply, ReceiveTimeout, ScheduleAfter, ScheduleAt,
+    ShutdownChild, ShutdownCoordinator, ShutdownCoordinatorEvent, ShutdownPlan, ShutdownRequested,
+    StopOnShutdown, TerminationMonitor, TimerElapsed, Watch, WatchEvent,
 };
 
 struct Inert;
@@ -102,6 +102,13 @@ fn first_creation() -> CreationId {
 #[test]
 fn timer_templates_accept_timer_elapsed() {
     accepts::<CircuitBreaker<MailAddr, Recipient<BreakerReply>>, TimerElapsed>();
+    accepts::<PartitionedCircuitBreaker<u8, MailAddr, Recipient<BreakerReply>>, TimerElapsed>();
+    accepts::<StopOnShutdown<CircuitBreaker<MailAddr, Recipient<BreakerReply>>>, ShutdownRequested>(
+    );
+    accepts::<
+        StopOnShutdown<PartitionedCircuitBreaker<u8, MailAddr, Recipient<BreakerReply>>>,
+        ShutdownRequested,
+    >();
     accepts::<Lease<MailAddr, u8, Recipient<LeaseReply>>, TimerElapsed>();
     accepts::<Presence<MailAddr, u8, Recipient<PresenceReplyBehavior>>, TimerElapsed>();
     accepts::<Deadline<Inert>, OwnedTimerElapsed>();

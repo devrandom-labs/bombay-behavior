@@ -5029,9 +5029,8 @@ fn loop2_circuit_breaker_late_completions_after_lease_expiry_and_never_admitted_
             *breaker.definition().phase(),
             BreakerPhase::Closed(ClosedPhase::Awaiting {
                 consecutive_failures: 1,
-                attempt: BreakerAttempt(1),
-                ..
-            })
+                ref in_flight,
+            }) if in_flight.len() == 1 && in_flight.contains_key(&BreakerAttempt(1))
         ));
     }
 
@@ -7159,12 +7158,15 @@ fn project_breaker_phase(
         },
         BreakerPhase::Closed(ClosedPhase::Awaiting {
             consecutive_failures,
-            attempt,
-            ..
-        }) => BreakerCanonicalPhase::ClosedAwaiting {
-            consecutive_failures: *consecutive_failures,
-            attempt: attempt.0,
-        },
+            in_flight,
+        }) => {
+            assert_eq!(in_flight.len(), 1);
+            let (&attempt, _) = in_flight.iter().next().expect("non-empty Awaiting");
+            BreakerCanonicalPhase::ClosedAwaiting {
+                consecutive_failures: *consecutive_failures,
+                attempt: attempt.0,
+            }
+        }
         BreakerPhase::Open { generation } => BreakerCanonicalPhase::Open {
             generation: generation.0,
         },
