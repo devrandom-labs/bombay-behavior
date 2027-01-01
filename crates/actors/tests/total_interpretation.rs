@@ -14,7 +14,7 @@ use behavior::{
 use behavior_actors::proxy::{ProxyDiagnostic, ProxyEffects, ProxyOutcome, StableProxy};
 use behavior_actors::worker::{ImmediateStartup, InitializeWorker, StartWorker};
 use behavior_actors::{
-    DeliveryOutcomes, LeaseSends, ObserveChild, PresenceSends, ShutdownEstablished, StopOnShutdown,
+    BreakerSends, DeliveryOutcomes, ObserveChild, ShutdownEstablished, StashSends, StopOnShutdown,
 };
 use std::collections::BTreeMap;
 
@@ -404,10 +404,11 @@ async fn delivery_outcomes_continue_after_rejection_at_the_same_event_path() {
 }
 
 #[tokio::test]
-async fn retained_lease_preserves_the_exact_second_lane_after_corruption() {
-    let sends = LeaseSends {
-        outcomes: InterpreterRequests::one(Work(3)),
+async fn breaker_sends_preserve_unattempted_lanes_after_corruption() {
+    let sends = BreakerSends {
+        replies: InterpreterRequests::one(Work(3)),
         schedules: InterpreterRequests::one(Work(4)),
+        attempt_leases: InterpreterRequests::one(Work(14)),
     };
     let mut runtime = Runtime::new([(3, Plan::Corrupt)]);
 
@@ -425,7 +426,7 @@ async fn retained_lease_preserves_the_exact_second_lane_after_corruption() {
     };
     assert_eq!(settlement.settlement_status(), SettlementStatus::Corrupt);
     assert!(matches!(
-        settlement.outcomes.as_slice(),
+        settlement.replies.as_slice(),
         [SettledItem::Attempted(ItemSettlement::Corrupt {
             item: Work(3),
             fault: InterpreterFault::CorruptTraversal,
@@ -435,13 +436,17 @@ async fn retained_lease_preserves_the_exact_second_lane_after_corruption() {
         settlement.schedules.as_slice(),
         [SettledItem::Unattempted(Work(4))]
     ));
+    assert!(matches!(
+        settlement.attempt_leases.as_slice(),
+        [SettledItem::Unattempted(Work(14))]
+    ));
 }
 
 #[tokio::test]
-async fn presence_reports_settle_before_schedules_after_rejection() {
-    let sends = PresenceSends {
-        replies: InterpreterRequests::one(Work(12)),
-        schedules: InterpreterRequests::one(Work(13)),
+async fn stash_sends_settle_actor_before_refusals_after_rejection() {
+    let sends = StashSends {
+        actor: InterpreterRequests::one(Work(12)),
+        refusals: InterpreterRequests::one(Work(13)),
     };
     let mut runtime = Runtime::new([(12, Plan::Reject)]);
 
@@ -455,18 +460,18 @@ async fn presence_reports_settle_before_schedules_after_rejection() {
     };
     assert_eq!(runtime.attempts, [12, 13]);
     let Interpretation::Complete(settlement) = settlement else {
-        panic!("lawful rejection cannot skip the independent schedule lane");
+        panic!("lawful rejection cannot skip the independent refusal lane");
     };
     assert_eq!(settlement.settlement_status(), SettlementStatus::Rejected);
     assert!(matches!(
-        settlement.replies.as_slice(),
+        settlement.actor.as_slice(),
         [SettledItem::Attempted(ItemSettlement::Rejected {
             item: Work(12),
             reason: WorkRejection::Closed,
         })]
     ));
     assert!(matches!(
-        settlement.schedules.as_slice(),
+        settlement.refusals.as_slice(),
         [SettledItem::Attempted(ItemSettlement::Accepted(Work(13)))]
     ));
 }

@@ -1,11 +1,11 @@
 //! Static construction of one concrete delivery effect.
 
 use behavior::{
-    ActionItem, ActionItemResult, Delivery, EndpointAddress, EstablishedDelivery,
+    ActionItem, ActionItemResult, BirthProtocol, Delivery, EndpointAddress, EstablishedDelivery,
     EstablishedRecipient, EventPath, InterpretItem, InterpretSends, Interpretation,
-    InterpretationProgress, ItemSettlement, Own, Protocol, Recipient, RecipientAddress,
-    SendEffects, SendInput, SendSettlements, SendsFor, SettledItem, SourceActions, SourceCustody,
-    SourceProgress, SourceSettlementCustody,
+    InterpretationProgress, ItemSettlement, LogicalDeliveryProtocols, NoBirthProtocols, Own,
+    Protocol, Recipient, RecipientAddress, SendEffects, SendInput, SendSettlements, SendsFor,
+    SettledItem, SourceActions, SourceCustody, SourceProgress, SourceSettlementCustody,
 };
 use core::future::Future;
 
@@ -280,6 +280,14 @@ where
 }
 
 impl<Event, Logical, Established> SendsFor<Event> for ReplyDeliveries<Logical, Established> {}
+
+impl<P> LogicalDeliveryProtocols for ReplyDeliveries<Delivery<P>, EstablishedDelivery<P>>
+where
+    P: Protocol,
+    P::Addr: EndpointAddress,
+{
+    type Protocols = BirthProtocol<P, NoBirthProtocols>;
+}
 
 impl<Logical, Established> SendInput<ReplyDelivery<Logical, Established>, Own>
     for ReplyDeliveries<Logical, Established>

@@ -8,9 +8,10 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    Actions, Address, ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreationId,
-    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement, Never,
-    Protocol, Recipient, SettledItem,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+    ChildHead, ChildReport, CommittedChild, CreationId, CreationSettlement, CreationsSettled,
+    EndpointAddress, EstablishedActor, InterpreterRequests, ItemSettlement, Never, NoBirths,
+    Protocol, Recipient, ReportToParent, SettledItem, User,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -18,8 +19,8 @@ use behavior_actors::pool::router::{
     self, BindingCapacity, KeyRetentionPolicy, KeyedCommand, KeyedEvent, KeyedPool,
 };
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -88,11 +89,30 @@ enum SearchRole {
 
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = u64)]
-impl SearchWorker {
-    fn transition(&mut self, assignment: Assignment<u64>) -> WorkerActed<Self> {
-        let result = *assignment.payload();
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<u64>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<u64>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<u64>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = *event.message.payload();
+        Ok(Actions::cont().with_send(event.message.complete(result)))
     }
 }
 

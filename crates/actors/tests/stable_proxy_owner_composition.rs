@@ -2,7 +2,7 @@ mod installed_control;
 
 use behavior::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorAddr, BirthProtocol, Delivery,
-    EndpointAddress, LogicalHostRequirements, Never, NoBirthProtocols, NoBirths, Protocol, User,
+    EndpointAddress, LogicalDeliveryProtocols, Never, NoBirthProtocols, NoBirths, Protocol, User,
 };
 use behavior_actors::proxy::StableProxy;
 use behavior_actors::worker::{ImmediateStartup, StartupPlan};
@@ -95,11 +95,17 @@ fn a_proxy_owner_needs_only_the_proxy_behavior_contract() {
 }
 
 #[test]
-fn proxy_hosts_the_worker_transitive_logical_destination_once() {
+fn worker_and_proxy_sends_project_distinct_logical_destinations() {
     trait Same<T> {}
     impl<T> Same<T> for T {}
-    fn exact<T: Same<BirthProtocol<HostedNotice, NoBirthProtocols>>>() {}
+    fn exact<Actual: Same<Expected>, Expected>() {}
 
-    exact::<<StableProxy<AccountWorker, ImmediateStartup> as LogicalHostRequirements>::LogicalHosts>(
-    );
+    exact::<
+        <<AccountWorker as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        BirthProtocol<HostedNotice, NoBirthProtocols>,
+    >();
+    exact::<
+        <<StableProxy<AccountWorker, ImmediateStartup> as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        NoBirthProtocols,
+    >();
 }

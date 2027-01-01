@@ -3,17 +3,18 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    Actions, Address, ChildCreationOutcome, ChildHead, ChildReport, CommittedChild,
-    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement,
-    MessageProtocol, Never, Protocol, Recipient, SettledItem, Step,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+    ChildHead, ChildReport, CommittedChild, CreationSettlement, CreationsSettled, EndpointAddress,
+    EstablishedActor, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
+    Protocol, Recipient, ReportToParent, SettledItem, Step, User,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, StopOnShutdown};
@@ -85,15 +86,36 @@ struct SearchResult(u64);
 
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = SearchResult)]
 impl SearchWorker {
     fn process(&mut self, job: &SearchJob) -> SearchResult {
         SearchResult(job.0.wrapping_add(100))
     }
+}
 
-    fn transition(&mut self, assignment: Assignment<SearchJob>) -> WorkerActed<Self> {
-        let result = self.process(assignment.payload());
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<SearchJob>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<SearchJob>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<SearchResult>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = self.process(event.message.payload());
+        Ok(Actions::cont().with_send(event.message.complete(result)))
     }
 }
 

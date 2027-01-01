@@ -4,8 +4,8 @@ use crate::pool::router;
 use crate::pool::router::{BindingCapacity, BindingEvidence};
 use crate::pool::router::{KeyedEvent, KeyedPool, KeyedPoolState};
 use crate::pool::{
-    Admission, Assignment, BacklogCapacity, CustomerDelivery, JobId, PoolFailureReaction,
-    PoolRecovery, RetryOnInterruption, SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, CustomerDelivery, JobId,
+    PoolFailureReaction, PoolRecovery, RetryOnInterruption, SubmissionId,
 };
 use crate::templates::pool::assignment::AdmissionOrdinal;
 use crate::templates::pool::worker::{MemberState, RetirementStatus};
@@ -17,9 +17,10 @@ use crate::{
     StopOnShutdown,
 };
 use behavior::{
-    Actions, Address, Behavior, ChildCreationOutcome, ChildHead, CreateChild, CreationKind,
-    CreationSequence, CreationSettlement, Creations, CreationsSettled, EndpointAddress,
-    ItemSettlement, MessageProtocol, Never, Protocol, Recipient, RoutedCreation, SettledItem, Step,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+    ChildHead, CreateChild, CreationKind, CreationSequence, CreationSettlement, Creations,
+    CreationsSettled, EndpointAddress, InterpreterRequests, ItemSettlement, MessageProtocol, Never,
+    NoBirths, Protocol, Recipient, ReportToParent, RoutedCreation, SettledItem, Step, User,
 };
 use core::convert::Infallible;
 use std::time::Instant;
@@ -65,11 +66,26 @@ struct SearchJob(Box<[u8]>);
 struct SearchWorker {
     definition: Box<[u8]>,
 }
-#[crate::pool::pool_worker(addr = SearchAddress, result = usize)]
-impl SearchWorker {
-    fn transition(&mut self, assignment: Assignment<SearchJob>) -> WorkerActed<Self> {
-        let result = assignment.payload().0.len();
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = SearchAddress;
+    type Msg = Assignment<SearchJob>;
+}
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+    fn base(&self) -> &Self {
+        self
+    }
+}
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<SearchAddress, Assignment<SearchJob>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<usize>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = event.message.payload().0.len();
+        Ok(Actions::cont().with_send(event.message.complete(result)))
     }
 }
 struct SearchEndpointTransfer;

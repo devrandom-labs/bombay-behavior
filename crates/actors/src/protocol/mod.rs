@@ -7,11 +7,11 @@
 mod established;
 
 pub use established::{
-    CancelObservation, EstablishedChild, EstablishedObservation, EstablishedShutdownResolved,
+    CancelObservation, EstablishedObservation, EstablishedShutdownResolved,
     InterpretEstablishedObservation, InterpretEstablishedShutdown, ObservationAuthority,
     ObservationId, ObservationOperation, ObservationRejection, ObservationRelationship,
     ObserveEstablished, ObserveEstablishedCreation, ShutdownEstablished, ShutdownId,
-    ShutdownRejection, established_child,
+    ShutdownRejection,
 };
 
 use std::time::Instant;

@@ -46,48 +46,6 @@ def check_compatible_macro(metadata: dict, macros: pathlib.Path, line: str) -> N
     )
 
 
-def check_published_worker(temporary: pathlib.Path, macros: pathlib.Path) -> None:
-    """An old public worker must survive a compatible macro update."""
-    consumer = temporary / "published-worker"
-    environment = {**os.environ, "CARGO_TARGET_DIR": str(consumer / "target")}
-    (consumer / "src").mkdir(parents=True)
-    (consumer / "src/main.rs").write_text(
-        (ROOT / "crates/behavior-macros/tests/fixtures/clerk.rs").read_text()
-    )
-    manifest = consumer / "Cargo.toml"
-    manifest.write_text(
-        '[package]\nname = "published-pool-worker"\nversion = "0.0.0"\n'
-        'edition = "2024"\n\n[dependencies]\n'
-        'behavior = { package = "bombay-behavior", version = "=0.26.1" }\n'
-        'behavior_actors = { package = "bombay-behavior-actors", version = "=0.26.1" }\n'
-        '\n[patch.crates-io]\n'
-        f'bombay-behavior-macros = {{ path = "{macros}" }}\n'
-    )
-    metadata = json.loads(
-        subprocess.check_output(
-            ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(manifest)],
-            cwd=temporary,
-            env=environment,
-        )
-    )
-    for name in ("bombay-behavior", "bombay-behavior-actors"):
-        owners = [package for package in metadata["packages"] if package["name"] == name]
-        if len(owners) != 1:
-            raise SystemExit(f"historical worker has ambiguous {name} owners")
-        package = owners[0]
-        if package["version"] != "0.26.1" or package["source"] != (
-            "registry+https://github.com/rust-lang/crates.io-index"
-        ):
-            raise SystemExit(f"historical worker did not select published {name}0.26.1")
-    check_compatible_macro(metadata, macros, "0.14")
-    subprocess.run(
-        ["cargo", "check", "--locked", "--manifest-path", str(manifest)],
-        cwd=temporary,
-        env=environment,
-        check=True,
-    )
-
-
 def check_published_product(temporary: pathlib.Path, macros: pathlib.Path) -> None:
     """Preserve an existing inferred send with a handwritten insertion witness."""
     consumer = temporary / "published-product"
@@ -233,7 +191,6 @@ def main() -> None:
             env=environment,
             check=True,
         )
-        check_published_worker(temporary, extracted["bombay-behavior-macros"])
         check_published_product(temporary, extracted["bombay-behavior-macros"])
         check_packaged_sends(temporary, extracted, versions)
 

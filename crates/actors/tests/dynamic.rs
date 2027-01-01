@@ -1144,9 +1144,9 @@ fn role_first_construction_returns_the_complete_behavior() {
 
     trait Same<T> {}
     impl<T> Same<T> for T {}
-    fn exact<B: behavior::LogicalHostRequirements>(_: &B)
+    fn exact<B: Behavior>(_: &B)
     where
-        B::LogicalHosts: Same<Expected>,
+        B::Sends: behavior::LogicalDeliveryProtocols<Protocols: Same<Expected>>,
     {
     }
     exact(supervisor.definition());

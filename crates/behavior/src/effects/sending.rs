@@ -546,21 +546,8 @@ pub trait SendEffects: Sized {
 ///     fn empty() -> Self { Self }
 ///     fn append(&mut self, _: Self) {}
 /// }
-/// impl<E> behavior::SendsFor<E> for OpaqueSends {}
-/// struct Actor;
-/// impl behavior::Protocol for Actor { type Addr = behavior::MailAddr; type Msg = (); }
-/// impl behavior::Behavior for Actor {
-///     type Protocol = Self;
-///     type Event = behavior::User<behavior::MailAddr, ()>;
-///     type Sends = OpaqueSends;
-///     type Ph = behavior::Never;
-///     type Error = behavior::Never;
-///     type Birth = behavior::NoBirths;
-///     fn transition(&mut self, _: behavior::ActiveTurn, _: Self::Event)
-///         -> behavior::BehaviorActed<Self> { Ok(behavior::Actions::cont()) }
-/// }
-/// fn require_complete<B: behavior::LogicalHostRequirements>() {}
-/// require_complete::<Actor>();
+/// fn require_complete<S: behavior::LogicalDeliveryProtocols>() {}
+/// require_complete::<OpaqueSends>();
 /// ```
 pub trait LogicalDeliveryProtocols: SendEffects {
     /// Ordered, duplicate-preserving logical protocol occurrences.

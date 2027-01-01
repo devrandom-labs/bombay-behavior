@@ -5,10 +5,10 @@ use std::time::Duration;
 use behavior_actors::{
     Activate as _, BreakerAttempt, BreakerCompletion, BreakerError, BreakerMessage, BreakerOutcome,
     BreakerPhase, BreakerRejection, CircuitBreaker, ClosedPhase, PartitionedBreakerMessage,
-    PartitionedCircuitBreaker, ProbePhase, ScheduleAfter, StopOnShutdown, TimerElapsed,
-    TimerGeneration, TimerId, Watch, stop_on_abnormal_death,
+    PartitionedCircuitBreaker, ProbePhase, ReceiveTimeout, ScheduleAfter, StopOnShutdown,
+    TimerElapsed, TimerGeneration, TimerId,
 };
-use behavior_core::{MailAddr, Protocol, Recipient, Step};
+use behavior_core::{Actions, MailAddr, Protocol, Recipient, Step};
 use proptest::prelude::*;
 
 const BASE_TIMER: u64 = 8;
@@ -771,7 +771,7 @@ fn opening_recovering_and_reopening_use_strictly_monotonic_timer_generations() {
 
 #[test]
 fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
-    let mut order_one = StopOnShutdown::new(Watch::new(
+    let mut order_one = StopOnShutdown::new(ReceiveTimeout::new(
         CircuitBreaker::<MailAddr, Recipient<Reply>>::new(
             NonZeroU32::MIN,
             Duration::from_secs(1),
@@ -779,8 +779,8 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
         )
         .unwrap()
         .with_max_in_flight(NonZeroUsize::new(2).unwrap()),
-        MailAddr(99),
-        stop_on_abnormal_death,
+        Duration::from_secs(5),
+        |_| Actions::cont(),
     ))
     .initialize()
     .unwrap()
@@ -797,7 +797,7 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
     assert_eq!(admitted_one.sends.inner.inner.replies.len(), 1);
     assert_eq!(admitted_one.sends.inner.inner.attempt_leases.len(), 1);
 
-    let mut order_two = Watch::new(
+    let mut order_two = ReceiveTimeout::new(
         StopOnShutdown::new(
             CircuitBreaker::<MailAddr, Recipient<Reply>>::new(
                 NonZeroU32::MIN,
@@ -807,8 +807,8 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
             .unwrap()
             .with_max_in_flight(NonZeroUsize::new(2).unwrap()),
         ),
-        MailAddr(99),
-        stop_on_abnormal_death,
+        Duration::from_secs(5),
+        |_| Actions::cont(),
     )
     .initialize()
     .unwrap()
@@ -825,7 +825,7 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
     assert_eq!(admitted_two.sends.inner.inner.replies.len(), 1);
     assert_eq!(admitted_two.sends.inner.inner.attempt_leases.len(), 1);
 
-    let mut part_one = StopOnShutdown::new(Watch::new(
+    let mut part_one = StopOnShutdown::new(ReceiveTimeout::new(
         PartitionedCircuitBreaker::<u8, MailAddr, Recipient<Reply>>::new(
             NonZeroU32::MIN,
             Duration::from_secs(1),
@@ -834,8 +834,8 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
         )
         .unwrap()
         .with_max_in_flight_per_partition(NonZeroUsize::new(2).unwrap()),
-        MailAddr(99),
-        stop_on_abnormal_death,
+        Duration::from_secs(5),
+        |_| Actions::cont(),
     ))
     .initialize()
     .unwrap()
@@ -852,7 +852,7 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
     assert_eq!(part_admitted_one.sends.inner.inner.replies.len(), 1);
     assert_eq!(part_admitted_one.sends.inner.inner.attempt_leases.len(), 1);
 
-    let mut part_two = Watch::new(
+    let mut part_two = ReceiveTimeout::new(
         StopOnShutdown::new(
             PartitionedCircuitBreaker::<u8, MailAddr, Recipient<Reply>>::new(
                 NonZeroU32::MIN,
@@ -863,8 +863,8 @@ fn wrapper_orders_compose_over_circuit_breaker_without_dropping_effects() {
             .unwrap()
             .with_max_in_flight_per_partition(NonZeroUsize::new(2).unwrap()),
         ),
-        MailAddr(99),
-        stop_on_abnormal_death,
+        Duration::from_secs(5),
+        |_| Actions::cont(),
     )
     .initialize()
     .unwrap()

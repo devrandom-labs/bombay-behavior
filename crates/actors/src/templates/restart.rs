@@ -3,6 +3,7 @@
 use core::cmp::Ordering;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use thiserror::Error;
@@ -95,7 +96,7 @@ struct RestartCharge {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(in crate::templates) struct RestartBudget {
-    charges: Vec<RestartCharge>,
+    charges: VecDeque<RestartCharge>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,12 +123,16 @@ pub(in crate::templates) enum RestartAdmission<'a> {
 pub(in crate::templates) struct RestartProposal<'a> {
     recovery: ProposedRecovery<'a>,
     budget: RestartBudget,
-    proposed_budget: RestartBudget,
+    expired: usize,
+    charge: RestartCharge,
     release: RecoveryRelease,
 }
 
 enum BudgetCheck {
-    Admitted(RestartBudget),
+    Admitted {
+        expired: usize,
+        charge: RestartCharge,
+    },
     Denied(RestartDenial),
 }
 
@@ -195,7 +200,7 @@ impl ProposedRecovery<'_> {
 impl RestartBudget {
     pub(in crate::templates) const fn empty() -> Self {
         Self {
-            charges: Vec::new(),
+            charges: VecDeque::new(),
         }
     }
 
@@ -209,17 +214,17 @@ impl RestartBudget {
         // order. One reported after a later stamp is charged at that stamp.
         let observed_at = self
             .charges
-            .last()
+            .back()
             .map_or(observed_at, |latest| latest.observed_at.max(observed_at));
 
         let cutoff = observed_at.checked_sub(limit.window);
-        let first_active = cutoff.map_or(0, |cutoff| {
+        let expired = cutoff.map_or(0, |cutoff| {
             self.charges
                 .partition_point(|charge| charge.observed_at < cutoff)
         });
-        let active_charges = &self.charges[first_active..];
-        let active = active_charges
-            .iter()
+        let active = self
+            .charges
+            .range(expired..)
             .try_fold(0_u32, |active, charge| {
                 active.checked_add(charge.replacements.get())
             })
@@ -260,20 +265,25 @@ impl RestartBudget {
             Ordering::Less | Ordering::Equal => {}
         }
 
-        let mut charges = Vec::with_capacity(active_charges.len() + 1);
-        charges.extend_from_slice(active_charges);
-        charges.push(RestartCharge {
-            observed_at,
-            replacements: charge,
-        });
-        BudgetCheck::Admitted(Self { charges })
+        BudgetCheck::Admitted {
+            expired,
+            charge: RestartCharge {
+                observed_at,
+                replacements: charge,
+            },
+        }
     }
 
     #[cfg(test)]
     fn latest(&self) -> Option<(Instant, NonZeroU32)> {
         self.charges
-            .last()
+            .back()
             .map(|charge| (charge.observed_at, charge.replacements))
+    }
+
+    #[cfg(test)]
+    fn retained_len(&self) -> usize {
+        self.charges.len()
     }
 }
 
@@ -286,9 +296,13 @@ impl RestartProposal<'_> {
         self.release
     }
 
-    pub(in crate::templates) fn accept(self) -> RestartBudget {
+    pub(in crate::templates) fn accept(mut self) -> RestartBudget {
         self.recovery.accept();
-        self.proposed_budget
+        for _ in 0..self.expired {
+            self.budget.charges.pop_front();
+        }
+        self.budget.charges.push_back(self.charge);
+        self.budget
     }
 
     pub(in crate::templates) fn decline(self) -> RestartBudget {
@@ -386,8 +400,8 @@ pub(in crate::templates) fn admit_restart(
             };
         }
     };
-    let proposed_budget = match budget.preview(limit, observed_at, replacements) {
-        BudgetCheck::Admitted(budget) => budget,
+    let (expired, charge) = match budget.preview(limit, observed_at, replacements) {
+        BudgetCheck::Admitted { expired, charge } => (expired, charge),
         BudgetCheck::Denied(reason) => {
             recovery.decline();
             return RestartAdmission::Denied { budget, reason };
@@ -397,7 +411,8 @@ pub(in crate::templates) fn admit_restart(
         Ok(release) => RestartAdmission::Proposed(RestartProposal {
             recovery,
             budget,
-            proposed_budget,
+            expired,
+            charge,
             release,
         }),
         Err(reason) => {
@@ -651,6 +666,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sliding_window_is_inclusive_at_cutoff_and_pops_expired_front_charges() {
+        let start = Instant::now();
+        let window = Duration::from_secs(10);
+        let limit = RestartLimit::new(3, window);
+        let mut count = RecoveryCount::new();
+
+        let RestartAdmission::Proposed(first) = admit_restart(
+            &mut count,
+            RestartBudget::empty(),
+            limit,
+            RestartRelease::immediate(),
+            start,
+            workers(2),
+        ) else {
+            panic!("first restart within empty budget is proposed")
+        };
+        let budget = first.accept();
+        assert_eq!(budget.retained_len(), 1);
+
+        // At `start + window`, the initial charge is on the inclusive cutoff
+        // and still active: 2 + 1 == 3 succeeds and retains both charges.
+        let cutoff = start + window;
+        let RestartAdmission::Proposed(second) = admit_restart(
+            &mut count,
+            budget,
+            limit,
+            RestartRelease::immediate(),
+            cutoff,
+            workers(1),
+        ) else {
+            panic!("inclusive window cutoff still admits remaining slot")
+        };
+        let budget = second.accept();
+        assert_eq!(budget.retained_len(), 2);
+
+        // Another restart at `cutoff` must be denied because the `start`
+        // charge (weight 2) has not yet expired.
+        let RestartAdmission::Denied { budget, reason } = admit_restart(
+            &mut count,
+            budget,
+            limit,
+            RestartRelease::immediate(),
+            cutoff,
+            workers(1),
+        ) else {
+            panic!("inclusive window cutoff must retain the start charge")
+        };
+        assert_eq!(
+            reason,
+            RestartDenial::RestartLimitReached {
+                active: 3,
+                requested: workers(1),
+                maximum: 3,
+            }
+        );
+        assert_eq!(budget.retained_len(), 2);
+
+        // Declining a post-window proposal must leave the existing queue untouched.
+        let after_window = cutoff + Duration::from_nanos(1);
+        let RestartAdmission::Proposed(declined) = admit_restart(
+            &mut count,
+            budget,
+            limit,
+            RestartRelease::immediate(),
+            after_window,
+            workers(2),
+        ) else {
+            panic!("one nanosecond past the window expires the start charge")
+        };
+        let budget = declined.decline();
+        assert_eq!(count.admitted(), 2);
+        assert_eq!(budget.retained_len(), 2);
+
+        // Accepting pops the expired front charge (`start`) and retains only
+        // `cutoff` plus `after_window`.
+        let RestartAdmission::Proposed(accepted) = admit_restart(
+            &mut count,
+            budget,
+            limit,
+            RestartRelease::immediate(),
+            after_window,
+            workers(2),
+        ) else {
+            panic!("expired start charge frees two slots")
+        };
+        let budget = accepted.accept();
+        assert_eq!(count.admitted(), 3);
+        assert_eq!(budget.retained_len(), 2);
+        assert_eq!(budget.latest(), Some((after_window, charge(2))));
     }
 
     #[cfg(target_pointer_width = "64")]

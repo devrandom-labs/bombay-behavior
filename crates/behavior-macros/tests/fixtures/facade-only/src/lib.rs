@@ -1,5 +1,4 @@
 use bombay::behavior::{Actions, BehaviorActed, Delivery, MailAddr, MessageProtocol, Recipient};
-use bombay::pool::{Assignment, pool_worker};
 
 struct First;
 struct Second;
@@ -38,14 +37,5 @@ struct Inferred;
 impl Inferred {
     fn receive(&mut self, _: MailAddr, _: u32) -> BehaviorActed<Self> {
         Ok(Actions::cont())
-    }
-}
-
-struct FacadeWorker;
-
-#[pool_worker(addr = MailAddr, result = u16)]
-impl FacadeWorker {
-    fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
-        Ok(Actions::cont().with_send(assignment.complete(5)))
     }
 }

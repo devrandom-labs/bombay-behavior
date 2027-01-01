@@ -11,12 +11,11 @@ use behavior::{
 use behavior_actors::worker::{ImmediateStartup, WorkerSubmission};
 use behavior_actors::{
     Activate as _, CancelObservation, DeliveryRoute, EstablishedObservation,
-    EstablishedTerminationMonitor, Exit, HeterogeneousShutdownPlan,
-    InterpretEstablishedObservation, InterpretEstablishedShutdown, MessageAdapter,
-    NoShutdownTargets, ObservationAuthority, ObservationId, ObservationRejection,
-    ObserveEstablished, ObserveEstablishedCreation, ReceiveTimeout, ReplyRoute, ShutdownChoice,
+    EstablishedTerminationMonitor, Exit, InterpretEstablishedObservation,
+    InterpretEstablishedShutdown, ObservationAuthority, ObservationId, ObservationRejection,
+    ObserveEstablished, ObserveEstablishedCreation, ReceiveTimeout, ReplyRoute,
     ShutdownEstablished, ShutdownId, ShutdownRejection, ShutdownRequested, StopOnShutdown,
-    TerminationMonitorError, TerminationObservation, UnlimitedStash, Watch, established_child,
+    TerminationMonitorError, TerminationObservation, UnlimitedStash,
 };
 use core::future::{Future, ready};
 use core::marker::PhantomData;
@@ -339,7 +338,7 @@ fn nominal_occurrences_cross_only_topology_transparent_wrappers() {
         ChildHead,
     >();
     resolves_occurrence::<
-        StopOnShutdown<ReceiveTimeout<Watch<UnlimitedStash<GeneratedParent>>>>,
+        StopOnShutdown<ReceiveTimeout<UnlimitedStash<GeneratedParent>>>,
         GeneratedParentChildrenWorker,
         Worker,
         ChildHead,
@@ -435,47 +434,6 @@ fn creation_result_is_protocol_and_occurrence_indexed() {
         CreationKind::Birth,
         Endpoint::new(RuntimeAddr(91), 3),
     )));
-}
-
-#[test]
-fn committed_named_child_preserves_creation_and_exact_actor_together() {
-    let creation = first_creation();
-    let result = EstablishedCreation::<Worker, PrimaryWorker>::installed(committed(
-        creation,
-        CreationKind::Birth,
-        Endpoint::new(RuntimeAddr(41), 3),
-    ));
-
-    let child = established_child::<Parent, PrimaryWorker>(result).unwrap();
-    assert_eq!(child.creation(), creation);
-
-    type Targets = ShutdownChoice<Worker, NoShutdownTargets<RuntimeAddr>>;
-    let target: Targets = child.shutdown_target::<Parent, Targets>();
-    let plan = HeterogeneousShutdownPlan::new([vec![target]]).unwrap();
-    assert_eq!(plan.phases().len(), 1);
-
-    let exact_actor = child.actor();
-    let exact_delivery = EstablishedDelivery::new(exact_actor.into_recipient(), 18);
-    assert_eq!(exact_delivery.message, 18);
-
-    let (returned_creation, actor) = child.into_parts();
-    assert_eq!(returned_creation, creation);
-    let delivery = EstablishedDelivery::new(actor.into_recipient(), 19);
-    assert_eq!(delivery.message, 19);
-}
-
-#[test]
-fn rejected_named_child_produces_neither_local_nor_exact_capability() {
-    let result = EstablishedCreation::<Worker, PrimaryWorker>::rejected(
-        first_creation(),
-        CreationKind::Birth,
-        CreationRejection::InitializationFailed,
-    );
-
-    assert!(matches!(
-        established_child::<Parent, PrimaryWorker>(result),
-        Err(CreationRejection::InitializationFailed)
-    ));
 }
 
 #[tokio::test]
@@ -989,78 +947,6 @@ fn cancelled_monitor_returns_late_stopped_without_a_terminal_reaction() {
     assert_eq!(monitor.base().events.len(), 0);
 }
 
-fn adapt_exact(value: u16) -> u8 {
-    u8::try_from(value).unwrap()
-}
-
-#[tokio::test]
-async fn message_adapter_selects_exact_delivery_without_logical_resolution() {
-    type ExactAdapter = MessageAdapter<u16, EstablishedRecipient<WorkerProtocol>>;
-    let recipient = EstablishedRecipient::issued(Endpoint::new(RuntimeAddr(46), 10));
-    let mut active = MessageAdapter::new(recipient, adapt_exact)
-        .initialize()
-        .unwrap()
-        .behavior;
-    let actions = active.receive(RuntimeAddr(1), 7).unwrap();
-
-    let mut runtime = DeliveryRuntime::default();
-    let settlement = {
-        let mut progress = Some(InterpretationProgress::Original(actions.sends));
-        <_ as InterpretSends<_, <ExactAdapter as Behavior>::Event, Here>>::interpret(
-            &mut progress,
-            &mut runtime,
-        )
-        .await;
-        let Some(InterpretationProgress::Completed(settlement)) = progress else {
-            panic!("the actual capability interpretation must retain its complete settlement");
-        };
-        settlement
-    };
-    assert!(matches!(settlement, Interpretation::Complete(_)));
-    assert_eq!(runtime.delivered, [(RuntimeAddr(46), 10, 7)]);
-}
-
-#[tokio::test]
-async fn message_adapter_preserves_both_mixed_reply_routes() {
-    for (route, expected) in [
-        (
-            ReplyRoute::<WorkerProtocol>::logical(Recipient::global(RuntimeAddr(51))),
-            DeliveryKind::Logical(RuntimeAddr(51), 7),
-        ),
-        (
-            ReplyRoute::established(EstablishedRecipient::issued(Endpoint::new(
-                RuntimeAddr(52),
-                13,
-            ))),
-            DeliveryKind::Established(RuntimeAddr(52), 13, 7),
-        ),
-    ] {
-        let initialized = MessageAdapter::new(route, adapt_exact)
-            .initialize()
-            .unwrap();
-        assert!(initialized.actions.sends.as_slice().is_empty());
-        assert!(initialized.actions.creates.is_empty());
-        assert_eq!(initialized.actions.become_, Step::Continue);
-        let mut adapter = initialized.behavior;
-        let actions = adapter.receive(RuntimeAddr(1), 7).unwrap();
-        assert!(actions.creates.is_empty());
-        assert_eq!(actions.become_, Step::Continue);
-        assert_eq!(actions.sends.as_slice().len(), 1);
-        let mut progress = Some(InterpretationProgress::Original(actions.sends));
-        let mut runtime = DeliveryRuntime::default();
-        <_ as InterpretSends<_, User<RuntimeAddr, u16>, Here>>::interpret(
-            &mut progress,
-            &mut runtime,
-        )
-        .await;
-        let Some(InterpretationProgress::Completed(settlement)) = progress else {
-            panic!("the complete mixed adapter interpretation remains owned");
-        };
-        assert!(matches!(settlement, Interpretation::Complete(_)));
-        assert_eq!(runtime.order, [expected]);
-    }
-}
-
 #[tokio::test]
 async fn mixed_reply_routes_preserve_capability_and_interpretation_order() {
     let mut sends =
@@ -1135,7 +1021,7 @@ where
 
 #[test]
 fn both_wrapper_orders_accept_exact_installed_shutdown() {
-    type Outer = StopOnShutdown<ReceiveTimeout<Watch<UnlimitedStash<GeneratedParent>>>>;
+    type Outer = StopOnShutdown<ReceiveTimeout<UnlimitedStash<GeneratedParent>>>;
     type Inner = UnlimitedStash<StopOnShutdown<GeneratedParent>>;
 
     let outer =

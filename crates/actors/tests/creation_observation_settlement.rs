@@ -1,5 +1,5 @@
-use behavior::{ActionItem, CreationCorrelation, CreationId, MailAddr, Never, Protocol};
-use behavior_actors::{ObserveCreation, ReportShutdownPlan, ShutdownPlan};
+use behavior::{ActionItem, CreationCorrelation, MailAddr, Never, Protocol};
+use behavior_actors::ObserveCreation;
 
 struct Store;
 struct StoreRole;
@@ -20,14 +20,7 @@ where
 {
 }
 
-fn requires_independent_request<Item>()
-where
-    Item: ActionItem<Accepted = (), Rejection = Never, Prerequisite = Never>,
-{
-}
-
 #[test]
-fn planning_requests_use_total_item_settlement() {
+fn creation_observation_uses_total_item_settlement() {
     requires_creation_observation::<ObserveCreation<Store, StoreRole>, Store, StoreRole>();
-    requires_independent_request::<ReportShutdownPlan<ShutdownPlan<CreationId>>>();
 }

@@ -4,7 +4,7 @@ mod installed_control;
 
 use behavior::{
     Address, Behavior, BehaviorActed, EndpointAddress, EstablishedDelivery, EstablishedRecipient,
-    LogicalHostRequirements, MessageProtocol, Never, NoBirthProtocols, Protocol, Recipient,
+    LogicalDeliveryProtocols, MessageProtocol, Never, NoBirthProtocols, Protocol, Recipient,
     SendLayer,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
@@ -241,7 +241,12 @@ fn explicit_logical_query_keeps_the_original_logical_destination() {
 
 #[test]
 fn deadline_inside_keeps_exact_replies_and_its_terminal_reaction() {
-    fn no_logical_hosts<B: LogicalHostRequirements<LogicalHosts = NoBirthProtocols>>(_: &B) {}
+    fn no_logical_hosts<
+        B: Behavior<Sends: LogicalDeliveryProtocols<Protocols = NoBirthProtocols>>,
+    >(
+        _: &B,
+    ) {
+    }
 
     let directory = directory::new(directory::Config {
         entries: EntryCapacity::new(1).expect("one document fits"),
@@ -372,7 +377,12 @@ fn deadline_inside_keeps_exact_replies_and_its_terminal_reaction() {
 
 #[test]
 fn inactivity_inside_keeps_exact_replies_and_its_terminal_reaction() {
-    fn no_logical_hosts<B: LogicalHostRequirements<LogicalHosts = NoBirthProtocols>>(_: &B) {}
+    fn no_logical_hosts<
+        B: Behavior<Sends: LogicalDeliveryProtocols<Protocols = NoBirthProtocols>>,
+    >(
+        _: &B,
+    ) {
+    }
 
     let directory = directory::new(directory::Config {
         entries: EntryCapacity::new(1).expect("one document fits"),

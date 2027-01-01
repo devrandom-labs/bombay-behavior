@@ -10,7 +10,7 @@ use behavior::{
 };
 use behavior_actors::{
     ChildStopped, Exit, ObservePeer, PeerStopped, ScheduleAfter, ScheduleAt, ShutdownEvent,
-    ShutdownRequested, TimedEvent, TimerElapsed, TimerGeneration, TimerId, UnwatchPeer, WatchEvent,
+    ShutdownRequested, TimedEvent, TimerElapsed, TimerGeneration, TimerId, UnwatchPeer,
 };
 use std::time::Duration;
 use std::time::Instant;
@@ -112,7 +112,10 @@ fn structural_paths_select_owners_without_forwarding_lists() {
     let nested_timer = <ShutdownEvent<Lane> as InjectEvent<_, Inside<Here>>>::inject_at(elapsed());
     assert!(matches!(nested_timer, EventLayer::Inner(Lane::Time(_))));
 
-    let watched = <WatchEvent<Lane> as InjectEvent<_, Inside<Here>>>::inject_at(child());
+    let watched =
+        <EventLayer<PeerStopped<MailAddr>, Lane> as InjectEvent<_, Inside<Here>>>::inject_at(
+            child(),
+        );
     assert!(matches!(watched, EventLayer::Inner(Lane::Child(_))));
 }
 

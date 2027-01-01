@@ -43,12 +43,12 @@ impl PublicPrinter {
 fn generated_send_products_project_private_and_exported_logical_hosts() {
     type PrinterHost = behavior_testkit::TestRecipient<u64>;
     type OtherHost = behavior_core::MessageProtocol<MailAddr, u8>;
-    type Direct = <Printer as behavior_core::LogicalHostRequirements>::LogicalHosts;
+    type Direct = <PrinterSends as behavior_core::LogicalDeliveryProtocols>::Protocols;
     type InnerFirst = <behavior_core::SendLayer<PrinterSends, Vec<Delivery<OtherHost>>>
         as behavior_core::LogicalDeliveryProtocols>::Protocols;
     type OwnedFirst = <behavior_core::SendLayer<Vec<Delivery<OtherHost>>, PrinterSends>
         as behavior_core::LogicalDeliveryProtocols>::Protocols;
-    type Exported = <PublicPrinter as behavior_core::LogicalHostRequirements>::LogicalHosts;
+    type Exported = <PublicPrinterSends as behavior_core::LogicalDeliveryProtocols>::Protocols;
 
     let _: core::marker::PhantomData<
         behavior_core::BirthProtocol<PrinterHost, behavior_core::NoBirthProtocols>,

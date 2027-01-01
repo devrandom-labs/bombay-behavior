@@ -33,11 +33,10 @@ mod transition;
 mod user_event;
 
 pub use actor::{
-    Address, AllocationRejection, BirthMode, BirthNodeAppend, BirthNodeAt, BirthNodeLogicalHosts,
-    BirthNodeProtocols, BirthProtocol, BirthProtocolAt, BirthProtocolHead, BirthProtocolProduct,
-    BirthProtocolTail, BirthProtocols, Births, ChildChoice, ChildCons, ChildCreationOutcome,
-    ChildCreationProduct, ChildCreationSettled, ChildDelivery, ChildDeliveryReason, ChildHead,
-    ChildInput, ChildInputReason, ChildNamespaceExhausted, ChildOccurrence, ChildOccurrenceMember,
+    Address, AllocationRejection, BirthMode, BirthNodeAt, BirthProtocol, BirthProtocolProduct,
+    Births, ChildChoice, ChildCons, ChildCreationOutcome, ChildCreationProduct,
+    ChildCreationSettled, ChildDelivery, ChildDeliveryReason, ChildHead, ChildInput,
+    ChildInputReason, ChildNamespaceExhausted, ChildOccurrence, ChildOccurrenceMember,
     ChildOccurrenceProduct, ChildOccurrenceProductAt, ChildOccurrenceResolution,
     ChildOccurrenceShape, ChildOccurrences, ChildPosition, ChildProduct, ChildReport, ChildRole,
     ChildTail, Children, CommittedChild, CreateChild, CreationCorrelation, CreationId,
@@ -67,8 +66,8 @@ pub use sum::{
 };
 pub use transition::{
     ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, BehaviorBase, BehaviorLayer,
-    BehaviorMessage, InitializationTurn, LogicalHostRequirements, MessageProtocol, Protocol,
-    delegate_transition, initialize,
+    BehaviorMessage, InitializationTurn, MessageProtocol, Protocol, delegate_transition,
+    initialize,
 };
 pub use user_event::{
     ChildInputIngress, ComposedEvent, EventIngress, EventLayer, EventPath, EventPathStep, Here,

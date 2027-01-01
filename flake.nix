@@ -293,12 +293,6 @@
                   "$PWD/mutants/actors/$campaign.json" \
                   | tee "$out/$campaign/mutants-gate-report.txt"
               }
-              run_actor_campaign health \
-                crates/actors/src/operations/health.rs \
-                'Health<A, K, Route>::commit'
-              run_actor_campaign work_queue \
-                crates/actors/src/routing/work_queue.rs \
-                '::submit|::announce'
               run_actor_campaign pub_sub_membership \
                 crates/actors/src/discovery/pub_sub.rs \
                 'PubSub<K, Sub, Sink, Lifecycle>::subscribe|PubSub<K, Sub, Sink, Lifecycle>::leave'

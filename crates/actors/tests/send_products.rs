@@ -5,7 +5,7 @@ use behavior::{
     Never, NoBirths, Own, Recipient, ReportToParent, SendEffects, SendLayer, Step, User,
     delegate_transition, initialize,
 };
-use behavior_actors::{DeliveryOutcomes, WorkQueueSends};
+use behavior_actors::{DeliveryOutcomes, StashSends};
 
 struct Receipt {
     number: u8,
@@ -78,10 +78,10 @@ fn generic_product_insertion_preserves_nested_nominal_actor_lanes() {
         bytes: Box::from([17, 19]),
     };
     let allocation = payload.bytes.as_ptr();
-    let assignments = InvoiceSends::empty();
-    let sends = WorkQueueSends {
-        assignments,
-        outcomes: vec![Delivery::new(audit, 23)],
+    let actor = InvoiceSends::empty();
+    let sends = StashSends {
+        actor,
+        refusals: vec![Delivery::new(audit, 23)],
     };
     let actions: Actions<MailAddr, Never, _, NoBirths> = Actions::stop()
         .map_sends(|_: behavior::NoSends| sends)
@@ -89,10 +89,10 @@ fn generic_product_insertion_preserves_nested_nominal_actor_lanes() {
         .with_send(Delivery::new(audit, 29));
     assert_eq!(actions.become_, Step::Stop(behavior::Stopped));
     assert!(actions.creates.is_empty());
-    assert_eq!(actions.sends.assignments.receipts.len(), 1);
+    assert_eq!(actions.sends.actor.receipts.len(), 1);
     let delivery = actions
         .sends
-        .assignments
+        .actor
         .receipts
         .into_iter()
         .next()
@@ -101,8 +101,8 @@ fn generic_product_insertion_preserves_nested_nominal_actor_lanes() {
     assert_eq!(delivery.message.bytes.as_ptr(), allocation);
     assert_eq!(&*delivery.message.bytes, &[17, 19]);
     assert_eq!(delivery.message.number, 17);
-    assert_eq!(actions.sends.outcomes.len(), 2);
-    for (delivery, value) in actions.sends.outcomes.into_iter().zip([23, 29]) {
+    assert_eq!(actions.sends.refusals.len(), 2);
+    for (delivery, value) in actions.sends.refusals.into_iter().zip([23, 29]) {
         assert_eq!(delivery.to, audit);
         assert_eq!(delivery.message, value);
     }
@@ -151,12 +151,12 @@ fn inferred_insertion_crosses_a_layer_outside_a_named_product() {
 fn inferred_insertion_crosses_a_layer_inside_a_named_product() {
     let customer = Recipient::<MessageProtocol<MailAddr, u8>>::global(MailAddr(7));
     let audit = Recipient::<MessageProtocol<MailAddr, u32>>::global(MailAddr(13));
-    let sends = WorkQueueSends {
-        assignments: SendLayer::new(
+    let sends = StashSends {
+        actor: SendLayer::new(
             InterpreterRequests::one(ReportToParent::new(59_u64)),
             vec![Delivery::new(customer, 61)],
         ),
-        outcomes: vec![Delivery::new(audit, 67)],
+        refusals: vec![Delivery::new(audit, 67)],
     };
     let actions: Actions<MailAddr, Never, _, NoBirths> = Actions::send(sends)
         .with_send(ReportToParent::new(71_u64))
@@ -164,10 +164,10 @@ fn inferred_insertion_crosses_a_layer_inside_a_named_product() {
         .with_send(Delivery::new(customer, 79));
     assert_eq!(actions.become_, Step::Continue);
     assert!(actions.creates.is_empty());
-    assert_eq!(actions.sends.assignments.owned.len(), 2);
+    assert_eq!(actions.sends.actor.owned.len(), 2);
     for (report, value) in actions
         .sends
-        .assignments
+        .actor
         .owned
         .into_requests()
         .into_iter()
@@ -175,13 +175,13 @@ fn inferred_insertion_crosses_a_layer_inside_a_named_product() {
     {
         assert_eq!(report.report, value);
     }
-    assert_eq!(actions.sends.assignments.inner.len(), 2);
-    for (delivery, value) in actions.sends.assignments.inner.into_iter().zip([61, 79]) {
+    assert_eq!(actions.sends.actor.inner.len(), 2);
+    for (delivery, value) in actions.sends.actor.inner.into_iter().zip([61, 79]) {
         assert_eq!(delivery.to, customer);
         assert_eq!(delivery.message, value);
     }
-    assert_eq!(actions.sends.outcomes.len(), 2);
-    for (delivery, value) in actions.sends.outcomes.into_iter().zip([67, 73]) {
+    assert_eq!(actions.sends.refusals.len(), 2);
+    for (delivery, value) in actions.sends.refusals.into_iter().zip([67, 73]) {
         assert_eq!(delivery.to, audit);
         assert_eq!(delivery.message, value);
     }

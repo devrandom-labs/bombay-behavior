@@ -14,10 +14,12 @@ use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    ActionItemResult, Address, Behavior, ChildCreationOutcome, ChildHead, ChildNamespaceExhausted,
-    ChildReport, CommittedChild, CreateChild, CreationId, CreationSettlement, CreationsSettled,
-    Delivery, EndpointAddress, EstablishedActor, EstablishedDelivery, EstablishedRecipient,
-    ItemSettlement, NoSends, Protocol, Recipient, SettledItem, Step,
+    ActionItemResult, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
+    ChildCreationOutcome, ChildHead, ChildNamespaceExhausted, ChildReport, CommittedChild,
+    CreateChild, CreationId, CreationSettlement, CreationsSettled, Delivery, EndpointAddress,
+    EstablishedActor, EstablishedDelivery, EstablishedRecipient, InterpreterRequests,
+    ItemSettlement, Never, NoBirths, NoSends, Protocol, Recipient, ReportToParent, SettledItem,
+    Step, User,
 };
 use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
@@ -27,7 +29,7 @@ use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedEv
 use behavior_actors::pool::{
     Admission, AssignWorker, Assignment, BacklogCapacity, Completion, FailOnInterruption,
     PoolFailureReaction, PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
-    SubmissionId, pool_worker,
+    SubmissionId,
 };
 use behavior_actors::worker::{
     InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartWorker,
@@ -101,11 +103,30 @@ enum Role {
 
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = u16)]
-impl SearchWorker {
-    fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
-        let result = u16::from(*assignment.payload()) + 100;
-        Ok(behavior::Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<u8>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<u8>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<u16>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = u16::from(*event.message.payload()) + 100;
+        Ok(behavior::Actions::cont().with_send(event.message.complete(result)))
     }
 }
 

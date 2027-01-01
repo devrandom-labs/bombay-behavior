@@ -1,13 +1,11 @@
 #![no_main]
 
-//! Deadline over Watch over Stash under coverage-guided byte sequences. Each
-//! byte selects the user, peer, or timer lane. Per-lane reference models assert
-//! the stash filter, peer-death verdict, and one-shot deadline without an atomic
-//! actor wrapper.
+//! Deadline over StopOnShutdown over Stash under coverage-guided byte sequences.
+//! Each byte selects the user, shutdown, or timer lane. Per-lane reference
+//! models assert the stash filter, shutdown verdict, and one-shot deadline.
 
 use behavior_actors::{
-    Activate, Crash, OwnedTimerElapsed, PeerStopped, StashRoute, TimerGeneration,
-    stop_on_abnormal_death,
+    Activate, OwnedTimerElapsed, ShutdownRequested, StashRoute, StopOnShutdown, TimerGeneration,
 };
 use behavior_core::EventLayer;
 use behavior_core::{
@@ -63,15 +61,11 @@ fn route(message: &u64) -> StashRoute {
 
 fuzz_target!(|bytes: &[u8]| {
     let due = Instant::now() + std::time::Duration::from_secs(1);
-    let peer = MailAddr(44);
     let behavior = behavior_actors::Deadline::new(
-        behavior_actors::Watch::new(
-            behavior_actors::UnlimitedStash::new(EchoingParent::default(), |_, message| {
-                route(message)
-            }),
-            peer,
-            stop_on_abnormal_death,
-        ),
+        StopOnShutdown::new(behavior_actors::UnlimitedStash::new(
+            EchoingParent::default(),
+            |_, message| route(message),
+        )),
         Some(due),
         |_| Step::Continue,
     );
@@ -104,14 +98,11 @@ fuzz_target!(|bytes: &[u8]| {
             }
             1 => {
                 let actions = behavior
-                    .transition(EventLayer::Inner(EventLayer::Owned(PeerStopped {
-                        peer,
-                        outcome: Err(Crash::Failed),
-                    })))
+                    .transition(EventLayer::Inner(EventLayer::Owned(ShutdownRequested)))
                     .unwrap();
                 assert!(
                     matches!(actions.become_, Step::Stop(behavior_core::Stopped)),
-                    "peer death verdict at byte {index}"
+                    "shutdown verdict at byte {index}"
                 );
             }
             _ => {

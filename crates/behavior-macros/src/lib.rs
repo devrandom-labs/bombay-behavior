@@ -10,9 +10,8 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::visit::Visit;
 use syn::{
-    Data, DeriveInput, Error, Fields, FnArg, GenericArgument, GenericParam, Generics, Ident,
-    ImplItem, ItemImpl, PathArguments, Result, ReturnType, Token, Type, Visibility, braced,
-    parse_macro_input, parse_quote,
+    Data, DeriveInput, Error, Fields, FnArg, GenericParam, Generics, Ident, ImplItem, ItemImpl,
+    Result, ReturnType, Token, Type, Visibility, braced, parse_macro_input, parse_quote,
 };
 
 fn crate_path(found: FoundCrate) -> TokenStream2 {
@@ -59,61 +58,6 @@ fn behavior_crate() -> Result<TokenStream2> {
         Span::call_site(),
         "could not resolve `bombay-behavior` directly or through `bombay-rs`",
     ))
-}
-
-fn actors_crate() -> Result<TokenStream2> {
-    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("bombay-behavior-actors") {
-        return if std::env::var("CARGO_CRATE_NAME").as_deref() == Ok("behavior_actors") {
-            Ok(quote!(crate))
-        } else {
-            Ok(quote!(::behavior_actors))
-        };
-    }
-    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("bombay-rs") {
-        return Ok(quote!(::bombay));
-    }
-    // The Bombay facade owns the Actors catalogue its expansion sites compile
-    // against. A consumer may carry both the facade and a direct foundational
-    // actors dependency, and the two resolve to different revisions whenever
-    // the facade pins its own: generated paths must then agree with the
-    // facade-path imports the consumer actually writes (`bombay::pool`), so
-    // the facade wins. The foundational crate remains the fallback when no
-    // facade is present.
-    if let Ok(found) = crate_name("bombay-rs") {
-        return Ok(crate_path(found));
-    }
-    if let Ok(found) = crate_name("bombay-behavior-actors") {
-        return Ok(crate_path(found));
-    }
-    Err(Error::new(
-        Span::call_site(),
-        "could not resolve `bombay-behavior-actors` through `bombay-rs` or directly",
-    ))
-}
-
-#[cfg(test)]
-mod crate_resolution_tests {
-    use super::*;
-
-    #[test]
-    fn package_library_names_and_explicit_renames_resolve_distinctly() {
-        assert_eq!(
-            crate_path(FoundCrate::Name("bombay_rs".to_owned())).to_string(),
-            ":: bombay"
-        );
-        assert_eq!(
-            crate_path(FoundCrate::Name("bombay_behavior".to_owned())).to_string(),
-            ":: behavior"
-        );
-        assert_eq!(
-            crate_path(FoundCrate::Name("bombay_behavior_actors".to_owned())).to_string(),
-            ":: behavior_actors"
-        );
-        assert_eq!(
-            crate_path(FoundCrate::Name("runtime".to_owned())).to_string(),
-            ":: runtime"
-        );
-    }
 }
 
 struct NamedField {
@@ -186,39 +130,6 @@ struct BehaviorArgs {
     births: Option<BirthsSpec>,
     creation_settlements: Option<CreationSettlementDisposition>,
     error: Option<Type>,
-}
-
-struct PoolWorkerArgs {
-    addr: Type,
-    result: Type,
-}
-
-impl Parse for PoolWorkerArgs {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let mut addr = None;
-        let mut result = None;
-        while !input.is_empty() {
-            let key: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            match key.to_string().as_str() {
-                "addr" if addr.is_none() => addr = Some(input.parse()?),
-                "result" if result.is_none() => result = Some(input.parse()?),
-                "addr" | "result" => {
-                    return Err(Error::new_spanned(key, "duplicate pool worker argument"));
-                }
-                _ => return Err(Error::new_spanned(key, "unknown pool worker argument")),
-            }
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            } else if !input.is_empty() {
-                return Err(input.error("expected `,` between pool worker arguments"));
-            }
-        }
-        Ok(Self {
-            addr: addr.ok_or_else(|| input.error("missing `addr`"))?,
-            result: result.ok_or_else(|| input.error("missing `result`"))?,
-        })
-    }
 }
 
 impl Parse for BehaviorArgs {
@@ -334,128 +245,6 @@ fn validate_receiver(method: &syn::ImplItemFn) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn validate_pool_worker_output(output: &ReturnType) -> Result<()> {
-    let ReturnType::Type(_, output) = output else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    let Type::Path(output) = output.as_ref() else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    if output.qself.is_some() || output.path.segments.len() != 1 {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    }
-    let segment = output
-        .path
-        .segments
-        .first()
-        .ok_or_else(|| Error::new_spanned(output, "missing pool worker return type"))?;
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    let mut arguments = arguments.args.iter();
-    let Some(GenericArgument::Type(Type::Path(self_type))) = arguments.next() else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    let self_segment = self_type.path.segments.first();
-    if segment.ident != "WorkerActed"
-        || arguments.next().is_some()
-        || self_type.qself.is_some()
-        || self_type.path.segments.len() != 1
-        || !matches!(self_segment, Some(segment) if segment.ident == "Self" && matches!(segment.arguments, PathArguments::None))
-    {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    }
-    Ok(())
-}
-
-fn pool_worker_assignment(method: &syn::ImplItemFn) -> Result<Type> {
-    let Some(FnArg::Receiver(receiver)) = method.sig.inputs.first() else {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must begin with &mut self",
-        ));
-    };
-    if !matches!(receiver.kind, syn::ReceiverKind::Reference(_, _, Some(_))) {
-        return Err(Error::new_spanned(
-            receiver,
-            "pool worker transition must begin with &mut self",
-        ));
-    }
-    if method.sig.constness.is_some()
-        || method.sig.asyncness.is_some()
-        || matches!(method.sig.safety, syn::Safety::Unsafe(_))
-        || method.sig.abi.is_some()
-        || method.sig.variadic.is_some()
-        || !method.sig.generics.params.is_empty()
-    {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must be synchronous, safe, and non-generic",
-        ));
-    }
-    if method.sig.inputs.len() != 2 {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must accept exactly &mut self and one Assignment<Job>",
-        ));
-    }
-    validate_pool_worker_output(&method.sig.output)?;
-
-    let Some(FnArg::Typed(assignment)) = method.sig.inputs.iter().nth(1) else {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must accept one Assignment<Job>",
-        ));
-    };
-    let Type::Path(assignment_path) = assignment.ty.as_ref() else {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    };
-    let Some(segment) = assignment_path.path.segments.last() else {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    };
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    };
-    let mut arguments = arguments.args.iter();
-    if segment.ident != "Assignment"
-        || !matches!(arguments.next(), Some(GenericArgument::Type(_)))
-        || arguments.next().is_some()
-    {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    }
-    Ok(assignment.ty.as_ref().clone())
 }
 
 fn pascal_name(field: &Ident) -> String {
@@ -1624,118 +1413,6 @@ pub fn behavior(args: TokenStream, item: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Derive one pool worker's ordinary actor protocol and behavior from its
-/// assignment transition.
-///
-/// This attribute owns syntax only. The generated send product is the existing
-/// typed parent request carrying the opaque completion produced by
-/// `Assignment::complete`; assignment authority and delivery remain owned by
-/// the Behavior Actors pool protocol and the runtime interpreter.
-#[proc_macro_attribute]
-pub fn pool_worker(args: TokenStream, item: TokenStream) -> TokenStream {
-    let PoolWorkerArgs { addr, result } = parse_macro_input!(args as PoolWorkerArgs);
-    let mut item = parse_macro_input!(item as ItemImpl);
-
-    if item.trait_.is_some() {
-        return Error::new_spanned(
-            &item,
-            "#[pool_worker] applies to an inherent impl, not a trait impl",
-        )
-        .to_compile_error()
-        .into();
-    }
-
-    let self_ty = item.self_ty.clone();
-    if !matches!(self_ty.as_ref(), Type::Path(path) if path.qself.is_none()) {
-        return Error::new_spanned(&self_ty, "#[pool_worker] requires a nominal worker type")
-            .to_compile_error()
-            .into();
-    }
-
-    let actors = match actors_crate() {
-        Ok(actors) => actors,
-        Err(error) => return error.to_compile_error().into(),
-    };
-    let behavior = match behavior_crate() {
-        Ok(behavior) => behavior,
-        Err(error) => return error.to_compile_error().into(),
-    };
-    let assignment = {
-        let mut transitions = item.items.iter_mut().filter_map(|item| match item {
-            ImplItem::Fn(method) if method.sig.ident == "transition" => Some(method),
-            _ => None,
-        });
-        let Some(transition) = transitions.next() else {
-            return Error::new_spanned(
-                &self_ty,
-                "#[pool_worker] requires transition(&mut self, Assignment<Job>)",
-            )
-            .to_compile_error()
-            .into();
-        };
-        if let Some(duplicate) = transitions.next() {
-            return Error::new_spanned(
-                &duplicate.sig,
-                "#[pool_worker] accepts exactly one transition method",
-            )
-            .to_compile_error()
-            .into();
-        }
-        let assignment = match pool_worker_assignment(transition) {
-            Ok(assignment) => assignment,
-            Err(error) => return error.to_compile_error().into(),
-        };
-        transition.attrs.push(parse_quote! {
-            #[allow(
-                clippy::needless_pass_by_value,
-                clippy::unnecessary_wraps,
-                clippy::unused_self,
-                reason = "pool worker transitions implement the uniform Behavior signature"
-            )]
-        });
-        transition.sig.output = parse_quote!(-> #behavior::BehaviorActed<Self>);
-        assignment
-    };
-    let (impl_generics, _, where_clause) = item.generics.split_for_impl();
-
-    quote! {
-        #item
-
-        impl #impl_generics #behavior::Protocol for #self_ty #where_clause {
-            type Addr = #addr;
-            type Msg = #assignment;
-        }
-
-        impl #impl_generics #behavior::Behavior for #self_ty #where_clause {
-            type Protocol = Self;
-            type Event = #behavior::User<#addr, #assignment>;
-            type Sends = #behavior::InterpreterRequests<
-                #behavior::ReportToParent<#actors::pool::Completion<#result>>
-            >;
-            type Ph = #behavior::Never;
-            type Error = #behavior::Never;
-            type Birth = #behavior::NoBirths;
-
-            fn transition(
-                &mut self,
-                _: #behavior::ActiveTurn,
-                event: Self::Event,
-            ) -> #behavior::BehaviorActed<Self> {
-                <#self_ty>::transition(self, event.message)
-            }
-        }
-
-        impl #impl_generics #behavior::BehaviorBase for #self_ty #where_clause {
-            type Base = Self;
-
-            fn base(&self) -> &Self {
-                self
-            }
-        }
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1805,70 +1482,29 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod crate_resolution_tests {
+    use super::*;
 
     #[test]
-    fn pool_worker_arguments_require_one_address_and_result() {
-        for valid in [
-            "addr = u64, result = String",
-            "result = String, addr = u64,",
-        ] {
-            syn::parse_str::<PoolWorkerArgs>(valid)
-                .unwrap_or_else(|error| panic!("failed to parse `{valid}`: {error}"));
-        }
-        for invalid in [
-            "addr = u64",
-            "result = String",
-            "addr = u64, result = String, addr = u32",
-            "addr = u64, result = String, result = u8",
-            "addr = u64, result = String, message = u8",
-        ] {
-            assert!(
-                syn::parse_str::<PoolWorkerArgs>(invalid).is_err(),
-                "invalid pool worker arguments parsed: `{invalid}`"
-            );
-        }
-    }
-
-    #[test]
-    fn pool_worker_transition_requires_the_domain_source_shape() {
-        let valid: ItemImpl = syn::parse_str(
-            "impl Worker { fn transition(&mut self, assignment: Assignment<Job>) \
-             -> WorkerActed<Self> { result() } }",
-        )
-        .expect("valid inherent worker declaration parses");
-        let method = valid
-            .items
-            .iter()
-            .find_map(|item| match item {
-                ImplItem::Fn(method) => Some(method),
-                _ => None,
-            })
-            .expect("fixture declares one method");
-        let assignment = pool_worker_assignment(method)
-            .unwrap_or_else(|error| panic!("valid worker transition rejected: {error}"));
-        assert_eq!(quote!(#assignment).to_string(), "Assignment < Job >");
-
-        for invalid in [
-            "impl Worker { fn transition(self, assignment: Assignment<Job>) -> WorkerActed<Self> { result() } }",
-            "impl Worker { async fn transition(&mut self, assignment: Assignment<Job>) -> WorkerActed<Self> { result() } }",
-            "impl Worker { fn transition(&mut self, job: Job) -> WorkerActed<Self> { result() } }",
-            "impl Worker { fn transition(&mut self, assignment: Assignment<Job>) -> WorkerActed<Job> { result() } }",
-            "impl Worker { fn transition(&mut self, assignment: Assignment<Job>) -> Result<(), ()> { result() } }",
-        ] {
-            let declaration: ItemImpl = syn::parse_str(invalid)
-                .unwrap_or_else(|error| panic!("invalid fixture did not parse: {error}"));
-            let method = declaration
-                .items
-                .iter()
-                .find_map(|item| match item {
-                    ImplItem::Fn(method) => Some(method),
-                    _ => None,
-                })
-                .expect("fixture declares one method");
-            assert!(
-                pool_worker_assignment(method).is_err(),
-                "invalid pool worker transition was accepted: `{invalid}`"
-            );
-        }
+    fn package_library_names_and_explicit_renames_resolve_distinctly() {
+        assert_eq!(
+            crate_path(FoundCrate::Name("bombay_rs".to_owned())).to_string(),
+            ":: bombay"
+        );
+        assert_eq!(
+            crate_path(FoundCrate::Name("bombay_behavior".to_owned())).to_string(),
+            ":: behavior"
+        );
+        assert_eq!(
+            crate_path(FoundCrate::Name("bombay_behavior_actors".to_owned())).to_string(),
+            ":: behavior_actors"
+        );
+        assert_eq!(
+            crate_path(FoundCrate::Name("runtime".to_owned())).to_string(),
+            ":: runtime"
+        );
     }
 }

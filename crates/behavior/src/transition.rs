@@ -1,7 +1,7 @@
 //! Pure behavior folds from one typed event to explicit transition actions.
 
-use crate::actor::{Address, BirthMode, BirthNodeLogicalHosts, BirthProtocolProduct};
-use crate::effects::{Acted, Actions, LogicalDeliveryProtocols, SendEffects};
+use crate::actor::{Address, BirthMode};
+use crate::effects::{Acted, Actions, SendEffects};
 use crate::user_event::UserEvent;
 
 /// Reusable zero-state protocol identity for messages `M` addressed by `A`.
@@ -154,36 +154,6 @@ pub trait Behavior {
     {
         BehaviorLayer::layer(&layer, self)
     }
-}
-
-/// Complete static logical-host requirement of one composed behavior.
-///
-/// The product is derived from the behavior's concrete sends algebra and from
-/// every behavior reachable through its transitive birth algebra. Only
-/// intentional logical [`Delivery`](crate::Delivery) lanes and interpreter
-/// requests with logical recipients contribute a protocol. Exact established
-/// recipients and creator-local children and inputs do not. Repeated protocol
-/// occurrences are retained in the existing structural birth-protocol
-/// product; this trait performs no normalization or runtime lookup.
-///
-/// A generic application owner can consume `LogicalHosts` recursively and
-/// require its own concrete `Hosts<P>` proof for every element. The product is
-/// evidence only: it creates no actor space and does not alter [`Actions`].
-pub trait LogicalHostRequirements: Behavior {
-    /// Ordered, duplicate-preserving protocols requiring logical hosting.
-    type LogicalHosts: BirthProtocolProduct;
-}
-
-impl<B> LogicalHostRequirements for B
-where
-    B: Behavior,
-    B::Sends: LogicalDeliveryProtocols,
-    <B::Birth as BirthMode>::Child: BirthNodeLogicalHosts,
-{
-    type LogicalHosts =
-        <<B::Sends as LogicalDeliveryProtocols>::Protocols as BirthProtocolProduct>::Append<
-            <<B::Birth as BirthMode>::Child as BirthNodeLogicalHosts>::LogicalHosts,
-        >;
 }
 
 /// Static construction from one concrete behavior to another.

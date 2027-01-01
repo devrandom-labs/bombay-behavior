@@ -1,4 +1,4 @@
-//! Action-producing peer termination observation.
+//! Action-producing established-endpoint peer termination observation.
 
 use core::mem;
 use std::sync::Arc;
@@ -6,23 +6,11 @@ use std::sync::Arc;
 use crate::{
     CancelObservation, EstablishedObservation, ObservationAuthority, ObservationId,
     ObservationOperation, ObservationRejection, ObservationRelationship, ObserveEstablished,
-    ObservePeer, PeerStopped, WatchEvent,
 };
 use behavior::{
-    Actions, Address, Behavior, BehaviorActed, BirthMode, EndpointAddress, EventLayer,
-    InterpreterRequest, InterpreterRequests, ReturnsToEmitter, SendEffects, SendLayer,
+    Actions, Behavior, BehaviorActed, BirthMode, EndpointAddress, EventLayer, InterpreterRequests,
+    SendEffects, SendLayer,
 };
-
-/// Pure reaction applied to the exact matching terminal report.
-pub type TerminationReaction<B> = fn(
-    &mut B,
-    PeerStopped<behavior::BehaviorAddr<B>>,
-) -> Actions<
-    behavior::BehaviorAddr<B>,
-    <B as Behavior>::Ph,
-    <B as Behavior>::Sends,
-    <B as Behavior>::Birth,
->;
 
 /// Complete consumption phase of one exact terminal observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,75 +58,6 @@ impl<E: core::fmt::Debug, Report> core::fmt::Debug for TerminationMonitorError<E
     }
 }
 
-pub(crate) mod sealed {
-    pub trait TerminationObservationTarget<B: behavior::Behavior> {}
-}
-
-/// Static observation and reaction policy for [`TerminationMonitorWith`].
-pub trait TerminationObservationTarget<B: Behavior>:
-    sealed::TerminationObservationTarget<B>
-{
-    type Report;
-    type Request: InterpreterRequest<
-        ReturnToEmitter = ReturnsToEmitter<Self::Report, behavior::Here>,
-    >;
-
-    fn request(&mut self) -> Option<Self::Request>;
-    fn observation(&self) -> TerminationObservation;
-    fn react(
-        &mut self,
-        inner: &mut B,
-        report: Self::Report,
-    ) -> Result<Actions<behavior::BehaviorAddr<B>, B::Ph, B::Sends, B::Birth>, Self::Report>;
-}
-
-enum LogicalTermination<A: Address> {
-    Observing(A),
-    Observed(A),
-}
-
-/// Address-selected legacy termination observation.
-pub struct LogicalTerminationTarget<B: Behavior> {
-    observation: LogicalTermination<behavior::BehaviorAddr<B>>,
-    react: TerminationReaction<B>,
-}
-
-impl<B: Behavior> sealed::TerminationObservationTarget<B> for LogicalTerminationTarget<B> {}
-
-impl<B: Behavior> TerminationObservationTarget<B> for LogicalTerminationTarget<B> {
-    type Report = PeerStopped<behavior::BehaviorAddr<B>>;
-    type Request = ObservePeer<behavior::BehaviorAddr<B>>;
-
-    fn request(&mut self) -> Option<Self::Request> {
-        let peer = match &self.observation {
-            LogicalTermination::Observing(peer) | LogicalTermination::Observed(peer) => *peer,
-        };
-        Some(ObservePeer::new(peer))
-    }
-
-    fn observation(&self) -> TerminationObservation {
-        match self.observation {
-            LogicalTermination::Observing(_) => TerminationObservation::Observing,
-            LogicalTermination::Observed(_) => TerminationObservation::Observed,
-        }
-    }
-
-    fn react(
-        &mut self,
-        inner: &mut B,
-        report: Self::Report,
-    ) -> Result<Actions<behavior::BehaviorAddr<B>, B::Ph, B::Sends, B::Birth>, Self::Report> {
-        let LogicalTermination::Observing(peer) = &self.observation else {
-            return Err(report);
-        };
-        if report.peer != *peer {
-            return Err(report);
-        }
-        self.observation = LogicalTermination::Observed(*peer);
-        Ok((self.react)(inner, report))
-    }
-}
-
 /// Action-producing reaction to the matching exact terminal report.
 ///
 /// The value is always [`EstablishedObservation::Stopped`]. The complete enum
@@ -171,7 +90,7 @@ where
     Cancelled,
 }
 
-/// Exact-incarnation termination observation policy and its one current value.
+/// Exact-endpoint termination observation policy and its one current value.
 pub struct EstablishedTerminationTarget<B: Behavior, P>
 where
     P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
@@ -179,38 +98,6 @@ where
 {
     observation: EstablishedTermination<P>,
     react: EstablishedTerminationReaction<B, P>,
-}
-
-impl<B, P> sealed::TerminationObservationTarget<B> for EstablishedTerminationTarget<B, P>
-where
-    B: Behavior,
-    P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
-    behavior::BehaviorAddr<B>: EndpointAddress,
-{
-}
-
-impl<B, P> TerminationObservationTarget<B> for EstablishedTerminationTarget<B, P>
-where
-    B: Behavior,
-    P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
-    behavior::BehaviorAddr<B>: EndpointAddress,
-{
-    type Report = EstablishedObservation<P>;
-    type Request = ObserveEstablished<P>;
-
-    fn request(&mut self) -> Option<Self::Request> {
-        self.request_once()
-    }
-    fn observation(&self) -> TerminationObservation {
-        self.current_observation()
-    }
-    fn react(
-        &mut self,
-        inner: &mut B,
-        report: Self::Report,
-    ) -> Result<Actions<behavior::BehaviorAddr<B>, B::Ph, B::Sends, B::Birth>, Self::Report> {
-        self.accept_report(inner, report)
-    }
 }
 
 impl<B, P> EstablishedTerminationTarget<B, P>
@@ -223,13 +110,16 @@ where
     /// The caller must return that request in its owning Actions lane.
     #[must_use]
     pub fn take_cancellation(&mut self) -> Option<CancelObservation<P>> {
-        let EstablishedTermination::Observing(authority) = &self.observation else {
-            return None;
-        };
-        let pending = EstablishedTermination::CancelPending(authority.relationship().clone());
-        match mem::replace(&mut self.observation, pending) {
-            EstablishedTermination::Observing(authority) => Some(CancelObservation::new(authority)),
-            _ => unreachable!("the exclusive target held its one observed grant"),
+        match mem::replace(&mut self.observation, EstablishedTermination::Cancelled) {
+            EstablishedTermination::Observing(authority) => {
+                self.observation =
+                    EstablishedTermination::CancelPending(authority.relationship().clone());
+                Some(CancelObservation::new(authority))
+            }
+            unchanged => {
+                self.observation = unchanged;
+                None
+            }
         }
     }
 
@@ -262,15 +152,17 @@ where
     }
 
     fn request_once(&mut self) -> Option<ObserveEstablished<P>> {
-        let EstablishedTermination::Unissued(request) = &self.observation else {
-            return None;
-        };
-        let requested = EstablishedTermination::Requested {
-            correlation: request.correlation().clone(),
-        };
-        match mem::replace(&mut self.observation, requested) {
-            EstablishedTermination::Unissued(request) => Some(request),
-            _ => unreachable!("the exclusive target held its unissued request"),
+        match mem::replace(&mut self.observation, EstablishedTermination::Cancelled) {
+            EstablishedTermination::Unissued(request) => {
+                self.observation = EstablishedTermination::Requested {
+                    correlation: request.correlation().clone(),
+                };
+                Some(request)
+            }
+            unchanged => {
+                self.observation = unchanged;
+                None
+            }
         }
     }
 
@@ -352,108 +244,110 @@ where
                 }
                 _ => Err(EstablishedObservation::Cancelled { relationship }),
             },
-            stopped @ EstablishedObservation::Stopped { .. } => {
-                let EstablishedObservation::Stopped { relationship, .. } = &stopped else {
-                    unreachable!("this branch owns a complete Stopped report");
-                };
-                match &self.observation {
-                    EstablishedTermination::Observing(authority)
-                        if authority.relationship() == relationship =>
-                    {
-                        self.observation = EstablishedTermination::Stopped;
-                    }
-                    EstablishedTermination::CancelPending(expected) if expected == relationship => {
-                        self.observation =
-                            EstablishedTermination::StoppedAwaitingCancel(expected.clone());
-                    }
-                    EstablishedTermination::CancelRejectedWaiting(request)
-                        if request.relationship() == relationship =>
-                    {
-                        let terminal =
-                            mem::replace(&mut self.observation, EstablishedTermination::Stopped);
-                        let EstablishedTermination::CancelRejectedWaiting(request) = terminal
-                        else {
-                            unreachable!("the exclusive target retained its rejected cancellation");
-                        };
-                        self.observation =
-                            EstablishedTermination::StoppedWithCancelRejected(request);
-                    }
-                    _ => return Err(stopped),
-                }
+            EstablishedObservation::Stopped {
+                relationship,
+                outcome,
+                at,
+            } => {
+                let next =
+                    match mem::replace(&mut self.observation, EstablishedTermination::Stopped) {
+                        EstablishedTermination::Observing(authority)
+                            if authority.relationship() == &relationship =>
+                        {
+                            EstablishedTermination::Stopped
+                        }
+                        EstablishedTermination::CancelPending(expected)
+                            if expected == relationship =>
+                        {
+                            EstablishedTermination::StoppedAwaitingCancel(expected)
+                        }
+                        EstablishedTermination::CancelRejectedWaiting(request)
+                            if request.relationship() == &relationship =>
+                        {
+                            EstablishedTermination::StoppedWithCancelRejected(request)
+                        }
+                        unchanged => {
+                            self.observation = unchanged;
+                            return Err(EstablishedObservation::Stopped {
+                                relationship,
+                                outcome,
+                                at,
+                            });
+                        }
+                    };
+                self.observation = next;
                 // Every still-owned rejection is already in the genuine next
                 // state before an application callback may consume/panic.
-                Ok((self.react)(inner, stopped))
+                Ok((self.react)(
+                    inner,
+                    EstablishedObservation::Stopped {
+                        relationship,
+                        outcome,
+                        at,
+                    },
+                ))
             }
         }
     }
 }
 
-/// Observe one peer and apply its terminal report to complete behavior actions.
+/// Observe one exact peer endpoint and apply its terminal report to complete
+/// behavior actions.
 ///
-/// Unlike [`crate::Watch`], the reaction returns the wrapped behavior's full
-/// [`Actions`]. Cleanup communications, lifecycle publication, fresh
-/// creations, and termination therefore remain explicit behavior decisions.
-/// The selected target owns either late-bound logical-name observation or
-/// exact-incarnation observation; the runtime delivers the target's declared
-/// typed report through the interpreter-request return path.
-/// Reactions are infallible because they receive mutable access to `B`: a
-/// fallible callback could change `B` and then reject the same report, violating
-/// transition atomicity. Ordinary delegated `B` transitions retain `B::Error`.
+/// The reaction returns the wrapped behavior's full [`Actions`]. Cleanup
+/// communications, lifecycle publication, fresh creations, and termination
+/// therefore remain explicit behavior decisions. The runtime delivers the
+/// typed [`EstablishedObservation`] report through the interpreter-request
+/// return path. Reactions are infallible because they receive mutable access
+/// to `B`: a fallible callback could change `B` and then reject the same
+/// report, violating transition atomicity. Ordinary delegated `B` transitions
+/// retain `B::Error`.
 ///
 /// ```compile_fail,E0308
+/// # #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// # struct Addr(u64);
+/// # impl behavior::Address for Addr { type Nonce = u64; }
+/// # #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// # struct Endpoint;
+/// # impl behavior::EndpointAddress for Addr {
+/// #   type Established<P> = Endpoint where P: behavior::Protocol<Addr = Self>;
+/// #   type Installed<B> = Endpoint where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>>;
+/// #   fn recipient<B>(_: &Endpoint) -> Endpoint where B: behavior::Behavior<Protocol: behavior::Protocol<Addr = Self>> { Endpoint }
+/// #   fn address<P>(_: &Endpoint) -> Self where P: behavior::Protocol<Addr = Self> { Addr(0) }
+/// # }
 /// # struct App;
-/// # impl behavior::Protocol for App { type Addr = behavior::MailAddr; type Msg = (); }
+/// # impl behavior::Protocol for App { type Addr = Addr; type Msg = (); }
 /// # impl behavior::Behavior for App {
-/// #   type Protocol = Self; type Event = behavior::User<behavior::MailAddr, ()>; type Sends = Vec<behavior::Never>;
+/// #   type Protocol = Self; type Event = behavior::User<Addr, ()>; type Sends = Vec<behavior::Never>;
 /// #   type Ph = behavior::Never; type Error = behavior::Never; type Birth = behavior::NoBirths;
 /// #   fn transition(&mut self, _: behavior::ActiveTurn, _: Self::Event) -> behavior::BehaviorActed<Self> { Ok(behavior::Actions::cont()) }
 /// # }
-/// fn fallible(_: &mut App, _: behavior_actors::PeerStopped<behavior::MailAddr>) -> behavior::BehaviorActed<App> {
+/// fn fallible(_: &mut App, _: behavior_actors::EstablishedObservation<App>) -> behavior::BehaviorActed<App> {
 ///     Ok(behavior::Actions::cont())
 /// }
-/// let _ = behavior_actors::TerminationMonitor::new(App, behavior::MailAddr(1), fallible);
+/// let request = behavior_actors::ObserveEstablished::<App>::new(
+///     behavior_actors::ObservationId(1),
+///     behavior::EstablishedRecipient::issued(Endpoint),
+/// );
+/// let _ = behavior_actors::EstablishedTerminationMonitor::established(App, request, fallible);
 /// ```
-pub struct TerminationMonitorWith<B: Behavior, Target: TerminationObservationTarget<B>> {
+pub struct EstablishedTerminationMonitor<B: Behavior, P>
+where
+    P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
+    behavior::BehaviorAddr<B>: EndpointAddress,
+{
     inner: B,
-    target: Target,
+    target: EstablishedTerminationTarget<B, P>,
 }
 
-/// Address-selected action-producing termination monitor.
-pub type TerminationMonitor<B> = TerminationMonitorWith<B, LogicalTerminationTarget<B>>;
-
-/// Exact-incarnation action-producing termination monitor.
-pub type EstablishedTerminationMonitor<B, P> =
-    TerminationMonitorWith<B, EstablishedTerminationTarget<B, P>>;
-
-type TerminationMonitorActions<B, Target> = Actions<
+type EstablishedTerminationActions<B, P> = Actions<
     behavior::BehaviorAddr<B>,
     <B as Behavior>::Ph,
-    SendLayer<
-        InterpreterRequests<<Target as TerminationObservationTarget<B>>::Request>,
-        <B as Behavior>::Sends,
-    >,
+    SendLayer<InterpreterRequests<ObserveEstablished<P>>, <B as Behavior>::Sends>,
     <B as Behavior>::Birth,
 >;
 
-impl<B: Behavior> TerminationMonitorWith<B, LogicalTerminationTarget<B>> {
-    /// Construct an action-producing observation definition.
-    #[must_use]
-    pub const fn new(
-        inner: B,
-        peer: behavior::BehaviorAddr<B>,
-        on_stopped: TerminationReaction<B>,
-    ) -> Self {
-        Self {
-            inner,
-            target: LogicalTerminationTarget {
-                observation: LogicalTermination::Observing(peer),
-                react: on_stopped,
-            },
-        }
-    }
-}
-
-impl<B, P> TerminationMonitorWith<B, EstablishedTerminationTarget<B, P>>
+impl<B, P> EstablishedTerminationMonitor<B, P>
 where
     B: Behavior,
     P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
@@ -479,33 +373,32 @@ where
     pub fn take_cancellation(&mut self) -> Option<CancelObservation<P>> {
         self.target.take_cancellation()
     }
-}
 
-impl<B: Behavior, Target: TerminationObservationTarget<B>> TerminationMonitorWith<B, Target> {
     /// Return whether this monitor awaits or has consumed its terminal report.
     #[must_use]
     pub fn observation(&self) -> TerminationObservation {
-        self.target.observation()
+        self.target.current_observation()
     }
 
     /// Recover the exact inner behavior and sole current observation target.
     #[must_use]
-    pub fn into_parts(self) -> (B, Target) {
+    pub fn into_parts(self) -> (B, EstablishedTerminationTarget<B, P>) {
         (self.inner, self.target)
     }
 
     fn wrap(
         actions: Actions<behavior::BehaviorAddr<B>, B::Ph, B::Sends, B::Birth>,
-        observations: InterpreterRequests<Target::Request>,
-    ) -> TerminationMonitorActions<B, Target> {
+        observations: InterpreterRequests<ObserveEstablished<P>>,
+    ) -> EstablishedTerminationActions<B, P> {
         actions.map_sends(|inner| SendLayer::new(observations, inner))
     }
 }
 
-impl<B, Target> behavior::BehaviorBase for TerminationMonitorWith<B, Target>
+impl<B, P> behavior::BehaviorBase for EstablishedTerminationMonitor<B, P>
 where
     B: Behavior + behavior::BehaviorBase,
-    Target: TerminationObservationTarget<B>,
+    P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
+    behavior::BehaviorAddr<B>: EndpointAddress,
 {
     type Base = B::Base;
 
@@ -514,30 +407,31 @@ where
     }
 }
 
-impl<B, Target> crate::StashStatus for TerminationMonitorWith<B, Target>
+impl<B, P> crate::StashStatus for EstablishedTerminationMonitor<B, P>
 where
     B: Behavior + crate::StashStatus,
-    Target: TerminationObservationTarget<B>,
+    P: behavior::Protocol<Addr = behavior::BehaviorAddr<B>>,
+    behavior::BehaviorAddr<B>: EndpointAddress,
 {
     fn stashed_messages(&self) -> usize {
         self.inner.stashed_messages()
     }
 }
 
-impl<B, Target, A, Ph, Sends, Br> Behavior for TerminationMonitorWith<B, Target>
+impl<B, P, A, Ph, Sends, Br> Behavior for EstablishedTerminationMonitor<B, P>
 where
-    A: Address,
+    A: EndpointAddress,
+    P: behavior::Protocol<Addr = A>,
     Sends: SendEffects + behavior::SendsFor<B::Event>,
     Br: BirthMode,
     B: Behavior<Ph = Ph, Sends = Sends, Birth = Br>,
     B::Protocol: behavior::Protocol<Addr = A>,
-    Target: TerminationObservationTarget<B>,
 {
     type Protocol = B::Protocol;
-    type Event = WatchEvent<B::Event, Target::Report>;
-    type Sends = SendLayer<InterpreterRequests<Target::Request>, Sends>;
+    type Event = EventLayer<EstablishedObservation<P>, B::Event>;
+    type Sends = SendLayer<InterpreterRequests<ObserveEstablished<P>>, Sends>;
     type Ph = Ph;
-    type Error = TerminationMonitorError<B::Error, Target::Report>;
+    type Error = TerminationMonitorError<B::Error, EstablishedObservation<P>>;
     type Birth = Br;
 
     fn init(&mut self, _: behavior::InitializationTurn) -> BehaviorActed<Self> {
@@ -545,7 +439,7 @@ where
             behavior::initialize(&mut self.inner).map_err(TerminationMonitorError::Inner)?;
         Ok(Self::wrap(
             actions,
-            match self.target.request() {
+            match self.target.request_once() {
                 Some(request) => InterpreterRequests::one(request),
                 None => InterpreterRequests::empty(),
             },
@@ -555,13 +449,13 @@ where
     fn transition(&mut self, _: behavior::ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         match event {
             EventLayer::Owned(report) => {
-                let actions = self
-                    .target
-                    .react(&mut self.inner, report)
-                    .map_err(|report| TerminationMonitorError::UnexpectedReport {
-                        observation: self.target.observation(),
-                        report,
-                    })?;
+                let actions =
+                    self.target
+                        .accept_report(&mut self.inner, report)
+                        .map_err(|report| TerminationMonitorError::UnexpectedReport {
+                            observation: self.target.current_observation(),
+                            report,
+                        })?;
                 Ok(Self::wrap(actions, InterpreterRequests::empty()))
             }
             EventLayer::Inner(event) => behavior::delegate_transition(&mut self.inner, event)
@@ -573,11 +467,13 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
-    use crate::Activate as _;
-    use crate::{Crash, Exit};
+    use crate::runtime_address::{RuntimeAddr, exact};
+    use crate::{Activate as _, Crash, Exit, StashRoute, StashStatus as _, UnlimitedStash};
     use behavior::{
-        Births, CreateChild, CreationId, CreationSequence, Creations, MailAddr, Never, Step, User,
+        Births, CreateChild, CreationId, CreationSequence, Creations, Never, Step, User,
     };
 
     fn worker_creation() -> CreationId {
@@ -597,13 +493,13 @@ mod tests {
     }
 
     impl behavior::Protocol for Probe {
-        type Addr = MailAddr;
+        type Addr = RuntimeAddr;
         type Msg = u8;
     }
 
     impl Behavior for Probe {
         type Protocol = Self;
-        type Event = User<MailAddr, u8>;
+        type Event = User<RuntimeAddr, u8>;
         type Sends = Vec<u8>;
         type Ph = Never;
         type Error = Never;
@@ -628,10 +524,12 @@ mod tests {
     )]
     fn reap(
         _: &mut Probe,
-        stopped: PeerStopped<MailAddr>,
-    ) -> Actions<MailAddr, Never, Vec<u8>, Births<()>> {
-        assert_eq!(stopped.peer, MailAddr(4));
-        assert_eq!(stopped.outcome, Err(Crash::Panicked));
+        stopped: EstablishedObservation<Probe>,
+    ) -> Actions<RuntimeAddr, Never, Vec<u8>, Births<()>> {
+        let EstablishedObservation::Stopped { outcome, .. } = stopped else {
+            panic!("reaction receives only the matching Stopped report");
+        };
+        assert_eq!(outcome, Err(Crash::Panicked));
         Actions::new(
             vec![9],
             Creations::one(CreateChild::birth(worker_creation(), ())),
@@ -640,19 +538,40 @@ mod tests {
     }
 
     #[test]
-    fn matching_terminal_report_preserves_complete_reaction_actions() {
-        let initialized = crate::TerminationMonitor::new(Probe, MailAddr(4), reap)
-            .initialize()
-            .unwrap();
+    fn matching_terminal_report_preserves_complete_reaction_actions_and_base_projection() {
+        let (peer, _probe) = exact::<Probe>(4);
+        let request = ObserveEstablished::new(ObservationId(11), peer);
+        let monitor = EstablishedTerminationMonitor::established(Probe, request, reap);
+        assert_eq!(monitor.observation(), TerminationObservation::Requested);
+        let _: &Probe = behavior::BehaviorBase::base(&monitor);
+
+        let initialized = monitor.initialize().unwrap();
         assert_eq!(initialized.actions.sends.inner, [1]);
-        assert_eq!(
-            initialized.actions.sends.owned,
-            InterpreterRequests::one(crate::ObservePeer::new(MailAddr(4)))
-        );
+        let mut requests = initialized.actions.sends.owned.into_requests();
+        assert_eq!(requests.len(), 1);
+        let issued = requests.pop().unwrap();
+        assert_eq!(issued.id(), ObservationId(11));
 
         let mut active = initialized.behavior;
+        let authority = ObservationAuthority::issued(issued);
+        let relationship = authority.relationship().clone();
+        let started = active
+            .on_path(EstablishedObservation::started(authority))
+            .unwrap();
+        assert!(started.sends.inner.is_empty());
+        assert!(started.sends.owned.is_empty());
+        assert_eq!(
+            active.definition().observation(),
+            TerminationObservation::Observing
+        );
+
+        let at = Instant::now();
         let actions = active
-            .on_path(PeerStopped::new(MailAddr(4), Err(Crash::Panicked)))
+            .on_path(EstablishedObservation::stopped(
+                relationship.clone(),
+                Err(Crash::Panicked),
+                at,
+            ))
             .unwrap();
         assert_eq!(actions.sends.inner, [9]);
         assert!(actions.sends.owned.is_empty());
@@ -666,83 +585,381 @@ mod tests {
             TerminationObservation::Observed
         );
 
-        let duplicate = PeerStopped::new(MailAddr(4), Err(Crash::Panicked));
-        assert!(matches!(
-            active.on_path(duplicate.clone()),
-            Err(TerminationMonitorError::UnexpectedReport {
-                observation: TerminationObservation::Observed,
-                report,
-            }) if report == duplicate
-        ));
-    }
-
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "the reaction explicitly consumes the complete terminal report"
-    )]
-    fn acknowledge_capability_failure(
-        _: &mut Probe,
-        stopped: PeerStopped<MailAddr>,
-    ) -> Actions<MailAddr, Never, Vec<u8>, Births<()>> {
-        assert_eq!(stopped.peer, MailAddr(4));
-        assert_eq!(stopped.outcome, Err(Crash::CapabilityFailed));
-        Actions::send(vec![9])
-    }
-
-    #[test]
-    fn capability_failure_reaches_the_reaction_once_without_reclassification() {
-        let initialized =
-            crate::TerminationMonitor::new(Probe, MailAddr(4), acknowledge_capability_failure)
-                .initialize()
-                .unwrap();
-        assert_eq!(initialized.actions.sends.inner, [1]);
-        assert_eq!(
-            initialized.actions.sends.owned,
-            InterpreterRequests::one(crate::ObservePeer::new(MailAddr(4)))
-        );
-        assert!(initialized.actions.creates.is_empty());
-        assert!(matches!(initialized.actions.become_, Step::Continue));
-        let mut active = initialized.behavior;
-        let actions = active
-            .on_path(PeerStopped::new(MailAddr(4), Err(Crash::CapabilityFailed)))
-            .unwrap();
-        assert_eq!(actions.sends.inner, [9]);
-        assert!(actions.sends.owned.is_empty());
-        assert!(actions.creates.is_empty());
-        assert!(matches!(actions.become_, Step::Continue));
-        assert_eq!(
-            active.definition().observation(),
-            TerminationObservation::Observed
-        );
-
-        let duplicate = PeerStopped::new(MailAddr(4), Err(Crash::CapabilityFailed));
-        let rejected = active.on_path(duplicate.clone());
+        let duplicate = EstablishedObservation::stopped(relationship, Ok(Exit::Normal), at);
+        let rejected = active.on_path(duplicate);
         assert!(matches!(
             rejected,
             Err(TerminationMonitorError::UnexpectedReport {
                 observation: TerminationObservation::Observed,
-                report,
-            }) if report == duplicate
+                report: EstablishedObservation::Stopped {
+                    outcome: Ok(Exit::Normal),
+                    ..
+                },
+            })
         ));
     }
 
     #[test]
-    fn unmatched_terminal_report_is_returned_complete_and_user_actions_still_delegate() {
-        let mut active = crate::TerminationMonitor::new(Probe, MailAddr(4), reap)
-            .initialize()
-            .unwrap()
-            .behavior;
-        let unmatched = PeerStopped::new(MailAddr(5), Ok(Exit::Normal));
+    fn unmatched_reports_preserve_state_and_stash_status_delegates() {
+        let (peer, _probe) = exact::<Probe>(4);
+        let (foreign_peer, _foreign_probe) = exact::<Probe>(5);
+        let request = ObserveEstablished::new(ObservationId(17), peer);
+        let stashed = UnlimitedStash::new(Probe, |_, msg| {
+            if *msg == 0 {
+                StashRoute::Stash
+            } else {
+                StashRoute::Deliver
+            }
+        });
+        let monitor = EstablishedTerminationMonitor::established(stashed, request, |_, _| {
+            Actions::send(vec![9])
+        });
+        assert_eq!(monitor.stashed_messages(), 0);
+        let mut initialized = monitor.initialize().unwrap();
+        let mut requests = initialized.actions.sends.owned.into_requests();
+        let issued = requests.pop().unwrap();
+
+        let held = initialized.behavior.receive(RuntimeAddr(0), 0).unwrap();
+        assert!(held.sends.inner.is_empty());
+        assert_eq!(initialized.behavior.stashed(), 1);
+        let delivered = initialized.behavior.receive(RuntimeAddr(0), 7).unwrap();
+        assert_eq!(delivered.sends.inner, [7]);
+
+        let foreign_request = ObserveEstablished::new(ObservationId(99), foreign_peer);
+        let foreign_authority = ObservationAuthority::issued(foreign_request);
+        let foreign_started = initialized
+            .behavior
+            .on_path(EstablishedObservation::started(foreign_authority));
         assert!(matches!(
-            active.on_path(unmatched.clone()),
+            foreign_started,
             Err(TerminationMonitorError::UnexpectedReport {
-                observation: TerminationObservation::Observing,
-                report,
-            }) if report == unmatched
+                observation: TerminationObservation::Requested,
+                report: EstablishedObservation::Started { .. },
+            })
         ));
 
-        let delegated = active.receive(MailAddr(0), 7).unwrap();
-        assert_eq!(delegated.sends.inner, [7]);
-        assert!(delegated.sends.owned.is_empty());
+        let authority = ObservationAuthority::issued(issued);
+        let started = initialized
+            .behavior
+            .on_path(EstablishedObservation::started(authority))
+            .unwrap();
+        assert!(started.sends.owned.is_empty());
+    }
+
+    #[test]
+    fn error_debug_formats_inner_and_redacts_retained_report() {
+        let inner: TerminationMonitorError<u8, u8> = TerminationMonitorError::Inner(7);
+        assert_eq!(format!("{inner:?}"), "Inner(7)");
+
+        let unexpected: TerminationMonitorError<u8, u8> =
+            TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Cancelled,
+                report: 9,
+            };
+        assert_eq!(
+            format!("{unexpected:?}"),
+            "UnexpectedReport { observation: Cancelled, report: \"<retained>\" }"
+        );
+    }
+
+    #[test]
+    fn observe_rejection_requires_matching_correlation_and_id_already_bound_reason() {
+        let (peer, _probe) = exact::<Probe>(21);
+        let (foreign_peer, _foreign_probe) = exact::<Probe>(22);
+        let mut monitor = EstablishedTerminationMonitor::established(
+            Probe,
+            ObserveEstablished::new(ObservationId(31), peer),
+            reap,
+        );
+        let initialized = behavior::initialize(&mut monitor).unwrap();
+        let mut requests = initialized.sends.owned.into_requests();
+        let issued = requests.pop().unwrap();
+
+        let foreign_request = ObserveEstablished::new(ObservationId(31), foreign_peer);
+        let foreign_rejected = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::observe_rejected(
+                foreign_request,
+                ObservationRejection::IdAlreadyBound,
+            )),
+        );
+        assert!(matches!(
+            foreign_rejected,
+            Err(TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Requested,
+                report: EstablishedObservation::ObserveRejected { .. },
+            })
+        ));
+
+        let wrong_reason = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::observe_rejected(
+                issued,
+                ObservationRejection::NotObserved,
+            )),
+        );
+        let Err(TerminationMonitorError::UnexpectedReport {
+            observation: TerminationObservation::Requested,
+            report:
+                EstablishedObservation::ObserveRejected {
+                    request: recovered_issued,
+                    reason: ObservationRejection::NotObserved,
+                },
+        }) = wrong_reason
+        else {
+            panic!("ObserveRejected with NotObserved must be refused");
+        };
+
+        let accepted = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::observe_rejected(
+                recovered_issued,
+                ObservationRejection::IdAlreadyBound,
+            )),
+        )
+        .unwrap();
+        assert!(accepted.sends.inner.is_empty());
+        assert_eq!(
+            monitor.observation(),
+            TerminationObservation::Rejected {
+                operation: ObservationOperation::Start,
+                reason: ObservationRejection::IdAlreadyBound,
+            }
+        );
+        let (_probe_actor, target) = monitor.into_parts();
+        let (rejected_request, reason) = target
+            .into_rejected_observe()
+            .unwrap_or_else(|_| panic!("rejected observe is retained"));
+        assert_eq!(rejected_request.id(), ObservationId(31));
+        assert_eq!(reason, ObservationRejection::IdAlreadyBound);
+    }
+
+    #[test]
+    fn foreign_relationships_and_mismatched_cancel_reasons_are_refused_in_every_phase() {
+        let (peer, _probe) = exact::<Probe>(41);
+        let (foreign_peer, _foreign_probe) = exact::<Probe>(42);
+        let foreign_authority =
+            ObservationAuthority::issued(ObserveEstablished::new(ObservationId(41), foreign_peer));
+        let foreign_relationship = foreign_authority.relationship().clone();
+        let foreign_cancel = CancelObservation::new(foreign_authority);
+        let at = Instant::now();
+
+        // Phase 1: Observing rejects foreign Stopped, CancelPending rejects foreign Stopped,
+        // foreign Cancelled, wrong-reason CancelRejected, and foreign CancelRejected;
+        // CancelRejectedWaiting rejects foreign Stopped.
+        let mut monitor = EstablishedTerminationMonitor::established(
+            Probe,
+            ObserveEstablished::new(ObservationId(41), peer.clone()),
+            reap,
+        );
+        let init_actions = behavior::initialize(&mut monitor).unwrap();
+        let mut requests = init_actions.sends.owned.into_requests();
+        let authority = ObservationAuthority::issued(requests.pop().unwrap());
+        let relationship = authority.relationship().clone();
+        let _started = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::started(authority)),
+        )
+        .unwrap();
+
+        let foreign_stop_observing = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::stopped(
+                foreign_relationship.clone(),
+                Err(Crash::Panicked),
+                at,
+            )),
+        );
+        assert!(matches!(
+            foreign_stop_observing,
+            Err(TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Observing,
+                report: EstablishedObservation::Stopped { .. },
+            })
+        ));
+
+        let own_cancel = monitor.take_cancellation().expect("observing owns grant");
+
+        let foreign_stop_cancel_pending = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::stopped(
+                foreign_relationship.clone(),
+                Err(Crash::Panicked),
+                at,
+            )),
+        );
+        assert!(matches!(
+            foreign_stop_cancel_pending,
+            Err(TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Observing,
+                report: EstablishedObservation::Stopped { .. },
+            })
+        ));
+
+        let foreign_cancelled_res = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::cancelled(foreign_cancel)),
+        );
+        assert!(matches!(
+            foreign_cancelled_res,
+            Err(TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Observing,
+                report: EstablishedObservation::Cancelled { .. },
+            })
+        ));
+
+        let (foreign_peer_b, _fp_b) = exact::<Probe>(43);
+        let foreign_cancel_b = CancelObservation::new(ObservationAuthority::issued(
+            ObserveEstablished::new(ObservationId(41), foreign_peer_b),
+        ));
+        let foreign_cancel_rej = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::cancel_rejected(
+                foreign_cancel_b,
+                ObservationRejection::NotObserved,
+            )),
+        );
+        let Err(TerminationMonitorError::UnexpectedReport {
+            observation: TerminationObservation::Observing,
+            report:
+                EstablishedObservation::CancelRejected {
+                    request: foreign_cancel_b,
+                    ..
+                },
+        }) = foreign_cancel_rej
+        else {
+            panic!("foreign CancelRejected in CancelPending must be refused");
+        };
+
+        let wrong_reason_pending = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::cancel_rejected(
+                own_cancel,
+                ObservationRejection::IdAlreadyBound,
+            )),
+        );
+        let Err(TerminationMonitorError::UnexpectedReport {
+            observation: TerminationObservation::Observing,
+            report:
+                EstablishedObservation::CancelRejected {
+                    request: own_cancel,
+                    reason: ObservationRejection::IdAlreadyBound,
+                },
+        }) = wrong_reason_pending
+        else {
+            panic!("IdAlreadyBound on CancelRejected in CancelPending must be refused");
+        };
+
+        let _accepted_cancel_rej = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::cancel_rejected(
+                own_cancel,
+                ObservationRejection::NotObserved,
+            )),
+        )
+        .unwrap();
+
+        let foreign_stop_waiting = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::stopped(
+                foreign_relationship,
+                Err(Crash::Panicked),
+                at,
+            )),
+        );
+        assert!(matches!(
+            foreign_stop_waiting,
+            Err(TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Observing,
+                report: EstablishedObservation::Stopped { .. },
+            })
+        ));
+
+        let matching_stop = behavior::delegate_transition(
+            &mut monitor,
+            EventLayer::Owned(EstablishedObservation::stopped(
+                relationship,
+                Err(Crash::Panicked),
+                at,
+            )),
+        )
+        .unwrap();
+        assert_eq!(matching_stop.sends.inner, [9]);
+        assert_eq!(monitor.observation(), TerminationObservation::Observed);
+
+        // Phase 2: StoppedAwaitingCancel rejects foreign CancelRejected and wrong-reason CancelRejected.
+        let mut monitor_b = EstablishedTerminationMonitor::established(
+            Probe,
+            ObserveEstablished::new(ObservationId(51), peer),
+            reap,
+        );
+        let init_b = behavior::initialize(&mut monitor_b).unwrap();
+        let mut requests_b = init_b.sends.owned.into_requests();
+        let authority_b = ObservationAuthority::issued(requests_b.pop().unwrap());
+        let relationship_b = authority_b.relationship().clone();
+        let _started_b = behavior::delegate_transition(
+            &mut monitor_b,
+            EventLayer::Owned(EstablishedObservation::started(authority_b)),
+        )
+        .unwrap();
+        let cancel_b = monitor_b.take_cancellation().expect("observing owns grant");
+        let _stopped_b = behavior::delegate_transition(
+            &mut monitor_b,
+            EventLayer::Owned(EstablishedObservation::stopped(
+                relationship_b,
+                Err(Crash::Panicked),
+                at,
+            )),
+        )
+        .unwrap();
+
+        let foreign_after_stop = behavior::delegate_transition(
+            &mut monitor_b,
+            EventLayer::Owned(EstablishedObservation::cancel_rejected(
+                foreign_cancel_b,
+                ObservationRejection::NotObserved,
+            )),
+        );
+        assert!(matches!(
+            foreign_after_stop,
+            Err(TerminationMonitorError::UnexpectedReport {
+                observation: TerminationObservation::Observed,
+                report: EstablishedObservation::CancelRejected { .. },
+            })
+        ));
+
+        let wrong_reason_after_stop = behavior::delegate_transition(
+            &mut monitor_b,
+            EventLayer::Owned(EstablishedObservation::cancel_rejected(
+                cancel_b,
+                ObservationRejection::IdAlreadyBound,
+            )),
+        );
+        let Err(TerminationMonitorError::UnexpectedReport {
+            observation: TerminationObservation::Observed,
+            report:
+                EstablishedObservation::CancelRejected {
+                    request: cancel_b,
+                    reason: ObservationRejection::IdAlreadyBound,
+                },
+        }) = wrong_reason_after_stop
+        else {
+            panic!("IdAlreadyBound on CancelRejected in StoppedAwaitingCancel must be refused");
+        };
+
+        let _accepted_after_stop = behavior::delegate_transition(
+            &mut monitor_b,
+            EventLayer::Owned(EstablishedObservation::cancel_rejected(
+                cancel_b,
+                ObservationRejection::NotObserved,
+            )),
+        )
+        .unwrap();
+        let (_probe_b, target_b) = monitor_b.into_parts();
+        let (recovered_cancel, reason) = target_b
+            .into_rejected_cancel()
+            .unwrap_or_else(|_| panic!("rejected cancel retained after stop"));
+        assert_eq!(recovered_cancel.id(), ObservationId(51));
+        assert_eq!(reason, ObservationRejection::NotObserved);
     }
 }

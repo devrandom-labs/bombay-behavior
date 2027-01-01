@@ -40,14 +40,10 @@ jobs:
             dynamic_supervisor_transferred_cancellation_sequences
             dynamic_supervisor_shutdown_sequences
             dynamic_supervisor_unexpected_exit_sequences
-            fsm_sequences
             stash_sequences
             stack_sequences
-            error_sequences
-            two_buffer_sequences
             receive_timeout_sequences
             catalogue_sequences
-            shutdown_plan_sequences
             fifo_pool_sequences
             keyed_binding_sequences
             keyed_assignment_sequences

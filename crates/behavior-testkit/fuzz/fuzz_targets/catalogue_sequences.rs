@@ -15,10 +15,7 @@ use behavior_actors::{
     CircuitBreaker, EstablishedObservation, EstablishedTerminationMonitor, Exit,
     InterpretEstablishedObservation, ObservationAuthority, ObservationId, ObservationOperation,
     ObservationRejection, ObserveEstablished, PartitionedBreakerMessage, PartitionedCircuitBreaker,
-    Presence, PresenceMessage, PresenceReply, PresenceVersion, RoundRobin, Router, RouterError,
-    RouterMessage, TerminationMonitorError, TerminationObservation, TimerElapsed, TimerGeneration,
-    TimerId, Workflow, WorkflowDefinition, WorkflowError, WorkflowInput, WorkflowMessage,
-    WorkflowOutcome,
+    TerminationMonitorError, TerminationObservation, TimerElapsed, TimerGeneration, TimerId,
 };
 
 use behavior_core::{
@@ -29,8 +26,6 @@ use bombay_behavior_fuzz::TestRecipient;
 use libfuzzer_sys::fuzz_target;
 
 type BreakerReply = TestRecipient<BreakerOutcome>;
-type PresenceReplyTarget = TestRecipient<PresenceReply<Vec<u8>>>;
-type WorkflowReply = TestRecipient<WorkflowOutcome<u8>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RuntimeAddr(u64);
@@ -88,13 +83,6 @@ struct Peer;
 impl Protocol for Peer {
     type Addr = RuntimeAddr;
     type Msg = ();
-}
-
-struct RouteTarget;
-
-impl Protocol for RouteTarget {
-    type Addr = MailAddr;
-    type Msg = u8;
 }
 
 struct MonitorProbe {
@@ -159,22 +147,6 @@ fuzz_target!(|bytes: &[u8]| {
         .initialize()
         .expect("partitioned breaker initialization is infallible")
         .behavior;
-    let mut presence =
-        (Presence::<MailAddr, Vec<u8>, Recipient<PresenceReplyTarget>>::new(|key| {
-            TimerId(key.first().copied().map_or(0, u64::from))
-        }))
-        .initialize()
-        .expect("presence initialization is infallible")
-        .behavior;
-    let mut workflow =
-        Workflow::<MailAddr, u8, Recipient<WorkflowReply>>::new(WorkflowDefinition {
-            steps: vec![0, 1, 2],
-            dependencies: vec![(0, 2), (1, 2)],
-        })
-        .expect("constant graph is acyclic")
-        .initialize()
-        .expect("workflow initialization is infallible")
-        .behavior;
     let selected_observation = ObservationId(7);
     let mut monitor = EstablishedTerminationMonitor::established(
         MonitorProbe {
@@ -209,17 +181,8 @@ fuzz_target!(|bytes: &[u8]| {
     assert_eq!(started.sends.inner.len(), 0);
     assert_eq!(started.creates.len(), 0);
     assert_eq!(started.become_, behavior_core::Step::Continue);
-    let mut router =
-        Router::<MailAddr, Recipient<RouteTarget>, _>::new(Vec::new(), RoundRobin::default())
-            .initialize()
-            .expect("router initialization is infallible")
-            .behavior;
-    let mut eligible = Vec::<MailAddr>::new();
-    let mut next = 0usize;
 
     let breaker_reply = Recipient::global(MailAddr(1));
-    let presence_reply = Recipient::global(MailAddr(2));
-    let workflow_reply = Recipient::global(MailAddr(3));
     for chunk in bytes.chunks(4) {
         let a = chunk.first().copied().unwrap_or(0);
         let b = chunk.get(1).copied().unwrap_or(0);
@@ -231,7 +194,6 @@ fuzz_target!(|bytes: &[u8]| {
         } else {
             TimerGeneration(raw_gen)
         };
-        let generation = TimerGeneration(raw_gen);
         let attempt = behavior_actors::BreakerAttempt(u64::from(b));
         let submitted_completion = match a % 4 {
             1 => Some(BreakerCompletion::Succeeded { attempt }),
@@ -293,55 +255,6 @@ fuzz_target!(|bytes: &[u8]| {
             }
         }
 
-        let participant = vec![b];
-        let presence_actions = if a % 3 == 0 {
-            presence.on_path(TimerElapsed::new(TimerId(u64::from(b)), generation))
-        } else {
-            presence.receive(
-                MailAddr(0),
-                PresenceMessage::Announce {
-                    participant,
-                    version: PresenceVersion(u64::from(generation.0 as u8)),
-                    lifetime: Duration::from_nanos(1),
-                    reply_to: presence_reply,
-                },
-            )
-        }
-        .expect("presence fold is infallible");
-        if a % 3 == 0 {
-            assert!(presence_actions.sends.replies.len() <= 1);
-            assert!(presence_actions.sends.schedules.is_empty());
-        } else {
-            assert_eq!(presence_actions.sends.replies.len(), 1);
-            assert!(presence_actions.sends.schedules.len() <= 1);
-        }
-        assert!(presence_actions.creates.is_empty());
-        assert!(matches!(
-            presence_actions.become_,
-            behavior_core::Step::Continue
-        ));
-
-        let workflow_message = match a % 4 {
-            0 => WorkflowMessage::Start {
-                reply_to: workflow_reply,
-            },
-            1 => WorkflowMessage::Complete { step: b % 4 },
-            2 => WorkflowMessage::Fail { step: b % 4 },
-            _ => WorkflowMessage::Cancel {
-                reply_to: workflow_reply,
-            },
-        };
-        match workflow.receive(MailAddr(0), workflow_message) {
-            Ok(actions) => {
-                assert!(actions.sends.len() <= 1);
-                assert!(actions.creates.is_empty());
-                assert!(matches!(actions.become_, behavior_core::Step::Continue));
-            }
-            Err(WorkflowError::NotStarted(
-                WorkflowInput::Complete { .. } | WorkflowInput::Fail { .. },
-            )) => {}
-        }
-
         let relationship = match b & 1 {
             0 => selected_relationship.clone(),
             _ => ObservationAuthority::issued(ObserveEstablished::new(
@@ -384,71 +297,6 @@ fuzz_target!(|bytes: &[u8]| {
             Err(TerminationMonitorError::Inner(never)) => match never {},
         }
         assert!(monitor.base().terminal_reports.len() <= 1);
-
-        let member = MailAddr(u64::from(b % 8));
-        match a % 3 {
-            0 => {
-                let actions = router
-                    .receive(MailAddr(0), RouterMessage::Add(Recipient::global(member)))
-                    .expect("membership addition is infallible");
-                assert!(actions.sends.is_empty());
-                assert!(actions.creates.is_empty());
-                assert!(matches!(actions.become_, behavior_core::Step::Continue));
-                if !eligible.contains(&member) {
-                    eligible.push(member);
-                }
-            }
-            1 => {
-                let actions = router
-                    .receive(
-                        MailAddr(0),
-                        RouterMessage::Remove(Recipient::global(member)),
-                    )
-                    .expect("membership removal is infallible");
-                assert!(actions.sends.is_empty());
-                assert!(actions.creates.is_empty());
-                assert!(matches!(actions.become_, behavior_core::Step::Continue));
-                if let Some(index) = eligible.iter().position(|candidate| *candidate == member) {
-                    eligible.remove(index);
-                    if eligible.is_empty() {
-                        next = 0;
-                    } else {
-                        if index < next {
-                            next -= 1;
-                        }
-                        next %= eligible.len();
-                    }
-                }
-            }
-            _ if eligible.is_empty() => {
-                let rejection = router.receive(MailAddr(0), RouterMessage::Route(b));
-                assert!(matches!(
-                    rejection,
-                    Err(RouterError::NoEligibleRecipients(returned)) if returned == b
-                ));
-            }
-            _ => {
-                let expected = eligible[next % eligible.len()];
-                next = (next % eligible.len() + 1) % eligible.len();
-                let actions = router
-                    .receive(MailAddr(0), RouterMessage::Route(b))
-                    .expect("non-empty round-robin membership selects one route");
-                assert_eq!(actions.sends.len(), 1);
-                assert_eq!(actions.sends[0].to.address(), expected);
-                assert_eq!(actions.sends[0].message, b);
-                assert!(actions.creates.is_empty());
-                assert!(matches!(actions.become_, behavior_core::Step::Continue));
-            }
-        }
-        assert_eq!(
-            router
-                .definition()
-                .recipients()
-                .iter()
-                .map(|recipient| recipient.address())
-                .collect::<Vec<_>>(),
-            eligible
-        );
     }
     let selected = bytes.iter().take(8).fold(0u64, |id, byte| {
         id.wrapping_mul(256).wrapping_add(u64::from(*byte))

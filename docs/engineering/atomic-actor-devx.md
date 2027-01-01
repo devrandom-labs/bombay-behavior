@@ -20,7 +20,7 @@ Their distinct ownership laws remain separate.
 | FIFO worker distribution | `pool::queue::new(factory, roles, queue::Config { … }).build()` |
 | Key-affine worker distribution | `pool::router::new(factory, roles, selector, router::Config { … })` |
 | Worker definition and readiness | `worker::WorkerSubmission::immediate` or `with_startup` |
-| Assignment worker authoring | Ordinary actor effects, `Assignment::payload`, `Assignment::complete`; `pool::pool_worker` for completion-only workers |
+| Assignment worker authoring | Ordinary actor effects, `Assignment::payload`, `Assignment::complete` |
 
 Config names simultaneous choices and consumes them into flat actor storage.
 Automatic fixed recovery takes `roster::RecoveryPolicy { strategy, limit, delay }`;

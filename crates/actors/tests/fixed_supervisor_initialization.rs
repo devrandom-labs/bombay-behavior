@@ -103,7 +103,7 @@ fn fixed_supervisor_projects_status_and_capability_hosts_in_order() {
     impl<T> Same<T> for T {}
     fn exact<T: Same<Expected>>() {}
 
-    exact::<<Supervisor as behavior::LogicalHostRequirements>::LogicalHosts>();
+    exact::<<<Supervisor as Behavior>::Sends as behavior::LogicalDeliveryProtocols>::Protocols>();
 }
 
 fn fixed_runtime_sources_are_distinct<Event>()

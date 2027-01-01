@@ -1,4 +1,7 @@
-use behavior::{Actions, Address, CreationKind, EndpointAddress, Protocol, Step};
+use behavior::{
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, CreationKind,
+    EndpointAddress, InterpreterRequests, Never, NoBirths, Protocol, ReportToParent, Step, User,
+};
 mod installed_control;
 use behavior_actors::Activate as _;
 use behavior_actors::WorkerCreationRejection;
@@ -7,8 +10,7 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::router;
 use behavior_actors::pool::router::{BindingCapacity, KeyRetentionPolicy};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
-    pool_worker,
+    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
@@ -61,16 +63,30 @@ enum SearchRole {
 #[derive(Debug, Eq, PartialEq)]
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = u16)]
-#[allow(
-    clippy::unused_self,
-    clippy::unnecessary_wraps,
-    reason = "the worker answers assignments through the owning Behavior contract"
-)]
-impl SearchWorker {
-    fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
-        let result = u16::from(*assignment.payload());
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<u8>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<u8>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<u16>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = u16::from(*event.message.payload());
+        Ok(Actions::cont().with_send(event.message.complete(result)))
     }
 }
 

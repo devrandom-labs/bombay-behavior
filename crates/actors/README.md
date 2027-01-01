@@ -4,7 +4,7 @@
 built on the `bombay-behavior` transition algebra.
 
 The catalogue includes composition and lifecycle layers, discovery actors,
-routing and admission actors, timing behaviors, workflows, and atomic
+routing and admission actors, timing behaviors, and atomic
 supervisors and worker pools. Every actor returns explicit effects through
 `Actions`; runtime scheduling and transport remain interpreter concerns.
 

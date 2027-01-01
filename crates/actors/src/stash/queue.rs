@@ -19,15 +19,12 @@ mod sealed {
 #[diagnostic::on_unimplemented(
     message = "stash replay requires an infallible inner behavior",
     label = "this error type is not supported for infallible replay",
-    note = "use Never or MachineError<A, M, Never> for the inner transition error; replay cannot undo actions from earlier messages"
+    note = "use Never for the inner transition error; replay cannot undo actions from earlier messages"
 )]
 pub trait StaticallyInfallible: sealed::StaticallyInfallible {}
 
 impl sealed::StaticallyInfallible for Never {}
 impl StaticallyInfallible for Never {}
-
-impl<A, M> sealed::StaticallyInfallible for crate::MachineError<A, M, Never> {}
-impl<A, M> StaticallyInfallible for crate::MachineError<A, M, Never> {}
 
 /// What a stash does with one arriving message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

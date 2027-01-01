@@ -169,25 +169,9 @@ The [Actor composition map](docs/composition-recipes.md#the-composition-map)
 distinguishes same-mailbox layers, transferable actor routes, atomic ownership,
 and application topology.
 
-`BirthProtocols` folds a behavior's transitive birth algebra into
-an occurrence-preserving protocol product. It excludes protocols mentioned
-only by delivery lanes. Duplicate protocol occurrences remain distinct; the
-product is structural installation evidence, not a protocol registry.
-
-`LogicalHostRequirements` projects logical delivery protocols from participating
-send products and transitive births. Core structural products and several
-handwritten catalogue products append lane projections in interpretation order.
-The atomic products and logical requests inside `InterpreterRequests` use
-the same ordered projection; see the [repository quality audit](docs/engineering/repository-quality-audit.md).
-Repeated occurrences remain repeated. A framework consumes the resulting proof
-product using its own static `Hosts<P>` implementation; projection performs no
-installation or runtime lookup.
-
-`shutdown_after_children(app)` remains the single child-derived shutdown-plan
-builder. Direct callers declare phases and finish normally. Generic frameworks
-use `DeclareShutdownPhase` and `FinishShutdownPhases`; their associated output
-types carry the hidden availability and phase proofs without copying the
-builder typestate.
+`LogicalDeliveryProtocols` projects logical delivery protocols from participating
+send products and interpreter requests in interpretation order while preserving
+repeated occurrences. Projection performs no installation or runtime lookup.
 
 `Children` stages heterogeneous creations. `DispatchBirth` recursively proves
 that an interpreter implements `EstablishChild<Position, Child>` for every

@@ -29,7 +29,7 @@ use behavior::{
     ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
     BirthProtocol, ChildCreationOutcome, ChildHead, ChildReport, CreationId, CreationSequence,
     CreationSettlement, CreationsSettled, EndpointAddress, ExactDeliveryReason, InterpreterFault,
-    InterpreterRequests, ItemSettlement, LogicalHostRequirements, MessageProtocol, Never,
+    InterpreterRequests, ItemSettlement, LogicalDeliveryProtocols, MessageProtocol, Never,
     NoBirthProtocols, NoBirths, Protocol, Recipient, ReportToParent, SettledItem, Step, User,
 };
 use behavior_actors::composition::replies::{ExactReplies, MixedReplies};
@@ -108,8 +108,12 @@ fn fifo_pool_projects_its_customer_host_from_real_behavior_sends() {
     impl<T> Same<T> for T {}
     fn exact<Actual: Same<Expected>, Expected>() {}
 
-    exact::<<ExactPool as LogicalHostRequirements>::LogicalHosts, NoBirthProtocols>();
-    exact::<<MixedPool as LogicalHostRequirements>::LogicalHosts, ExpectedMixed>();
+    exact::<
+        <<ExactPool as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        NoBirthProtocols,
+    >();
+    exact::<<<MixedPool as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols, ExpectedMixed>(
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -12,16 +12,15 @@ use core::task::Poll;
 use std::time::Duration;
 
 use behavior::{
-    Acted, ActionItem, Actions, Become, Behavior, BehaviorBase, Births, CreateChild, CreationKind,
+    Acted, ActionItem, Actions, Behavior, BehaviorBase, Births, CreateChild, CreationKind,
     CreationSequence, Creations, Delivery, EventLayer, Here, InjectEvent, Inside, InterpretItem,
     InterpretSends, Interpretation, InterpretationProgress, InterpreterRequests, ItemSettlement,
     LogicalDeliveryProtocols, MailAddr, Never, NoBirthProtocols, NoBirths, Recipient,
     RetirementBirths, SendEffects, Step, User, UserEvent,
 };
 use behavior_actors::{
-    Activate, Crash, Exit, Machine, Move, ObserveChild, OwnedScheduleAt, OwnedTimerElapsed,
-    OwnedTimerScheduled, PeerStopped, ShutdownEvent, ShutdownRequested, StashRoute, TimerElapsed,
-    TimerGeneration, Watch, stop_on_abnormal_death,
+    Activate, ObserveChild, OwnedScheduleAt, OwnedTimerElapsed, OwnedTimerScheduled, ShutdownEvent,
+    ShutdownRequested, StashRoute, TimerElapsed, TimerGeneration,
 };
 use std::time::Instant;
 
@@ -307,7 +306,7 @@ fn direct_behavior_preserves_explicit_initialization_and_transition_actions() {
 
 #[test]
 fn custom_send_product_owner_projects_delivery_without_classifying_custom_markers() {
-    type Actual = <ExplicitInitialization as behavior::LogicalHostRequirements>::LogicalHosts;
+    type Actual = <BehaviorSends as behavior::LogicalDeliveryProtocols>::Protocols;
     type Expected = behavior::BirthProtocol<Quiet, NoBirthProtocols>;
 
     trait Same<T> {}
@@ -500,12 +499,12 @@ async fn final_shutdown_transition_preserves_effects_and_forces_normal_stop() {
 
 #[tokio::test]
 async fn outer_combinators_preserve_the_shutdown_lane() {
-    let behavior = behavior_actors::Watch::new(
+    let behavior = behavior_actors::ReceiveTimeout::new(
         behavior_actors::Deadline::new(behavior_actors::StopOnShutdown::new(Quiet), None, |_| {
             Step::Continue
         }),
-        MailAddr(8),
-        stop_on_abnormal_death,
+        Duration::from_secs(5),
+        |_| Actions::cont(),
     );
     let initialized = behavior.initialize().unwrap();
     let mut behavior = initialized.behavior;
@@ -686,23 +685,6 @@ async fn at_is_a_typed_clock_actor_protocol() {
 }
 
 #[tokio::test]
-async fn watching_registers_and_reacts_through_messages() {
-    let peer = MailAddr(7);
-    let behavior = behavior_actors::Watch::new(Quiet, peer, stop_on_abnormal_death);
-    let initialized = behavior.initialize().unwrap();
-    let initial = initialized.actions;
-    let mut behavior = initialized.behavior;
-    assert_eq!(initial.sends.owned[0].peer, peer);
-
-    let stopped = EventLayer::Owned(PeerStopped {
-        peer,
-        outcome: Err(Crash::Failed),
-    });
-    let actions = behavior.transition(stopped).unwrap();
-    assert!(matches!(actions.become_, Step::Stop(behavior::Stopped)));
-}
-
-#[tokio::test]
 async fn stashing_is_local_state_and_replay() {
     struct Seen(Vec<u64>);
     #[behavior::behavior(addr = MailAddr, message = u64, sends = Vec<Never>, error = Never)]
@@ -732,106 +714,10 @@ async fn stashing_is_local_state_and_replay() {
     assert_eq!(behavior.definition().held(), 1);
 }
 
-#[tokio::test]
-async fn fsm_is_receive_plus_become_policy() {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Phase {
-        Loading,
-        Ready,
-    }
-    #[derive(Clone)]
-    enum Message {
-        Work(u64),
-        Ready,
-    }
-    let machine = Machine::new(
-        Vec::new(),
-        Phase::Loading,
-        |phase, seen: &mut Vec<u64>, message| {
-            Ok::<Move<Phase>, Never>(match (phase, message) {
-                (Phase::Loading, Message::Work(_)) => Move::Defer,
-                (_, Message::Work(value)) => {
-                    seen.push(*value);
-                    Move::Stay
-                }
-                (_, Message::Ready) => Move::Goto(Phase::Ready),
-            })
-        },
-    );
-    let initialized = machine.initialize().unwrap();
-    let mut machine = initialized.behavior;
-    let deferred = machine
-        .transition(User::user(MailAddr(0), Message::Work(3)))
-        .unwrap();
-    assert_no_vec_effects!(deferred, Step::Continue);
-    let ready = machine
-        .transition(User::user(MailAddr(0), Message::Ready))
-        .unwrap();
-    assert_no_vec_effects!(ready, Step::Continue);
-    assert_eq!(machine.definition().state(), &[3]);
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum StashAdmission {
     Holding,
     Accepting,
-}
-
-#[test]
-fn stash_accepts_an_infallible_machine_and_preserves_both_queues() {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Phase {
-        Closed,
-        Open,
-    }
-
-    #[derive(Clone)]
-    enum Parcel {
-        Direct(u64),
-        Held(u64),
-        Release,
-    }
-
-    let machine = Machine::new(
-        Vec::new(),
-        Phase::Closed,
-        |phase, received: &mut Vec<u64>, parcel| {
-            Ok::<_, Never>(match (phase, parcel) {
-                (Phase::Closed, Parcel::Direct(_)) => Move::Defer,
-                (_, Parcel::Direct(value) | Parcel::Held(value)) => {
-                    received.push(*value);
-                    Move::Stay
-                }
-                (_, Parcel::Release) => Move::Goto(Phase::Open),
-            })
-        },
-    );
-    let stash = behavior_actors::UnlimitedStash::new(machine, |machine, parcel| match parcel {
-        Parcel::Held(_) if machine.phase() == Phase::Closed => StashRoute::Stash,
-        Parcel::Release => StashRoute::Release,
-        Parcel::Direct(_) | Parcel::Held(_) => StashRoute::Deliver,
-    });
-    let initialized = stash.initialize().expect("infallible machine starts");
-    assert_no_vec_effects!(initialized.actions, Step::Continue);
-    let mut stash = initialized.behavior;
-    for parcel in [Parcel::Direct(3), Parcel::Held(5), Parcel::Held(7)] {
-        let actions = stash
-            .transition(User::user(MailAddr(1), parcel))
-            .expect("both owners retain their own work");
-        assert_no_vec_effects!(actions, Step::Continue);
-    }
-    assert_eq!(stash.definition().held(), 2);
-    assert_eq!(stash.base().held(), 1);
-    assert_eq!(stash.base().phase(), Phase::Closed);
-    assert_eq!(stash.base().state(), &[]);
-    let released = stash
-        .transition(User::user(MailAddr(2), Parcel::Release))
-        .expect("both owned queues replay without failure");
-    assert_no_vec_effects!(released, Step::Continue);
-    assert_eq!(stash.definition().held(), 0);
-    assert_eq!(stash.base().held(), 0);
-    assert_eq!(stash.base().phase(), Phase::Open);
-    assert_eq!(stash.base().state(), &[3, 5, 7]);
 }
 
 struct StashRecording {
@@ -1122,78 +1008,6 @@ async fn stash_replay_stop_preserves_the_unread_held_tail() {
     assert_eq!(behavior.definition().held(), 1);
 }
 
-fn continue_on_death(
-    _behavior: &mut Watch<Quiet>,
-    _peer: MailAddr,
-    _outcome: &Result<Exit<MailAddr>, Crash>,
-) -> Become {
-    Step::Continue
-}
-
-#[tokio::test]
-async fn nested_watch_receives_the_selected_peer_stop() {
-    let behavior = behavior_actors::Watch::new(
-        behavior_actors::Watch::new(Quiet, MailAddr(1), stop_on_abnormal_death),
-        MailAddr(2),
-        continue_on_death,
-    );
-    let initialized = behavior.initialize().unwrap();
-    let mut behavior = initialized.behavior;
-    let actions = behavior
-        .transition(EventLayer::Inner(EventLayer::Owned(PeerStopped {
-            peer: MailAddr(1),
-            outcome: Err(Crash::Failed),
-        })))
-        .unwrap();
-    assert!(matches!(actions.become_, Step::Stop(behavior::Stopped)));
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MutationPhase {
-    Initial,
-}
-
-#[derive(Clone, Copy)]
-enum MutationMessage {
-    Deferred,
-    Stay,
-    Stop,
-}
-
-#[tokio::test]
-async fn fsm_preserves_direct_stop_and_does_not_drain_on_stay() {
-    let machine = Machine::new(
-        0_u8,
-        MutationPhase::Initial,
-        |_, visits, message| -> Result<Move<MutationPhase>, Never> {
-            match message {
-                MutationMessage::Deferred => {
-                    *visits += 1;
-                    Ok(Move::Defer)
-                }
-                MutationMessage::Stay => Ok(Move::Stay),
-                MutationMessage::Stop => Ok(Move::Stop),
-            }
-        },
-    );
-    let initialized = machine.initialize().unwrap();
-    let mut machine = initialized.behavior;
-    let deferred = machine
-        .transition(User::user(MailAddr(0), MutationMessage::Deferred))
-        .unwrap();
-    assert_no_vec_effects!(deferred, Step::Continue);
-    let stayed = machine
-        .transition(User::user(MailAddr(0), MutationMessage::Stay))
-        .unwrap();
-    assert_no_vec_effects!(stayed, Step::Continue);
-    assert_eq!(*machine.definition().state(), 1);
-    assert_eq!(machine.definition().held(), 1);
-    let stopped = machine
-        .transition(User::user(MailAddr(0), MutationMessage::Stop))
-        .unwrap();
-    assert!(matches!(stopped.become_, Step::Stop(behavior::Stopped)));
-}
-
 #[tokio::test]
 async fn receive_timeout_keeps_inner_deadline_separate() {
     let behavior = behavior_actors::ReceiveTimeout::new(
@@ -1313,7 +1127,7 @@ async fn a_stale_local_receive_timeout_is_consumed_not_forwarded() {
 fn birth_modes_are_disjoint_and_wrappers_forward_them() {
     requires_no_births((Quiet).base());
 
-    let creator = behavior_actors::Watch::new(
+    let creator = behavior_actors::ReceiveTimeout::new(
         behavior_actors::UnlimitedStash::new(
             behavior_actors::Deadline::new(
                 ExplicitInitialization {
@@ -1325,8 +1139,8 @@ fn birth_modes_are_disjoint_and_wrappers_forward_them() {
             ),
             |_, _| StashRoute::Deliver,
         ),
-        MailAddr(4),
-        stop_on_abnormal_death,
+        Duration::from_secs(5),
+        |_| Actions::cont(),
     );
     requires_retirement_births::<_, Quiet>(&creator);
 }

@@ -20,13 +20,28 @@ pub struct Initialized<B: Behavior> {
 /// `Active<B>` does not implement [`Behavior`], so initialization cannot be
 /// repeated through the public API:
 ///
-/// ```compile_fail
-/// let definition = behavior_actors::Machine::<behavior::MailAddr, _, _, _, behavior::Never>::new(
-///     (),
-///     (),
-///     |_, _, _| Ok(behavior_actors::Move::Stay),
-/// );
-/// let active = behavior_actors::Activate::initialize(definition).unwrap().behavior;
+/// ```compile_fail,E0277
+/// struct Counter;
+/// impl behavior::Protocol for Counter {
+///     type Addr = behavior::MailAddr;
+///     type Msg = u8;
+/// }
+/// impl behavior::Behavior for Counter {
+///     type Protocol = Self;
+///     type Event = behavior::User<behavior::MailAddr, u8>;
+///     type Sends = behavior::NoSends;
+///     type Ph = behavior::Never;
+///     type Error = behavior::Never;
+///     type Birth = behavior::NoBirths;
+///     fn transition(
+///         &mut self,
+///         _: behavior::ActiveTurn,
+///         _: Self::Event,
+///     ) -> behavior::BehaviorActed<Self> {
+///         Ok(behavior::Actions::cont())
+///     }
+/// }
+/// let active = behavior_actors::Activate::initialize(Counter).unwrap().behavior;
 /// behavior_actors::Activate::initialize(active);
 /// ```
 pub struct Active<B: Behavior> {
@@ -113,12 +128,28 @@ impl<B: Behavior> Active<B> {
 ///
 /// A raw definition cannot use the active mailbox API:
 ///
-/// ```compile_fail
-/// let mut definition = behavior_actors::Machine::<behavior::MailAddr, _, _, _, behavior::Never>::new(
-///     (),
-///     (),
-///     |_, _, _| Ok(behavior_actors::Move::Stay),
-/// );
+/// ```compile_fail,E0599
+/// struct Counter;
+/// impl behavior::Protocol for Counter {
+///     type Addr = behavior::MailAddr;
+///     type Msg = u8;
+/// }
+/// impl behavior::Behavior for Counter {
+///     type Protocol = Self;
+///     type Event = behavior::User<behavior::MailAddr, u8>;
+///     type Sends = behavior::NoSends;
+///     type Ph = behavior::Never;
+///     type Error = behavior::Never;
+///     type Birth = behavior::NoBirths;
+///     fn transition(
+///         &mut self,
+///         _: behavior::ActiveTurn,
+///         _: Self::Event,
+///     ) -> behavior::BehaviorActed<Self> {
+///         Ok(behavior::Actions::cont())
+///     }
+/// }
+/// let mut definition = Counter;
 /// definition.receive(behavior::MailAddr(0), 1_u8);
 /// ```
 pub trait Activate: Behavior + Sized {
