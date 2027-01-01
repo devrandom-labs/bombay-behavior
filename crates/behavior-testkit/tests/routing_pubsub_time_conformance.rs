@@ -3338,7 +3338,6 @@ type Shop = FifoPool<
     Infallible,
     u8,
     u8,
-    behavior_actors::composition::replies::MixedReplies,
     FailOnInterruption,
     Recipient<ShopJournal>,
 >;
@@ -3410,7 +3409,6 @@ impl Workshop {
             },
         )
         .publish_lifecycle(Recipient::global(ShopAddr(1)))
-        .replies_by_address()
         .build()
         .unwrap_or_else(|_| panic!("the infallible factory constructs the pool"))
         .initialize()

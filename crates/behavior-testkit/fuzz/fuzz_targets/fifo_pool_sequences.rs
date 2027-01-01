@@ -10,7 +10,6 @@ use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::time::Instant;
 
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
@@ -26,14 +25,15 @@ use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ReplyDelivery,
-    ShutdownId, ShutdownRejection, StopOnShutdown,
+    Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ShutdownId,
+    ShutdownRejection, StopOnShutdown,
 };
 use behavior_core::{
     ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
     ChildCreationOutcome, ChildHead, ChildReport, CreateChild, CreationId, CreationSequence,
-    CreationSettlement, CreationsSettled, EndpointAddress, InterpreterRequests, ItemSettlement,
-    MessageProtocol, Never, NoBirths, Protocol, Recipient, ReportToParent, SettledItem, Step, User,
+    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedRecipient,
+    InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths, Protocol,
+    ReportToParent, SettledItem, Step, User,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -50,7 +50,7 @@ impl Address for RuntimeAddress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WorkerEndpoint;
+struct WorkerEndpoint(u64);
 
 impl EndpointAddress for RuntimeAddress {
     type Established<P>
@@ -73,12 +73,11 @@ impl EndpointAddress for RuntimeAddress {
         *installed.endpoint()
     }
 
-    fn address<P>(_: &WorkerEndpoint) -> Self
+    fn address<P>(endpoint: &WorkerEndpoint) -> Self
     where
         P: Protocol<Addr = Self>,
     {
-        // Every endpoint of this fixture belongs to one actor.
-        RuntimeAddress(0)
+        RuntimeAddress(endpoint.0)
     }
 }
 
@@ -91,17 +90,7 @@ enum Role {
 struct SearchWorker;
 
 type SearchPool = Active<
-    FifoPool<
-        Role,
-        SearchWorker,
-        ImmediateStartup,
-        Never,
-        Infallible,
-        u8,
-        u16,
-        MixedReplies,
-        RetryOnInterruption,
-    >,
+    FifoPool<Role, SearchWorker, ImmediateStartup, Never, Infallible, u8, u16, RetryOnInterruption>,
 >;
 
 impl Protocol for SearchWorker {
@@ -146,7 +135,7 @@ fn created_worker(
                     worker,
                     kind,
                     behavior_core::EstablishedActor::issued(
-                        installed_control::InstalledControl::new(WorkerEndpoint),
+                        installed_control::InstalledControl::new(WorkerEndpoint(0)),
                     ),
                 ),
             ),
@@ -170,7 +159,6 @@ fn ready_pool() -> (SearchPool, CreationId) {
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs a pool"));
     let initialized = pool
@@ -225,9 +213,9 @@ struct AcceptedWork {
 }
 
 fn submit_work(pool: &mut SearchPool, submission: u64, payload: u8) -> AcceptedWork {
-    let customer = Recipient::<MessageProtocol<RuntimeAddress, FifoOutcome<Role, u8, u16>>>::global(
-        RuntimeAddress(88),
-    );
+    let customer = EstablishedRecipient::<
+        MessageProtocol<RuntimeAddress, FifoOutcome<Role, u8, u16>>,
+    >::issued(WorkerEndpoint(88));
     let acted = pool
         .receive(
             RuntimeAddress(7),
@@ -240,16 +228,13 @@ fn submit_work(pool: &mut SearchPool, submission: u64, payload: u8) -> AcceptedW
         )
         .unwrap_or_else(|_| panic!("ready worker accepts one job"));
     assert_eq!(acted.sends.customer_outcomes.as_slice().len(), 1);
-    let outcome = match acted
+    let outcome = acted
         .sends
         .customer_outcomes
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .expect("accepted work emits one admission outcome")
-    {
-        ReplyDelivery::Logical(delivery) => delivery.message,
-        ReplyDelivery::Established(_) => panic!("logical customer route remains logical"),
-    };
+        .message;
     let (_, job) = outcome
         .into_accepted()
         .unwrap_or_else(|_| panic!("ready admission is accepted"));
@@ -534,7 +519,10 @@ impl Scenario {
                     CustomerEmission::MayFinish,
                     pool.receive(
                         RuntimeAddress(7),
-                        FifoCommand::cancel(target.clone(), Recipient::global(RuntimeAddress(89))),
+                        FifoCommand::cancel(
+                            target.clone(),
+                            EstablishedRecipient::issued(WorkerEndpoint(89)),
+                        ),
                     ),
                 )),
             ),
@@ -566,10 +554,10 @@ impl Scenario {
         assert!(acted.sends.restart_schedules.is_empty());
         assert!(acted.sends.diagnostics.len() <= 1);
 
-        let replies = acted.sends.cancel_replies.into_deliveries();
+        let replies = acted.sends.cancel_replies;
         let cancelled = match (cancel_target, replies.as_slice()) {
             (None, []) => None,
-            (Some(target), [ReplyDelivery::Logical(delivery)]) => {
+            (Some(target), [delivery]) => {
                 assert_eq!(delivery.to.address(), RuntimeAddress(89));
                 match &delivery.message {
                     FifoCancelReply::Removed { job: removed } => {
@@ -593,9 +581,9 @@ impl Scenario {
                     }
                 }
             }
-            _ => panic!("each cancel emits exactly one logical reply"),
+            _ => panic!("each cancel emits exactly one exact reply"),
         };
-        let outcomes = acted.sends.customer_outcomes.into_deliveries();
+        let outcomes = acted.sends.customer_outcomes;
         match (cancel_target, cancelled, expected) {
             (_, Some(_), _) => assert_eq!(outcomes.len(), 1),
             (Some(_), None, _) | (None, None, CustomerEmission::MustWait) => {
@@ -603,14 +591,9 @@ impl Scenario {
             }
             (None, None, CustomerEmission::MayFinish) => assert!(outcomes.len() <= 2),
         }
-        for outcome in outcomes {
-            let outcome = match outcome {
-                ReplyDelivery::Logical(delivery) => {
-                    assert_eq!(delivery.to.address(), RuntimeAddress(88));
-                    delivery.message
-                }
-                ReplyDelivery::Established(_) => panic!("logical customer route changed"),
-            };
+        for delivery in outcomes {
+            assert_eq!(delivery.to.address(), RuntimeAddress(88));
+            let outcome = delivery.message;
             let terminal = match outcome.kind() {
                 FifoOutcomeKind::Completed => {
                     let (completed, result) = outcome

@@ -1,9 +1,8 @@
 //! Customer outcome delivery with exact rejected-submission custody.
 
 use behavior::{
-    ActionItem, Delivery, EndpointAddress, EstablishedDelivery, ExactDeliveryReason,
-    InterpretationProgress, InterpreterRequest, ItemSettlement, LogicalDeliveryReason,
-    NoReturnToEmitter, Protocol, finish_item, prepare_item,
+    Delivery, EndpointAddress, EstablishedDelivery, ExactDeliveryReason, InterpreterRequest,
+    LogicalDeliveryReason, NoReturnToEmitter, OwnedItem, Protocol,
 };
 
 use crate::{ReplyDelivery, ReplyRoute};
@@ -85,44 +84,11 @@ where
     type LogicalProtocols = behavior::BirthProtocol<P, behavior::NoBirthProtocols>;
 }
 
-impl<P> ActionItem for CustomerDelivery<P>
+impl<P> OwnedItem for CustomerDelivery<P>
 where
-    P: Protocol,
-    P::Addr: EndpointAddress + Send,
-    P::Msg: Send,
+    P: Protocol<Addr: EndpointAddress + Send, Msg: Send>,
     <P::Addr as EndpointAddress>::Established<P>: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ReplyDelivery<LogicalDeliveryReason, ExactDeliveryReason>;
     type Prerequisite = behavior::Never;

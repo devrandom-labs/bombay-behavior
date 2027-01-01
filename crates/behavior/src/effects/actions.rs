@@ -6,9 +6,10 @@ use core::task::Poll;
 
 use super::sending::{
     ClassifySettlement, InterpretItem, InterpretSends, Interpretation, InterpretationProgress,
-    InterpreterFault, ItemSettlement, SendEffects, SendInput, SendSettlements, SettledItem,
-    SettlementStatus, SourceAdmission, SourceCustody, SourceProgress, SourceSettlementCustody,
-    finish_source_in_order, offer_source_in_order,
+    InterpreterFault, ItemSettlement, PairSourceCustody, SendEffects, SendInput, SendSettlements,
+    SettledItem, SettlementStatus, SourceAdmission, SourceCustody, SourceProgress,
+    SourceSettlementCustody, finish_empty_source, finish_source_with, offer_source_in_order,
+    prepare_empty_source,
 };
 use crate::actor::{
     Address, BirthMode, Births, ChildCreationProduct, ChildHead, ChildNamespaceExhausted,
@@ -128,23 +129,21 @@ where
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        if matches!(progress, Some(InterpretationProgress::Original(_))) {
-            match progress.take() {
-                Some(InterpretationProgress::Original(Actions {
-                    creates,
-                    sends,
+        match progress.take() {
+            Some(InterpretationProgress::Original(Actions {
+                creates,
+                sends,
+                become_,
+            })) => {
+                *progress = Some(InterpretationProgress::Interpreting((
+                    (
+                        Some(InterpretationProgress::Original(creates)),
+                        Some(InterpretationProgress::Original(sends)),
+                    ),
                     become_,
-                })) => {
-                    *progress = Some(InterpretationProgress::Interpreting((
-                        (
-                            Some(InterpretationProgress::Original(creates)),
-                            Some(InterpretationProgress::Original(sends)),
-                        ),
-                        become_,
-                    )));
-                }
-                retained => *progress = retained,
+                )));
             }
+            retained => *progress = retained,
         }
     }
 
@@ -153,18 +152,6 @@ where
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        if !matches!(
-            progress,
-            Some(InterpretationProgress::Interpreting((
-                (
-                    Some(InterpretationProgress::Completed(_)),
-                    Some(InterpretationProgress::Completed(_))
-                ),
-                _
-            )))
-        ) {
-            return;
-        }
         // Only structural extraction after every producer was disposed and
         // every child finalizer borrowed its actual outside slot separately.
         match progress.take() {
@@ -175,27 +162,13 @@ where
                 ),
                 become_,
             ))) => {
-                let completed = match (creations, sends) {
-                    (Interpretation::Complete(creations), Interpretation::Complete(sends)) => {
-                        Interpretation::Complete(ActionSettlement {
-                            creations,
-                            sends,
-                            become_,
-                        })
-                    }
-                    (
-                        Interpretation::Complete(creations) | Interpretation::Corrupt(creations),
-                        Interpretation::Corrupt(sends),
-                    )
-                    | (Interpretation::Corrupt(creations), Interpretation::Complete(sends)) => {
-                        Interpretation::Corrupt(ActionSettlement {
-                            creations,
-                            sends,
-                            become_,
-                        })
-                    }
-                };
-                *progress = Some(InterpretationProgress::Completed(completed));
+                *progress = Some(InterpretationProgress::Completed(creations.zip(sends).map(
+                    |(creations, sends)| ActionSettlement {
+                        creations,
+                        sends,
+                        become_,
+                    },
+                )));
             }
             retained => *progress = retained,
         }
@@ -514,12 +487,7 @@ impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent
 {
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        *progress = match progress.take() {
-            Some(SourceProgress::Original(original)) => Some(SourceProgress::Completed(
-                SourceCustody::Exhausted(original),
-            )),
-            progress => progress,
-        };
+        prepare_empty_source(progress);
     }
     fn offer_next_to_source(
         _: &mut Self::Custody,
@@ -528,12 +496,7 @@ impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent
         future::ready(())
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        *progress = match progress.take() {
-            Some(SourceProgress::Original(original) | SourceProgress::Offering(original)) => Some(
-                SourceProgress::Completed(SourceCustody::Exhausted(original)),
-            ),
-            retained => retained,
-        };
+        finish_empty_source(progress);
     }
 }
 
@@ -721,18 +684,16 @@ fn prepare_creations<A, C>(
     A: Address,
     C: ChildCreationProduct<A, ChildHead>,
 {
-    if matches!(progress, Some(InterpretationProgress::Original(_))) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(input)) => {
-                *progress = Some(InterpretationProgress::Interpreting(
-                    CreationInterpretationCustody::Routing {
-                        input: Some(input),
-                        received: None,
-                    },
-                ));
-            }
-            retained => *progress = retained,
+    match progress.take() {
+        Some(InterpretationProgress::Original(input)) => {
+            *progress = Some(InterpretationProgress::Interpreting(
+                CreationInterpretationCustody::Routing {
+                    input: Some(input),
+                    received: None,
+                },
+            ));
         }
+        retained => *progress = retained,
     }
 }
 
@@ -748,17 +709,6 @@ fn finish_routing<A, C>(
     A: Address,
     C: ChildCreationProduct<A, ChildHead>,
 {
-    if !matches!(
-        progress,
-        Some(InterpretationProgress::Interpreting(
-            CreationInterpretationCustody::Routing {
-                input: None,
-                received: Some(_)
-            }
-        ))
-    ) {
-        return;
-    }
     match progress.take() {
         Some(InterpretationProgress::Interpreting(CreationInterpretationCustody::Routing {
             input: None,
@@ -898,9 +848,9 @@ fn finish_creations<A, C>(
         .position(|(_, received)| matches!(received, Some(ItemSettlement::Corrupt { .. })));
     let complete = rows.iter().enumerate().all(|(index, (input, received))| {
         if corrupt.is_some_and(|corrupt| index > corrupt) {
-            input.is_some() && received.is_none()
+            matches!((input, received), (Some(_), None))
         } else {
-            input.is_none() && received.is_some()
+            matches!((input, received), (None, Some(_)))
         }
     });
     if !complete {
@@ -1061,7 +1011,7 @@ where
     Ph: Send,
 {
     type Custody = (
-        <(Creations, Sends) as SourceSettlementCustody<Host, RootEvent, Prefix>>::Custody,
+        PairSourceCustody<Creations, Creations::Custody, Sends, Sends::Custody>,
         Become<Ph>,
     );
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
@@ -1086,35 +1036,16 @@ where
         )
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        let (custody, become_) = match progress.take() {
-            Some(SourceProgress::Offering(custody)) => custody,
-            retained => {
-                *progress = retained;
-                return;
-            }
-        };
-        let mut product = Some(SourceProgress::Offering(custody));
-        finish_source_in_order(&mut product);
-        *progress = match product {
-            Some(SourceProgress::Original((creations, sends))) => {
-                Some(SourceProgress::Original(Self {
-                    creations,
-                    sends,
-                    become_,
-                }))
-            }
-            Some(SourceProgress::Offering(custody)) => {
-                Some(SourceProgress::Offering((custody, become_)))
-            }
-            Some(SourceProgress::Completed(reply)) => Some(SourceProgress::Completed(reply.map(
-                |(creations, sends)| Self {
-                    creations,
-                    sends,
-                    become_,
-                },
-            ))),
-            None => None,
-        };
+        finish_source_with(
+            progress,
+            core::convert::identity,
+            |pair, become_| (pair, become_),
+            |(creations, sends), become_| Self {
+                creations,
+                sends,
+                become_,
+            },
+        );
     }
 }
 

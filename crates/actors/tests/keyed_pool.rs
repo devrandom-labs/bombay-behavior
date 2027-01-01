@@ -18,7 +18,7 @@ mod lifecycle;
 #[path = "keyed_pool/retention.rs"]
 mod retention;
 
-fn keyed_pool_requires_its_customer_and_management_hosts<B>(_: &B)
+fn keyed_pool_requires_only_its_customer_host<B>(_: &B)
 where
     B: behavior::Behavior,
     B::Sends: behavior::LogicalDeliveryProtocols<
@@ -32,17 +32,7 @@ where
                         domain::SearchResult,
                     >,
                 >,
-                behavior::BirthProtocol<
-                    behavior::MessageProtocol<
-                        domain::RuntimeAddr,
-                        behavior_actors::pool::router::BindingReply<
-                            domain::RuntimeAddr,
-                            domain::Account,
-                            domain::SearchRole,
-                        >,
-                    >,
-                    behavior::NoBirthProtocols,
-                >,
+                behavior::NoBirthProtocols,
             >,
         >,
 {

@@ -1,7 +1,5 @@
 //! Fixed-roster proxy birth, authorization, and owner-input settlement.
 
-use crate::composition::replies::ReplyRoutes;
-
 use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
@@ -176,27 +174,14 @@ where
         }
     }
 
-    pub(in super::super) fn accept_births<
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies: ReplyRoutes,
-        CapabilityReplies: ReplyRoutes,
-    >(
+    pub(in super::super) fn accept_births<PreparationStart, PreparationReturn>(
         self,
         proxies: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
     ) -> Result<
         Self,
         (
             Self,
-            FixedSupervisorError<
-                Role,
-                Worker,
-                Plan,
-                PreparationStart,
-                PreparationReturn,
-                StatusReplies,
-                CapabilityReplies,
-            >,
+            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
         ),
     > {
         let (members, phase): (_, fn(Vec<RosterOwner<Role, Worker, Plan>>) -> Self) = match self {
@@ -260,27 +245,14 @@ where
         Ok(phase(members))
     }
 
-    pub(in super::super) fn authorize<
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies: ReplyRoutes,
-        CapabilityReplies: ReplyRoutes,
-    >(
+    pub(in super::super) fn authorize<PreparationStart, PreparationReturn>(
         self,
         maximum: usize,
     ) -> Result<
         (Self, Vec<ProxyOperation<behavior::Here, Worker, Plan>>),
         (
             Self,
-            FixedSupervisorError<
-                Role,
-                Worker,
-                Plan,
-                PreparationStart,
-                PreparationReturn,
-                StatusReplies,
-                CapabilityReplies,
-            >,
+            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
         ),
     > {
         match self {
@@ -331,27 +303,14 @@ where
         }
     }
 
-    pub(in super::super) fn accept_operation<
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies: ReplyRoutes,
-        CapabilityReplies: ReplyRoutes,
-    >(
+    pub(in super::super) fn accept_operation<PreparationStart, PreparationReturn>(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
     ) -> Result<
         (Self, Option<RoleName<Role>>),
         (
             Self,
-            FixedSupervisorError<
-                Role,
-                Worker,
-                Plan,
-                PreparationStart,
-                PreparationReturn,
-                StatusReplies,
-                CapabilityReplies,
-            >,
+            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
         ),
     > {
         match self {

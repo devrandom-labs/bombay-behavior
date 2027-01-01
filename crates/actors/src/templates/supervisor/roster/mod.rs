@@ -1,8 +1,5 @@
 //! Construction values for one fixed, ordered supervisor roster.
 
-use crate::composition::replies::ReplyRoutes;
-
-use core::marker::PhantomData;
 use core::mem;
 use core::ops::ControlFlow;
 use std::time::Instant;
@@ -11,8 +8,9 @@ use crate::{DeliveryRoute, DiagnosticAction, DiagnosticDisposition, ObserveChild
 use behavior::{
     ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorAddr,
     BehaviorBase, Births, ChildHead, CreationId, CreationSequence, Creations, CreationsSettled,
-    EndpointAddress, EstablishedActor, EstablishedRecipient, InitializationTurn,
-    InterpreterRequests, MessageProtocol, Never, SendEffects, SourceActions, Step, User,
+    EndpointAddress, EstablishedActor, EstablishedDelivery, EstablishedRecipient,
+    InitializationTurn, InterpreterRequests, MessageProtocol, Never, SendEffects, SourceActions,
+    Step, User,
 };
 
 use crate::lifecycle::ActorDrainPolicy;
@@ -182,16 +180,8 @@ pub enum FailureReaction {
 
 /// A fixed supervisor whose initial roster is prepared at construction, or by
 /// its worker source once every stable proxy exists.
-pub struct FixedSupervisor<
-    Role,
-    Worker,
-    Plan,
-    Source,
-    DiagnosticRoute,
-    LifecycleRoute,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
-> where
+pub struct FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>
+where
     Role: Send + Sync,
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
@@ -208,7 +198,6 @@ pub struct FixedSupervisor<
     actor_drain: ActorDrainPolicy,
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
     lifecycle: Option<LifecycleRoute>,
-    replies: PhantomData<fn() -> (StatusReplies, CapabilityReplies)>,
 }
 
 /// Controlled rejection while establishing a fixed supervisor's proxy roster.
@@ -216,15 +205,8 @@ pub struct FixedSupervisor<
 /// No variant loses a prepared worker submission or a returned runtime input.
 /// Namespace exhaustion retires every locally reserved child route and returns
 /// the complete prepared roster partitioned around the exact rejected role.
-pub enum FixedSupervisorError<
-    Role,
-    Worker,
-    Plan,
-    PreparationStart,
-    PreparationReturn,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
-> where
+pub enum FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>
+where
     Worker: Behavior,
     Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
@@ -245,15 +227,7 @@ pub enum FixedSupervisorError<
     /// A typed runtime or application input was not valid in the current phase.
     InputRejected {
         /// Complete returned input, unchanged.
-        input: FixedSupervisorEvent<
-            Role,
-            Worker,
-            Plan,
-            PreparationStart,
-            PreparationReturn,
-            StatusReplies,
-            CapabilityReplies,
-        >,
+        input: FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>,
     },
     /// The stored roster contradicted its aggregate phase.
     ///
@@ -279,26 +253,8 @@ pub enum FixedSupervisorError<
     },
 }
 
-impl<
-    Role,
-    Worker,
-    Plan,
-    Source,
-    DiagnosticRoute,
-    LifecycleRoute,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
-> BehaviorBase
-    for FixedSupervisor<
-        Role,
-        Worker,
-        Plan,
-        Source,
-        DiagnosticRoute,
-        LifecycleRoute,
-        StatusReplies,
-        CapabilityReplies,
-    >
+impl<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute> BehaviorBase
+    for FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>
 where
     Role: Send + Sync,
     Worker: Behavior + Send,
@@ -316,8 +272,8 @@ where
     }
 }
 
-impl<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute, StatusReplies: ReplyRoutes, CapabilityReplies: ReplyRoutes>
-    FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute, StatusReplies, CapabilityReplies>
+impl<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>
+    FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>
 where
     Role: Eq + Send + Sync,
     Worker: Behavior + Send,
@@ -328,7 +284,7 @@ where
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
     EstablishedActor<StableProxy<Worker, Plan>>: Clone + Send,
     EstablishedRecipient<Worker::Protocol>: Send,
-    DiagnosticRoute: crate::DiagnosticRoute<FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>> + Clone,
+    DiagnosticRoute: crate::DiagnosticRoute<FixedDiagnostic<Role, Worker, Plan, Source>> + Clone,
     LifecycleRoute: FixedLifecycleRoute<Role, Worker, Plan> + Clone,
     LifecycleRoute::Sends: behavior::SendsFor<
             FixedSupervisorEvent<
@@ -337,16 +293,8 @@ where
                 Plan,
                 ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
                 WorkerPreparation<Source, Role, Worker, Plan>,
-             StatusReplies, CapabilityReplies>,
+            >,
         >,
-    <StatusReplies::Route<MessageProtocol<BehaviorAddr<Worker>, FixedSnapshot<Worker::Protocol>>> as DeliveryRoute>::Sends:
-        behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
-    <CapabilityReplies::Route<MessageProtocol<BehaviorAddr<Worker>, CapabilityResult<Role, Worker::Protocol>>> as DeliveryRoute>::Sends:
-        behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
 {
     fn authorize_roster(
         &self,
@@ -364,7 +312,7 @@ where
                 Plan,
                 ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
                 WorkerPreparation<Source, Role, Worker, Plan>,
-             StatusReplies, CapabilityReplies>,
+            >,
         ),
     > {
         let (roster, operations) = match roster.authorize(self.startup.maximum()) {
@@ -393,9 +341,12 @@ where
             match FixedRoster::take_initial_outcome(owners) {
                 Some(InitialProxyDecision::Ready(member, None)) => {
                     if let Some(route) = self.lifecycle.clone() {
-                        sends.lifecycle.append(route.deliver(FixedLifecycle::started(
-                            member.role.name(), member.proxy.clone(),
-                        )));
+                        sends
+                            .lifecycle
+                            .append(route.deliver(FixedLifecycle::started(
+                                member.role.name(),
+                                member.proxy.clone(),
+                            )));
                     }
                     owners.push(RosterOwner::Online(member));
                     continue;
@@ -405,12 +356,16 @@ where
                         unreachable!("only operating members publish initial readiness")
                     };
                     let actions = match decision {
-                        InitialProxyDecision::Ready(member, Some(stopped)) => self.accept_initial_worker_stop(
-                            AcceptedWorkerStop::new(owners, member, stopped),
-                        )?,
-                        InitialProxyDecision::Failed { role, report } =>
-                            self.accept_initial_failure(owners, role, report)?,
-                        InitialProxyDecision::Ready(_, None) => unreachable!("ready worker was published"),
+                        InitialProxyDecision::Ready(member, Some(stopped)) => self
+                            .accept_initial_worker_stop(AcceptedWorkerStop::new(
+                                owners, member, stopped,
+                            ))?,
+                        InitialProxyDecision::Failed { role, report } => {
+                            self.accept_initial_failure(owners, role, report)?
+                        }
+                        InitialProxyDecision::Ready(_, None) => {
+                            unreachable!("ready worker was published")
+                        }
                     };
                     sends.append(actions.sends);
                     if let Step::Stop(stopped) = actions.become_ {
@@ -445,7 +400,10 @@ where
         };
         match self.lifecycle.clone() {
             Some(route) => {
-                actions.sends.lifecycle.append(route.deliver(FixedLifecycle::member_retired(role)));
+                actions
+                    .sends
+                    .lifecycle
+                    .append(route.deliver(FixedLifecycle::member_retired(role)));
             }
             None => {}
         }
@@ -517,7 +475,7 @@ where
     fn apply_recovery_failure(
         &mut self,
         failed: RecoveryFailure<Role, Worker, Plan>,
-        diagnostic: FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>,
+        diagnostic: FixedDiagnostic<Role, Worker, Plan, Source>,
     ) -> BehaviorActed<Self> {
         match (&self.diagnostics, self.failure_reaction) {
             (DiagnosticDisposition::Terminate, _) => {
@@ -537,7 +495,9 @@ where
                 if let Some(operation) = operation {
                     actions.sends.proxy_operations.send(operation);
                 }
-                actions.sends.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(diagnostic)));
+                actions.sends.diagnostics.append(InterpreterRequests::one(
+                    self.diagnostics.action(diagnostic),
+                ));
                 Ok(actions)
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
@@ -649,9 +609,8 @@ where
         &mut self,
         owners: Vec<RosterOwner<Role, Worker, Plan>>,
     ) -> BehaviorActed<Self> {
-        let established = EstablishedRoster::from_live_proxies(
-            owners.iter().flat_map(RosterOwner::live_proxies),
-        );
+        let established =
+            EstablishedRoster::from_live_proxies(owners.iter().flat_map(RosterOwner::live_proxies));
         let mut roles = established.role_names();
         let Some((first, source)) = roles
             .next()
@@ -672,10 +631,7 @@ where
     }
 
     /// Continue after the initial births, or after a proxy left the roster.
-    fn continue_roster(
-        &mut self,
-        roster: FixedRoster<Role, Worker, Plan>,
-    ) -> BehaviorActed<Self> {
+    fn continue_roster(&mut self, roster: FixedRoster<Role, Worker, Plan>) -> BehaviorActed<Self> {
         match roster {
             FixedRoster::CreatingInitialProxies(owners) => self.prepare_initial_workers(owners),
             roster => self.authorize_waiting(roster),
@@ -1042,7 +998,7 @@ where
         previous: OnlineMember<Role, Worker, Plan>,
         stopped: Option<crate::ChildStopped<BehaviorAddr<Worker>>>,
         recovery: RecoveryTicket,
-        diagnostic: FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>,
+        diagnostic: FixedDiagnostic<Role, Worker, Plan, Source>,
     ) -> BehaviorActed<Self> {
         let OnlineMember {
             role,
@@ -1168,11 +1124,7 @@ where
                 self.recovery = recovery;
                 match (stopped.kind(), publication, strategy) {
                     (StopKind::Abnormal, _, _)
-                    | (
-                        StopKind::Normal,
-                        ReadinessPublication::Published,
-                        Strategy::OneForOne,
-                    ) => {
+                    | (StopKind::Normal, ReadinessPublication::Published, Strategy::OneForOne) => {
                         self.roster = stopped.await_recovery();
                         Ok(Actions::cont())
                     }
@@ -1283,7 +1235,8 @@ where
                     actions.sends.proxy_operations.send(operation);
                 }
                 actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(FixedDiagnostic::WorkerPreparationFailed(failure)),
+                    self.diagnostics
+                        .action(FixedDiagnostic::WorkerPreparationFailed(failure)),
                 ));
                 Ok(actions)
             }
@@ -1389,9 +1342,10 @@ where
                         if let Some(first) = unused.first() {
                             let role = first.role.clone();
                             actions.sends.diagnostics.append(InterpreterRequests::one(
-                                self.diagnostics.action(FixedDiagnostic::WorkerPreparationFailed(
-                                    WorkerPreparationFailure::proxy_stopped(role, unused),
-                                )),
+                                self.diagnostics
+                                    .action(FixedDiagnostic::WorkerPreparationFailed(
+                                        WorkerPreparationFailure::proxy_stopped(role, unused),
+                                    )),
                             ));
                         }
                         Ok(actions)
@@ -1553,7 +1507,7 @@ where
         &mut self,
         roster: FixedRoster<Role, Worker, Plan>,
         from: BehaviorAddr<Worker>,
-        message: FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol, StatusReplies, CapabilityReplies>,
+        message: FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol>,
     ) -> BehaviorActed<Self> {
         match message {
             FixedCommand::Shutdown => match self.begin_shutdown(roster) {
@@ -1613,7 +1567,7 @@ where
             Plan,
             ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
             WorkerPreparation<Source, Role, Worker, Plan>,
-         StatusReplies, CapabilityReplies>,
+        >,
     ) -> BehaviorActed<Self> {
         let become_ = match &self.diagnostics {
             DiagnosticDisposition::DeliverTo(_) => Step::Continue,
@@ -1628,8 +1582,8 @@ where
     }
 }
 
-impl<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute, StatusReplies: ReplyRoutes, CapabilityReplies: ReplyRoutes> Behavior
-    for FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute, StatusReplies, CapabilityReplies>
+impl<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute> Behavior
+    for FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>
 where
     Role: Eq + Send + Sync,
     Worker: Behavior + Send,
@@ -1640,7 +1594,7 @@ where
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
     EstablishedActor<StableProxy<Worker, Plan>>: Clone + Send,
     EstablishedRecipient<Worker::Protocol>: Send,
-    DiagnosticRoute: crate::DiagnosticRoute<FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>> + Clone,
+    DiagnosticRoute: crate::DiagnosticRoute<FixedDiagnostic<Role, Worker, Plan, Source>> + Clone,
     LifecycleRoute: FixedLifecycleRoute<Role, Worker, Plan> + Clone,
     LifecycleRoute::Sends: behavior::SendsFor<
             FixedSupervisorEvent<
@@ -1649,20 +1603,12 @@ where
                 Plan,
                 ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
                 WorkerPreparation<Source, Role, Worker, Plan>,
-             StatusReplies, CapabilityReplies>,
+            >,
         >,
-    <StatusReplies::Route<MessageProtocol<BehaviorAddr<Worker>, FixedSnapshot<Worker::Protocol>>> as DeliveryRoute>::Sends:
-        behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
-    <CapabilityReplies::Route<MessageProtocol<BehaviorAddr<Worker>, CapabilityResult<Role, Worker::Protocol>>> as DeliveryRoute>::Sends:
-        behavior::SendsFor<FixedSupervisorEvent<Role, Worker, Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>, StatusReplies, CapabilityReplies>>,
 {
     type Protocol = MessageProtocol<
         BehaviorAddr<Worker>,
-        FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol, StatusReplies, CapabilityReplies>,
+        FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol>,
     >;
     type Event = FixedSupervisorEvent<
         Role,
@@ -1670,24 +1616,25 @@ where
         Plan,
         ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
-     StatusReplies, CapabilityReplies>;
+    >;
     type Sends = FixedSupervisorRequests<
         InterpreterRequests<ObserveChild<Worker::Protocol, ChildHead>>,
         SourceActions<RosterPreparation<Source, Role, Worker, Plan>>,
         SourceActions<ProxyOperation<behavior::Here, Worker, Plan>>,
         SourceActions<ScheduleAfter>,
         LifecycleRoute::Sends,
-        <StatusReplies::Route<
-            MessageProtocol<BehaviorAddr<Worker>, FixedSnapshot<Worker::Protocol>>,
-        > as DeliveryRoute>::Sends,
-        <CapabilityReplies::Route<
-            MessageProtocol<
-                BehaviorAddr<Worker>,
-                CapabilityResult<Role, Worker::Protocol>,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<BehaviorAddr<Worker>, FixedSnapshot<Worker::Protocol>>,
             >,
-        > as DeliveryRoute>::Sends,
+        >,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<BehaviorAddr<Worker>, CapabilityResult<Role, Worker::Protocol>>,
+            >,
+        >,
         InterpreterRequests<
-            DiagnosticAction<DiagnosticRoute, FixedDiagnostic<Role, Worker, Plan, Source, StatusReplies, CapabilityReplies>>,
+            DiagnosticAction<DiagnosticRoute, FixedDiagnostic<Role, Worker, Plan, Source>>,
         >,
     >;
     type Ph = Never;
@@ -1697,7 +1644,7 @@ where
         Plan,
         ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
         WorkerPreparation<Source, Role, Worker, Plan>,
-     StatusReplies, CapabilityReplies>;
+    >;
     type Birth = Births<StableProxy<Worker, Plan>>;
 
     fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {

@@ -3,10 +3,10 @@ use std::convert::Infallible;
 use std::time::Instant;
 
 use behavior::{
-    ActionItemResult, ChildReport, CreationId, ItemSettlement, MessageProtocol, Never, Recipient,
-    SettledItem, Step,
+    ActionItemResult, ChildReport, CreationId, EstablishedRecipient, ItemSettlement,
+    MessageProtocol, Never, SettledItem, Step,
 };
-use behavior_actors::composition::replies::MixedReplies;
+use behavior_actors::Active;
 use behavior_actors::pool::queue::{
     AdmissionRejection, FifoCancelReply, FifoCommand, FifoEvent, FifoOutcomeKind, FifoPool,
     QueuedReturnReason,
@@ -16,7 +16,6 @@ use behavior_actors::pool::{
     JobId, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::ImmediateStartup;
-use behavior_actors::{Active, ReplyDelivery};
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::prop_assert;
@@ -27,7 +26,7 @@ use proptest::test_runner::{Config, TestCaseError};
 use tokio::runtime::Builder;
 
 use super::assignment_delivery::accepted_assignment;
-use super::{ReadySearchPool, Role, RuntimeAddr, SearchWorker, ready_search_pool};
+use super::{Endpoint, ReadySearchPool, Role, RuntimeAddr, SearchWorker, ready_search_pool};
 
 const BACKLOG_MAXIMUM: usize = 3;
 const CUSTOMER_ADDRESS: u64 = 88;
@@ -358,7 +357,6 @@ struct PoolWitness {
             Infallible,
             u8,
             u16,
-            MixedReplies,
             FailOnInterruption,
         >,
     >,
@@ -393,9 +391,9 @@ impl PoolWitness {
         } = self;
         let (delivery, acted) = match (delivery, instruction) {
             (delivery, DeskInstruction::Submit(payload)) => {
-                let customer = Recipient::<
+                let customer = EstablishedRecipient::<
                     MessageProtocol<RuntimeAddr, super::FifoOutcome<Role, u8, u16>>,
-                >::global(RuntimeAddr(CUSTOMER_ADDRESS));
+                >::issued(Endpoint(CUSTOMER_ADDRESS));
                 let acted = pool
                     .receive(
                         RuntimeAddr(7),
@@ -482,9 +480,10 @@ impl PoolWitness {
                     ));
                 }
                 let target = issued_jobs[selector % issued_jobs.len()].clone();
-                let reply_to = Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(
-                    RuntimeAddr(CANCEL_REPLY_ADDRESS),
-                );
+                let reply_to =
+                    EstablishedRecipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::issued(
+                        Endpoint(CANCEL_REPLY_ADDRESS),
+                    );
                 let acted = pool
                     .receive(RuntimeAddr(7), FifoCommand::cancel(target, reply_to))
                     .map_err(|error| {
@@ -493,9 +492,10 @@ impl PoolWitness {
                 (delivery, acted)
             }
             (delivery, DeskInstruction::CancelForeign) => {
-                let reply_to = Recipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::global(
-                    RuntimeAddr(CANCEL_REPLY_ADDRESS),
-                );
+                let reply_to =
+                    EstablishedRecipient::<MessageProtocol<RuntimeAddr, FifoCancelReply>>::issued(
+                        Endpoint(CANCEL_REPLY_ADDRESS),
+                    );
                 let acted = pool
                     .receive(
                         RuntimeAddr(7),
@@ -530,19 +530,13 @@ impl PoolWitness {
         prop_assert!(acted.sends.worker_shutdowns.is_empty());
         prop_assert!(acted.sends.diagnostics.is_empty());
 
-        let mut outcomes = acted.sends.customer_outcomes.into_deliveries();
+        let mut outcomes = acted.sends.customer_outcomes;
         let notice = match outcomes.len() {
             0 => None,
             1 => {
-                let outcome = outcomes
+                let delivery = outcomes
                     .pop()
                     .ok_or_else(|| TestCaseError::fail("one customer outcome disappeared"))?;
-                let delivery = match outcome {
-                    ReplyDelivery::Logical(delivery) => delivery,
-                    ReplyDelivery::Established(_) => {
-                        return Err(TestCaseError::fail("customer route became established"));
-                    }
-                };
                 let customer = delivery.to.address().0;
                 let outcome = delivery.message;
                 let notice = match outcome.kind() {
@@ -607,19 +601,13 @@ impl PoolWitness {
             }
         };
 
-        let mut cancel_replies = acted.sends.cancel_replies.into_deliveries();
+        let mut cancel_replies = acted.sends.cancel_replies;
         let cancel_verdict = match cancel_replies.len() {
             0 => None,
             1 => {
-                let reply = cancel_replies
+                let delivery = cancel_replies
                     .pop()
                     .ok_or_else(|| TestCaseError::fail("one cancel reply disappeared"))?;
-                let delivery = match reply {
-                    ReplyDelivery::Logical(delivery) => delivery,
-                    ReplyDelivery::Established(_) => {
-                        return Err(TestCaseError::fail("cancel route became established"));
-                    }
-                };
                 prop_assert_eq!(delivery.to.address().0, CANCEL_REPLY_ADDRESS);
                 let verdict = match delivery.message {
                     FifoCancelReply::Removed { job } => DeskCancelVerdict::Removed(job.get()),
@@ -725,9 +713,9 @@ proptest! {
             FailOnInterruption,
             PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         ));
-        let foreign_customer = Recipient::<
+        let foreign_customer = EstablishedRecipient::<
             MessageProtocol<RuntimeAddr, super::FifoOutcome<Role, u8, u16>>,
-        >::global(RuntimeAddr(CUSTOMER_ADDRESS));
+        >::issued(Endpoint(CUSTOMER_ADDRESS));
         let foreign_submitted = foreign_ready
             .pool
             .receive(
@@ -735,14 +723,11 @@ proptest! {
                 FifoCommand::submit(SubmissionId::new(1), 99, foreign_customer, Admission::at(Instant::now())),
             )
             .unwrap_or_else(|error| panic!("foreign pool submission failed: {error}"));
-        let mut foreign_outcomes = foreign_submitted.sends.customer_outcomes.into_deliveries();
-        let foreign_outcome = match foreign_outcomes
+        let mut foreign_outcomes = foreign_submitted.sends.customer_outcomes;
+        let foreign_outcome = foreign_outcomes
             .pop()
             .unwrap_or_else(|| panic!("foreign submission emits Accepted"))
-        {
-            ReplyDelivery::Logical(delivery) => delivery.message,
-            ReplyDelivery::Established(_) => panic!("logical customer route"),
-        };
+            .message;
         let (_, foreign_job) = foreign_outcome
             .into_accepted()
             .unwrap_or_else(|_| panic!("foreign submission is accepted"));

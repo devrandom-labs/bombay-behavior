@@ -3,9 +3,8 @@
 use core::convert::Infallible;
 
 use behavior::{
-    ActionItem, EndpointAddress, EstablishedRecipient, ExactDeliveryReason, InterpretationProgress,
-    InterpreterRequest, ItemSettlement, LogicalDeliveryReason, Never, NoReturnToEmitter, Protocol,
-    Recipient, finish_item, prepare_item,
+    EndpointAddress, EstablishedRecipient, ExactDeliveryReason, InterpreterRequest,
+    LogicalDeliveryReason, Never, NoReturnToEmitter, OwnedItem, Protocol, Recipient,
 };
 
 mod sealed {
@@ -108,7 +107,7 @@ where
 ///
 /// A route for another diagnostic protocol cannot become an action item:
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0271
 /// fn require_action<Item: behavior::ActionItem>(_: Item) {}
 /// let route = behavior::Recipient::<behavior::MessageProtocol<behavior::MailAddr, u8>>::global(behavior::MailAddr(1));
 /// require_action(behavior_actors::diagnostic::DiagnosticAction::deliver(route, String::from("failed")));
@@ -146,42 +145,11 @@ where
     type LogicalProtocols = Route::LogicalProtocols;
 }
 
-impl<Route, Diagnostic> ActionItem for DiagnosticAction<Route, Diagnostic>
+impl<Route, Diagnostic> OwnedItem for DiagnosticAction<Route, Diagnostic>
 where
     Route: DiagnosticRoute<Diagnostic>,
     Diagnostic: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = DiagnosticAccepted<Diagnostic>;
     type Rejection = Route::Rejection;
     type Prerequisite = Never;
@@ -214,5 +182,27 @@ impl<Diagnostic> DiagnosticAccepted<Diagnostic> {
     #[must_use]
     pub const fn terminal(diagnostic: Diagnostic) -> Self {
         Self::Terminal(diagnostic)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::convert::Infallible;
+
+    use behavior::ActionItem;
+
+    use super::{DiagnosticAccepted, DiagnosticAction};
+
+    #[test]
+    fn retain_accepted_discharges_delivered_and_preserves_terminal_custody() {
+        type Action = DiagnosticAction<Infallible, Box<str>>;
+
+        let delivered = Action::retain_accepted(DiagnosticAccepted::delivered());
+        assert!(delivered.is_none());
+        let retained = Action::retain_accepted(DiagnosticAccepted::terminal(Box::from("retained")));
+        let Some(DiagnosticAccepted::Terminal(text)) = retained else {
+            panic!("terminal diagnostic custody must survive acceptance retention");
+        };
+        assert_eq!(&*text, "retained");
     }
 }

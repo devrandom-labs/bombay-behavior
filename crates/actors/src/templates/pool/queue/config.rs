@@ -3,7 +3,6 @@
 use core::convert::Infallible;
 use core::marker::PhantomData;
 
-use crate::composition::replies::{ExactReplies, MixedReplies, ReplyRoutes};
 use behavior::{Behavior, BehaviorAddr, EndpointAddress};
 
 use super::{AcceptedJobSequence, AssignmentSequence, FifoPool, PoolState, ShutdownSequence};
@@ -65,7 +64,6 @@ pub struct FifoConstructionRejected<
     Rejection,
     Source,
     DiagnosticRoute,
-    Replies,
     Policy,
     Lifecycle = Infallible,
 > {
@@ -75,27 +73,16 @@ pub struct FifoConstructionRejected<
     pub config: Config<Source, DiagnosticRoute, Policy>,
     /// Lifecycle route given to [`FifoBuilder::publish_lifecycle`], if any.
     pub lifecycle: Option<Lifecycle>,
-    replies: PhantomData<fn() -> Replies>,
 }
 
 /// Own the complete pool inputs until ordered worker preparation is requested.
 ///
-/// Construction performs no work. The selected reply family fixes the eventual
-/// command and send capabilities without a caller-supplied route marker.
-pub struct FifoBuilder<
-    Factory,
-    Role,
-    Source,
-    DiagnosticRoute,
-    Replies,
-    Policy,
-    Lifecycle = Infallible,
-> {
+/// Construction performs no work.
+pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle = Infallible> {
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute, Policy>,
     lifecycle: Option<Lifecycle>,
-    replies: PhantomData<fn() -> Replies>,
 }
 
 /// Begin pool construction with named policies and exact customer replies.
@@ -107,7 +94,7 @@ pub fn new<Factory, Role, Source, DiagnosticRoute, Policy, Preparation>(
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute, Policy>,
-) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies, Policy>
+) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy>
 where
     Factory: FnMut(&Role) -> Preparation,
 {
@@ -116,12 +103,11 @@ where
         roles,
         config,
         lifecycle: None,
-        replies: PhantomData,
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Replies, Policy>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Policy>
+impl<Factory, Role, Source, DiagnosticRoute, Policy>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy>
 {
     /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
     /// one typed route.
@@ -131,40 +117,18 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies, Policy>
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Policy, Route> {
+    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Route> {
         FifoBuilder {
             factory: self.factory,
             roles: self.roles,
             config: self.config,
             lifecycle: Some(route),
-            replies: PhantomData,
         }
     }
 }
 
 impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, ExactReplies, Policy, Lifecycle>
-{
-    /// Accept actor addresses as well as direct recipients for customer replies.
-    ///
-    /// This changes the concrete command and send types. Interpreters must
-    /// host the corresponding reply protocol for address delivery.
-    #[must_use]
-    pub fn replies_by_address(
-        self,
-    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, MixedReplies, Policy, Lifecycle> {
-        FifoBuilder {
-            factory: self.factory,
-            roles: self.roles,
-            config: self.config,
-            lifecycle: self.lifecycle,
-            replies: PhantomData,
-        }
-    }
-}
-
-impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Policy, Lifecycle>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Replies, Policy, Lifecycle>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
 {
     /// Prepare every worker in declaration order or return complete custody.
     ///
@@ -174,22 +138,11 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Policy, Lifec
     ///
     /// The factory may return `WorkerSubmission` directly or a fallible
     /// `Result`. Rejection preserves the factory, prepared prefix, rejected
-    /// role and reason, untouched suffix, policies and reply capability choice.
+    /// role and reason, untouched suffix and policies.
     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
         self,
     ) -> Result<
-        FifoPool<
-            Role,
-            W,
-            P,
-            Source,
-            DiagnosticRoute,
-            Job,
-            WorkerResult,
-            Replies,
-            Policy,
-            Lifecycle,
-        >,
+        FifoPool<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle>,
         FifoConstructionRejected<
             Factory,
             Role,
@@ -198,7 +151,6 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Policy, Lifec
             Preparation::Rejection,
             Source,
             DiagnosticRoute,
-            Replies,
             Policy,
             Lifecycle,
         >,
@@ -220,7 +172,6 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Policy, Lifec
             roles,
             config,
             lifecycle,
-            replies: _,
         } = self;
         let prepared = match prepare_initial_workers(factory, roles) {
             Ok(prepared) => prepared,
@@ -229,7 +180,6 @@ impl<Factory, Role, Source, DiagnosticRoute, Replies: ReplyRoutes, Policy, Lifec
                     workers,
                     config,
                     lifecycle,
-                    replies: PhantomData,
                 });
             }
         };

@@ -89,7 +89,8 @@ type KeyedJob<Held, Role, W, Key, Job, WorkerResult> = CustomerJob<
 type KeyedQueue<Role, W, Key, Job, WorkerResult> =
     FairQueue<KeyedJob<Job, Role, W, Key, Job, WorkerResult>>;
 
-type ManagementRoute<A, Key, Role> = ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>;
+type ManagementRoute<A, Key, Role> =
+    behavior::EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>;
 
 type KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> = Actions<
     BehaviorAddr<W>,

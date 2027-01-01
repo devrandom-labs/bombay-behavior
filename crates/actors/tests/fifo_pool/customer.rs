@@ -1,28 +1,21 @@
 use std::time::Instant;
 
-use behavior::{Delivery, EstablishedDelivery};
+use behavior::{EstablishedDelivery, EstablishedRecipient};
 
 use super::assignment_delivery::accepted_assignment;
 use super::direct_pool_customer::{
     CustomerDesk, DeskFailure, DeskInput, DeskJob, DeskNotice, WorkEnding, input_orders,
 };
 use super::{
-    Admission, AssignedReturnReason, BacklogCapacity, ChildReport, ChildStopped, Exit,
+    Admission, AssignedReturnReason, BacklogCapacity, ChildReport, ChildStopped, Endpoint, Exit,
     FailOnInterruption, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, ItemSettlement,
-    MessageProtocol, Never, OrderedRoles, PoolFailureReaction, PoolRecovery, Recipient,
-    ReplyDelivery, Role, RuntimeAddr, SettledItem, SubmissionId, ready_search_pool,
+    MessageProtocol, Never, OrderedRoles, PoolFailureReaction, PoolRecovery, Role, RuntimeAddr,
+    SettledItem, SubmissionId, ready_search_pool,
 };
 
 fn fifo_customer_notice(
-    delivery: ReplyDelivery<
-        Delivery<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>,
-        EstablishedDelivery<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>,
-    >,
+    delivery: EstablishedDelivery<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>,
 ) -> DeskNotice {
-    let delivery = match delivery {
-        ReplyDelivery::Logical(delivery) => delivery,
-        ReplyDelivery::Established(_) => panic!("the model customer has one logical route"),
-    };
     let customer = delivery.to.address().0;
     let outcome = delivery.message;
     match outcome.kind() {
@@ -88,10 +81,9 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
         .await;
         let mut pool = ready.pool;
         let worker = ready.workers[0];
-        let customer =
-            Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
-                RuntimeAddr(88),
-            );
+        let customer = EstablishedRecipient::<
+            MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>,
+        >::issued(Endpoint(88));
         let submitted = pool
             .receive(
                 RuntimeAddr(7),
@@ -106,8 +98,8 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
         let initial = submitted
             .sends
             .customer_outcomes
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .map(fifo_customer_notice)
             .unwrap_or_else(|| panic!("accepted job emits one receipt"));
         let assignment = submitted
@@ -158,7 +150,7 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
                         .receive(RuntimeAddr(7), FifoCommand::shutdown())
                         .unwrap_or_else(|error| panic!("FIFO shutdown failed: {error}")),
                 };
-            let deliveries = acted.sends.customer_outcomes.into_deliveries();
+            let deliveries = acted.sends.customer_outcomes;
             observed.extend(deliveries.into_iter().map(fifo_customer_notice));
             assert_eq!(observed, expected, "customer trace differs after {order:?}");
         }

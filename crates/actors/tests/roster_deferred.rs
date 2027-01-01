@@ -20,10 +20,9 @@ use behavior::{
     ChildNamespaceExhausted, ChildReport, CommittedChild, CreateChild, CreationId, CreationKind,
     CreationRejection, CreationSettlement, Creations, CreationsSettled, EndpointAddress,
     EstablishedActor, EstablishedRecipient, Here, InterpreterFault, ItemSettlement,
-    MessageProtocol, Never, NoBirths, NoSends, Protocol, Recipient, RoutedCreation,
-    SendEffects as _, SettledItem, SourceActions, Step, User,
+    MessageProtocol, Never, NoBirths, NoSends, Protocol, RoutedCreation, SendEffects as _,
+    SettledItem, SourceActions, Step, User,
 };
-use behavior_actors::composition::replies::{ExactReplies, MixedReplies};
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition, DiagnosticRoute};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{
@@ -44,8 +43,8 @@ use behavior_actors::worker::{
     WorkerPreparation, WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, Crash, Exit, ReplyDelivery, ScheduleAfter,
-    ScheduleAfterRejection, TimerElapsed, TimerScheduled,
+    Activate as _, Active, ChildStopped, Crash, Exit, ScheduleAfter, ScheduleAfterRejection,
+    TimerElapsed, TimerScheduled,
 };
 
 use proxy_control::{admit_proxy_operation, refuse_proxy_operation};
@@ -177,28 +176,12 @@ type Peers = EstablishedRoster<Shop, Service>;
 type Request = PrepareWorkers<Workshop, Shop, ShopWorker, ImmediateStartup, Peers>;
 type Starting = StartingWorkerPreparation<Workshop, Shop, ShopWorker, ImmediateStartup, Peers>;
 type Prepared = WorkerPreparation<Workshop, Shop, ShopWorker, ImmediateStartup>;
-type Event = FixedSupervisorEvent<
-    Shop,
-    ShopWorker,
-    ImmediateStartup,
-    ActionItemResult<Request>,
-    Prepared,
-    ExactReplies,
-    ExactReplies,
->;
-type Diagnostic =
-    FixedDiagnostic<Shop, ShopWorker, ImmediateStartup, Workshop, ExactReplies, ExactReplies>;
+type Event =
+    FixedSupervisorEvent<Shop, ShopWorker, ImmediateStartup, ActionItemResult<Request>, Prepared>;
+type Diagnostic = FixedDiagnostic<Shop, ShopWorker, ImmediateStartup, Workshop>;
 type Lifecycle = FixedLifecycle<Shop, ShopWorker, ImmediateStartup>;
-type Supervisor<Route, LifecycleRoute = EstablishedRecipient<LifecycleInbox>> = FixedSupervisor<
-    Shop,
-    ShopWorker,
-    ImmediateStartup,
-    Workshop,
-    Route,
-    LifecycleRoute,
-    ExactReplies,
-    ExactReplies,
->;
+type Supervisor<Route, LifecycleRoute = EstablishedRecipient<LifecycleInbox>> =
+    FixedSupervisor<Shop, ShopWorker, ImmediateStartup, Workshop, Route, LifecycleRoute>;
 type DiagnosticRecipient = EstablishedRecipient<DiagnosticInbox>;
 type ProxyBirths = Creations<CreateChild<RuntimeAddr, Proxy>>;
 type Acted<Route> =
@@ -2453,7 +2436,7 @@ fn temporary_recovery_uses_its_source_only_for_the_initial_roster() {
 }
 
 #[test]
-fn a_deferred_roster_answers_queries_by_actor_address() {
+fn a_deferred_roster_answers_queries_before_proxies_commit() {
     let source = Workshop {
         drops: Arc::new(AtomicUsize::new(0)),
     };
@@ -2467,48 +2450,34 @@ fn a_deferred_roster_answers_queries_by_actor_address() {
             DiagnosticDisposition::terminate(),
         ),
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build_deferred::<ShopWorker, ImmediateStartup>()
     .initialize()
     .unwrap_or_else(|_| panic!("deferred initialization emits only proxies"));
     let mut supervisor: Active<
-        FixedSupervisor<
-            Shop,
-            ShopWorker,
-            ImmediateStartup,
-            Workshop,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
+        FixedSupervisor<Shop, ShopWorker, ImmediateStartup, Workshop, Infallible, Infallible>,
     > = initialized.behavior;
-    let queried = supervisor
+    let mut queried = supervisor
         .receive(
             RuntimeAddr(1),
-            FixedCommand::status(Recipient::global(RuntimeAddr(2))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(2))),
         )
         .unwrap_or_else(|_| panic!("status is admissible"));
-    let Some(ReplyDelivery::Logical(reply)) = queried.sends.status_replies.into_deliveries().pop()
-    else {
-        panic!("the status reply uses the submitted address")
+    let Some(reply) = queried.sends.status_replies.pop() else {
+        panic!("the status reply uses the submitted endpoint")
     };
     let current = phases(reply.message);
     assert_eq!(
         current,
         [Phase::Unavailable(UnavailablePhase::CreatingProxy)]
     );
-    let queried = supervisor
+    let mut queried = supervisor
         .receive(
             RuntimeAddr(1),
-            FixedCommand::capability(Shop::Gateway, Recipient::global(RuntimeAddr(2))),
+            FixedCommand::capability(Shop::Gateway, EstablishedRecipient::issued(Endpoint(2))),
         )
         .unwrap_or_else(|_| panic!("a capability query is admissible"));
-    let Some(ReplyDelivery::Logical(reply)) =
-        queried.sends.capability_replies.into_deliveries().pop()
-    else {
-        panic!("the capability reply uses the submitted address")
+    let Some(reply) = queried.sends.capability_replies.pop() else {
+        panic!("the capability reply uses the submitted endpoint")
     };
     assert!(matches!(
         reply.message,

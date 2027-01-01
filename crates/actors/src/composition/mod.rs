@@ -6,14 +6,10 @@
 
 mod delivery_route;
 mod lifecycle_route;
-pub mod replies;
 
 pub use crate::activation::{Activate, Active, Initialized};
 pub use crate::retention::{InputLimit, InputRetention};
 pub use crate::stash::{Stash, StashRoute, StashSends, StashStatus, UnlimitedStash};
-pub use delivery_route::{
-    DeliveryRoute, ReplyDeliveries, ReplyDelivery, ReplyRoute, SettledDeliveryRoute,
-    SettledReplySends,
-};
+pub use delivery_route::{DeliveryRoute, ReplyDelivery, ReplyRoute, SettledDeliveryRoute};
 pub use lifecycle_route::LifecycleRoute;
 pub(crate) use lifecycle_route::publish;

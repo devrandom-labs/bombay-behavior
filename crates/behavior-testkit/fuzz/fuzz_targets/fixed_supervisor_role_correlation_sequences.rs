@@ -15,7 +15,7 @@ use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use behavior_actors::composition::replies::MixedReplies;
+use behavior_actors::Active;
 use behavior_actors::diagnostic::DiagnosticAction;
 use behavior_actors::proxy::{ProxyControl, ProxyInputReceipt, ProxyOutcome, StableProxy};
 use behavior_actors::supervisor::roster::{
@@ -26,10 +26,9 @@ use behavior_actors::worker::WorkerSource;
 use behavior_actors::worker::{
     ImmediateStartup, RestartLimit, RestartRelease, WorkerAttempt, WorkerSubmission,
 };
-use behavior_actors::{Active, ReplyDelivery};
 use behavior_core::{
     ActionItemResult, ChildReport, CreationId, EstablishedActor, EstablishedRecipient,
-    ItemSettlement, MessageProtocol, Never, Recipient, SettledItem, Step,
+    ItemSettlement, MessageProtocol, Never, SettledItem, Step,
 };
 use libfuzzer_sys::fuzz_target;
 use proxy_control::admit_proxy_operation;
@@ -133,19 +132,10 @@ fn begin_recovery(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
+                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
                 >,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     mut member: ReadyMember,
@@ -246,19 +236,10 @@ fn assert_capabilities(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
+                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
                 >,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     recoveries: &BTreeMap<Role, PendingRecovery>,
@@ -269,10 +250,9 @@ fn assert_capabilities(
                 RuntimeAddress,
                 FixedCommand::capability(
                     role,
-                    Recipient::<MessageProtocol<
-                        RuntimeAddress,
-                        CapabilityResult<Role, Worker>,
-                    >>::global(RuntimeAddress),
+                    EstablishedRecipient::<
+                        MessageProtocol<RuntimeAddress, CapabilityResult<Role, Worker>>,
+                    >::issued(WorkerEndpoint),
                 ),
             )
             .unwrap_or_else(|_| panic!("capability lookup is total for each declared role"));
@@ -281,12 +261,9 @@ fn assert_capabilities(
         let reply = queried
             .sends
             .capability_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("one capability reply is emitted");
-        let ReplyDelivery::Logical(reply) = reply else {
-            panic!("the logical query route stays logical")
-        };
         match (
             expected_capability(
                 recoveries
@@ -326,19 +303,10 @@ fn return_receipt(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
+                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
                 >,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     mut recovery: PendingRecovery,
@@ -370,19 +338,10 @@ fn return_report(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
+                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
                 >,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     mut recovery: PendingRecovery,
@@ -413,19 +372,10 @@ fn return_cross_report(
             EstablishedRecipient<
                 MessageProtocol<
                     RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
+                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
                 >,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     source_proxy: CreationId,

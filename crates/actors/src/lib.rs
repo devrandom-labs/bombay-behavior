@@ -68,7 +68,7 @@ mod termination;
 pub mod time;
 
 pub use activation::{Activate, Active, Initialized};
-pub use composition::{DeliveryRoute, ReplyDeliveries, ReplyDelivery, ReplyRoute};
+pub use composition::{DeliveryRoute, ReplyDelivery, ReplyRoute};
 pub(crate) use diagnostic::{DiagnosticAction, DiagnosticDisposition, DiagnosticRoute};
 pub use discovery::{
     OfferedPublication, PruneReason, PubSub, PubSubEvent, PubSubLifecycle, PubSubLimit,

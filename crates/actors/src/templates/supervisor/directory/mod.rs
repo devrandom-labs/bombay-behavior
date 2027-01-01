@@ -1,7 +1,6 @@
 //! Bounded keyed supervision through one stable proxy per service.
 
 use core::cmp::Ordering;
-use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::ops::Bound::{Excluded, Unbounded};
 use std::collections::BTreeMap;
@@ -9,8 +8,8 @@ use std::collections::BTreeMap;
 use behavior::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorAddr, BehaviorBase, Births,
     ChildHead, ChildReport, CreateChild, CreationId, CreationSequence, Creations, EndpointAddress,
-    EstablishedActor, InitializationTurn, InterpreterRequests, ItemSettlement, MessageProtocol,
-    Never, SendEffects, SettledItem, SourceActions, Step, User,
+    EstablishedActor, EstablishedDelivery, InitializationTurn, InterpreterRequests, ItemSettlement,
+    MessageProtocol, Never, SendEffects, SettledItem, SourceActions, Step, User,
 };
 
 use crate::{
@@ -19,7 +18,6 @@ use crate::{
     StartupPlan, WorkerStartResult, WorkerSubmission,
 };
 
-use crate::composition::replies::{ExactReplies, MixedReplies, ReplyRoutes};
 use crate::proxy::{ProxyInputResult, ProxyOperation, StableProxy};
 use crate::templates::drain::ShutdownDeadline;
 use crate::templates::proxy::{InitialProxyReport, PendingProxyInput, ProxyOperationWitness};
@@ -72,14 +70,8 @@ enum SupervisorAvailability {
 }
 
 /// One bounded keyed supervisor with a stable proxy per retained service.
-pub struct DynamicSupervisor<
-    Key,
-    Worker,
-    Plan,
-    LifecycleRoute,
-    DiagnosticRoute,
-    Replies: ReplyRoutes,
-> where
+pub struct DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>
+where
     Worker: Behavior,
     Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
@@ -97,43 +89,10 @@ pub struct DynamicSupervisor<
     early_exits: Vec<ChildStopped<BehaviorAddr<Worker>>>,
     lifecycle: LifecycleRoute,
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
-    replies: PhantomData<fn() -> Replies>,
 }
 
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>
-    DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute, ExactReplies>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-{
-    /// Allow actor addresses as well as direct recipients for management replies.
-    /// Address delivery requires hosts for the management reply protocols.
-    /// Existing entries and independent lifecycle policies are retained unchanged.
-    #[must_use]
-    pub fn replies_by_address(
-        self,
-    ) -> DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute, MixedReplies> {
-        DynamicSupervisor {
-            services: self.services,
-            entries: self.entries,
-            startup: self.startup,
-            generations: self.generations,
-            operations: self.operations,
-            creations: self.creations,
-            unexpected_exit: self.unexpected_exit,
-            availability: self.availability,
-            early_exits: self.early_exits,
-            lifecycle: self.lifecycle,
-            diagnostics: self.diagnostics,
-            replies: PhantomData,
-        }
-    }
-}
-
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType, Replies: ReplyRoutes> BehaviorBase
-    for DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType, Replies>
+impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType> BehaviorBase
+    for DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
 where
     Worker: Behavior,
     Plan: StartupPlan,
@@ -147,8 +106,8 @@ where
     }
 }
 
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType, Replies: ReplyRoutes>
-    DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType, Replies>
+impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
+    DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
 where
     Key: Clone + Ord + Send + Sync,
     Worker: Behavior + Send,
@@ -160,13 +119,8 @@ where
     LifecycleRoute: DeliveryRoute<
             Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicLifecycle<Key, Worker, Plan>>,
         > + Clone,
-    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
+    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan>>,
     DiagnosticRouteType: crate::DiagnosticRoute<DynamicDiagnostic<Key, Worker, Plan>> + Clone,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, Result<WorkerChangeReceipt<Key>, WorkerChangeRejection<Key, Worker, Plan, StartRejection>>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, Result<WorkerChangeReceipt<Key>, WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, QueryReply<Key, Worker::Protocol>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
 {
     fn take_proxy_entry(
         &mut self,
@@ -179,7 +133,7 @@ where
 
     fn reject_input(
         &mut self,
-        input: DynamicSupervisorEvent<Key, Worker, Plan, Replies>,
+        input: DynamicSupervisorEvent<Key, Worker, Plan>,
     ) -> BehaviorActed<Self> {
         Err(input)
     }
@@ -290,7 +244,7 @@ where
         &mut self,
         key: Key,
         submission: WorkerSubmission<Worker, Plan>,
-        reply_to: Replies::Route<
+        reply_to: behavior::EstablishedRecipient<
             MessageProtocol<
                 BehaviorAddr<Worker>,
                 Result<
@@ -366,7 +320,7 @@ where
         &mut self,
         key: Key,
         submission: WorkerSubmission<Worker, Plan>,
-        reply_to: Replies::Route<
+        reply_to: behavior::EstablishedRecipient<
             MessageProtocol<
                 BehaviorAddr<Worker>,
                 Result<
@@ -465,7 +419,7 @@ where
     fn stop(
         &mut self,
         key: Key,
-        reply_to: Replies::Route<
+        reply_to: behavior::EstablishedRecipient<
             MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>,
         >,
     ) -> BehaviorActed<Self> {
@@ -693,7 +647,7 @@ where
         generation: NonZeroU64,
         operation: NonZeroU64,
         phase: DynamicEntryPhase<Worker, Plan>,
-        reply_to: Replies::Route<
+        reply_to: behavior::EstablishedRecipient<
             MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>,
         >,
     ) -> BehaviorActed<Self> {
@@ -807,7 +761,7 @@ where
         })
     }
 
-    fn command(&mut self, command: DynamicCommand<Key, Worker, Plan, Replies>) -> BehaviorActed<Self> {
+    fn command(&mut self, command: DynamicCommand<Key, Worker, Plan>) -> BehaviorActed<Self> {
         match &self.availability {
             SupervisorAvailability::Accepting(_) => {}
             SupervisorAvailability::ShuttingDown(_) => {
@@ -847,7 +801,7 @@ where
 
     fn command_while_shutting_down(
         &mut self,
-        command: DynamicCommand<Key, Worker, Plan, Replies>,
+        command: DynamicCommand<Key, Worker, Plan>,
     ) -> BehaviorActed<Self> {
         let mut requests = DynamicSupervisorRequests::empty();
         match command {
@@ -900,7 +854,7 @@ where
     fn cancel(
         &mut self,
         authority: CancelAuthority<Key>,
-        reply_to: Replies::Route<
+        reply_to: behavior::EstablishedRecipient<
             MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>,
         >,
     ) -> BehaviorActed<Self> {
@@ -1066,7 +1020,9 @@ where
                     proxy,
                     RetiringWork::Transferred {
                         purpose: ProxyInputPurpose::Cancellation(WorkerChange::Replacement),
-                        input: ProxyInputCustody::AwaitingSettlement(PendingProxyInput::new(witness)),
+                        input: ProxyInputCustody::AwaitingSettlement(PendingProxyInput::new(
+                            witness,
+                        )),
                     },
                 );
                 proxy_operations.send(shutdown_request);
@@ -1622,9 +1578,14 @@ where
                     },
                 );
                 match initial {
-                    Some(InitialProxyReport { outcome, at, stopped }) => self.accept_proxy_report(
-    ChildReport::new(creation, ProxyOutcome::Initial { outcome }, at), stopped,
-),
+                    Some(InitialProxyReport {
+                        outcome,
+                        at,
+                        stopped,
+                    }) => self.accept_proxy_report(
+                        ChildReport::new(creation, ProxyOutcome::Initial { outcome }, at),
+                        stopped,
+                    ),
                     None => Ok(Actions::cont()),
                 }
             }
@@ -2006,9 +1967,16 @@ where
                     }
                     if let Some((worker, stopped)) = departure {
                         let at = stopped.at;
-                        requests.diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
-                            DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, ProxyOutcome::WorkerStopped { worker, stopped }, at) },
-                        )));
+                        requests.diagnostics.append(InterpreterRequests::one(
+                            self.diagnostics
+                                .action(DynamicDiagnostic::RejectedProxyOutcome {
+                                    report: ChildReport::new(
+                                        creation,
+                                        ProxyOutcome::WorkerStopped { worker, stopped },
+                                        at,
+                                    ),
+                                }),
+                        ));
                     }
                     work
                 }
@@ -2309,11 +2277,8 @@ where
                     },
                 input,
             } => {
-                let retired = self.entry_retired(
-                    key.clone(),
-                    generation,
-                    EntryRetirement::ProxyStopped,
-                );
+                let retired =
+                    self.entry_retired(key.clone(), generation, EntryRetirement::ProxyStopped);
                 let worker = match input {
                     input @ ProxyInputCustody::AwaitingSettlement(_) => {
                         return Err(ProxyRetirement {
@@ -2371,7 +2336,8 @@ where
                         });
                     }
                 };
-                let retired = self.entry_retired(key.clone(), generation, EntryRetirement::Shutdown);
+                let retired =
+                    self.entry_retired(key.clone(), generation, EntryRetirement::Shutdown);
                 let worker = match input {
                     // The departed proxy took the worker with it and can report no outcome.
                     ProxyInputCustody::AwaitingOutcome(accepted) => {
@@ -2634,25 +2600,37 @@ where
         let pending = match &mut entry.phase {
             DynamicEntryPhase::WaitingForProxyInput { pending, .. }
             | DynamicEntryPhase::Retiring(ProxyRetirement {
-                work: RetiringWork::Transferred {
-                    purpose: ProxyInputPurpose::Cancellation(WorkerChange::Start)
-                        | ProxyInputPurpose::InterruptedStart(_)
-                        | ProxyInputPurpose::SupervisorStart(_)
-                        | ProxyInputPurpose::ProxyStopped { change: WorkerChange::Start, .. },
-                    input: ProxyInputCustody::AwaitingSettlement(pending),
-                },
+                work:
+                    RetiringWork::Transferred {
+                        purpose:
+                            ProxyInputPurpose::Cancellation(WorkerChange::Start)
+                            | ProxyInputPurpose::InterruptedStart(_)
+                            | ProxyInputPurpose::SupervisorStart(_)
+                            | ProxyInputPurpose::ProxyStopped {
+                                change: WorkerChange::Start,
+                                ..
+                            },
+                        input: ProxyInputCustody::AwaitingSettlement(pending),
+                    },
                 ..
             }) => Some(pending),
             _ => None,
         };
         let outcome = match (pending, report.report) {
-            (Some(pending), outcome @ (ProxyOutcome::Initial { .. } | ProxyOutcome::WorkerStopped { .. })) => return match pending.retain_report(outcome, at) {
-                Ok(()) => {
-                    self.services.insert(key, entry);
-                    Ok(Actions::cont())
-                }
-                Err(outcome) => self.reject_proxy_report(key, entry, ChildReport::new(child, outcome, at)),
-            },
+            (
+                Some(pending),
+                outcome @ (ProxyOutcome::Initial { .. } | ProxyOutcome::WorkerStopped { .. }),
+            ) => {
+                return match pending.retain_report(outcome, at) {
+                    Ok(()) => {
+                        self.services.insert(key, entry);
+                        Ok(Actions::cont())
+                    }
+                    Err(outcome) => {
+                        self.reject_proxy_report(key, entry, ChildReport::new(child, outcome, at))
+                    }
+                };
+            }
             (_, outcome) => outcome,
         };
         let DynamicEntry {
@@ -2677,8 +2655,15 @@ where
                 drop(proxy_operation);
                 if let Some((worker, stopped)) = initial_stop {
                     let mut requests = self.worker_stopped(
-                        key, generation, operation, creation, proxy, attempt, readiness,
-                        WorkerChangeDisposition::Committed, (worker, stopped),
+                        key,
+                        generation,
+                        operation,
+                        creation,
+                        proxy,
+                        attempt,
+                        readiness,
+                        WorkerChangeDisposition::Committed,
+                        (worker, stopped),
                     );
                     requests.proxy_operations.append(self.authorize_waiting());
                     return Ok(Actions::send(requests));
@@ -2886,8 +2871,7 @@ where
                         ServiceAvailability::Empty { previous: attempt },
                         ReplacementFailure::WorkerUnavailable { drain },
                     )),
-                    outcome
-                    @ (ReplacementOutcome::CancelledBeforeBirth { .. }
+                    outcome @ (ReplacementOutcome::CancelledBeforeBirth { .. }
                     | ReplacementOutcome::RetainedByProxy { .. }) => {
                         return self.reject_proxy_report(
                             key,
@@ -3046,11 +3030,17 @@ where
                     worker: stopped_worker,
                     stopped,
                 },
-            ) if worker == stopped_worker => {
-                Ok(Actions::send(self.worker_stopped(
-                    key, generation, operation, creation, proxy, worker, readiness, latest, (stopped_worker, stopped),
-                )))
-            }
+            ) if worker == stopped_worker => Ok(Actions::send(self.worker_stopped(
+                key,
+                generation,
+                operation,
+                creation,
+                proxy,
+                worker,
+                readiness,
+                latest,
+                (stopped_worker, stopped),
+            ))),
             (phase, outcome) => {
                 self.services.insert(
                     key,
@@ -3097,11 +3087,8 @@ where
                 latest,
             },
             UnexpectedExit::Retire => {
-                let (retirement, shutdown_request) = ProxyRetirement::begin(
-                    creation,
-                    proxy,
-                    RetiringWork::UnexpectedWorkerStopped,
-                );
+                let (retirement, shutdown_request) =
+                    ProxyRetirement::begin(creation, proxy, RetiringWork::UnexpectedWorkerStopped);
                 proxy_operations.send(shutdown_request);
                 DynamicEntryPhase::Retiring(retirement)
             }
@@ -3135,16 +3122,28 @@ where
         &self,
         creation: CreationId,
         initial: Option<InitialProxyReport<Worker, Plan>>,
-        diagnostics: &mut InterpreterRequests<DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>>,
+        diagnostics: &mut InterpreterRequests<
+            DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>,
+        >,
     ) {
-        if let Some(InitialProxyReport { outcome, at, stopped }) = initial {
+        if let Some(InitialProxyReport {
+            outcome,
+            at,
+            stopped,
+        }) = initial
+        {
             let stopped = stopped.map(|(worker, stopped)| {
                 let at = stopped.at;
                 (ProxyOutcome::WorkerStopped { worker, stopped }, at)
             });
-            for (outcome, at) in [Some((ProxyOutcome::Initial { outcome }, at)), stopped].into_iter().flatten() {
+            for (outcome, at) in [Some((ProxyOutcome::Initial { outcome }, at)), stopped]
+                .into_iter()
+                .flatten()
+            {
                 diagnostics.append(InterpreterRequests::one(self.diagnostics.action(
-                    DynamicDiagnostic::RejectedProxyOutcome { report: ChildReport::new(creation, outcome, at) },
+                    DynamicDiagnostic::RejectedProxyOutcome {
+                        report: ChildReport::new(creation, outcome, at),
+                    },
                 )));
             }
         }
@@ -3222,8 +3221,8 @@ where
     }
 }
 
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType, Replies: ReplyRoutes> Behavior
-    for DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType, Replies>
+impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType> Behavior
+    for DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
 where
     Key: Clone + Ord + Send + Sync,
     Worker: Behavior + Send,
@@ -3235,54 +3234,59 @@ where
     LifecycleRoute: DeliveryRoute<
             Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicLifecycle<Key, Worker, Plan>>,
         > + Clone,
-    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
+    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan>>,
     DiagnosticRouteType: crate::DiagnosticRoute<DynamicDiagnostic<Key, Worker, Plan>> + Clone,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, Result<WorkerChangeReceipt<Key>, WorkerChangeRejection<Key, Worker, Plan, StartRejection>>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, Result<WorkerChangeReceipt<Key>, WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, QueryReply<Key, Worker::Protocol>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
-    <Replies::Route<MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>> as DeliveryRoute>::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan, Replies>>,
 {
-    type Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicCommand<Key, Worker, Plan, Replies>>;
-    type Event = DynamicSupervisorEvent<Key, Worker, Plan, Replies>;
+    type Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicCommand<Key, Worker, Plan>>;
+    type Event = DynamicSupervisorEvent<Key, Worker, Plan>;
     type Sends = DynamicSupervisorRequests<
         InterpreterRequests<ObserveChild<Worker::Protocol, ChildHead>>,
         SourceActions<ProxyOperation<behavior::Here, Worker, Plan>>,
         SourceActions<ScheduleAfter>,
-        <Replies::Route<
-            MessageProtocol<
-                BehaviorAddr<Worker>,
-                Result<
-                    WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, Plan, StartRejection>,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<
+                    BehaviorAddr<Worker>,
+                    Result<
+                        WorkerChangeReceipt<Key>,
+                        WorkerChangeRejection<Key, Worker, Plan, StartRejection>,
+                    >,
                 >,
             >,
-        > as DeliveryRoute>::Sends,
-        <Replies::Route<
-            MessageProtocol<
-                BehaviorAddr<Worker>,
-                Result<
-                    WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>,
+        >,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<
+                    BehaviorAddr<Worker>,
+                    Result<
+                        WorkerChangeReceipt<Key>,
+                        WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>,
+                    >,
                 >,
             >,
-        > as DeliveryRoute>::Sends,
-        <Replies::Route<
-            MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>,
-        > as DeliveryRoute>::Sends,
-        <Replies::Route<
-            MessageProtocol<BehaviorAddr<Worker>, QueryReply<Key, Worker::Protocol>>,
-        > as DeliveryRoute>::Sends,
-        <Replies::Route<
-            MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>,
-        > as DeliveryRoute>::Sends,
+        >,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>,
+            >,
+        >,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<BehaviorAddr<Worker>, QueryReply<Key, Worker::Protocol>>,
+            >,
+        >,
+        Vec<
+            EstablishedDelivery<
+                MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>,
+            >,
+        >,
         LifecycleRoute::Sends,
         InterpreterRequests<
             DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>,
         >,
     >;
     type Ph = Never;
-    type Error = DynamicSupervisorEvent<Key, Worker, Plan, Replies>;
+    type Error = DynamicSupervisorEvent<Key, Worker, Plan>;
     type Birth = Births<StableProxy<Worker, Plan>>;
 
     fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {

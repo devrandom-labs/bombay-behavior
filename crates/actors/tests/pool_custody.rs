@@ -14,11 +14,10 @@ use std::time::{Duration, Instant};
 use behavior::{
     ActionItemResult, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
     ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreateChild, CreationId,
-    CreationSettlement, CreationsSettled, Delivery, EndpointAddress, EstablishedActor,
-    EstablishedDelivery, InterpreterFault, InterpreterRequests, ItemSettlement, MessageProtocol,
+    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, EstablishedDelivery,
+    EstablishedRecipient, InterpreterFault, InterpreterRequests, ItemSettlement, MessageProtocol,
     Never, NoBirths, Protocol, Recipient, ReportToParent, SettledItem, Step, User,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{
@@ -41,8 +40,8 @@ use behavior_actors::worker::{
     WorkerPreparation, WorkerSource, WorkerStartup, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ReplyDeliveries,
-    ReplyDelivery, ScheduleAfter, ShutdownId, StopOnShutdown, TimerElapsed,
+    Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ScheduleAfter,
+    ShutdownId, StopOnShutdown, TimerElapsed,
 };
 
 use assignment_delivery::{AssignmentDeliveryHost, accepted_assignment};
@@ -57,6 +56,7 @@ mod assignment_delivery;
 
 const CLIENT: RuntimeAddr = RuntimeAddr(7);
 const CUSTOMER: RuntimeAddr = RuntimeAddr(8);
+const CUSTOMER_ENDPOINT: Endpoint = Endpoint(8);
 const INBOX: RuntimeAddr = RuntimeAddr(9);
 const DWELL: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_nanos(1);
@@ -375,7 +375,6 @@ type Fifo<Policy> = FifoPool<
     Infallible,
     u8,
     u16,
-    MixedReplies,
     Policy,
     Inbox,
 >;
@@ -397,16 +396,10 @@ type Keyed<Policy> = KeyedPool<
 type QueueCustomer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>;
 type RouterCustomer = MessageProtocol<RuntimeAddr, KeyedOutcome<u8, Role, u8, u16>>;
 
-fn told_by_queue(
-    outcomes: ReplyDeliveries<Delivery<QueueCustomer>, EstablishedDelivery<QueueCustomer>>,
-) -> Vec<Told> {
+fn told_by_queue(outcomes: Vec<EstablishedDelivery<QueueCustomer>>) -> Vec<Told> {
     outcomes
-        .into_deliveries()
         .into_iter()
-        .map(|delivery| match delivery {
-            ReplyDelivery::Logical(delivery) => Told::from(delivery.message),
-            ReplyDelivery::Established(_) => panic!("the customer route is logical"),
-        })
+        .map(|delivery| Told::from(delivery.message))
         .collect()
 }
 
@@ -435,7 +428,7 @@ impl<Policy: InterruptionPolicy<u8>> RunningPool for Active<Fifo<Policy>> {
             FifoCommand::submit(
                 SubmissionId::new(job.into()),
                 job,
-                Recipient::global(CUSTOMER),
+                EstablishedRecipient::issued(CUSTOMER_ENDPOINT),
                 admission,
             )
         };
@@ -548,7 +541,6 @@ impl PoolFamily for SharedQueue {
             },
         )
         .publish_lifecycle(Inbox::global(INBOX))
-        .replies_by_address()
         .build()
         .unwrap_or_else(|_| panic!("the infallible factory constructs the pool"))
         .initialize()

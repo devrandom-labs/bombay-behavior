@@ -320,6 +320,23 @@ fn product_generics(item: &ItemImpl, fields: &[NamedField]) -> Generics {
     generics
 }
 
+fn generics_with_bounds<'a>(
+    base: &Generics,
+    params: impl IntoIterator<Item = GenericParam>,
+    extra_predicates: impl IntoIterator<Item = syn::WherePredicate>,
+    field_types: impl IntoIterator<Item = &'a Type>,
+    field_bound: impl Fn(&Type) -> syn::WherePredicate,
+) -> Generics {
+    let mut generics = base.clone();
+    generics.params.extend(params);
+    let predicates = &mut generics.make_where_clause().predicates;
+    predicates.extend(extra_predicates);
+    for field_ty in field_types {
+        predicates.push(field_bound(field_ty));
+    }
+    generics
+}
+
 fn named_send_interpretation(
     loans: &[&Ident],
     field_types: &[&Type],
@@ -331,10 +348,10 @@ fn named_send_interpretation(
     let turns = loans.iter().zip(field_types).enumerate().map(|(index, (loan, field_ty))| {
         let current_loan = loans.iter().enumerate().map(|(position, retained)| {
             if position == index { quote!(#retained) } else { quote!(_) }
-        }).collect::<Vec<_>>();
+        });
         let remaining_loans = loans.iter().enumerate().map(|(position, retained)| {
             if position >= index { quote!(#retained) } else { quote!(_) }
-        }).collect::<Vec<_>>();
+        });
         let later_loans = &loans[index + 1..];
         let later_types = &field_types[index + 1..];
         quote! {
@@ -350,19 +367,18 @@ fn named_send_interpretation(
             {
                 let ::core::option::Option::Some(#behavior::InterpretationProgress::Interpreting(custody)) = progress else { return; };
                 let (#(#remaining_loans,)*) = custody;
-                <#field_ty as #behavior::SendSettlements>::finish_interpretation(#loan);
-                match #loan {
-                    ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(#behavior::Interpretation::Complete(_))) => {},
-                    ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(#behavior::Interpretation::Corrupt(_))) => {
+                match #behavior::advance_send_lane::<#field_ty>(#loan) {
+                    #behavior::LaneAdvance::Continue => {},
+                    #behavior::LaneAdvance::Corrupt => {
                         #(<#later_types as #behavior::SendSettlements>::unattempted(#later_loans);)*
                         <Self as #behavior::SendSettlements>::finish_interpretation(progress);
                         return;
                     }
-                    _ => return,
+                    #behavior::LaneAdvance::Incomplete => return,
                 }
             }
         }
-    }).collect::<Vec<_>>();
+    });
     quote! {
         <Self as #behavior::SendSettlements>::prepare_interpretation(progress);
         #(#turns)*
@@ -398,43 +414,44 @@ fn named_settlement_contract(
     let settlement_host = uses.fresh("__BombaySettlementHost");
     let settlement_event = uses.fresh("__BombaySettlementEvent");
     let settlement_prefix = uses.fresh("__BombaySettlementPrefix");
-    let mut classification_generics = generics.clone();
-    let mut custody_generics = generics.clone();
-    custody_generics.params.push(parse_quote!(#settlement_host));
-    custody_generics
-        .params
-        .push(parse_quote!(#settlement_event));
+    let classification_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types,
+        |field_ty| parse_quote!(#field_ty: #behavior::ClassifySettlement),
+    );
     // Every named lane shares the product's own event position, so each field
     // receives the same source prefix as the product.
-    custody_generics
-        .params
-        .push(parse_quote!(#settlement_prefix: #behavior::EventPath));
-    custody_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#settlement_host: ::core::marker::Send));
-    let mut combined_status = quote!(#behavior::SettlementStatus::Accepted);
-    for (field, field_ty) in fields.iter().zip(field_types) {
-        classification_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::ClassifySettlement));
-        custody_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(
+    let custody_generics = generics_with_bounds(
+        generics,
+        [
+            parse_quote!(#settlement_host),
+            parse_quote!(#settlement_event),
+            parse_quote!(#settlement_prefix: #behavior::EventPath),
+        ],
+        [parse_quote!(#settlement_host: ::core::marker::Send)],
+        field_types,
+        |field_ty| {
+            parse_quote!(
                 #field_ty: #behavior::SourceSettlementCustody<
                     #settlement_host,
                     #settlement_event,
                     #settlement_prefix,
                 > + ::core::marker::Send
-            ));
-        combined_status = quote! {
-            (#combined_status).combine(
-                #behavior::ClassifySettlement::settlement_status(&self.#field)
             )
-        };
-    }
+        },
+    );
+    let combined_status = fields.iter().fold(
+        quote!(#behavior::SettlementStatus::Accepted),
+        |status, field| {
+            quote! {
+                (#status).combine(
+                    #behavior::ClassifySettlement::settlement_status(&self.#field)
+                )
+            }
+        },
+    );
     let (classification_impl, _, classification_where) = classification_generics.split_for_impl();
     let (custody_impl, _, custody_where) = custody_generics.split_for_impl();
     let source_settlements = field_types.iter().map(|ty| quote!(#ty)).collect::<Vec<_>>();
@@ -469,12 +486,7 @@ fn named_settlement_contract(
                 // The concrete Core tuple prepare only decomposes; it calls no child method.
                 let mut product = ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_input));
                 <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::prepare_source(&mut product);
-                *progress = match product {
-                    ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_output)) => ::core::option::Option::Some(#behavior::SourceProgress::Original(#name { #(#fields,)* })),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)) => ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply)) => ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply.map(|#source_output| #name { #(#fields,)* }))),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                };
+                *progress = product.map(|product| product.map_settlement(|#source_output| #name { #(#fields,)* }));
             }
             fn offer_next_to_source(custody: &mut Self::Custody, host: &mut #settlement_host) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send {
                 <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::offer_next_to_source(custody, host)
@@ -486,15 +498,9 @@ fn named_settlement_contract(
                 };
                 let mut product = ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody));
                 <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::finish_source(&mut product);
-                *progress = match product {
-                    ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_output)) => ::core::option::Option::Some(#behavior::SourceProgress::Original(#name { #(#fields,)* })),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)) => ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply)) => ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply.map(|#source_output| #name { #(#fields,)* }))),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                };
+                *progress = product.map(|product| product.map_settlement(|#source_output| #name { #(#fields,)* }));
             }
         }
-
     }
 }
 
@@ -522,64 +528,66 @@ fn named_send_contract(
     let root_event = uses.fresh("__BombayRootEvent");
     let path = uses.fresh("__BombayPath");
     let (_, type_generics, _) = generics.split_for_impl();
-    let mut effects_generics = generics.clone();
-    let mut logical_generics = generics.clone();
-    let mut settlement_generics = generics.clone();
-    let mut lawful_generics = generics.clone();
-    lawful_generics.params.push(parse_quote!(#event));
-    let mut interpretation_generics = generics.clone();
-    interpretation_generics
-        .params
-        .push(parse_quote!(#interpreter));
-    interpretation_generics
-        .params
-        .push(parse_quote!(#root_event));
-    interpretation_generics.params.push(parse_quote!(#path));
-    interpretation_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#interpreter: ::core::marker::Send));
-    interpretation_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#name #type_generics: ::core::marker::Send));
-    let mut logical_protocols = quote!(#behavior::NoBirthProtocols);
-    for field_ty in field_types {
-        effects_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::SendEffects));
-        logical_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::LogicalDeliveryProtocols));
-        settlement_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::SendSettlements));
-        lawful_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::SendsFor<#event>));
-        interpretation_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(
-                #field_ty: #behavior::InterpretSends<
-                    #interpreter,
-                    #root_event,
-                    #path,
+    let effects_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::SendEffects),
+    );
+    let logical_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::LogicalDeliveryProtocols),
+    );
+    let settlement_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::SendSettlements),
+    );
+    let lawful_generics = generics_with_bounds(
+        generics,
+        [parse_quote!(#event)],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::SendsFor<#event>),
+    );
+    let interpretation_generics = generics_with_bounds(
+        generics,
+        [
+            parse_quote!(#interpreter),
+            parse_quote!(#root_event),
+            parse_quote!(#path),
+        ],
+        [
+            parse_quote!(#interpreter: ::core::marker::Send),
+            parse_quote!(#name #type_generics: ::core::marker::Send),
+            parse_quote!(
+                <#name #type_generics as #behavior::SendSettlements>::InterpretationCustody:
+                    ::core::marker::Send
+            ),
+        ],
+        field_types.iter().copied(),
+        |field_ty| {
+            parse_quote!(
+                #field_ty: #behavior::InterpretSends<#interpreter, #root_event, #path>
+            )
+        },
+    );
+    let logical_protocols = field_types.iter().fold(
+        quote!(#behavior::NoBirthProtocols),
+        |protocols, field_ty| {
+            quote!(
+                <#protocols as #behavior::BirthProtocolProduct>::Append<
+                    <#field_ty as #behavior::LogicalDeliveryProtocols>::Protocols
                 >
-            ));
-        logical_protocols = quote!(
-            <#logical_protocols as #behavior::BirthProtocolProduct>::Append<
-                <#field_ty as #behavior::LogicalDeliveryProtocols>::Protocols
-            >
-        );
-    }
-    interpretation_generics.make_where_clause().predicates.push(parse_quote!(
-        <#name #type_generics as #behavior::SendSettlements>::InterpretationCustody: ::core::marker::Send
-    ));
+            )
+        },
+    );
     let (effects_impl, _, effects_where) = effects_generics.split_for_impl();
     let (logical_impl, _, logical_where) = logical_generics.split_for_impl();
     let (settlement_impl, _, settlement_where) = settlement_generics.split_for_impl();
@@ -597,8 +605,6 @@ fn named_send_contract(
         })
         .collect::<Vec<_>>();
     let loan_fields = interpretation_loans.iter().collect::<Vec<_>>();
-    let remaining_interpretations =
-        Ident::new("__bombay_remaining_interpretations", Span::mixed_site());
     let interpretation = named_send_interpretation(
         &loan_fields,
         field_types,
@@ -616,34 +622,24 @@ fn named_send_contract(
         .map(|ty| quote!(<#ty as #behavior::SendSettlements>::SourceCustody))
         .collect::<Vec<_>>();
     let (_, source_owner) = source_product_custody(&source_settlements, &source_custody, behavior);
-    let interpretation_custody = field_types
-        .iter()
-        .map(|ty| {
-            quote!(
-                ::core::option::Option<#behavior::InterpretationProgress<
-                    #ty,
-                    <#ty as #behavior::SendSettlements>::InterpretationCustody,
-                    <#ty as #behavior::SendSettlements>::Settlements,
-                >>
-            )
-        })
-        .collect::<Vec<_>>();
-    let completed_controls = fields.iter().map(|_| quote!(::core::option::Option::Some(#behavior::InterpretationProgress::Completed(_)))).collect::<Vec<_>>();
+    let interpretation_custody = field_types.iter().map(|ty| {
+        quote!(
+            ::core::option::Option<#behavior::InterpretationProgress<
+                #ty,
+                <#ty as #behavior::SendSettlements>::InterpretationCustody,
+                <#ty as #behavior::SendSettlements>::Settlements,
+            >>
+        )
+    });
     let completed_fields = loan_fields
         .iter()
         .rev()
-        .fold(quote!(()), |later, field| quote!((#field,#later)));
-    let mut combine = quote!(#behavior::Interpretation::Complete(()));
-    // This pure structural fold invokes no field/user method and crosses no await.
-    for field in loan_fields.iter().rev() {
-        combine = quote! {
-            match (#field,#combine) {
-                (#behavior::Interpretation::Complete(#field),#behavior::Interpretation::Complete(#remaining_interpretations)) => #behavior::Interpretation::Complete((#field,#remaining_interpretations)),
-                (#behavior::Interpretation::Complete(#field) | #behavior::Interpretation::Corrupt(#field), #behavior::Interpretation::Corrupt(#remaining_interpretations)) |
-                (#behavior::Interpretation::Corrupt(#field),#behavior::Interpretation::Complete(#remaining_interpretations)) => #behavior::Interpretation::Corrupt((#field,#remaining_interpretations)),
-            }
-        };
-    }
+        .fold(quote!(()), |later, field| quote!((#field, #later)));
+    // This pure structural zip invokes no field/user method and crosses no await.
+    let combine = loan_fields.iter().rev().fold(
+        quote!(#behavior::Interpretation::Complete(())),
+        |later, field| quote!(#behavior::Interpretation::zip(#field, #later)),
+    );
 
     quote! {
         impl #effects_impl #behavior::SendEffects for #name #type_generics #effects_where {
@@ -691,18 +687,13 @@ fn named_send_contract(
                 }
             }
             fn finish_interpretation(progress: &mut ::core::option::Option<#behavior::InterpretationProgress<Self,Self::InterpretationCustody,Self::Settlements>>) {
-                let ::core::option::Option::Some(#behavior::InterpretationProgress::Interpreting(custody)) = progress else { return; };
-                let (#(#loan_fields,)*) = custody;
-                if !matches!((#(&*#loan_fields,)*), (#(#completed_controls,)*)) { return; }
                 match progress.take() {
                     ::core::option::Option::Some(#behavior::InterpretationProgress::Interpreting((
                         #(::core::option::Option::Some(#behavior::InterpretationProgress::Completed(#loan_fields)),)*
                     ))) => {
-                        let completed = #combine;
-                        *progress = ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(match completed {
-                            #behavior::Interpretation::Complete(#completed_fields) => #behavior::Interpretation::Complete(#settlement_name { #(#fields: #loan_fields,)* }),
-                            #behavior::Interpretation::Corrupt(#completed_fields) => #behavior::Interpretation::Corrupt(#settlement_name { #(#fields: #loan_fields,)* }),
-                        }));
+                        *progress = ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(
+                            (#combine).map(|#completed_fields| #settlement_name { #(#fields: #loan_fields,)* }),
+                        ));
                     }
                     retained => *progress = retained,
                 }

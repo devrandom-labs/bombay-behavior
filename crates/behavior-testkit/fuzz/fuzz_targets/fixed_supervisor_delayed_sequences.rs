@@ -143,7 +143,7 @@ fn exercise(inputs: &[u8]) {
     assert_eq!(schedule.after, delay);
     let NoSends = scheduled.sends.lifecycle;
     assert!(scheduled.sends.status_replies.as_slice().is_empty());
-    let capabilities = scheduled.sends.capability_replies.into_deliveries();
+    let capabilities = scheduled.sends.capability_replies;
     assert!(capabilities.is_empty());
     assert!(scheduled.sends.diagnostics.is_empty());
     assert!(matches!(scheduled.become_, Step::Continue));

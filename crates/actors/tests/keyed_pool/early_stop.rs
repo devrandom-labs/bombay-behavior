@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use behavior::{
     Behavior, ChildCreationOutcome, ChildHead, CommittedChild, CreateChild, CreationId,
-    CreationSettlement, CreationsSettled, EstablishedActor, Here, InterpretationProgress,
-    ItemSettlement, Recipient, SettledItem, Step,
+    CreationSettlement, CreationsSettled, EstablishedActor, EstablishedRecipient, Here,
+    InterpretationProgress, ItemSettlement, Recipient, SettledItem, Step,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -32,8 +32,8 @@ use behavior_actors::worker::{
     WorkerInitializationOutcome, WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, Exit, ReplyDelivery,
-    ShutdownId, StopOnShutdown, TerminalOutcome,
+    Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, Exit, ShutdownId,
+    StopOnShutdown, TerminalOutcome,
 };
 
 use super::assignment_delivery::{AssignmentDeliveryHost, accepted_assignment};
@@ -44,7 +44,7 @@ use super::installed_control::InstalledControl;
 
 const CLIENT: RuntimeAddr = RuntimeAddr(7);
 const CUSTOMER: RuntimeAddr = RuntimeAddr(90);
-const MANAGER: RuntimeAddr = RuntimeAddr(91);
+const MANAGER: Endpoint = Endpoint(91);
 
 /// The selector places this key on the replica and every other key on the
 /// primary, whose worker cannot become ready.
@@ -176,14 +176,8 @@ macro_rules! read_turn {
                 .collect(),
             replies: sends
                 .binding_replies
-                .into_deliveries()
                 .into_iter()
-                .map(|reply| match reply {
-                    ReplyDelivery::Logical(delivery) => delivery.message,
-                    ReplyDelivery::Established(_) => {
-                        panic!("management uses one logical route")
-                    }
-                })
+                .map(|delivery| delivery.message)
                 .collect(),
             assignments: sends.worker_assignments.into_items(),
             preparations: sends.worker_preparations.into_items(),
@@ -413,7 +407,7 @@ impl Desk {
                             Account(key),
                             expectation,
                             target,
-                            Recipient::global(MANAGER),
+                            EstablishedRecipient::issued(MANAGER),
                         ),
                     )
                     .unwrap_or_else(|error| panic!("rebalance failed: {error}"))

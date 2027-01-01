@@ -1,11 +1,11 @@
 //! Action-producing established-endpoint peer termination observation.
 
 use core::mem;
-use std::sync::Arc;
 
+use crate::protocol::ObservationProvenance;
 use crate::{
-    CancelObservation, EstablishedObservation, ObservationAuthority, ObservationId,
-    ObservationOperation, ObservationRejection, ObservationRelationship, ObserveEstablished,
+    CancelObservation, EstablishedObservation, ObservationAuthority, ObservationOperation,
+    ObservationRejection, ObservationRelationship, ObserveEstablished,
 };
 use behavior::{
     Actions, Behavior, BehaviorActed, BirthMode, EndpointAddress, EventLayer, InterpreterRequests,
@@ -79,7 +79,7 @@ where
     P::Addr: behavior::RecipientAddress,
 {
     Unissued(ObserveEstablished<P>),
-    Requested { correlation: Arc<ObservationId> },
+    Requested { provenance: ObservationProvenance },
     Observing(ObservationAuthority<P>),
     CancelPending(ObservationRelationship<P>),
     CancelRejectedWaiting(CancelObservation<P>),
@@ -155,7 +155,7 @@ where
         match mem::replace(&mut self.observation, EstablishedTermination::Cancelled) {
             EstablishedTermination::Unissued(request) => {
                 self.observation = EstablishedTermination::Requested {
-                    correlation: request.correlation().clone(),
+                    provenance: request.provenance(),
                 };
                 Some(request)
             }
@@ -199,8 +199,8 @@ where
     > {
         match report {
             EstablishedObservation::Started { authority } => match &self.observation {
-                EstablishedTermination::Requested { correlation }
-                    if authority.matches_request(correlation) =>
+                EstablishedTermination::Requested { provenance }
+                    if authority.relationship().provenance() == *provenance =>
                 {
                     self.observation = EstablishedTermination::Observing(authority);
                     Ok(Actions::cont())
@@ -209,9 +209,9 @@ where
             },
             EstablishedObservation::ObserveRejected { request, reason } => {
                 match &self.observation {
-                    EstablishedTermination::Requested { correlation }
+                    EstablishedTermination::Requested { provenance }
                         if reason == ObservationRejection::IdAlreadyBound
-                            && Arc::ptr_eq(request.correlation(), correlation) =>
+                            && request.provenance() == *provenance =>
                     {
                         self.observation = EstablishedTermination::ObserveRejected(request);
                         Ok(Actions::cont())
@@ -239,7 +239,6 @@ where
             EstablishedObservation::Cancelled { relationship } => match &self.observation {
                 EstablishedTermination::CancelPending(expected) if expected == &relationship => {
                     self.observation = EstablishedTermination::Cancelled;
-                    drop(relationship);
                     Ok(Actions::cont())
                 }
                 _ => Err(EstablishedObservation::Cancelled { relationship }),
@@ -471,7 +470,9 @@ mod tests {
 
     use super::*;
     use crate::runtime_address::{RuntimeAddr, exact};
-    use crate::{Activate as _, Crash, Exit, StashRoute, StashStatus as _, UnlimitedStash};
+    use crate::{
+        Activate as _, Crash, Exit, ObservationId, StashRoute, StashStatus as _, UnlimitedStash,
+    };
     use behavior::{
         Births, CreateChild, CreationId, CreationSequence, Creations, Never, Step, User,
     };

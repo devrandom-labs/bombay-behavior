@@ -1,13 +1,11 @@
 //! Named construction choices for a dynamic service directory.
 
-use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 
 use behavior::{Behavior, BehaviorAddr, CreationSequence, EndpointAddress};
 
 use super::{DynamicSupervisor, EntryCapacity, SupervisorAvailability, UnexpectedExit};
-use crate::composition::replies::ExactReplies;
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::StableProxy;
@@ -38,11 +36,10 @@ pub struct Config<LifecycleRoute, DiagnosticRoute> {
 /// Capacity and startup limits are already validated by their owning values.
 /// Construction performs no worker preparation or runtime effect.
 /// Management replies use direct recipients without reply-protocol hosts.
-/// Select [`DynamicSupervisor::replies_by_address`] to also accept actor addresses.
 #[must_use]
 pub fn new<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>(
     config: Config<LifecycleRoute, DiagnosticRoute>,
-) -> DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute, ExactReplies>
+) -> DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>
 where
     Worker: Behavior,
     Plan: StartupPlan,
@@ -69,6 +66,5 @@ where
         early_exits: Vec::new(),
         lifecycle,
         diagnostics,
-        replies: PhantomData,
     }
 }

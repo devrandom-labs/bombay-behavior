@@ -9,7 +9,7 @@ use behavior::{
 };
 
 use crate::templates::roster::RoleName;
-use crate::{ChildStopped, DeliveryRoute, ProxyPhase, ReplyDeliveries, ReplyRoute, StableProxy};
+use crate::{ChildStopped, DeliveryRoute, ProxyPhase, StableProxy};
 
 use super::StartupPlan;
 use super::WorkerUnavailable;
@@ -312,31 +312,6 @@ where
     P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
 {
     type Sends = Vec<EstablishedDelivery<P>>;
-
-    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker, Plan>) -> Self::Sends {
-        DeliveryRoute::deliver(self, lifecycle)
-    }
-}
-
-impl<Role, Worker, Plan, P> sealed::FixedLifecycleRoute<Role, Worker, Plan> for ReplyRoute<P>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
-{
-}
-
-impl<Role, Worker, Plan, P> FixedLifecycleRoute<Role, Worker, Plan> for ReplyRoute<P>
-where
-    Worker: Behavior,
-    Plan: StartupPlan,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
-{
-    type Sends = ReplyDeliveries<Delivery<P>, EstablishedDelivery<P>>;
 
     fn deliver(self, lifecycle: FixedLifecycle<Role, Worker, Plan>) -> Self::Sends {
         DeliveryRoute::deliver(self, lifecycle)

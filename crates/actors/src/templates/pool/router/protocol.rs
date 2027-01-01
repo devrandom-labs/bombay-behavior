@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use behavior::{
-    Address, Behavior, BehaviorAddr, EndpointAddress, InterpreterFault, MessageProtocol, Protocol,
+    Address, Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient, InterpreterFault,
+    MessageProtocol, Protocol,
 };
 
 use crate::{ChildStopped, EstablishedShutdownResolved, ReplyRoute};
@@ -36,47 +37,41 @@ where
     key: Key,
     expected: BindingExpectation,
     change: BindingChange<Role>,
-    reply: ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+    reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
 }
 
 impl<A, Key, Role> BindingCommand<A, Key, Role>
 where
     A: Address + EndpointAddress,
 {
-    pub(super) fn rebalance<Route>(
+    pub(super) const fn rebalance(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
         target: Role,
-        reply: Route,
-    ) -> Self
-    where
-        Route: Into<ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>>,
-    {
+        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+    ) -> Self {
         Self {
             request,
             key,
             expected,
             change: BindingChange::Rebalance(target),
-            reply: reply.into(),
+            reply,
         }
     }
 
-    pub(super) fn unbind<Route>(
+    pub(super) const fn unbind(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
-        reply: Route,
-    ) -> Self
-    where
-        Route: Into<ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>>,
-    {
+        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+    ) -> Self {
         Self {
             request,
             key,
             expected,
             change: BindingChange::Unbind,
-            reply: reply.into(),
+            reply,
         }
     }
 
@@ -98,7 +93,9 @@ where
         &self.expected
     }
 
-    pub(super) fn reply(&self) -> &ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>> {
+    pub(super) const fn reply(
+        &self,
+    ) -> &EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>> {
         &self.reply
     }
 
@@ -357,16 +354,13 @@ where
 
     /// Request generation-exact affinity for an absent or retained key.
     #[must_use]
-    pub fn rebalance<Route>(
+    pub const fn rebalance(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
         target: Role,
-        reply: Route,
-    ) -> Self
-    where
-        Route: Into<ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>>,
-    {
+        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+    ) -> Self {
         Self {
             request: KeyedRequest::Binding(BindingCommand::rebalance(
                 request, key, expected, target, reply,
@@ -376,15 +370,12 @@ where
 
     /// Remove one exact retained binding or report that absence was current.
     #[must_use]
-    pub fn unbind<Route>(
+    pub const fn unbind(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
-        reply: Route,
-    ) -> Self
-    where
-        Route: Into<ReplyRoute<MessageProtocol<A, BindingReply<A, Key, Role>>>>,
-    {
+        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+    ) -> Self {
         Self {
             request: KeyedRequest::Binding(BindingCommand::unbind(request, key, expected, reply)),
         }

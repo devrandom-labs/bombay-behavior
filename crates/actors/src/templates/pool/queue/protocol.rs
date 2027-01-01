@@ -1,10 +1,10 @@
 //! FIFO submission, assignment, completion, and customer outcomes.
 
-use crate::composition::replies::ReplyRoutes;
-
 use std::sync::Arc;
 
-use behavior::{Address, BehaviorAddr, EndpointAddress, InterpreterFault, MessageProtocol};
+use behavior::{
+    Address, BehaviorAddr, EndpointAddress, EstablishedRecipient, InterpreterFault, MessageProtocol,
+};
 
 use crate::ChildStopped;
 use crate::templates::roster::RoleName;
@@ -364,7 +364,7 @@ pub enum FifoCancelReply {
 }
 
 /// Application commands accepted by one FIFO pool.
-pub enum FifoCommand<A, Role, Job, WorkerResult, Replies: ReplyRoutes>
+pub enum FifoCommand<A, Role, Job, WorkerResult>
 where
     A: Address + EndpointAddress,
 {
@@ -375,7 +375,7 @@ where
         /// Payload retained by the pool while accepted.
         payload: Job,
         /// Temporary typed customer capability.
-        customer: Replies::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
+        customer: EstablishedRecipient<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
         /// Submission instant and scheduling flow.
         admission: Admission,
     },
@@ -386,46 +386,39 @@ where
         /// Pool-issued correlation returned when the submission was accepted.
         job: JobId,
         /// Temporary typed reply capability for the immediate cancellation verdict.
-        reply_to: Replies::Route<MessageProtocol<A, FifoCancelReply>>,
+        reply_to: EstablishedRecipient<MessageProtocol<A, FifoCancelReply>>,
     },
     /// Close admission and retire the complete owned actor graph.
     Shutdown,
 }
 
-impl<A, Role, Job, WorkerResult, Replies: ReplyRoutes>
-    FifoCommand<A, Role, Job, WorkerResult, Replies>
+impl<A, Role, Job, WorkerResult> FifoCommand<A, Role, Job, WorkerResult>
 where
     A: Address + EndpointAddress,
 {
     /// Construct one complete submission without exposing pool internals.
     #[must_use]
-    pub fn submit<Route>(
+    pub const fn submit(
         submission: SubmissionId,
         payload: Job,
-        customer: Route,
+        customer: EstablishedRecipient<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
         admission: Admission,
-    ) -> Self
-    where
-        Route: Into<Replies::Route<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>>,
-    {
+    ) -> Self {
         Self::Submit {
             submission,
             payload,
-            customer: customer.into(),
+            customer,
             admission,
         }
     }
 
     /// Construct one single-job queued cancellation command.
     #[must_use]
-    pub fn cancel<Route>(job: JobId, reply_to: Route) -> Self
-    where
-        Route: Into<Replies::Route<MessageProtocol<A, FifoCancelReply>>>,
-    {
-        Self::Cancel {
-            job,
-            reply_to: reply_to.into(),
-        }
+    pub const fn cancel(
+        job: JobId,
+        reply_to: EstablishedRecipient<MessageProtocol<A, FifoCancelReply>>,
+    ) -> Self {
+        Self::Cancel { job, reply_to }
     }
 
     /// Construct shutdown without a reply placeholder.
@@ -439,7 +432,7 @@ where
     dead_code,
     reason = "diagnostic disposition transfers complete affine values to their next owner"
 )]
-pub(super) enum FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult, Replies: ReplyRoutes>
+pub(super) enum FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -459,7 +452,6 @@ where
             WorkerResult,
             behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
             WorkerPreparation<Source, Role, W, P>,
-            Replies,
         >,
     ),
     WorkerCreationRejected {
@@ -525,7 +517,7 @@ where
 /// worker or source rejection with [`Self::into_worker_rejection`] or
 /// [`Self::into_source_rejection`]. Each projection retains
 /// shared role ownership and returns every other complete diagnostic unchanged.
-pub struct FifoDiagnostic<Role, W, P, Source, Job, WorkerResult, Replies: ReplyRoutes>
+pub struct FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -536,11 +528,10 @@ where
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    cause: FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult, Replies>,
+    cause: FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult>,
 }
 
-impl<Role, W, P, Source, Job, WorkerResult, Replies: ReplyRoutes>
-    FifoDiagnostic<Role, W, P, Source, Job, WorkerResult, Replies>
+impl<Role, W, P, Source, Job, WorkerResult> FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -552,7 +543,7 @@ where
     Job: Send,
 {
     pub(super) const fn new(
-        cause: FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult, Replies>,
+        cause: FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult>,
     ) -> Self {
         Self { cause }
     }
@@ -632,8 +623,8 @@ where
     }
 }
 
-impl<Role, W, P, Source, Job, WorkerResult, Replies: ReplyRoutes> core::fmt::Debug
-    for FifoDiagnostic<Role, W, P, Source, Job, WorkerResult, Replies>
+impl<Role, W, P, Source, Job, WorkerResult> core::fmt::Debug
+    for FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -659,7 +650,6 @@ mod live_startup_correlation {
         AdmissionRejection, FifoCancelReply, FifoCommand, FifoDiagnostic, FifoDiagnosticCause,
         QueuedReturnReason,
     };
-    use crate::composition::replies::MixedReplies;
     use crate::lifecycle::ActorDrainPolicy;
     use crate::pool::{
         Admission, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
@@ -677,10 +667,11 @@ mod live_startup_correlation {
     use crate::templates::worker::WorkerStartupOutcome;
     use crate::worker::{ImmediateStartup, StartupLimit, WorkerAttempt};
     use crate::{
-        Active, ChildStopped, DiagnosticAction, DiagnosticDisposition, Exit, ReplyDelivery,
-        StopOnShutdown,
+        Active, ChildStopped, DiagnosticAction, DiagnosticDisposition, Exit, StopOnShutdown,
     };
-    use behavior::{Actions, CreationSequence, EstablishedActor, Never, Recipient, Step};
+    use behavior::{
+        Actions, CreationSequence, EstablishedActor, EstablishedRecipient, Never, Step,
+    };
     use core::convert::Infallible;
     use core::marker::PhantomData;
     use std::sync::Arc;
@@ -716,7 +707,6 @@ mod live_startup_correlation {
             Infallible,
             u8,
             u16,
-            MixedReplies,
             RetryOnInterruption,
         > = FifoPool {
             state: PoolState::Operating(FifoOperating {
@@ -740,14 +730,14 @@ mod live_startup_correlation {
             next_restart_timer: 1,
         };
         let mut pool = Active { behavior: pool };
-        let customer = Recipient::global(StartupAddress(88));
+        let customer = EstablishedRecipient::issued(StartupEndpoint(88));
         let mut outcomes = Vec::new();
         for (submission, payload, assignments) in [(1, 41, 1), (2, 42, 0), (3, 43, 0)] {
             if submission == 3 {
                 let stopped = pool
                     .on(ChildStopped::new(idle, Ok(Exit::Normal), Instant::now()))
                     .expect("idle worker retirement settles");
-                assert!(stopped.sends.customer_outcomes.as_slice().is_empty());
+                assert!(stopped.sends.customer_outcomes.is_empty());
                 assert!(stopped.sends.worker_assignments.is_empty());
             }
             let submitted = pool
@@ -756,19 +746,15 @@ mod live_startup_correlation {
                     FifoCommand::submit(
                         SubmissionId::new(submission),
                         payload,
-                        customer,
+                        customer.clone(),
                         Admission::at(Instant::now()),
                     ),
                 )
                 .expect("submission settles");
             assert_eq!(submitted.sends.worker_assignments.len(), assignments);
-            let Ok([ReplyDelivery::Logical(outcome)]): Result<[_; 1], _> = submitted
-                .sends
-                .customer_outcomes
-                .into_deliveries()
-                .try_into()
+            let Ok([outcome]): Result<[_; 1], _> = submitted.sends.customer_outcomes.try_into()
             else {
-                panic!("submission emits one logical customer outcome");
+                panic!("submission emits one exact customer outcome");
             };
             outcomes.push(outcome.message);
         }
@@ -797,13 +783,14 @@ mod live_startup_correlation {
         let cancelled = pool
             .receive(
                 StartupAddress(7),
-                FifoCommand::cancel(queued_job.clone(), Recipient::global(StartupAddress(89))),
+                FifoCommand::cancel(
+                    queued_job.clone(),
+                    EstablishedRecipient::issued(StartupEndpoint(89)),
+                ),
             )
             .expect("queued cancellation settles");
-        let Ok([ReplyDelivery::Logical(reply)]): Result<[_; 1], _> =
-            cancelled.sends.cancel_replies.into_deliveries().try_into()
-        else {
-            panic!("cancellation emits one logical reply");
+        let Ok([reply]): Result<[_; 1], _> = cancelled.sends.cancel_replies.try_into() else {
+            panic!("cancellation emits one exact reply");
         };
         assert_eq!(
             reply.message,
@@ -811,13 +798,8 @@ mod live_startup_correlation {
                 job: queued_job.clone()
             }
         );
-        let Ok([ReplyDelivery::Logical(outcome)]): Result<[_; 1], _> = cancelled
-            .sends
-            .customer_outcomes
-            .into_deliveries()
-            .try_into()
-        else {
-            panic!("cancellation emits one logical customer outcome");
+        let Ok([outcome]): Result<[_; 1], _> = cancelled.sends.customer_outcomes.try_into() else {
+            panic!("cancellation emits one exact customer outcome");
         };
         let returned = outcome
             .message
@@ -874,7 +856,6 @@ mod live_startup_correlation {
                 Infallible,
                 u8,
                 u16,
-                MixedReplies,
                 FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
@@ -1033,7 +1014,6 @@ mod live_startup_correlation {
                 Infallible,
                 u8,
                 u16,
-                MixedReplies,
                 FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
@@ -1196,7 +1176,6 @@ mod live_startup_correlation {
                 Infallible,
                 u8,
                 u16,
-                MixedReplies,
                 FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
@@ -1355,7 +1334,6 @@ mod live_startup_correlation {
                 Infallible,
                 u8,
                 u16,
-                MixedReplies,
                 FailOnInterruption,
             > = FifoPool {
                 state: PoolState::Operating(FifoOperating {
@@ -1502,7 +1480,6 @@ mod live_startup_correlation {
             Infallible,
             u8,
             u16,
-            MixedReplies,
             RetryOnInterruption,
         > = FifoPool {
             state: PoolState::Operating(FifoOperating {
@@ -1615,7 +1592,6 @@ mod creation_custody;
 #[cfg(test)]
 mod rejection_custody {
     use super::{FifoDiagnostic, FifoDiagnosticCause};
-    use crate::composition::replies::MixedReplies;
     use crate::templates::pool::worker::WorkerPreparationError;
     use crate::templates::pool::worker::startup_pool_correlation::StartupWorker;
     use crate::templates::roster::RoleName;
@@ -1650,21 +1626,16 @@ mod rejection_custody {
         let original_attempt = previous.clone();
         let at = Instant::now();
         let stopped = ChildStopped::new(creation, Ok(Exit::Normal), at);
-        let diagnostic = FifoDiagnostic::<
-            _,
-            StartupWorker,
-            ImmediateStartup,
-            WorkerWorkshop,
-            u8,
-            u16,
-            MixedReplies,
-        >::new(FifoDiagnosticCause::WorkerPreparationFailed {
-            role,
-            previous,
-            stopped,
-            returned_source: Some(source),
-            error: WorkerPreparationError::WorkerRejected(reason),
-        });
+        let diagnostic =
+            FifoDiagnostic::<_, StartupWorker, ImmediateStartup, WorkerWorkshop, u8, u16>::new(
+                FifoDiagnosticCause::WorkerPreparationFailed {
+                    role,
+                    previous,
+                    stopped,
+                    returned_source: Some(source),
+                    error: WorkerPreparationError::WorkerRejected(reason),
+                },
+            );
         let diagnostic = match diagnostic.into_source_rejection() {
             Err(original) => original,
             Ok(_) => panic!("the other rejection category cannot be accepted"),
@@ -1701,21 +1672,16 @@ mod rejection_custody {
         let original_attempt = previous.clone();
         let at = Instant::now();
         let stopped = ChildStopped::new(creation, Ok(Exit::Normal), at);
-        let diagnostic = FifoDiagnostic::<
-            _,
-            StartupWorker,
-            ImmediateStartup,
-            WorkerWorkshop,
-            u8,
-            u16,
-            MixedReplies,
-        >::new(FifoDiagnosticCause::WorkerPreparationFailed {
-            role,
-            previous,
-            stopped,
-            returned_source: Some(source),
-            error: WorkerPreparationError::SourceRejected(reason),
-        });
+        let diagnostic =
+            FifoDiagnostic::<_, StartupWorker, ImmediateStartup, WorkerWorkshop, u8, u16>::new(
+                FifoDiagnosticCause::WorkerPreparationFailed {
+                    role,
+                    previous,
+                    stopped,
+                    returned_source: Some(source),
+                    error: WorkerPreparationError::SourceRejected(reason),
+                },
+            );
         let diagnostic = match diagnostic.into_worker_rejection() {
             Err(original) => original,
             Ok(_) => panic!("the other rejection category cannot be accepted"),

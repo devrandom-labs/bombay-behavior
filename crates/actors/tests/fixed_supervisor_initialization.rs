@@ -18,12 +18,11 @@ use std::time::{Duration, Instant};
 use behavior::{
     ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome,
     ChildInputReason, ChildNamespaceExhausted, ChildReport, CreateChild, CreationId, CreationKind,
-    CreationRejection, CreationSequence, CreationSettlement, Creations, CreationsSettled, Delivery,
+    CreationRejection, CreationSequence, CreationSettlement, Creations, CreationsSettled,
     EndpointAddress, EstablishedActor, EstablishedDelivery, EstablishedRecipient, EventIngress,
     Here, InjectEvent, InterpreterFault, ItemSettlement, MessageProtocol, Never, NoBirths, NoSends,
     Protocol, Recipient, RecoverEvent, RoutedCreation, SettledItem, Step, User, UserEvent,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{
@@ -45,8 +44,8 @@ use behavior_actors::worker::{
     PendingWorkerPreparation, PrepareWorkers, WorkerPreparation, WorkerSource,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, Crash, Exit, ReplyDelivery, ScheduleAfter,
-    ScheduleAfterRejection, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
+    Activate as _, Active, ChildStopped, Crash, Exit, ScheduleAfter, ScheduleAfterRejection,
+    TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
 };
 
 #[path = "support/proxy_control.rs"]
@@ -75,33 +74,13 @@ macro_rules! start_fixed_preparation {
 }
 
 #[test]
-fn fixed_supervisor_projects_status_and_capability_hosts_in_order() {
-    type Supervisor = FixedSupervisor<
-        SearchRole,
-        SearchWorker,
-        SearchStartup,
-        Never,
-        Infallible,
-        Infallible,
-        MixedReplies,
-        MixedReplies,
-    >;
-    type Status = MessageProtocol<
-        RuntimeAddr,
-        behavior_actors::supervisor::roster::FixedSnapshot<<SearchWorker as Behavior>::Protocol>,
-    >;
-    type Capability = MessageProtocol<
-        RuntimeAddr,
-        CapabilityResult<SearchRole, <SearchWorker as Behavior>::Protocol>,
-    >;
-    type Expected = behavior::BirthProtocol<
-        Status,
-        behavior::BirthProtocol<Capability, behavior::NoBirthProtocols>,
-    >;
+fn fixed_supervisor_projects_no_logical_hosts_for_exact_management_replies() {
+    type Supervisor =
+        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>;
 
     trait Same<T> {}
     impl<T> Same<T> for T {}
-    fn exact<T: Same<Expected>>() {}
+    fn exact<T: Same<behavior::NoBirthProtocols>>() {}
 
     exact::<<<Supervisor as Behavior>::Sends as behavior::LogicalDeliveryProtocols>::Protocols>();
 }
@@ -199,40 +178,18 @@ impl EndpointAddress for RuntimeAddr {
     }
 }
 
-fn logical_reply<P>(mut replies: Vec<ReplyDelivery<Delivery<P>, EstablishedDelivery<P>>>) -> P::Msg
+fn exact_reply<P>(mut replies: Vec<EstablishedDelivery<P>>) -> P::Msg
 where
     P: Protocol<Addr = RuntimeAddr>,
 {
-    match replies.pop().expect("one logical reply") {
-        ReplyDelivery::Logical(delivery) => delivery.message,
-        ReplyDelivery::Established(_) => panic!("the logical route remains logical"),
-    }
-}
-
-fn established_reply<P>(
-    mut replies: Vec<ReplyDelivery<Delivery<P>, EstablishedDelivery<P>>>,
-) -> P::Msg
-where
-    P: Protocol<Addr = RuntimeAddr>,
-{
-    match replies.pop().expect("one exact reply") {
-        ReplyDelivery::Established(delivery) => delivery.message,
-        ReplyDelivery::Logical(_) => panic!("the exact route remains exact"),
-    }
+    replies.pop().expect("one exact reply").message
 }
 
 fn terminal_unexpected<Source>(
     mut diagnostics: Vec<
         DiagnosticAction<
             Infallible,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         >,
     >,
 ) -> FixedSupervisorEvent<
@@ -241,8 +198,6 @@ fn terminal_unexpected<Source>(
     SearchStartup,
     ActionItemResult<RosterPreparation<Source>>,
     WorkerPreparation<Source, SearchRole, SearchWorker, SearchStartup>,
-    MixedReplies,
-    MixedReplies,
 >
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
@@ -362,22 +317,14 @@ struct SearchDiagnosticProtocol;
 
 impl Protocol for SearchDiagnosticProtocol {
     type Addr = RuntimeAddr;
-    type Msg =
-        FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Never, MixedReplies, MixedReplies>;
+    type Msg = FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Never>;
 }
 
 struct SearchRecoveryDiagnosticProtocol;
 
 impl Protocol for SearchRecoveryDiagnosticProtocol {
     type Addr = RuntimeAddr;
-    type Msg = FixedDiagnostic<
-        SearchRole,
-        SearchWorker,
-        SearchStartup,
-        SearchWorkshop,
-        MixedReplies,
-        MixedReplies,
-    >;
+    type Msg = FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>;
 }
 
 impl StartupPlan for SearchStartup {
@@ -397,8 +344,6 @@ type SearchSupervisorEvent = FixedSupervisorEvent<
     SearchStartup,
     ActionItemResult<RosterPreparation<SearchWorkshop>>,
     WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
-    MixedReplies,
-    MixedReplies,
 >;
 
 fn shutdown_supervisor_event(from: RuntimeAddr) -> SearchSupervisorEvent {
@@ -516,18 +461,7 @@ fn commit_proxy_births(
 fn first_proxy_dispatched(
     endpoint: u64,
 ) -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Never,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>>,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
 ) {
     let initialized = roster::new(
@@ -541,8 +475,6 @@ fn first_proxy_dispatched(
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -584,8 +516,6 @@ fn routed_start(
             Never,
             EstablishedRecipient<SearchDiagnosticProtocol>,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
@@ -601,8 +531,6 @@ fn routed_start(
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -784,8 +712,6 @@ fn fixed_runtime_inputs_use_their_declared_sources() {
             SearchStartup,
             ActionItemResult<RosterPreparation<SearchWorkshop>>,
             WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
-            MixedReplies,
-            MixedReplies,
         >,
     >();
 }
@@ -939,8 +865,6 @@ fn automatic_recovery_has_one_named_worker_preparation_lane() {
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -962,8 +886,6 @@ fn proxy_birth_batch_requires_each_roles_creation_and_birth_kind() {
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -1039,8 +961,6 @@ fn proxy_birth_batch_requires_each_roles_creation_and_birth_kind() {
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -1116,8 +1036,6 @@ fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -1167,8 +1085,6 @@ fn failed_proxy_birth_batches_require_exact_pending_creations() {
                 diagnostics: DiagnosticDisposition::terminate(),
             },
         )
-        .status_by_address()
-        .capabilities_by_address()
         .build()
         .unwrap_or_else(|_| panic!("every initial worker prepares"))
         .initialize()
@@ -1439,10 +1355,10 @@ async fn recovery_source_veto_returns_the_waiting_worker_stop_without_reviving_i
     let status = fixed
         .receive(
             RuntimeAddr(970),
-            FixedCommand::status(Recipient::global(RuntimeAddr(971))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(971))),
         )
         .unwrap_or_else(|_| panic!("the two roles retain their independent ownership"));
-    let status = logical_reply(status.sends.status_replies.into_deliveries());
+    let status = exact_reply(status.sends.status_replies);
     assert!(matches!(
         status.members.as_slice(),
         [
@@ -1613,10 +1529,13 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
     let queried = fixed
         .receive(
             RuntimeAddr(970),
-            FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(971))),
+            FixedCommand::capability(
+                SearchRole::Search,
+                EstablishedRecipient::issued(Endpoint(971)),
+            ),
         )
         .unwrap_or_else(|_| panic!("the exact input is accepted"));
-    let capability = logical_reply(queried.sends.capability_replies.into_deliveries());
+    let capability = exact_reply(queried.sends.capability_replies);
     assert!(matches!(
         capability,
         CapabilityResult::Unavailable {
@@ -1670,10 +1589,13 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
         let capability = fixed
             .receive(
                 RuntimeAddr(970),
-                FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(971))),
+                FixedCommand::capability(
+                    SearchRole::Search,
+                    EstablishedRecipient::issued(Endpoint(971)),
+                ),
             )
             .unwrap_or_else(|_| panic!("startup remains queryable"));
-        let capability = logical_reply(capability.sends.capability_replies.into_deliveries());
+        let capability = exact_reply(capability.sends.capability_replies);
         assert!(matches!(capability, CapabilityResult::Unavailable { .. }));
 
         let ready = fixed
@@ -1686,10 +1608,10 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
         let status = fixed
             .receive(
                 RuntimeAddr(970),
-                FixedCommand::status(Recipient::global(RuntimeAddr(971))),
+                FixedCommand::status(EstablishedRecipient::issued(Endpoint(971))),
             )
             .unwrap_or_else(|_| panic!("the completed startup is queryable"));
-        let status = logical_reply(status.sends.status_replies.into_deliveries());
+        let status = exact_reply(status.sends.status_replies);
         assert!(matches!(
             status.members.as_slice(),
             [
@@ -1842,8 +1764,6 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("both tracked workers prepare"))
     .initialize()
@@ -1966,8 +1886,6 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the tracked worker prepares"))
     .initialize()
@@ -2373,18 +2291,7 @@ fn another_supervisors_proxy_input_settlement_returns_to_its_owner() {
 fn single_proxy_dispatched(
     endpoint_base: u64,
 ) -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Never,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>>,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
 ) {
     single_proxy_dispatched_with_recovery(endpoint_base, Recovery::temporary())
@@ -2395,16 +2302,7 @@ fn single_proxy_dispatched_with_recovery<Source>(
     recovery: Recovery<Source>,
 ) -> (
     Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Source,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
+        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Source, Infallible, Infallible>,
     >,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
 )
@@ -2435,8 +2333,6 @@ fn single_proxy_dispatched_with_policies<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
@@ -2444,14 +2340,7 @@ fn single_proxy_dispatched_with_policies<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let initialized = roster::new(
@@ -2466,8 +2355,6 @@ where
             diagnostics: diagnostics,
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker prepares"))
     .initialize()
@@ -2498,18 +2385,7 @@ where
 }
 
 async fn ready_single_proxy_with_worker() -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Never,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>>,
     ReadyMember,
 ) {
     ready_single_proxy_with_recovery(Recovery::temporary()).await
@@ -2519,16 +2395,7 @@ async fn ready_single_proxy_with_recovery<Source>(
     recovery: Recovery<Source>,
 ) -> (
     Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Source,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
+        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Source, Infallible, Infallible>,
     >,
     ReadyMember,
 )
@@ -2558,8 +2425,6 @@ async fn ready_single_proxy_with_policies<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ReadyMember,
@@ -2567,14 +2432,7 @@ async fn ready_single_proxy_with_policies<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let (mut fixed, initial) = single_proxy_dispatched_with_policies(
@@ -2629,8 +2487,6 @@ async fn ready_single_proxy_with_lifecycle() -> (
             Never,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ReadyMember,
@@ -2656,8 +2512,6 @@ async fn ready_single_proxy_with_lifecycle_policies<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ReadyMember,
@@ -2665,14 +2519,7 @@ async fn ready_single_proxy_with_lifecycle_policies<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let initialized = roster::new(
@@ -2689,8 +2536,6 @@ where
     .publish_lifecycle(EstablishedRecipient::<SearchLifecycleProtocol>::issued(
         Endpoint(970),
     ))
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker prepares"))
     .initialize()
@@ -2769,8 +2614,6 @@ async fn logical_lifecycle_route_publishes_exact_started_event() {
         },
     )
     .publish_lifecycle(lifecycle.clone())
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker prepares"))
     .initialize()
@@ -2839,8 +2682,6 @@ fn three_role_initial_operations(
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
@@ -2874,8 +2715,6 @@ fn three_role_initial_operations_with_policies<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
@@ -2883,14 +2722,7 @@ fn three_role_initial_operations_with_policies<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let initialized = roster::new(
@@ -2907,8 +2739,6 @@ where
     .publish_lifecycle(EstablishedRecipient::<SearchLifecycleProtocol>::issued(
         Endpoint(970),
     ))
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -2944,8 +2774,6 @@ async fn accept_initial_operation<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     operation: ProxyOperation<Here, SearchWorker, SearchStartup>,
@@ -2956,14 +2784,7 @@ async fn accept_initial_operation<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let endpoint = Endpoint(operation.creation().get() + 100);
@@ -3053,8 +2874,6 @@ async fn ready_three_role_roster(
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     Vec<ReadyMember>,
@@ -3089,8 +2908,6 @@ async fn ready_three_role_roster_with_policies<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     Vec<ReadyMember>,
@@ -3098,14 +2915,7 @@ async fn ready_three_role_roster_with_policies<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let (mut fixed, operations) = three_role_initial_operations_with_policies(
@@ -3137,8 +2947,6 @@ async fn coordinated_preparation(
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     RosterPreparation<SearchWorkshop>,
@@ -3706,14 +3514,13 @@ async fn three_disjoint_recoveries_keep_exact_correlation_in_every_lawful_order(
                             RuntimeAddr(997),
                             FixedCommand::capability(
                                 queried_role,
-                                Recipient::global(RuntimeAddr(998)),
+                                EstablishedRecipient::issued(Endpoint(998)),
                             ),
                         )
                         .unwrap_or_else(|_| {
                             panic!("each recovering role remains independently queryable")
                         });
-                    let capability =
-                        logical_reply(capability.sends.capability_replies.into_deliveries());
+                    let capability = exact_reply(capability.sends.capability_replies);
                     if ready_roles.contains(&queried_role) {
                         assert!(matches!(
                             capability,
@@ -3751,8 +3558,6 @@ async fn admitted_one_for_all(
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     Vec<ReadyMember>,
@@ -3791,8 +3596,6 @@ async fn one_for_all_with_dispatched_initial_peers() -> (
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     RosterPreparation<SearchWorkshop>,
@@ -3844,8 +3647,6 @@ fn begin_recovery<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     member: &ReadyMember,
@@ -3853,14 +3654,7 @@ fn begin_recovery<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let worker_stop = ChildStopped::new(member.worker.creation(), Ok(Exit::Normal), Instant::now());
@@ -5182,8 +4976,6 @@ fn shutdown_cancels_unemitted_initial_inputs_and_stops_proxies_in_roster_order()
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -5312,8 +5104,6 @@ fn shutdown_retains_pending_proxy_creation_and_stops_an_exact_committed_proxy() 
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker prepares"))
     .initialize()
@@ -6241,8 +6031,6 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics.clone()),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -6677,8 +6465,6 @@ fn unavailable_report_before_proxy_creation_returns_complete() {
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker prepares"))
     .initialize()
@@ -7020,8 +6806,6 @@ async fn one_replacement_operation() -> (
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ProxyOperation<Here, SearchWorker, SearchStartup>,
@@ -7050,8 +6834,6 @@ async fn one_replacement_operation() -> (
     .publish_lifecycle(EstablishedRecipient::<SearchLifecycleProtocol>::issued(
         Endpoint(970),
     ))
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker prepares"))
     .initialize()
@@ -7842,14 +7624,7 @@ async fn routed_replacement_rejection_retires_only_the_failed_member() {
     let diagnostic_route = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                SearchWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
         >,
     >::issued(Endpoint(709));
     let recovery = Recovery::permanent(
@@ -7971,14 +7746,7 @@ async fn routed_restart_denial_retires_the_exact_trigger() {
     let diagnostic_route = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                SearchWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
         >,
     >::issued(Endpoint(710));
     let recovery = Recovery::permanent(
@@ -8051,14 +7819,7 @@ async fn routed_restart_denial_stops_the_complete_supervisor() {
     let diagnostic_route = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                SearchWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
         >,
     >::issued(Endpoint(711));
     let recovery = Recovery::permanent(
@@ -8327,14 +8088,7 @@ async fn routed_restart_schedule_rejection_retires_only_the_trigger() {
     let diagnostic_route = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                SearchWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
         >,
     >::issued(Endpoint(712));
     let (mut fixed, schedule) = delayed_schedule_with_policies(
@@ -8390,14 +8144,7 @@ async fn routed_restart_schedule_rejection_stops_the_supervisor() {
     let diagnostic_route = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                SearchWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
         >,
     >::issued(Endpoint(713));
     let (mut fixed, schedule) = delayed_schedule_with_policies(
@@ -9034,14 +8781,7 @@ async fn coordinated_worker_rejection_restores_peers_before_supervisor_shutdown(
     let diagnostics = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                FallibleWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
         >,
     >::issued(Endpoint(985));
     let (mut fixed, members) = ready_three_role_roster_with_policies(
@@ -9169,14 +8909,7 @@ async fn every_coordinated_preparation_return_preserves_selection_and_reaction()
                 let diagnostics = EstablishedRecipient::<
                     MessageProtocol<
                         RuntimeAddr,
-                        FixedDiagnostic<
-                            SearchRole,
-                            SearchWorker,
-                            SearchStartup,
-                            FallibleWorkshop,
-                            MixedReplies,
-                            MixedReplies,
-                        >,
+                        FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
                     >,
                 >::issued(Endpoint(986));
                 let (mut fixed, members) = ready_three_role_roster_with_policies(
@@ -9301,12 +9034,11 @@ async fn every_coordinated_preparation_return_preserves_selection_and_reaction()
                             RuntimeAddr(987),
                             FixedCommand::capability(
                                 queried_role,
-                                Recipient::global(RuntimeAddr(988)),
+                                EstablishedRecipient::issued(Endpoint(988)),
                             ),
                         )
                         .unwrap_or_else(|_| panic!("the post-failure roster remains queryable"));
-                    let capability =
-                        logical_reply(capability.sends.capability_replies.into_deliveries());
+                    let capability = exact_reply(capability.sends.capability_replies);
                     match reaction {
                         FailureReaction::RetireMember if queried_role != trigger_role => {
                             assert!(matches!(
@@ -9351,14 +9083,7 @@ async fn every_coordinated_worker_rejection_preserves_strategy_and_topology_reac
                 let diagnostics = EstablishedRecipient::<
                     MessageProtocol<
                         RuntimeAddr,
-                        FixedDiagnostic<
-                            SearchRole,
-                            SearchWorker,
-                            SearchStartup,
-                            FallibleWorkshop,
-                            MixedReplies,
-                            MixedReplies,
-                        >,
+                        FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
                     >,
                 >::issued(Endpoint(987));
                 let (mut fixed, members) = ready_three_role_roster_with_policies(
@@ -9555,14 +9280,7 @@ async fn routed_preparation_failure_retires_only_the_failed_member() {
     let diagnostics = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                FallibleWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
         >,
     >::issued(Endpoint(911));
     let recovery = Recovery::permanent(
@@ -9854,14 +9572,7 @@ async fn exact_proxy_retirement_publishes_the_topology_change_once() {
     let diagnostics = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                FallibleWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
         >,
     >::issued(Endpoint(913));
     let recovery = Recovery::permanent(
@@ -9986,14 +9697,7 @@ async fn routed_preparation_failure_stops_the_complete_supervisor() {
     let diagnostics = EstablishedRecipient::<
         MessageProtocol<
             RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                FallibleWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
         >,
     >::issued(Endpoint(921));
     let recovery = Recovery::permanent(
@@ -10100,8 +9804,6 @@ async fn preparing_one_for_one() -> (
             SearchWorkshop,
             Infallible,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     RosterPreparation<SearchWorkshop>,
@@ -10122,16 +9824,7 @@ async fn preparing_one_for_one_with_recovery<Source>(
     recovery: Recovery<Source>,
 ) -> (
     Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Source,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
+        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Source, Infallible, Infallible>,
     >,
     RosterPreparation<Source>,
     CreationId,
@@ -10161,8 +9854,6 @@ async fn preparing_one_for_one_with_policies<Source, DiagnosticRoute>(
             Source,
             DiagnosticRoute,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     RosterPreparation<Source>,
@@ -10172,14 +9863,7 @@ async fn preparing_one_for_one_with_policies<Source, DiagnosticRoute>(
 where
     Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                Source,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
         > + Clone,
 {
     let (mut fixed, member) = ready_single_proxy_with_policies(
@@ -10229,22 +9913,13 @@ async fn delayed_schedule_with_policies<DiagnosticRoute>(
             SearchWorkshop,
             DiagnosticRoute,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     ScheduleAfter,
 )
 where
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchStartup,
-                SearchWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
         > + Clone,
 {
     let recovery = Recovery::permanent(
@@ -10600,10 +10275,10 @@ async fn ready_management_queries_return_the_stable_proxy_without_mutating_the_r
     let status = fixed
         .receive(
             RuntimeAddr(950),
-            FixedCommand::status(Recipient::global(RuntimeAddr(951))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(951))),
         )
         .unwrap_or_else(|_| panic!("a ready roster accepts a status query"));
-    let status = logical_reply(status.sends.status_replies.into_deliveries());
+    let status = exact_reply(status.sends.status_replies);
     let proxy = match status.members.as_slice() {
         [MemberStatus::Ready { proxy }] => proxy.clone(),
         _ => panic!("one ready role produces one ready status"),
@@ -10618,7 +10293,7 @@ async fn ready_management_queries_return_the_stable_proxy_without_mutating_the_r
             ),
         )
         .unwrap_or_else(|_| panic!("status leaves the ready roster unchanged"));
-    let capability = established_reply(capability.sends.capability_replies.into_deliveries());
+    let capability = exact_reply(capability.sends.capability_replies);
     match capability {
         CapabilityResult::Ready {
             role: SearchRole::Search,
@@ -10634,10 +10309,13 @@ async fn ready_management_queries_return_the_stable_proxy_without_mutating_the_r
     let unknown = fixed
         .receive(
             RuntimeAddr(954),
-            FixedCommand::capability(SearchRole::Index, Recipient::global(RuntimeAddr(955))),
+            FixedCommand::capability(
+                SearchRole::Index,
+                EstablishedRecipient::issued(Endpoint(955)),
+            ),
         )
         .unwrap_or_else(|_| panic!("an unknown role is a successful read-only query"));
-    let unknown = logical_reply(unknown.sends.capability_replies.into_deliveries());
+    let unknown = exact_reply(unknown.sends.capability_replies);
     assert!(matches!(
         unknown,
         CapabilityResult::UnknownRole {
@@ -10659,8 +10337,6 @@ fn pending_proxy_births_are_observable_as_creating_proxy() {
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("every initial worker prepares"))
     .initialize()
@@ -10672,10 +10348,10 @@ fn pending_proxy_births_are_observable_as_creating_proxy() {
     let status = fixed
         .receive(
             RuntimeAddr(956),
-            FixedCommand::status(Recipient::global(RuntimeAddr(957))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(957))),
         )
         .unwrap_or_else(|_| panic!("pending proxy births remain queryable"));
-    let status = logical_reply(status.sends.status_replies.into_deliveries());
+    let status = exact_reply(status.sends.status_replies);
     assert!(matches!(
         status.members.as_slice(),
         [
@@ -10688,10 +10364,13 @@ fn pending_proxy_births_are_observable_as_creating_proxy() {
     let capability = fixed
         .receive(
             RuntimeAddr(958),
-            FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(959))),
+            FixedCommand::capability(
+                SearchRole::Search,
+                EstablishedRecipient::issued(Endpoint(959)),
+            ),
         )
         .unwrap_or_else(|_| panic!("pending proxy capability remains queryable"));
-    let capability = logical_reply(capability.sends.capability_replies.into_deliveries());
+    let capability = exact_reply(capability.sends.capability_replies);
     assert!(matches!(
         capability,
         CapabilityResult::Unavailable {
@@ -10739,10 +10418,10 @@ async fn draining_management_queries_distinguish_retired_and_stopping_roles() {
     let status = fixed
         .receive(
             RuntimeAddr(961),
-            FixedCommand::status(Recipient::global(RuntimeAddr(962))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(962))),
         )
         .unwrap_or_else(|_| panic!("draining accepts status queries"));
-    let status = logical_reply(status.sends.status_replies.into_deliveries());
+    let status = exact_reply(status.sends.status_replies);
     assert!(matches!(
         status.members.as_slice(),
         [
@@ -10755,10 +10434,13 @@ async fn draining_management_queries_distinguish_retired_and_stopping_roles() {
     let capability = fixed
         .receive(
             RuntimeAddr(963),
-            FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(964))),
+            FixedCommand::capability(
+                SearchRole::Search,
+                EstablishedRecipient::issued(Endpoint(964)),
+            ),
         )
         .unwrap_or_else(|_| panic!("draining accepts capability queries"));
-    let capability = logical_reply(capability.sends.capability_replies.into_deliveries());
+    let capability = exact_reply(capability.sends.capability_replies);
     assert!(matches!(
         capability,
         CapabilityResult::Unavailable {
@@ -10774,10 +10456,10 @@ fn management_status_preserves_semantic_order_during_proxy_startup() {
     let status = fixed
         .receive(
             RuntimeAddr(970),
-            FixedCommand::status(Recipient::global(RuntimeAddr(971))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(971))),
         )
         .unwrap_or_else(|_| panic!("startup accepts status queries"));
-    let status = logical_reply(status.sends.status_replies.into_deliveries());
+    let status = exact_reply(status.sends.status_replies);
     assert!(matches!(
         status.members.as_slice(),
         [
@@ -10796,10 +10478,10 @@ async fn management_queries_project_coordinated_recovery_and_empty_roles() {
     let recovery_status = recovering
         .receive(
             RuntimeAddr(980),
-            FixedCommand::status(Recipient::global(RuntimeAddr(981))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(981))),
         )
         .unwrap_or_else(|_| panic!("coordinated recovery accepts status queries"));
-    let recovery_status = logical_reply(recovery_status.sends.status_replies.into_deliveries());
+    let recovery_status = exact_reply(recovery_status.sends.status_replies);
     assert!(matches!(
         recovery_status.members.as_slice(),
         [
@@ -10811,15 +10493,13 @@ async fn management_queries_project_coordinated_recovery_and_empty_roles() {
     let recovery_capability = recovering
         .receive(
             RuntimeAddr(982),
-            FixedCommand::capability(SearchRole::Index, Recipient::global(RuntimeAddr(983))),
+            FixedCommand::capability(
+                SearchRole::Index,
+                EstablishedRecipient::issued(Endpoint(983)),
+            ),
         )
         .unwrap_or_else(|_| panic!("coordinated recovery accepts capability queries"));
-    let recovery_capability = logical_reply(
-        recovery_capability
-            .sends
-            .capability_replies
-            .into_deliveries(),
-    );
+    let recovery_capability = exact_reply(recovery_capability.sends.capability_replies);
     assert!(matches!(
         recovery_capability,
         CapabilityResult::Unavailable {
@@ -10846,10 +10526,10 @@ async fn management_queries_project_coordinated_recovery_and_empty_roles() {
     let empty_status = empty
         .receive(
             RuntimeAddr(984),
-            FixedCommand::status(Recipient::global(RuntimeAddr(985))),
+            FixedCommand::status(EstablishedRecipient::issued(Endpoint(985))),
         )
         .unwrap_or_else(|_| panic!("an empty role remains queryable"));
-    let empty_status = logical_reply(empty_status.sends.status_replies.into_deliveries());
+    let empty_status = exact_reply(empty_status.sends.status_replies);
     assert!(matches!(
         empty_status.members.as_slice(),
         [MemberStatus::Empty]
@@ -10862,10 +10542,13 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
     let known = preparing
         .receive(
             RuntimeAddr(986),
-            FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(987))),
+            FixedCommand::capability(
+                SearchRole::Search,
+                EstablishedRecipient::issued(Endpoint(987)),
+            ),
         )
         .unwrap_or_else(|_| panic!("preparation recognizes its declared role"));
-    let known = logical_reply(known.sends.capability_replies.into_deliveries());
+    let known = exact_reply(known.sends.capability_replies);
     assert!(matches!(
         known,
         CapabilityResult::Unavailable {
@@ -10876,11 +10559,14 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
     let unknown = preparing
         .receive(
             RuntimeAddr(988),
-            FixedCommand::capability(SearchRole::Index, Recipient::global(RuntimeAddr(989))),
+            FixedCommand::capability(
+                SearchRole::Index,
+                EstablishedRecipient::issued(Endpoint(989)),
+            ),
         )
         .unwrap_or_else(|_| panic!("preparation answers the undeclared role query"));
     assert!(unknown.sends.diagnostics.is_empty());
-    let unknown = logical_reply(unknown.sends.capability_replies.into_deliveries());
+    let unknown = exact_reply(unknown.sends.capability_replies);
     assert!(matches!(
         unknown,
         CapabilityResult::UnknownRole {
@@ -10893,10 +10579,13 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
     let known = admitted
         .receive(
             RuntimeAddr(990),
-            FixedCommand::capability(SearchRole::Search, Recipient::global(RuntimeAddr(991))),
+            FixedCommand::capability(
+                SearchRole::Search,
+                EstablishedRecipient::issued(Endpoint(991)),
+            ),
         )
         .unwrap_or_else(|_| panic!("admitted recovery recognizes its declared role"));
-    let known = logical_reply(known.sends.capability_replies.into_deliveries());
+    let known = exact_reply(known.sends.capability_replies);
     assert!(matches!(
         known,
         CapabilityResult::Unavailable {
@@ -10907,11 +10596,14 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
     let unknown = admitted
         .receive(
             RuntimeAddr(992),
-            FixedCommand::capability(SearchRole::Index, Recipient::global(RuntimeAddr(993))),
+            FixedCommand::capability(
+                SearchRole::Index,
+                EstablishedRecipient::issued(Endpoint(993)),
+            ),
         )
         .unwrap_or_else(|_| panic!("admitted recovery answers the undeclared role query"));
     assert!(unknown.sends.diagnostics.is_empty());
-    let unknown = logical_reply(unknown.sends.capability_replies.into_deliveries());
+    let unknown = exact_reply(unknown.sends.capability_replies);
     assert!(matches!(
         unknown,
         CapabilityResult::UnknownRole {

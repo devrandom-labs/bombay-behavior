@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::composition::replies::ReplyRoutes;
-
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient,
     InterpreterFault, Protocol,
@@ -23,14 +21,8 @@ use crate::worker::PreparedWorker;
 use crate::worker::WorkerSource;
 
 /// One operational diagnostic emitted by a fixed supervisor.
-pub enum FixedDiagnostic<
-    Role,
-    Worker,
-    Plan,
-    Source,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
-> where
+pub enum FixedDiagnostic<Role, Worker, Plan, Source>
+where
     Role: Send + Sync,
     Worker: Behavior + Send,
     Plan: StartupPlan,
@@ -69,8 +61,6 @@ pub enum FixedDiagnostic<
             Plan,
             ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
             WorkerPreparation<Source, Role, Worker, Plan>,
-            StatusReplies,
-            CapabilityReplies,
         >,
     },
 }

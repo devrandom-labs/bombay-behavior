@@ -4,7 +4,7 @@ mod installed_control;
 
 use core::marker::PhantomData;
 
-use behavior_actors::{DeliveryRoute, ReplyDelivery, ReplyRoute};
+use behavior_actors::DeliveryRoute;
 use behavior_core::{
     Actions, Address, Behavior, BehaviorActed, BehaviorAddr, EndpointAddress, EstablishedRecipient,
     Never, NoBirths, Protocol, Recipient, User,
@@ -89,7 +89,7 @@ where
 }
 
 #[test]
-fn owner_scoped_delivery_preserves_logical_exact_and_mixed_capabilities() {
+fn owner_scoped_delivery_preserves_logical_and_exact_capabilities() {
     type Owner = Worker;
 
     let logical = deliver::<Owner, _>(Recipient::<Worker>::global(RuntimeAddr(7)), 1);
@@ -106,25 +106,4 @@ fn owner_scoped_delivery_preserves_logical_exact_and_mixed_capabilities() {
     );
     assert_eq!(exact.len(), 1);
     assert_eq!(exact[0].message, 2);
-
-    let mixed_logical = deliver::<Owner, _>(
-        ReplyRoute::<Worker>::logical(Recipient::global(RuntimeAddr(9))),
-        3,
-    );
-    let [ReplyDelivery::Logical(delivery)] = mixed_logical.as_slice() else {
-        panic!("the submitted logical capability remains logical")
-    };
-    assert_eq!(delivery.message, 3);
-
-    let mixed_exact = deliver::<Owner, _>(
-        ReplyRoute::<Worker>::established(EstablishedRecipient::issued(Endpoint {
-            id: 10,
-            protocol: PhantomData,
-        })),
-        4,
-    );
-    let [ReplyDelivery::Established(delivery)] = mixed_exact.as_slice() else {
-        panic!("the submitted exact capability remains exact")
-    };
-    assert_eq!(delivery.message, 4);
 }

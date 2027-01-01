@@ -88,33 +88,33 @@ impl Protocol for Target {
 fn assert_behavior<B: Behavior>() {}
 
 macro_rules! assert_both_routes {
-    ($reply:ty, $exact:ty, $mixed:ty) => {{
+    ($reply:ty, $exact:ty, $logical:ty) => {{
         fn assert_reply<P: Protocol<Addr = RuntimeAddr>>() {}
         assert_reply::<$reply>();
         assert_behavior::<$exact>();
-        assert_behavior::<$mixed>();
+        assert_behavior::<$logical>();
     }};
 }
 
 #[test]
-fn every_non_owning_customer_seam_accepts_exact_and_mixed_capabilities() {
+fn every_non_owning_customer_seam_accepts_exact_and_logical_capabilities() {
     type BreakerReply = MessageProtocol<RuntimeAddr, BreakerOutcome>;
     assert_both_routes!(
         BreakerReply,
         CircuitBreaker<RuntimeAddr, EstablishedRecipient<BreakerReply>>,
-        CircuitBreaker<RuntimeAddr, ReplyRoute<BreakerReply>>
+        CircuitBreaker<RuntimeAddr, Recipient<BreakerReply>>
     );
     assert_both_routes!(
         BreakerReply,
         PartitionedCircuitBreaker<u8, RuntimeAddr, EstablishedRecipient<BreakerReply>>,
-        PartitionedCircuitBreaker<u8, RuntimeAddr, ReplyRoute<BreakerReply>>
+        PartitionedCircuitBreaker<u8, RuntimeAddr, Recipient<BreakerReply>>
     );
 
     type RateReply = MessageProtocol<RuntimeAddr, RateLimiterOutcome<u8>>;
     assert_both_routes!(
         RateReply,
         RateLimiter<RuntimeAddr, u8, u8, Recipient<Target>, EstablishedRecipient<RateReply>>,
-        RateLimiter<RuntimeAddr, u8, u8, Recipient<Target>, ReplyRoute<RateReply>>
+        RateLimiter<RuntimeAddr, u8, u8, Recipient<Target>, Recipient<RateReply>>
     );
 
     type BatchSink = MessageProtocol<RuntimeAddr, Batch<u8, u8>>;
@@ -122,7 +122,7 @@ fn every_non_owning_customer_seam_accepts_exact_and_mixed_capabilities() {
     assert_both_routes!(
         BatchReply,
         Batcher<u8, u8, EstablishedRecipient<BatchSink>, EstablishedRecipient<BatchReply>>,
-        Batcher<u8, u8, ReplyRoute<BatchSink>, ReplyRoute<BatchReply>>
+        Batcher<u8, u8, Recipient<BatchSink>, Recipient<BatchReply>>
     );
 }
 
@@ -138,7 +138,7 @@ fn every_payload_and_membership_seam_accepts_exact_capabilities() {
     assert_both_routes!(
         FeedReply,
         PubSub<u8, Feed, EstablishedRecipient<FeedReply>>,
-        PubSub<u8, Feed, ReplyRoute<FeedReply>>
+        PubSub<u8, Feed, Recipient<FeedReply>>
     );
 }
 

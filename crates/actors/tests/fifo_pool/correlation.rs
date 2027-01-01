@@ -5,8 +5,8 @@ use std::convert::Infallible;
 
 use behavior::{
     ActionItemResult, ChildNamespaceExhausted, ChildReport, CreationSettlement,
-    EstablishedRecipient, ExactDeliveryReason, ItemSettlement, MessageProtocol, Never, Recipient,
-    SettledItem, Step,
+    EstablishedRecipient, ExactDeliveryReason, ItemSettlement, MessageProtocol, Never, SettledItem,
+    Step,
 };
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -20,8 +20,8 @@ use behavior_actors::worker::{
     OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, ChildStopped, EstablishedShutdownResolved, Exit, ObserveChild, ReplyDelivery,
-    ShutdownId, ShutdownRejection, TimerElapsed, TimerScheduled,
+    Activate as _, ChildStopped, EstablishedShutdownResolved, Exit, ObserveChild, ShutdownId,
+    ShutdownRejection, TimerElapsed, TimerScheduled,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,7 +51,6 @@ async fn creation_batch_requires_declared_worker_order() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -99,7 +98,6 @@ async fn creation_batch_requires_declared_worker_order() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -143,9 +141,10 @@ async fn completed_work_advances_and_wraps_worker_selection() {
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
-    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
-        RuntimeAddr(88),
-    );
+    let customer =
+        EstablishedRecipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::issued(
+            Endpoint(88),
+        );
 
     let submitted = pool
         .receive(
@@ -153,7 +152,7 @@ async fn completed_work_advances_and_wraps_worker_selection() {
             FifoCommand::submit(
                 SubmissionId::new(1),
                 11,
-                customer,
+                customer.clone(),
                 Admission::at(Instant::now()),
             ),
         )
@@ -188,7 +187,7 @@ async fn completed_work_advances_and_wraps_worker_selection() {
             FifoCommand::submit(
                 SubmissionId::new(2),
                 12,
-                customer,
+                customer.clone(),
                 Admission::at(Instant::now()),
             ),
         )
@@ -251,16 +250,17 @@ async fn public_fifo_values_reveal_their_domain_payloads() {
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
-    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
-        RuntimeAddr(88),
-    );
+    let customer =
+        EstablishedRecipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::issued(
+            Endpoint(88),
+        );
     let submitted = pool
         .receive(
             RuntimeAddr(7),
             FifoCommand::submit(
                 SubmissionId::new(9),
                 27,
-                customer,
+                customer.clone(),
                 Admission::at(Instant::now()),
             ),
         )
@@ -332,16 +332,13 @@ async fn public_fifo_values_reveal_their_domain_payloads() {
             ),
         )
         .unwrap_or_else(|error| panic!("unavailable FIFO submission failed: {error}"));
-    let outcome = match rejected
+    let outcome = rejected
         .sends
         .customer_outcomes
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("unavailable pool rejects the submission"))
-    {
-        ReplyDelivery::Logical(delivery) => delivery.message,
-        ReplyDelivery::Established(_) => panic!("the test customer route is logical"),
-    };
+        .message;
     assert_eq!(outcome.payload(), Some(&29));
 }
 
@@ -451,9 +448,10 @@ async fn quarantined_workers_accept_their_own_shutdown_receipts() {
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
-    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
-        RuntimeAddr(88),
-    );
+    let customer =
+        EstablishedRecipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::issued(
+            Endpoint(88),
+        );
     let submitted = pool
         .receive(
             RuntimeAddr(7),
@@ -584,7 +582,6 @@ fn pending_creation_drain_accepts_only_the_exact_worker_stop() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -655,7 +652,6 @@ fn creation_returned_during_drain_stops_the_uninitialized_worker() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -727,7 +723,6 @@ fn rejected_creation_during_drain_returns_the_activation_to_diagnostics() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -776,7 +771,6 @@ fn initialization_stop_must_name_its_exact_worker() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -840,7 +834,6 @@ fn initialization_stop_during_drain_must_name_its_exact_worker() {
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -962,9 +955,10 @@ async fn stopped_busy_worker_consumes_no_shutdown_identifier() {
         PoolRecovery::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
-    let customer = Recipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::global(
-        RuntimeAddr(88),
-    );
+    let customer =
+        EstablishedRecipient::<MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>>::issued(
+            Endpoint(88),
+        );
     let submitted = pool
         .receive(
             RuntimeAddr(7),
@@ -1029,7 +1023,6 @@ async fn non_source_diagnostic_returns_original_shared_role_and_reason() {
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("infallible worker declaration"));
     let initialized = pool

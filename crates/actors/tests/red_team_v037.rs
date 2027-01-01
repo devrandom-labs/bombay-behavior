@@ -55,7 +55,7 @@ use behavior_actors::{
     EstablishedShutdownResolved, Exit, FlushCause, ObservationAuthority, ObservePeer,
     OfferedPublication, PeerStopped, PruneReason, PubSub, PubSubEvent, PubSubLifecycle,
     PubSubLimit, PubSubLimits, PubSubMessage, PubSubOutcome, Publication, RateLimiter,
-    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy, ReplyDelivery,
+    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
     ScheduleAfterRejection, ShutdownId, ShutdownRejection, SlowSubscriber, Stash, StashRoute,
     StashStatus, StopOnShutdown, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
     UnlimitedStash, UnwatchPeer,
@@ -1983,12 +1983,8 @@ where
         }
 
         // 5. Binding replies
-        for reply in actions.sends.binding_replies.into_deliveries() {
-            let msg = match reply {
-                ReplyDelivery::Logical(d) => d.message,
-                ReplyDelivery::Established(d) => d.message,
-            };
-            self.binding_replies.push(msg);
+        for reply in actions.sends.binding_replies {
+            self.binding_replies.push(reply.message);
         }
 
         // 6. Worker assignments
@@ -2084,14 +2080,14 @@ where
     }
 
     fn unbind(&mut self, req_id: u64, key: Key, expected: BindingExpectation) {
-        let reply = ReplyRoute::logical(logical_recipient(501));
+        let reply = exact_recipient(501, 1);
         let cmd = KeyedCommand::unbind(BindingRequestId::new(req_id), key, expected, reply);
         let acted = self.pool.receive(SimAddr(1), cmd).expect("unbind");
         self.process_actions(acted);
     }
 
     fn rebalance(&mut self, req_id: u64, key: Key, expected: BindingExpectation, target: usize) {
-        let reply = ReplyRoute::logical(logical_recipient(501));
+        let reply = exact_recipient(501, 1);
         let cmd =
             KeyedCommand::rebalance(BindingRequestId::new(req_id), key, expected, target, reply);
         let acted = self.pool.receive(SimAddr(1), cmd).expect("rebalance");
@@ -2193,8 +2189,7 @@ where
     }
 }
 
-/// Sans-IO driver state paired with an inferred `Active<FifoPool<...>>` (since
-/// `ExactReplies` / `ReplyRoutes` are sealed internal marker types).
+/// Sans-IO driver state paired with an `Active<FifoPool<...>>`.
 struct FifoState<Job, Res> {
     now: Instant,
     next_endpoint_id: u64,
@@ -4060,7 +4055,7 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         7,
         BindingExpectation::Absent,
         0,
-        ReplyRoute::logical(logical_recipient(11)),
+        exact_recipient(11, 1),
     );
     let rebal_extracted = rebal_cmd.into_payload();
     assert_eq!(rebal_extracted, None);
@@ -4069,7 +4064,7 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         BindingRequestId::new(3),
         7,
         BindingExpectation::Absent,
-        ReplyRoute::logical(logical_recipient(11)),
+        exact_recipient(11, 1),
     );
     let unbind_extracted = unbind_cmd.into_payload();
     assert_eq!(unbind_extracted, None);

@@ -3,37 +3,27 @@
 use core::convert::Infallible;
 use std::time::Instant;
 
-use behavior_actors::composition::replies::MixedReplies;
+use behavior_actors::Active;
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
 use behavior_actors::supervisor::roster::{
     CapabilityResult, EstablishedRoster, FixedCommand, FixedSupervisor, Recovery,
 };
 use behavior_actors::worker::{ImmediateStartup, WorkerAttempt};
 use behavior_actors::worker::{PrepareWorkers, WorkerSource};
-use behavior_actors::{Active, ReplyDelivery};
 use behavior_core::{
-    ActionItemResult, Behavior, ChildReport, MessageProtocol, NoSends, Recipient, SettledItem, Step,
+    ActionItemResult, Behavior, ChildReport, EstablishedRecipient, MessageProtocol, NoSends,
+    SettledItem, Step,
 };
 
 use crate::fixed_supervisor::{Role, ready_supervisor};
-use crate::stable_proxy::{RuntimeAddress, Worker, worker_stopped};
+use crate::stable_proxy::{RuntimeAddress, Worker, WorkerEndpoint, worker_stopped};
 
 pub(crate) struct SearchRecovery<Source>
 where
     Source: WorkerSource<Role, Worker, ImmediateStartup>,
 {
-    pub(crate) supervisor: Active<
-        FixedSupervisor<
-            Role,
-            Worker,
-            ImmediateStartup,
-            Source,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    pub(crate) supervisor:
+        Active<FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible>>,
     pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
     pub(crate) proxy_id: behavior_core::CreationId,
     pub(crate) previous: WorkerAttempt,
@@ -94,16 +84,7 @@ where
 
 pub(crate) fn search_capability<Source>(
     supervisor: &mut Active<
-        FixedSupervisor<
-            Role,
-            Worker,
-            ImmediateStartup,
-            Source,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
+        FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible>,
     >,
 ) -> CapabilityResult<Role, Worker>
 where
@@ -114,9 +95,9 @@ where
             RuntimeAddress,
             FixedCommand::capability(
                 Role::Search,
-                Recipient::<MessageProtocol<RuntimeAddress, CapabilityResult<Role, Worker>>>::global(
-                    RuntimeAddress,
-                ),
+                EstablishedRecipient::<
+                    MessageProtocol<RuntimeAddress, CapabilityResult<Role, Worker>>,
+                >::issued(WorkerEndpoint),
             ),
         )
         .unwrap_or_else(|_| panic!("capability query observes the search service"));
@@ -150,14 +131,11 @@ where
     assert!(queried.sends.status_replies.as_slice().is_empty());
     assert!(queried.sends.diagnostics.is_empty());
     assert!(matches!(queried.become_, Step::Continue));
-    let reply = queried
+    queried
         .sends
         .capability_replies
-        .into_deliveries()
-        .pop()
-        .expect("one capability reply is emitted");
-    let ReplyDelivery::Logical(delivery) = reply else {
-        panic!("the logical capability recipient remains logical")
-    };
-    delivery.message
+        .into_iter()
+        .next()
+        .expect("one capability reply is emitted")
+        .message
 }

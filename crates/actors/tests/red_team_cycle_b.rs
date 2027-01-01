@@ -26,7 +26,6 @@ use behavior::{
     Offers, OffersSettled, Protocol, Recipient, ReplyRoute, ReportToParent, RoutedCreation,
     SettledItem, Step, Stopped, User, UserEvent,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{
@@ -72,7 +71,7 @@ use behavior_actors::{
     FlushCause, ObservationAuthority, ObservationRelationship, OfferedPublication, PeerStopped,
     ProbePhase, PubSub, PubSubEvent, PubSubLifecycle, PubSubLimit, PubSubLimits, PubSubMessage,
     PubSubOutcome, Publication, RateLimiter, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
-    ReplyDelivery, ScheduleAfter, ShutdownRequested, SlowSubscriber, StopOnShutdown, TimerElapsed,
+    ScheduleAfter, ShutdownRequested, SlowSubscriber, StopOnShutdown, TimerElapsed,
     TimerGeneration, TimerId, TimerScheduled,
 };
 use proptest::prelude::*;
@@ -301,14 +300,7 @@ type StagePreparationRequest =
     PrepareWorkers<StageWorkshop, StageRole, StageWorker, ImmediateStartup, StageRosterContext>;
 type StageDiagnosticProto = MessageProtocol<
     SimAddr,
-    FixedDiagnostic<
-        StageRole,
-        StageWorker,
-        ImmediateStartup,
-        StageWorkshop,
-        MixedReplies,
-        MixedReplies,
-    >,
+    FixedDiagnostic<StageRole, StageWorker, ImmediateStartup, StageWorkshop>,
 >;
 type StageLifecycleProto =
     MessageProtocol<SimAddr, FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>;
@@ -320,8 +312,6 @@ type TestFixedSupervisor = FixedSupervisor<
     StageWorkshop,
     Recipient<StageDiagnosticProto>,
     Recipient<StageLifecycleProto>,
-    MixedReplies,
-    MixedReplies,
 >;
 
 type TestFixedEvent = FixedSupervisorEvent<
@@ -330,8 +320,6 @@ type TestFixedEvent = FixedSupervisorEvent<
     ImmediateStartup,
     ActionItemResult<StagePreparationRequest>,
     WorkerPreparation<StageWorkshop, StageRole, StageWorker, ImmediateStartup>,
-    MixedReplies,
-    MixedReplies,
 >;
 
 #[derive(Clone, Copy)]
@@ -356,16 +344,7 @@ struct FixedClusterRig {
     status_snapshots: Vec<FixedSnapshot<StageWorker>>,
     capability_replies: Vec<CapabilityResult<StageRole, StageWorker>>,
     lifecycle_notices: Vec<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>,
-    diagnostics: Vec<
-        FixedDiagnostic<
-            StageRole,
-            StageWorker,
-            ImmediateStartup,
-            StageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    diagnostics: Vec<FixedDiagnostic<StageRole, StageWorker, ImmediateStartup, StageWorkshop>>,
     preparation_mode: PreparationMode,
     now: Instant,
     next_addr: u64,
@@ -385,14 +364,7 @@ impl FixedClusterRig {
         let lifecycle_to =
             logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(901);
         let diagnostic_to = logical_to::<
-            FixedDiagnostic<
-                StageRole,
-                StageWorker,
-                ImmediateStartup,
-                StageWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
+            FixedDiagnostic<StageRole, StageWorker, ImmediateStartup, StageWorkshop>,
         >(902);
         let built = roster_new(
             |_role: &StageRole| WorkerSubmission::immediate(StageWorker(0)),
@@ -406,8 +378,6 @@ impl FixedClusterRig {
             },
         )
         .publish_lifecycle(lifecycle_to)
-        .status_by_address()
-        .capabilities_by_address()
         .build()
         .unwrap_or_else(|_| panic!("initial roster builds"));
 
@@ -502,18 +472,12 @@ impl FixedClusterRig {
             inbox.push_back(FixedSupervisorEvent::ProxyCreationsSettled(settled));
         }
 
-        for status_delivery in actions.sends.status_replies.into_deliveries() {
-            match status_delivery {
-                ReplyDelivery::Logical(d) => self.status_snapshots.push(d.message),
-                ReplyDelivery::Established(d) => self.status_snapshots.push(d.message),
-            }
+        for status_delivery in actions.sends.status_replies {
+            self.status_snapshots.push(status_delivery.message)
         }
 
-        for cap_delivery in actions.sends.capability_replies.into_deliveries() {
-            match cap_delivery {
-                ReplyDelivery::Logical(d) => self.capability_replies.push(d.message),
-                ReplyDelivery::Established(d) => self.capability_replies.push(d.message),
-            }
+        for cap_delivery in actions.sends.capability_replies {
+            self.capability_replies.push(cap_delivery.message)
         }
 
         for lc in actions.sends.lifecycle {
@@ -788,7 +752,7 @@ impl FixedClusterRig {
     }
 
     fn query_snapshot(&mut self) -> FixedSnapshot<StageWorker> {
-        let reply_to = ReplyRoute::logical(logical_to::<FixedSnapshot<StageWorker>>(910));
+        let reply_to = exact_to::<FixedSnapshot<StageWorker>>(910, 1);
         let event = <TestFixedEvent as UserEvent>::user(SimAddr(1), FixedCommand::status(reply_to));
         let acted = self
             .supervisor
@@ -801,8 +765,7 @@ impl FixedClusterRig {
     }
 
     fn query_capability(&mut self, role: StageRole) -> CapabilityResult<StageRole, StageWorker> {
-        let reply_to =
-            ReplyRoute::logical(logical_to::<CapabilityResult<StageRole, StageWorker>>(911));
+        let reply_to = exact_to::<CapabilityResult<StageRole, StageWorker>>(911, 1);
         let event = <TestFixedEvent as UserEvent>::user(
             SimAddr(1),
             FixedCommand::capability(role, reply_to),
@@ -1055,7 +1018,6 @@ fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entr
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
@@ -1063,7 +1025,7 @@ fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entr
     let now = Instant::now();
 
     // 1. Start key "alpha" and bring its proxy + worker to Ready.
-    let start_reply = ReplyRoute::logical(logical_to(922));
+    let start_reply = exact_to(922, 1);
     let starting = supervisor
         .receive(
             SimAddr(1),
@@ -1173,15 +1135,12 @@ fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entr
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(923)),
+                reply_to: exact_to(923, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query succeeds"));
-    let deliveries = query_actions.sends.query_replies.into_deliveries();
-    let query_reply = match &deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let deliveries = query_actions.sends.query_replies;
+    let query_reply = &deliveries[0].message;
     let is_retired = matches!(query_reply, QueryReply::Unknown { key: "alpha" });
     assert!(
         is_retired,
@@ -1833,7 +1792,6 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
         Infallible,
         u64,
         u64,
-        MixedReplies,
         RetryOnInterruption,
     >;
     type RetryEvent = FifoEvent<
@@ -1846,7 +1804,6 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
             PrepareWorkers<PoolSimWorkshop, StageRole, PoolSimWorker, ImmediateStartup>,
         >,
         WorkerPreparation<PoolSimWorkshop, StageRole, PoolSimWorker, ImmediateStartup>,
-        MixedReplies,
     >;
 
     let origin = Instant::now();
@@ -1869,7 +1826,6 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("fifo pool builds"));
 
@@ -1966,11 +1922,8 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
                     }),
                 )));
             }
-            for cust in actions.sends.customer_outcomes.into_deliveries() {
-                match cust {
-                    ReplyDelivery::Logical(d) => customer_outcomes.push(d.message),
-                    ReplyDelivery::Established(d) => customer_outcomes.push(d.message),
-                }
+            for cust in actions.sends.customer_outcomes {
+                customer_outcomes.push(cust.message)
             }
         }
     };
@@ -1987,7 +1940,7 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
     assert_eq!(worker_by_addr.len(), 2);
 
     // 1. Submit job at `origin` -> assigned immediately (0ms queue dwell!) to Worker 1.
-    let customer_route = ReplyRoute::logical(logical_to::<FifoOutcome<StageRole, u64, u64>>(950));
+    let customer_route = exact_to::<FifoOutcome<StageRole, u64, u64>>(950, 1);
     let submit_cmd = FifoCommand::submit(
         SubmissionId::new(1),
         777_u64,
@@ -2705,11 +2658,8 @@ proptest! {
                     };
                     outcomes.push(msg);
                 }
-                for reply in actions.sends.binding_replies.into_deliveries() {
-                    match reply {
-                        ReplyDelivery::Logical(d) => binding_replies.push(d.message),
-                        ReplyDelivery::Established(d) => binding_replies.push(d.message),
-                    }
+                for reply in actions.sends.binding_replies {
+                    binding_replies.push(reply.message)
                 }
             }
         };
@@ -2731,7 +2681,7 @@ proptest! {
         let mut next_sub_id = 1_u64;
         let customer_to =
             ReplyRoute::logical(logical_to::<KeyedOutcome<u16, usize, AffinePayload, u64>>(961));
-        let binding_to = ReplyRoute::logical(logical_to::<BindingReply<SimAddr, u16, usize>>(962));
+        let binding_to = exact_to::<BindingReply<SimAddr, u16, usize>>(962, 1);
         let mut expected_role_by_sub: BTreeMap<u64, usize> = BTreeMap::new();
 
         for (step_idx, step) in steps.into_iter().enumerate() {
@@ -3980,7 +3930,6 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
@@ -3995,7 +3944,7 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(10)),
-                reply_to: ReplyRoute::logical(logical_to(932)),
+                reply_to: exact_to(932, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start 1 accepted"));
@@ -4079,15 +4028,12 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(20)),
-                reply_to: ReplyRoute::logical(logical_to(933)),
+                reply_to: exact_to(933, 1),
             },
         )
         .unwrap_or_else(|_| panic!("re-start of alpha accepted"));
-    let start_replies = s2.sends.start_replies.into_deliveries();
-    let start2_ok = match &start_replies[0] {
-        ReplyDelivery::Logical(d) => d.message.is_ok(),
-        ReplyDelivery::Established(d) => d.message.is_ok(),
-    };
+    let start_replies = s2.sends.start_replies;
+    let start2_ok = start_replies[0].message.is_ok();
     assert!(
         start2_ok,
         "re-starting alpha after ProxyStopped must succeed"
@@ -4177,15 +4123,12 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(934)),
+                reply_to: exact_to(934, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query alpha gen 2"));
-    let q_deliveries = q_act.sends.query_replies.into_deliveries();
-    let q_msg = match &q_deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let q_deliveries = q_act.sends.query_replies;
+    let q_msg = &q_deliveries[0].message;
     assert!(matches!(
         q_msg,
         QueryReply::Known {
@@ -4869,14 +4812,7 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
     let lifecycle_to =
         logical_to::<FixedLifecycle<StageRole, MsgStageWorker, ImmediateStartup>>(981);
     let diagnostic_to = logical_to::<
-        FixedDiagnostic<
-            StageRole,
-            MsgStageWorker,
-            ImmediateStartup,
-            MsgStageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
+        FixedDiagnostic<StageRole, MsgStageWorker, ImmediateStartup, MsgStageWorkshop>,
     >(982);
     let roles_abg = OrderedRoles::new(StageRole::Alpha, [StageRole::Beta, StageRole::Gamma])
         .expect("three roles");
@@ -4899,8 +4835,6 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
         },
     )
     .publish_lifecycle(lifecycle_to)
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("builds"));
 
@@ -5716,16 +5650,8 @@ fn red_witness_loop2_fixed_rest_for_one_independent_stop_during_preparing_worker
 fn red_witness_loop2_fixed_initial_stop_before_readiness_publication_while_source_busy() {
     let origin = Instant::now();
     let lifecycle_to = logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(985);
-    let diagnostic_to = logical_to::<
-        FixedDiagnostic<
-            StageRole,
-            StageWorker,
-            ImmediateStartup,
-            StageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >(986);
+    let diagnostic_to =
+        logical_to::<FixedDiagnostic<StageRole, StageWorker, ImmediateStartup, StageWorkshop>>(986);
     let sup_def = roster_new(
         |_role: &StageRole| WorkerSubmission::immediate(StageWorker(1)),
         OrderedRoles::new(StageRole::Alpha, [StageRole::Beta]).expect("two roles"),
@@ -5745,8 +5671,6 @@ fn red_witness_loop2_fixed_initial_stop_before_readiness_publication_while_sourc
         },
     )
     .publish_lifecycle(lifecycle_to)
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("builds"));
 
@@ -5995,7 +5919,6 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
@@ -6009,7 +5932,7 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(1)),
-                reply_to: ReplyRoute::logical(logical_to(942)),
+                reply_to: exact_to(942, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start accepted"));
@@ -6063,15 +5986,12 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(943)),
+                reply_to: exact_to(943, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query succeeds"));
-    let deliveries = query_actions.sends.query_replies.into_deliveries();
-    let query_reply = match &deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let deliveries = query_actions.sends.query_replies;
+    let query_reply = &deliveries[0].message;
     let is_retired = matches!(query_reply, QueryReply::Unknown { key: "alpha" });
     let wedged_retiring = matches!(
         query_reply,
@@ -6589,14 +6509,7 @@ impl FixedBfsExplorerRig {
                 let lifecycle_to =
                     logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(901);
                 let diagnostic_to = logical_to::<
-                    FixedDiagnostic<
-                        StageRole,
-                        StageWorker,
-                        ImmediateStartup,
-                        StageWorkshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
+                    FixedDiagnostic<StageRole, StageWorker, ImmediateStartup, StageWorkshop>,
                 >(902);
                 let built = roster_new(
                     |_role: &StageRole| WorkerSubmission::immediate(StageWorker(0)),
@@ -6610,8 +6523,6 @@ impl FixedBfsExplorerRig {
                     },
                 )
                 .publish_lifecycle(lifecycle_to)
-                .status_by_address()
-                .capabilities_by_address()
                 .build()
                 .unwrap_or_else(|_| panic!("initial roster builds"));
 
@@ -7198,10 +7109,8 @@ type BfsDynamicSupervisor = DynamicSupervisor<
     ImmediateStartup,
     Recipient<BfsDynamicLifecycleProto>,
     Recipient<BfsDynamicDiagnosticProto>,
-    MixedReplies,
 >;
-type BfsDynamicEvent =
-    DynamicSupervisorEvent<&'static str, StageWorker, ImmediateStartup, MixedReplies>;
+type BfsDynamicEvent = DynamicSupervisorEvent<&'static str, StageWorker, ImmediateStartup>;
 
 enum DynamicProxyCellState {
     Creating {
@@ -7290,7 +7199,6 @@ impl DynamicBfsRig {
                 lifecycle: lifecycle_to,
                 diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
             })
-            .replies_by_address()
             .initialize()
             .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
@@ -7514,7 +7422,7 @@ impl DynamicBfsRig {
                         DynamicCommand::Start {
                             key: "alpha",
                             submission: WorkerSubmission::immediate(StageWorker(label)),
-                            reply_to: ReplyRoute::logical(logical_to(942)),
+                            reply_to: exact_to(942, 1),
                         },
                     )
                     .unwrap_or_else(|_| panic!("Start command handled"));
@@ -7527,7 +7435,7 @@ impl DynamicBfsRig {
                         SimAddr(1),
                         DynamicCommand::Stop {
                             key: "alpha",
-                            reply_to: ReplyRoute::logical(logical_to(944)),
+                            reply_to: exact_to(944, 1),
                         },
                     )
                     .unwrap_or_else(|_| panic!("Stop command handled"));
@@ -7696,15 +7604,12 @@ impl DynamicBfsRig {
                 SimAddr(1),
                 DynamicCommand::Query {
                     key: "alpha",
-                    reply_to: ReplyRoute::logical(logical_to(945)),
+                    reply_to: exact_to(945, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("Query succeeds"));
-        let deliveries = acted.sends.query_replies.into_deliveries();
-        let msg = match &deliveries[0] {
-            ReplyDelivery::Logical(d) => &d.message,
-            ReplyDelivery::Established(d) => &d.message,
-        };
+        let deliveries = acted.sends.query_replies;
+        let msg = &deliveries[0].message;
         match msg {
             QueryReply::Unknown { .. } => CanonicalDynamicStatus::Unknown,
             QueryReply::Known { status, .. } => match status {
@@ -7955,7 +7860,6 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
@@ -7969,7 +7873,7 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(1)),
-                reply_to: ReplyRoute::logical(logical_to(952)),
+                reply_to: exact_to(952, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start alpha"));
@@ -7986,7 +7890,7 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             DynamicCommand::Start {
                 key: "beta",
                 submission: WorkerSubmission::immediate(StageWorker(2)),
-                reply_to: ReplyRoute::logical(logical_to(953)),
+                reply_to: exact_to(953, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start beta"));
@@ -8191,7 +8095,7 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(3)),
-                reply_to: ReplyRoute::logical(logical_to(954)),
+                reply_to: exact_to(954, 1),
             },
         )
         .unwrap_or_else(|_| panic!("s_a2"));
@@ -8204,16 +8108,15 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             DynamicCommand::Start {
                 key: "beta",
                 submission: WorkerSubmission::immediate(StageWorker(4)),
-                reply_to: ReplyRoute::logical(logical_to(955)),
+                reply_to: exact_to(955, 1),
             },
         )
         .unwrap_or_else(|_| panic!("s_b2"));
     let (pb2, _db2, kb2) = s_b2.creates.into_iter().next().expect("pb2").into_parts();
-    let b2_start_replies = s_b2.sends.start_replies.into_deliveries();
-    let b2_receipt = match b2_start_replies.into_iter().next().expect("b2 start reply") {
-        ReplyDelivery::Logical(d) => d.message.expect("b2 start accepted"),
-        ReplyDelivery::Established(d) => d.message.expect("b2 start accepted"),
-    };
+    let b2_start_replies = s_b2.sends.start_replies;
+    let b2_receipt = (b2_start_replies.into_iter().next().expect("b2 start reply"))
+        .message
+        .expect("b2 start accepted");
 
     let ea2 = supervisor
         .transition(DynamicSupervisorEvent::ProxyStopped(ChildStopped::new(
@@ -8239,15 +8142,12 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             SimAddr(1),
             DynamicCommand::Cancel {
                 authority: b2_receipt.cancel,
-                reply_to: ReplyRoute::logical(logical_to(956)),
+                reply_to: exact_to(956, 1),
             },
         )
         .unwrap_or_else(|_| panic!("cancel_b2"));
-    let cancel_replies = cancel_b2.sends.cancel_replies.into_deliveries();
-    let cancel_msg = match &cancel_replies[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let cancel_replies = cancel_b2.sends.cancel_replies;
+    let cancel_msg = &cancel_replies[0].message;
     assert!(matches!(cancel_msg, CancellationReceipt::Returned { .. }));
 
     let rej_a2 = supervisor
@@ -8413,16 +8313,8 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
     //    `pending.rejected() == true` -> MUST see `PeerConflict::Unrecoverable` and reject `Alpha`'s
     //    recovery with `FixedDiagnostic::UnexpectedInput` (leaving 0 new `worker_preparations`)!
     let lc_to = logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(991);
-    let diag_to = logical_to::<
-        FixedDiagnostic<
-            StageRole,
-            StageWorker,
-            ImmediateStartup,
-            StageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >(992);
+    let diag_to =
+        logical_to::<FixedDiagnostic<StageRole, StageWorker, ImmediateStartup, StageWorkshop>>(992);
     let sup_def = roster_new(
         |_role: &StageRole| WorkerSubmission::immediate(StageWorker(1)),
         OrderedRoles::new(StageRole::Alpha, [StageRole::Beta, StageRole::Gamma])
@@ -8436,8 +8328,6 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
         },
     )
     .publish_lifecycle(lc_to)
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("builds"));
 
@@ -8713,7 +8603,6 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"))
         .behavior
@@ -8729,7 +8618,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(1)),
-                reply_to: ReplyRoute::logical(logical_to(962)),
+                reply_to: exact_to(962, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start alpha"));
@@ -8769,7 +8658,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             SimAddr(1),
             DynamicCommand::Stop {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(963)),
+                reply_to: exact_to(963, 1),
             },
         )
         .unwrap_or_else(|_| panic!("Stop(\"alpha\") accepted -> Retiring(InterruptedStart)"));
@@ -8806,15 +8695,12 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(964)),
+                reply_to: exact_to(964, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query alpha"));
-    let q_deliveries = q_act.sends.query_replies.into_deliveries();
-    let q_msg = match &q_deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let q_deliveries = q_act.sends.query_replies;
+    let q_msg = &q_deliveries[0].message;
     let stop_retired = matches!(q_msg, QueryReply::Unknown { key: "alpha" });
 
     // Case B: `DynamicSupervisorEvent::Shutdown(ShutdownRequested)` (`SupervisorStart`) wedges
@@ -8826,7 +8712,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             DynamicCommand::Start {
                 key: "alpha",
                 submission: WorkerSubmission::immediate(StageWorker(2)),
-                reply_to: ReplyRoute::logical(logical_to(965)),
+                reply_to: exact_to(965, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start alpha 2"));
@@ -8914,7 +8800,6 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"))
         .behavior
@@ -9000,15 +8885,14 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Start {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(10)),
-                    reply_to: ReplyRoute::logical(logical_to(972)),
+                    reply_to: exact_to(972, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
-        let start_replies = started.sends.start_replies.into_deliveries();
-        let start_receipt = match start_replies.into_iter().next().expect("start reply") {
-            ReplyDelivery::Logical(d) => d.message.expect("start ok"),
-            ReplyDelivery::Established(d) => d.message.expect("start ok"),
-        };
+        let start_replies = started.sends.start_replies;
+        let start_receipt = (start_replies.into_iter().next().expect("start reply"))
+            .message
+            .expect("start ok");
         let (p_id, _p_def, p_kind) = started
             .creates
             .into_iter()
@@ -9050,15 +8934,12 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Cancel {
                     authority: start_receipt.cancel,
-                    reply_to: ReplyRoute::logical(logical_to(973)),
+                    reply_to: exact_to(973, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("cancel start accepted"));
-        let cancel_deliveries = cancelled.sends.cancel_replies.into_deliveries();
-        let cancel_reply = match &cancel_deliveries[0] {
-            ReplyDelivery::Logical(d) => &d.message,
-            ReplyDelivery::Established(d) => &d.message,
-        };
+        let cancel_deliveries = cancelled.sends.cancel_replies;
+        let cancel_reply = &cancel_deliveries[0].message;
         assert!(matches!(cancel_reply, CancellationReceipt::Pending { .. }));
         let op_shut = cancelled
             .sends
@@ -9109,7 +8990,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Start {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(11)),
-                    reply_to: ReplyRoute::logical(logical_to(974)),
+                    reply_to: exact_to(974, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
@@ -9158,15 +9039,14 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Replace {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(12)),
-                    reply_to: ReplyRoute::logical(logical_to(975)),
+                    reply_to: exact_to(975, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("replace accepted"));
-        let rep_deliveries = replaced.sends.replace_replies.into_deliveries();
-        let rep_receipt = match rep_deliveries.into_iter().next().expect("replace reply") {
-            ReplyDelivery::Logical(d) => d.message.expect("replace ok"),
-            ReplyDelivery::Established(d) => d.message.expect("replace ok"),
-        };
+        let rep_deliveries = replaced.sends.replace_replies;
+        let rep_receipt = (rep_deliveries.into_iter().next().expect("replace reply"))
+            .message
+            .expect("replace ok");
         let op_rep = replaced
             .sends
             .proxy_operations
@@ -9183,7 +9063,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Cancel {
                     authority: rep_receipt.cancel,
-                    reply_to: ReplyRoute::logical(logical_to(976)),
+                    reply_to: exact_to(976, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("cancel replace accepted"));
@@ -9235,15 +9115,14 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Start {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(20)),
-                    reply_to: ReplyRoute::logical(logical_to(977)),
+                    reply_to: exact_to(977, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
-        let start_replies = started.sends.start_replies.into_deliveries();
-        let start_receipt = match start_replies.into_iter().next().expect("start reply") {
-            ReplyDelivery::Logical(d) => d.message.expect("start ok"),
-            ReplyDelivery::Established(d) => d.message.expect("start ok"),
-        };
+        let start_replies = started.sends.start_replies;
+        let start_receipt = (start_replies.into_iter().next().expect("start reply"))
+            .message
+            .expect("start ok");
         let (p_id, p_def, p_kind) = started
             .creates
             .into_iter()
@@ -9288,7 +9167,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Cancel {
                     authority: start_receipt.cancel,
-                    reply_to: ReplyRoute::logical(logical_to(978)),
+                    reply_to: exact_to(978, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("cancel accepted"));
@@ -9334,15 +9213,12 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Query {
                     key: "alpha",
-                    reply_to: ReplyRoute::logical(logical_to(979)),
+                    reply_to: exact_to(979, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("query mid"));
-        let q_mid_deliveries = q_mid.sends.query_replies.into_deliveries();
-        let q_mid_msg = match &q_mid_deliveries[0] {
-            ReplyDelivery::Logical(d) => &d.message,
-            ReplyDelivery::Established(d) => &d.message,
-        };
+        let q_mid_deliveries = q_mid.sends.query_replies;
+        let q_mid_msg = &q_mid_deliveries[0].message;
         assert!(matches!(
             q_mid_msg,
             QueryReply::Known {
@@ -9392,7 +9268,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Start {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(30)),
-                    reply_to: ReplyRoute::logical(logical_to(980)),
+                    reply_to: exact_to(980, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
@@ -9441,7 +9317,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Replace {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(31)),
-                    reply_to: ReplyRoute::logical(logical_to(981)),
+                    reply_to: exact_to(981, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("replace accepted"));
@@ -9509,7 +9385,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Start {
                     key: "alpha",
                     submission: WorkerSubmission::immediate(StageWorker(40)),
-                    reply_to: ReplyRoute::logical(logical_to(982)),
+                    reply_to: exact_to(982, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start alpha"));
@@ -9557,7 +9433,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 DynamicCommand::Start {
                     key: "beta",
                     submission: WorkerSubmission::immediate(StageWorker(41)),
-                    reply_to: ReplyRoute::logical(logical_to(983)),
+                    reply_to: exact_to(983, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start beta"));
@@ -9595,7 +9471,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Stop {
                     key: "alpha",
-                    reply_to: ReplyRoute::logical(logical_to(984)),
+                    reply_to: exact_to(984, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("stop alpha"));

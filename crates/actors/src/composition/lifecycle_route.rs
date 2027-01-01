@@ -7,7 +7,7 @@ use behavior::{
     Recipient, SendEffects,
 };
 
-use super::{DeliveryRoute, ReplyDeliveries, ReplyRoute};
+use super::DeliveryRoute;
 
 mod sealed {
     pub trait LifecycleRoute<Message, A> {}
@@ -53,16 +53,6 @@ impl<P: Protocol<Addr: EndpointAddress>> LifecycleRoute<P::Msg, P::Addr>
     for EstablishedRecipient<P>
 {
     type Sends = Vec<EstablishedDelivery<P>>;
-
-    fn publish(self, message: P::Msg) -> Self::Sends {
-        DeliveryRoute::deliver(self, message)
-    }
-}
-
-impl<P: Protocol<Addr: EndpointAddress>> sealed::LifecycleRoute<P::Msg, P::Addr> for ReplyRoute<P> {}
-
-impl<P: Protocol<Addr: EndpointAddress>> LifecycleRoute<P::Msg, P::Addr> for ReplyRoute<P> {
-    type Sends = ReplyDeliveries<Delivery<P>, EstablishedDelivery<P>>;
 
     fn publish(self, message: P::Msg) -> Self::Sends {
         DeliveryRoute::deliver(self, message)

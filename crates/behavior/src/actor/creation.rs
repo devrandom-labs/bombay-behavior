@@ -8,8 +8,7 @@ use std::time::Instant;
 use super::addressing::{Address, EndpointAddress, EstablishedActor, EstablishedRecipient};
 use crate::next::Never;
 use crate::{
-    ActionItem, Actions, Behavior, BehaviorAddr, BehaviorBase, InterpretationProgress,
-    ItemSettlement, Protocol, SettledItem, finish_item, prepare_item,
+    Actions, Behavior, BehaviorAddr, BehaviorBase, ItemSettlement, OwnedItem, Protocol, SettledItem,
 };
 
 /// Correlation for one staged creation within a static child occurrence.
@@ -492,43 +491,12 @@ pub enum CreationRejection {
 #[error("the creator child namespace is exhausted")]
 pub struct ChildNamespaceExhausted;
 
-impl<A, New> ActionItem for Creations<CreateChild<A, New>>
+impl<A, New> OwnedItem for Creations<CreateChild<A, New>>
 where
     A: Address,
     A::Nonce: Send,
     New: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = Creations<RoutedCreation<A, New>>;
     type Rejection = ChildNamespaceExhausted;
     type Prerequisite = Never;
@@ -1096,83 +1064,20 @@ where
     }
 }
 
-impl<P, Occurrence> ActionItem for ChildDelivery<P, Occurrence>
+impl<P, Occurrence> OwnedItem for ChildDelivery<P, Occurrence>
 where
-    P: Protocol,
-    P::Msg: Send,
+    P: Protocol<Msg: Send>,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ChildDeliveryReason;
     type Prerequisite = CreationCorrelation<P, Occurrence>;
 }
 
-impl<Child, Source, Input, Occurrence> ActionItem for ChildInput<Child, Source, Input, Occurrence>
+impl<Child, Source, Input, Occurrence> OwnedItem for ChildInput<Child, Source, Input, Occurrence>
 where
     Child: Behavior,
     Input: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ChildInputReason;
     type Prerequisite = CreationCorrelation<Child::Protocol, Occurrence>;
@@ -2272,7 +2177,8 @@ impl<C> BirthMode for RetirementBirths<C> {
 mod tests {
     use super::*;
     use crate::{
-        Actions, BehaviorActed, ChildInputIngress, EventLayer, Interpretation, NoBirths, User,
+        ActionItem, Actions, BehaviorActed, ChildInputIngress, EventLayer, Interpretation,
+        InterpretationProgress, NoBirths, User,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

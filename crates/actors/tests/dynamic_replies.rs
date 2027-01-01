@@ -4,8 +4,7 @@ mod installed_control;
 
 use behavior::{
     Address, Behavior, BehaviorActed, EndpointAddress, EstablishedDelivery, EstablishedRecipient,
-    LogicalDeliveryProtocols, MessageProtocol, Never, NoBirthProtocols, Protocol, Recipient,
-    SendLayer,
+    LogicalDeliveryProtocols, MessageProtocol, Never, NoBirthProtocols, Protocol, SendLayer,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -14,7 +13,7 @@ use behavior_actors::supervisor::directory::{
     UnexpectedExit, WorkerChangeReceipt, WorkerChangeRejection,
 };
 use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
-use behavior_actors::{Activate, Deadline, OwnedTimerElapsed, ReceiveTimeout, ReplyDelivery};
+use behavior_actors::{Activate, Deadline, OwnedTimerElapsed, ReceiveTimeout};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,58 +179,6 @@ fn exact_replacement_refusal_returns_the_original_submission_and_key() {
     assert!(actions.sends.start_replies.as_slice().is_empty());
     assert!(actions.sends.stop_replies.as_slice().is_empty());
     assert!(actions.sends.query_replies.as_slice().is_empty());
-    assert!(actions.sends.cancel_replies.as_slice().is_empty());
-    assert!(actions.sends.lifecycle.is_empty());
-    assert!(actions.sends.diagnostics.is_empty());
-    assert!(actions.creates.is_empty());
-    assert!(matches!(actions.become_, behavior::Step::Continue));
-}
-
-#[test]
-fn explicit_logical_query_keeps_the_original_logical_destination() {
-    let lifecycle = EstablishedRecipient::<Lifecycle>::issued(DocumentEndpoint(41));
-    let mut directory = directory::new(directory::Config {
-        entries: EntryCapacity::new(1).expect("one retained document fits"),
-        startup: StartupLimit::new(1).expect("one document may start"),
-        exit: UnexpectedExit::KeepEmpty,
-        shutdown: ActorDrainPolicy::WaitForActorGraph,
-        lifecycle,
-        diagnostics: DiagnosticDisposition::terminate(),
-    })
-    .replies_by_address()
-    .initialize()
-    .unwrap_or_else(|_| panic!("directory initialization is pure"))
-    .behavior;
-    let key = Box::<str>::from("journal");
-    let original = key.as_ptr();
-    let recipient = Recipient::<Queries>::global(DocumentAddress(43));
-    let actions = directory
-        .receive(
-            DocumentAddress(47),
-            DynamicCommand::Query {
-                key,
-                reply_to: recipient.clone().into(),
-            },
-        )
-        .unwrap_or_else(|_| panic!("logical lookup retains the configured route"));
-
-    let [reply] = <[_; 1]>::try_from(actions.sends.query_replies.into_deliveries())
-        .unwrap_or_else(|_| panic!("exactly one logical reply was emitted"));
-    let ReplyDelivery::Logical(reply) = reply else {
-        panic!("logical opt-in does not rewrite the reply as an exact endpoint");
-    };
-    assert_eq!(reply.to, recipient);
-    let QueryReply::Unknown { key } = reply.message else {
-        panic!("no journal was installed");
-    };
-    assert_eq!(&*key, "journal");
-    assert_eq!(key.as_ptr(), original);
-    assert!(actions.sends.proxy_observations.is_empty());
-    assert!(actions.sends.proxy_operations.is_empty());
-    assert!(actions.sends.shutdown_schedules.is_empty());
-    assert!(actions.sends.start_replies.as_slice().is_empty());
-    assert!(actions.sends.replace_replies.as_slice().is_empty());
-    assert!(actions.sends.stop_replies.as_slice().is_empty());
     assert!(actions.sends.cancel_replies.as_slice().is_empty());
     assert!(actions.sends.lifecycle.is_empty());
     assert!(actions.sends.diagnostics.is_empty());

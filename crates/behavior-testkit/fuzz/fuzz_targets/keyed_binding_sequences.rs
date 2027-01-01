@@ -18,11 +18,11 @@ use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
 };
 use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
-use behavior_actors::{Activate, Active, ReplyDelivery, StopOnShutdown};
+use behavior_actors::{Activate, Active, StopOnShutdown};
 use behavior_core::{
-    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, Creations, Delivery,
-    EndpointAddress, EstablishedDelivery, InterpreterRequests, MessageProtocol, Never, NoBirths,
-    Protocol, Recipient, ReportToParent, User,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, Creations,
+    EndpointAddress, EstablishedDelivery, EstablishedRecipient, InterpreterRequests,
+    MessageProtocol, Never, NoBirths, Protocol, ReportToParent, User,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -34,7 +34,7 @@ impl Address for RuntimeAddress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WorkerEndpoint;
+struct WorkerEndpoint(u64);
 
 impl EndpointAddress for RuntimeAddress {
     type Established<P>
@@ -57,12 +57,11 @@ impl EndpointAddress for RuntimeAddress {
         installed.endpoint().clone()
     }
 
-    fn address<P>(_: &WorkerEndpoint) -> Self
+    fn address<P>(endpoint: &WorkerEndpoint) -> Self
     where
         P: Protocol<Addr = Self>,
     {
-        // Every endpoint of this fixture belongs to one actor.
-        RuntimeAddress(0)
+        RuntimeAddress(endpoint.0)
     }
 }
 
@@ -91,11 +90,8 @@ type BindingPool = Active<
         FailOnInterruption,
     >,
 >;
-type BindingReplyDelivery = ReplyDelivery<
-    Delivery<MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>>,
-    EstablishedDelivery<
-        MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>,
-    >,
+type BindingReplyDelivery = EstablishedDelivery<
+    MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>,
 >;
 
 impl Protocol for SearchWorker {
@@ -207,20 +203,20 @@ impl Scenario {
                     Account(2),
                     BindingExpectation::Absent,
                     Role::Primary,
-                    Recipient::<
+                    EstablishedRecipient::<
                         MessageProtocol<
                             RuntimeAddress,
                             BindingReply<RuntimeAddress, Account, Role>,
                         >,
-                    >::global(RuntimeAddress(89)),
+                    >::issued(WorkerEndpoint(89)),
                 ),
             )
             .unwrap_or_else(|_| panic!("foreign pool accepts one binding"))
             .sends
             .binding_replies
-            .into_deliveries()
-            .pop()
-            .map(logical_reply)
+            .into_iter()
+            .next()
+            .map(exact_reply)
             .map(|reply| match reply {
                 BindingReply::Bound { current, .. } => current.generation().clone(),
                 _ => panic!("foreign absent key becomes bound"),
@@ -242,9 +238,9 @@ impl Scenario {
     }
 
     fn apply(mut self, input: Input) -> Self {
-        let route = Recipient::<
+        let route = EstablishedRecipient::<
             MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>,
-        >::global(RuntimeAddress(89));
+        >::issued(WorkerEndpoint(89));
         let expectation = match input {
             Input::ForeignExpectation => BindingExpectation::Exact(self.foreign.clone()),
             Input::StaleExpectation => self
@@ -284,9 +280,9 @@ impl Scenario {
         let reply = acted
             .sends
             .binding_replies
-            .into_deliveries()
-            .pop()
-            .map(logical_reply)
+            .into_iter()
+            .next()
+            .map(exact_reply)
             .expect("one command emits one binding reply");
         self.accept(reply);
         self
@@ -360,14 +356,9 @@ impl Scenario {
     }
 }
 
-fn logical_reply(reply: BindingReplyDelivery) -> BindingReply<RuntimeAddress, Account, Role> {
-    match reply {
-        ReplyDelivery::Logical(delivery) => {
-            assert_eq!(delivery.to.address(), RuntimeAddress(89));
-            delivery.message
-        }
-        ReplyDelivery::Established(_) => panic!("management route changed"),
-    }
+fn exact_reply(delivery: BindingReplyDelivery) -> BindingReply<RuntimeAddress, Account, Role> {
+    assert_eq!(delivery.to.address(), RuntimeAddress(89));
+    delivery.message
 }
 
 fn exercise(bytes: &[u8]) {

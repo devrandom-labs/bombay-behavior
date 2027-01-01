@@ -1,7 +1,5 @@
 //! Fixed-roster proxy ownership during initialization.
 
-use crate::composition::replies::ReplyRoutes;
-
 mod outcome;
 mod start;
 mod stop;
@@ -125,12 +123,7 @@ where
         Self::New(members)
     }
 
-    pub(super) fn begin<
-        PreparationStart,
-        PreparationReturn,
-        StatusReplies: ReplyRoutes,
-        CapabilityReplies: ReplyRoutes,
-    >(
+    pub(super) fn begin<PreparationStart, PreparationReturn>(
         self,
         creations: &mut CreationSequence,
     ) -> Result<
@@ -141,15 +134,7 @@ where
         ),
         (
             Self,
-            FixedSupervisorError<
-                Role,
-                Worker,
-                Plan,
-                PreparationStart,
-                PreparationReturn,
-                StatusReplies,
-                CapabilityReplies,
-            >,
+            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
         ),
     > {
         let count = match &self {

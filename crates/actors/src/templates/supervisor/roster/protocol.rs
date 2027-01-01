@@ -1,7 +1,5 @@
 //! FixedSupervisor commands and read-only replies.
 
-use crate::composition::replies::ReplyRoutes;
-
 use behavior::{Address, EndpointAddress, EstablishedRecipient, MessageProtocol, Protocol};
 
 /// Read-only phase of one fixed roster member.
@@ -109,7 +107,7 @@ where
 ///
 /// A recipient for another reply protocol cannot be substituted:
 ///
-/// ```compile_fail,E0277
+/// ```compile_fail,E0308
 /// #[derive(Clone, Copy, Eq, PartialEq)]
 /// struct RuntimeAddress;
 /// impl behavior::Address for RuntimeAddress { type Nonce = u64; }
@@ -139,60 +137,53 @@ where
 ///     type Addr = RuntimeAddress;
 ///     type Msg = u8;
 /// }
-/// let wrong = behavior::Recipient::<
+/// let wrong = behavior::EstablishedRecipient::<
 ///     behavior::MessageProtocol<RuntimeAddress, u8>
-/// >::global(RuntimeAddress);
-/// let _: behavior_actors::supervisor::roster::FixedCommand<RuntimeAddress, u16, Service, behavior_actors::composition::replies::MixedReplies, behavior_actors::composition::replies::ExactReplies> =
+/// >::issued(Endpoint);
+/// let _: behavior_actors::supervisor::roster::FixedCommand<RuntimeAddress, u16, Service> =
 ///     behavior_actors::supervisor::roster::FixedCommand::status(wrong);
 /// ```
-pub enum FixedCommand<A, Role, Service, StatusReplies: ReplyRoutes, CapabilityReplies: ReplyRoutes>
+pub enum FixedCommand<A, Role, Service>
 where
     A: Address + EndpointAddress,
     Service: Protocol<Addr = A>,
 {
     /// Query every member status in declaration order.
     Status {
-        /// Temporary logical or exact status recipient.
-        reply_to: StatusReplies::Route<MessageProtocol<A, FixedSnapshot<Service>>>,
+        /// Temporary exact status recipient.
+        reply_to: EstablishedRecipient<MessageProtocol<A, FixedSnapshot<Service>>>,
     },
     /// Query the stable service capability for one semantic role.
     Capability {
         /// Submitted role value, returned in every capability result.
         role: Role,
-        /// Temporary logical or exact capability-result recipient.
-        reply_to: CapabilityReplies::Route<MessageProtocol<A, CapabilityResult<Role, Service>>>,
+        /// Temporary exact capability-result recipient.
+        reply_to: EstablishedRecipient<MessageProtocol<A, CapabilityResult<Role, Service>>>,
     },
     /// Close recovery admission and retire the complete owned actor graph.
     Shutdown,
 }
 
-impl<A, Role, Service, StatusReplies: ReplyRoutes, CapabilityReplies: ReplyRoutes>
-    FixedCommand<A, Role, Service, StatusReplies, CapabilityReplies>
+impl<A, Role, Service> FixedCommand<A, Role, Service>
 where
     A: Address + EndpointAddress,
     Service: Protocol<Addr = A>,
 {
     /// Construct a declaration-ordered status query.
     #[must_use]
-    pub fn status<Route>(reply_to: Route) -> Self
-    where
-        Route: Into<StatusReplies::Route<MessageProtocol<A, FixedSnapshot<Service>>>>,
-    {
-        Self::Status {
-            reply_to: reply_to.into(),
-        }
+    pub const fn status(
+        reply_to: EstablishedRecipient<MessageProtocol<A, FixedSnapshot<Service>>>,
+    ) -> Self {
+        Self::Status { reply_to }
     }
 
     /// Construct one semantic-role capability query.
     #[must_use]
-    pub fn capability<Route>(role: Role, reply_to: Route) -> Self
-    where
-        Route: Into<CapabilityReplies::Route<MessageProtocol<A, CapabilityResult<Role, Service>>>>,
-    {
-        Self::Capability {
-            role,
-            reply_to: reply_to.into(),
-        }
+    pub const fn capability(
+        role: Role,
+        reply_to: EstablishedRecipient<MessageProtocol<A, CapabilityResult<Role, Service>>>,
+    ) -> Self {
+        Self::Capability { role, reply_to }
     }
 
     /// Construct shutdown without a reply placeholder.

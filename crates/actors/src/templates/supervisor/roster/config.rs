@@ -1,9 +1,6 @@
 //! Complete construction inputs and rejection for an ordered supervisor roster.
 
 use core::convert::Infallible;
-use core::marker::PhantomData;
-
-use crate::composition::replies::{ExactReplies, MixedReplies, ReplyRoutes};
 
 use behavior::{
     Behavior, BehaviorAddr, CreationSequence, EndpointAddress, EstablishedRecipient, Never,
@@ -81,20 +78,11 @@ impl DeferredRecovery for Never {}
 ///
 /// `Factory` supplies the initial workers: the worker function given to
 /// [`new`], or the worker source given to [`deferred`].
-pub struct FixedBuilder<
-    Factory,
-    Role,
-    Source,
-    DiagnosticRoute,
-    LifecycleRoute,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
-> {
+pub struct FixedBuilder<Factory, Role, Source, DiagnosticRoute, LifecycleRoute> {
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute>,
     lifecycle: Option<LifecycleRoute>,
-    replies: PhantomData<fn() -> (StatusReplies, CapabilityReplies)>,
 }
 
 /// Complete construction custody returned when one worker cannot be prepared.
@@ -107,8 +95,6 @@ pub struct FixedConstructionRejected<
     Source,
     DiagnosticRoute,
     LifecycleRoute,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
 > {
     /// Complete initial-worker rejection.
     pub workers: InitialWorkerRejection<Factory, Role, Worker, Plan, Rejection>,
@@ -116,7 +102,6 @@ pub struct FixedConstructionRejected<
     pub config: Config<Source, DiagnosticRoute>,
     /// Optional lifecycle route; absence means autonomous operation.
     pub lifecycle: Option<LifecycleRoute>,
-    replies: PhantomData<fn() -> (StatusReplies, CapabilityReplies)>,
 }
 
 /// Begin a fixed supervisor whose initial workers are prepared before it exists.
@@ -128,7 +113,7 @@ pub fn new<Factory, Role, Source, DiagnosticRoute, Preparation>(
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute>,
-) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible, ExactReplies, ExactReplies>
+) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible>
 where
     Factory: FnMut(&Role) -> Preparation,
 {
@@ -137,7 +122,6 @@ where
         roles,
         config,
         lifecycle: None,
-        replies: PhantomData,
     }
 }
 
@@ -169,7 +153,7 @@ pub fn deferred<Source, Role, Recurrent, DiagnosticRoute>(
     source: Source,
     roles: OrderedRoles<Role>,
     config: Config<Recurrent, DiagnosticRoute>,
-) -> FixedBuilder<Source, Role, Recurrent, DiagnosticRoute, Infallible, ExactReplies, ExactReplies>
+) -> FixedBuilder<Source, Role, Recurrent, DiagnosticRoute, Infallible>
 where
     Recurrent: DeferredRecovery,
 {
@@ -178,63 +162,29 @@ where
         roles,
         config,
         lifecycle: None,
-        replies: PhantomData,
     }
 }
 
-impl<
-    Factory,
-    Role,
-    Source,
-    DiagnosticRoute,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
->
-    FixedBuilder<
-        Factory,
-        Role,
-        Source,
-        DiagnosticRoute,
-        Infallible,
-        StatusReplies,
-        CapabilityReplies,
-    >
+impl<Factory, Role, Source, DiagnosticRoute>
+    FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible>
 {
     /// Publish lifecycle events through one typed route.
     #[must_use]
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Route, StatusReplies, CapabilityReplies>
-    {
+    ) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Route> {
         FixedBuilder {
             factory: self.factory,
             roles: self.roles,
             config: self.config,
             lifecycle: Some(route),
-            replies: PhantomData,
         }
     }
 }
 
-impl<
-    Factory,
-    Role,
-    Source,
-    DiagnosticRoute,
-    LifecycleRoute,
-    StatusReplies: ReplyRoutes,
-    CapabilityReplies: ReplyRoutes,
->
-    FixedBuilder<
-        Factory,
-        Role,
-        Source,
-        DiagnosticRoute,
-        LifecycleRoute,
-        StatusReplies,
-        CapabilityReplies,
-    >
+impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
+    FixedBuilder<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
 {
     /// Prepare every initial worker in declaration order or return all custody.
     /// The factory returns `WorkerSubmission` directly when preparation cannot
@@ -243,16 +193,7 @@ impl<
     pub fn build<Worker, Plan, Preparation>(
         self,
     ) -> Result<
-        FixedSupervisor<
-            Role,
-            Worker,
-            Plan,
-            Source,
-            DiagnosticRoute,
-            LifecycleRoute,
-            StatusReplies,
-            CapabilityReplies,
-        >,
+        FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>,
         FixedConstructionRejected<
             Factory,
             Role,
@@ -262,8 +203,6 @@ impl<
             Source,
             DiagnosticRoute,
             LifecycleRoute,
-            StatusReplies,
-            CapabilityReplies,
         >,
     >
     where
@@ -282,7 +221,6 @@ impl<
             roles,
             config,
             lifecycle,
-            replies,
         } = self;
         let prepared = match prepare_initial_workers(factory, roles) {
             Ok(prepared) => prepared,
@@ -291,7 +229,6 @@ impl<
                     workers,
                     config,
                     lifecycle,
-                    replies,
                 });
             }
         };
@@ -311,7 +248,6 @@ impl<
             actor_drain,
             diagnostics,
             lifecycle,
-            replies,
         })
     }
 
@@ -321,16 +257,7 @@ impl<
     #[must_use]
     pub fn build_deferred<Worker, Plan>(
         self,
-    ) -> FixedSupervisor<
-        Role,
-        Worker,
-        Plan,
-        Factory,
-        DiagnosticRoute,
-        LifecycleRoute,
-        StatusReplies,
-        CapabilityReplies,
-    >
+    ) -> FixedSupervisor<Role, Worker, Plan, Factory, DiagnosticRoute, LifecycleRoute>
     where
         Factory: WorkerSource<Role, Worker, Plan>,
         Source: DeferredRecovery,
@@ -350,77 +277,6 @@ impl<
             actor_drain: self.config.shutdown,
             diagnostics: self.config.diagnostics,
             lifecycle: self.lifecycle,
-            replies: self.replies,
-        }
-    }
-}
-
-impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, CapabilityReplies: ReplyRoutes>
-    FixedBuilder<
-        Factory,
-        Role,
-        Source,
-        DiagnosticRoute,
-        LifecycleRoute,
-        ExactReplies,
-        CapabilityReplies,
-    >
-{
-    /// Allow actor addresses as well as direct recipients for status replies.
-    /// Address delivery requires the interpreter to host this reply protocol.
-    #[must_use]
-    pub fn status_by_address(
-        self,
-    ) -> FixedBuilder<
-        Factory,
-        Role,
-        Source,
-        DiagnosticRoute,
-        LifecycleRoute,
-        MixedReplies,
-        CapabilityReplies,
-    > {
-        FixedBuilder {
-            factory: self.factory,
-            roles: self.roles,
-            config: self.config,
-            lifecycle: self.lifecycle,
-            replies: PhantomData,
-        }
-    }
-}
-
-impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, StatusReplies: ReplyRoutes>
-    FixedBuilder<
-        Factory,
-        Role,
-        Source,
-        DiagnosticRoute,
-        LifecycleRoute,
-        StatusReplies,
-        ExactReplies,
-    >
-{
-    /// Allow actor addresses as well as direct recipients for capability replies.
-    /// Address delivery requires the interpreter to host this reply protocol.
-    #[must_use]
-    pub fn capabilities_by_address(
-        self,
-    ) -> FixedBuilder<
-        Factory,
-        Role,
-        Source,
-        DiagnosticRoute,
-        LifecycleRoute,
-        StatusReplies,
-        MixedReplies,
-    > {
-        FixedBuilder {
-            factory: self.factory,
-            roles: self.roles,
-            config: self.config,
-            lifecycle: self.lifecycle,
-            replies: PhantomData,
         }
     }
 }

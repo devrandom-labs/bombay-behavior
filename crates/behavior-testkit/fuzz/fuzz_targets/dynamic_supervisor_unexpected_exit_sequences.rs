@@ -13,10 +13,10 @@ use behavior_actors::supervisor::directory::{
     EntryRetirement, StartRejection, UnexpectedExit, WorkerChangeRejection,
 };
 use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
-use behavior_actors::{Activate as _, ChildStopped, Exit, ReplyDelivery, ReplyRoute};
+use behavior_actors::{Activate as _, ChildStopped, Exit};
 use behavior_core::{
     ChildCreationOutcome, ChildReport, CreationSettlement, CreationsSettled, EstablishedActor,
-    ItemSettlement, MessageProtocol, Recipient, SettledItem, Step,
+    EstablishedRecipient, ItemSettlement, MessageProtocol, Recipient, SettledItem, Step,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -70,7 +70,6 @@ fuzz_target!(|input: &[u8]| {
             lifecycle: lifecycle,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"));
         let mut supervisor = initialized.behavior;
@@ -81,22 +80,20 @@ fuzz_target!(|input: &[u8]| {
                 DynamicCommand::Start {
                     key: ServiceKey::Primary,
                     submission: WorkerSubmission::immediate(Worker::new(byte)),
-                    reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                    reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
             .unwrap_or_else(|_| panic!("the primary service is admitted"));
         let authority = match starting
             .sends
             .start_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("accepted start returns one reply")
+            .message
         {
-            ReplyDelivery::Logical(delivery) => match delivery.message {
-                Ok(receipt) => receipt.cancel,
-                Err(_) => panic!("the primary service is accepted"),
-            },
-            ReplyDelivery::Established(_) => panic!("logical start route remains logical"),
+            Ok(receipt) => receipt.cancel,
+            Err(_) => panic!("the primary service is accepted"),
         };
         let created = starting
             .creates
@@ -207,26 +204,24 @@ fuzz_target!(|input: &[u8]| {
                 DynamicCommand::Start {
                     key: ServiceKey::CapacityProbe,
                     submission: WorkerSubmission::immediate(Worker::new(byte.wrapping_add(1))),
-                    reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                    reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
             .unwrap_or_else(|_| panic!("capacity probing is total"));
         let returned = match capacity_probe
             .sends
             .start_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("the capacity probe receives one reply")
+            .message
         {
-            ReplyDelivery::Logical(delivery) => match delivery.message {
-                Err(WorkerChangeRejection {
-                    key: ServiceKey::CapacityProbe,
-                    submission,
-                    reason: StartRejection::AtCapacity,
-                }) => submission,
-                Ok(_) | Err(_) => panic!("both policies retain their entry at capacity"),
-            },
-            ReplyDelivery::Established(_) => panic!("logical start route remains logical"),
+            Err(WorkerChangeRejection {
+                key: ServiceKey::CapacityProbe,
+                submission,
+                reason: StartRejection::AtCapacity,
+            }) => submission,
+            Ok(_) | Err(_) => panic!("both policies retain their entry at capacity"),
         };
         assert_eq!(
             returned,
@@ -242,17 +237,16 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Query {
                             key: ServiceKey::Primary,
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("the retained service is queryable"));
                 assert!(matches!(
-                    &queried.sends.query_replies.as_slice()[0],
-                    ReplyDelivery::Logical(delivery)
-                        if matches!(delivery.message, behavior_actors::supervisor::directory::QueryReply::Known {
-                            status: DynamicStatus::Empty,
-                            ..
-                        })
+                    queried.sends.query_replies[0].message,
+                    behavior_actors::supervisor::directory::QueryReply::Known {
+                        status: DynamicStatus::Empty,
+                        ..
+                    }
                 ));
 
                 let duplicate = supervisor
@@ -339,24 +333,20 @@ fuzz_target!(|input: &[u8]| {
                             submission: WorkerSubmission::immediate(Worker::new(
                                 byte.wrapping_add(2),
                             )),
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("retirement releases entry capacity"));
                 let _current_authority = match restarted
                     .sends
                     .start_replies
-                    .into_deliveries()
-                    .pop()
+                    .into_iter()
+                    .next()
                     .expect("the fresh start receives one reply")
+                    .message
                 {
-                    ReplyDelivery::Logical(delivery) => match delivery.message {
-                        Ok(receipt) => receipt.cancel,
-                        Err(_) => panic!("the removed key accepts a fresh start"),
-                    },
-                    ReplyDelivery::Established(_) => {
-                        panic!("logical start route remains logical")
-                    }
+                    Ok(receipt) => receipt.cancel,
+                    Err(_) => panic!("the removed key accepts a fresh start"),
                 };
                 assert_eq!(restarted.creates.len(), 1);
 
@@ -365,24 +355,20 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Cancel {
                             authority,
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("old cancellation authority is returned"));
                 let _old_authority = match stale
                     .sends
                     .cancel_replies
-                    .into_deliveries()
-                    .pop()
+                    .into_iter()
+                    .next()
                     .expect("old authority receives one reply")
+                    .message
                 {
-                    ReplyDelivery::Logical(delivery) => match delivery.message {
-                        CancellationReceipt::Stale { authority } => authority,
-                        _ => panic!("same-key reuse cannot revive old authority"),
-                    },
-                    ReplyDelivery::Established(_) => {
-                        panic!("logical cancel route remains logical")
-                    }
+                    CancellationReceipt::Stale { authority } => authority,
+                    _ => panic!("same-key reuse cannot revive old authority"),
                 };
 
                 let old_worker = supervisor
@@ -408,17 +394,16 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Query {
                             key: ServiceKey::Primary,
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("the fresh service remains queryable"));
                 assert!(matches!(
-                    &queried.sends.query_replies.as_slice()[0],
-                    ReplyDelivery::Logical(delivery)
-                        if matches!(delivery.message, behavior_actors::supervisor::directory::QueryReply::Known {
-                            status: DynamicStatus::CreatingProxy,
-                            ..
-                        })
+                    queried.sends.query_replies[0].message,
+                    behavior_actors::supervisor::directory::QueryReply::Known {
+                        status: DynamicStatus::CreatingProxy,
+                        ..
+                    }
                 ));
             }
         }

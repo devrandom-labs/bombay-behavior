@@ -13,17 +13,17 @@ use behavior_actors::supervisor::directory::{
     UnexpectedExit, WorkerChange, WorkerChangeInterruption,
 };
 use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
-use behavior_actors::{
-    Activate as _, ChildStopped, Exit, ReplyDelivery, ReplyRoute, ShutdownRequested,
-};
-use behavior_core::{MessageProtocol, Recipient, Step};
+use behavior_actors::{Activate as _, ChildStopped, Exit, ShutdownRequested};
+use behavior_core::{EstablishedRecipient, MessageProtocol, Recipient, Step};
 use libfuzzer_sys::fuzz_target;
 
 mod dynamic_supervisor;
 mod dynamic_supervisor_rejection;
 mod proxy_control;
 
-use dynamic_supervisor::{RuntimeAddress, Worker, accepted_proxy_input, committed_proxy};
+use dynamic_supervisor::{
+    RuntimeAddress, Worker, WorkerEndpoint, accepted_proxy_input, committed_proxy,
+};
 use dynamic_supervisor_rejection::rejected_proxy;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -92,7 +92,6 @@ fuzz_target!(|input: &[u8]| {
         lifecycle: lifecycle,
         diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
     })
-    .replies_by_address()
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"));
     let mut supervisor = initialized.behavior;
@@ -103,22 +102,20 @@ fuzz_target!(|input: &[u8]| {
             DynamicCommand::Start {
                 key: ServiceKey::Primary,
                 submission: WorkerSubmission::immediate(Worker),
-                reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                reply_to: EstablishedRecipient::issued(WorkerEndpoint),
             },
         )
         .unwrap_or_else(|_| panic!("the primary service is admitted"));
     let authority = match starting
         .sends
         .start_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .expect("accepted start returns one reply")
+        .message
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            Ok(receipt) => receipt.cancel,
-            Err(_) => panic!("the pending service is accepted"),
-        },
-        ReplyDelivery::Established(_) => panic!("logical start route remains logical"),
+        Ok(receipt) => receipt.cancel,
+        Err(_) => panic!("the pending service is accepted"),
     };
     let created = starting
         .creates
@@ -164,17 +161,16 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Query {
                             key: ServiceKey::Primary,
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("query remains available while draining"));
                 assert!(matches!(
-                    &queried.sends.query_replies.as_slice()[0],
-                    ReplyDelivery::Logical(delivery)
-                        if matches!(delivery.message, behavior_actors::supervisor::directory::QueryReply::Known {
-                            status: DynamicStatus::Draining,
-                            ..
-                        })
+                    queried.sends.query_replies[0].message,
+                    behavior_actors::supervisor::directory::QueryReply::Known {
+                        status: DynamicStatus::Draining,
+                        ..
+                    }
                 ));
                 assert!(queried.creates.is_empty());
             }
@@ -185,17 +181,16 @@ fuzz_target!(|input: &[u8]| {
                         DynamicCommand::Start {
                             key: ServiceKey::Probe,
                             submission: WorkerSubmission::immediate(Worker),
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("closed start returns its worker"));
                 assert!(matches!(
-                    &rejected.sends.start_replies.as_slice()[0],
-                    ReplyDelivery::Logical(delivery)
-                        if matches!(&delivery.message, Err(rejection)
-                            if rejection.reason == StartRejection::ShuttingDown
-                                && rejection.key == ServiceKey::Probe
-                                && rejection.submission == WorkerSubmission::immediate(Worker))
+                    &rejected.sends.start_replies[0].message,
+                    Err(rejection)
+                        if rejection.reason == StartRejection::ShuttingDown
+                            && rejection.key == ServiceKey::Probe
+                            && rejection.submission == WorkerSubmission::immediate(Worker)
                 ));
                 assert!(rejected.creates.is_empty());
             }
@@ -206,17 +201,16 @@ fuzz_target!(|input: &[u8]| {
                         DynamicCommand::Replace {
                             key: ServiceKey::Primary,
                             submission: WorkerSubmission::immediate(Worker),
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("closed replacement returns its worker"));
                 assert!(matches!(
-                    &rejected.sends.replace_replies.as_slice()[0],
-                    ReplyDelivery::Logical(delivery)
-                        if matches!(&delivery.message, Err(rejection)
-                            if rejection.reason == ReplaceRejection::ShuttingDown
-                                && rejection.key == ServiceKey::Primary
-                                && rejection.submission == WorkerSubmission::immediate(Worker))
+                    &rejected.sends.replace_replies[0].message,
+                    Err(rejection)
+                        if rejection.reason == ReplaceRejection::ShuttingDown
+                            && rejection.key == ServiceKey::Primary
+                            && rejection.submission == WorkerSubmission::immediate(Worker)
                 ));
                 assert!(rejected.creates.is_empty());
             }
@@ -226,16 +220,15 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Stop {
                             key: ServiceKey::Primary,
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("closed stop returns its key"));
                 assert!(matches!(
-                    &rejected.sends.stop_replies.as_slice()[0],
-                    ReplyDelivery::Logical(delivery)
-                        if matches!(&delivery.message, Err(StopRejection::ShuttingDown {
-                            key: ServiceKey::Primary,
-                        }))
+                    &rejected.sends.stop_replies[0].message,
+                    Err(StopRejection::ShuttingDown {
+                        key: ServiceKey::Primary,
+                    })
                 ));
                 assert!(rejected.creates.is_empty());
             }
@@ -245,7 +238,7 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Cancel {
                             authority: authority.take().expect("caller retains the authority"),
-                            reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                            reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
                     .unwrap_or_else(|_| panic!("cancellation reports drain ownership"));
@@ -253,17 +246,13 @@ fuzz_target!(|input: &[u8]| {
                     match cancelled
                         .sends
                         .cancel_replies
-                        .into_deliveries()
-                        .pop()
+                        .into_iter()
+                        .next()
                         .expect("cancellation receives one reply")
+                        .message
                     {
-                        ReplyDelivery::Logical(delivery) => match delivery.message {
-                            CancellationReceipt::Draining { authority } => authority,
-                            _ => panic!("shutdown retains the matching operation"),
-                        },
-                        ReplyDelivery::Established(_) => {
-                            panic!("logical cancel route remains logical")
-                        }
+                        CancellationReceipt::Draining { authority } => authority,
+                        _ => panic!("shutdown retains the matching operation"),
                     },
                 );
                 assert!(cancelled.creates.is_empty());

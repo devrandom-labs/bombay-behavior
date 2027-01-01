@@ -21,7 +21,6 @@ use behavior::{
     ItemSettlement, Never, NoBirths, NoSends, Protocol, Recipient, ReportToParent, SettledItem,
     Step, User,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
@@ -38,9 +37,9 @@ use behavior_actors::worker::{
     WorkerPreparation, WorkerSource, WorkerStartup, WorkerStartupGrant, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, Exit, ReplyDeliveries,
-    ReplyDelivery, ReplyRoute, ScheduleAfter, ScheduleAfterRejection, ShutdownId, StopOnShutdown,
-    TerminalOutcome, TimerElapsed, TimerScheduled,
+    Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, Exit, ScheduleAfter,
+    ScheduleAfterRejection, ShutdownId, StopOnShutdown, TerminalOutcome, TimerElapsed,
+    TimerScheduled,
 };
 
 use assignment_delivery::accepted_assignment;
@@ -55,6 +54,7 @@ mod assignment_delivery;
 
 const CLIENT: RuntimeAddr = RuntimeAddr(7);
 const CUSTOMER: RuntimeAddr = RuntimeAddr(8);
+const CUSTOMER_ENDPOINT: Endpoint = Endpoint(8);
 const EXACT_INBOX: Endpoint = Endpoint(901);
 const NAMED_INBOX: RuntimeAddr = RuntimeAddr(902);
 const WINDOW: Duration = Duration::from_secs(10);
@@ -180,7 +180,6 @@ impl Protocol for LifecycleInbox {
 
 type ExactInbox = EstablishedRecipient<LifecycleInbox>;
 type NamedInbox = Recipient<LifecycleInbox>;
-type EitherInbox = ReplyRoute<LifecycleInbox>;
 
 fn exact_inbox() -> ExactInbox {
     EstablishedRecipient::issued(EXACT_INBOX)
@@ -247,20 +246,6 @@ impl LifecycleLane for Vec<EstablishedDelivery<LifecycleInbox>> {
 impl LifecycleLane for Vec<Delivery<LifecycleInbox>> {
     fn deliveries(&self) -> Vec<(Target, Published)> {
         self.iter().map(read_named).collect()
-    }
-}
-
-impl LifecycleLane
-    for ReplyDeliveries<Delivery<LifecycleInbox>, EstablishedDelivery<LifecycleInbox>>
-{
-    fn deliveries(&self) -> Vec<(Target, Published)> {
-        self.as_slice()
-            .iter()
-            .map(|delivery| match delivery {
-                ReplyDelivery::Logical(delivery) => read_named(delivery),
-                ReplyDelivery::Established(delivery) => read_exact(delivery),
-            })
-            .collect()
     }
 }
 
@@ -443,7 +428,6 @@ type Fifo<Route> = FifoPool<
     Infallible,
     u8,
     u16,
-    MixedReplies,
     FailOnInterruption,
     Route,
 >;
@@ -471,8 +455,9 @@ macro_rules! running_pools {
                         FifoCommand::submit(
                             SubmissionId::new(submission),
                             5,
-                            Recipient::global(CUSTOMER), Admission::at(Instant::now()),
-)
+                            EstablishedRecipient::issued(CUSTOMER_ENDPOINT),
+                            Admission::at(Instant::now()),
+                        )
                     };
                     let actions =
                         apply_input!(self, FifoEvent, submit, FifoCommand::shutdown(), input);
@@ -499,7 +484,7 @@ macro_rules! running_pools {
     };
 }
 
-running_pools!(Infallible, ExactInbox, NamedInbox, EitherInbox);
+running_pools!(Infallible, ExactInbox, NamedInbox);
 
 struct Setup {
     others: Vec<Role>,
@@ -597,7 +582,6 @@ impl PoolFamily for SharedQueue {
             Setup::roles(setup.others),
             fifo_config(setup.recovery),
         )
-        .replies_by_address()
         .build()
         .unwrap_or_else(|_| panic!("the infallible factory constructs the pool"))
     }
@@ -609,7 +593,6 @@ impl PoolFamily for SharedQueue {
             fifo_config(setup.recovery),
         )
         .publish_lifecycle(route)
-        .replies_by_address()
         .build()
         .unwrap_or_else(|_| panic!("the infallible factory constructs the pool"))
     }
@@ -683,7 +666,7 @@ macro_rules! open_pools {
     };
 }
 
-open_pools!(Infallible, ExactInbox, NamedInbox, EitherInbox);
+open_pools!(Infallible, ExactInbox, NamedInbox);
 
 type CreatedWorkers = CreationsSettled<RuntimeAddr, StopOnShutdown<SearchWorker>>;
 
@@ -1899,19 +1882,12 @@ async fn every_route_delivers_to_its_target<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
     F::Pool<NamedInbox>: OpenPool,
-    F::Pool<EitherInbox>: OpenPool,
 {
     let setup = || Setup::alone(permanent(1));
 
     let exact = deliver_every_change(F::publish(setup(), exact_inbox())).await;
     assert_eq!(exact, every_change(Target::Exact));
     let named = deliver_every_change(F::publish(setup(), named_inbox())).await;
-    assert_eq!(named, every_change(Target::Named));
-    let either = EitherInbox::Established(exact_inbox());
-    let exact = deliver_every_change(F::publish(setup(), either)).await;
-    assert_eq!(exact, every_change(Target::Exact));
-    let either = EitherInbox::Logical(named_inbox());
-    let named = deliver_every_change(F::publish(setup(), either)).await;
     assert_eq!(named, every_change(Target::Named));
 }
 
@@ -1984,7 +1960,6 @@ fn fifo_construction_rejection_returns_the_lifecycle_route() {
         fifo_config(permanent(1)),
     )
     .publish_lifecycle(exact_inbox())
-    .replies_by_address()
     .build();
     let Err(rejection) = rejection else {
         panic!("the refused worker rejects construction");

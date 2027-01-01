@@ -16,8 +16,8 @@ use crate::{Activate as _, ChildStopped, Exit, StopOnShutdown};
 use behavior::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
     ChildHead, CreationId, CreationKind, CreationSequence, CreationSettlement, CreationsSettled,
-    EndpointAddress, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
-    Protocol, Recipient, ReportToParent, SettledItem, Step, User,
+    EndpointAddress, EstablishedRecipient, InterpreterRequests, ItemSettlement, MessageProtocol,
+    Never, NoBirths, Protocol, ReportToParent, SettledItem, Step, User,
 };
 use std::convert::Infallible;
 use std::sync::{
@@ -152,7 +152,6 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
         )
-        .replies_by_address()
         .build()
         .unwrap_or_else(|_| panic!("valid role declarations construct FIFO"));
         let initialized = declared.initialize().unwrap();
@@ -286,7 +285,19 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
             PoolFailureReaction::RetireRole => {
                 assert!(returned.sends.worker_shutdowns.is_empty());
                 assert!(matches!(returned.become_, Step::Continue));
-                let accepted=pool.receive(RuntimeAddr(7),FifoCommand::submit(SubmissionId::new(9),55,Recipient::<MessageProtocol<RuntimeAddr,FifoOutcome<Role,u8,u16>>>::global(RuntimeAddr(90)), Admission::at(Instant::now()))).unwrap();
+                let accepted = pool
+                    .receive(
+                        RuntimeAddr(7),
+                        FifoCommand::submit(
+                            SubmissionId::new(9),
+                            55,
+                            EstablishedRecipient::<
+                                MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>,
+                            >::issued(Endpoint(90)),
+                            Admission::at(Instant::now()),
+                        ),
+                    )
+                    .unwrap();
                 assert_eq!(accepted.sends.worker_assignments.len(), 1);
             }
             PoolFailureReaction::StopPool => {

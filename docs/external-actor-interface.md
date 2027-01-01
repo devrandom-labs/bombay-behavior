@@ -165,7 +165,6 @@ sealed `DeliveryRoute` construction, which projects `Protocol` and `Sends`, inst
 |---|---|
 | `Recipient<P>` | `Delivery<P>` |
 | `EstablishedRecipient<P>` | `EstablishedDelivery<P>` |
-| `ReplyRoute<P>` | ordered `ReplyDelivery<P>` values retaining each logical/exact alternative |
 
 `DeliveryRoute` projects the protocol and concrete sends product from the route
 itself. Stateful templates such as dynamic supervision therefore cannot pair a
@@ -178,9 +177,9 @@ and the statically selected child occurrence to its runtime route.
 Configured downstream destinations, worker completion
 targets, stable proxy identity, and transport names remain logical where that
 is their actual domain. The route migration changes only customer-passing
-seams. Compile-contract tests instantiate every such template with exact and
-mixed routes, while interpreter tests prove that a mixed lane neither converts
-capabilities nor reorders deliveries.
+seams. Compile-contract tests instantiate every such template with logical and
+exact routes, while interpreter tests prove that each lane conserves capabilities
+and preserves delivery ordering.
 
 This route parameterization lives wholly in Behavior Actors and uses existing
 Core events, effect products, exact recipients, child routes, and composition

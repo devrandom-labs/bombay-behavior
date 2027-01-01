@@ -6,11 +6,10 @@ use behavior::{
     ActionItem, ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed,
     BehaviorBase, ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreateChild,
     CreationId, CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor,
-    EstablishedDelivery, ExactDeliveryReason, Here, InterpretEstablished, InterpretItem,
-    InterpretationProgress, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
-    Protocol, Recipient, ReportToParent, SettledItem, User,
+    EstablishedDelivery, EstablishedRecipient, ExactDeliveryReason, Here, InterpretEstablished,
+    InterpretItem, InterpretationProgress, InterpreterRequests, ItemSettlement, MessageProtocol,
+    Never, NoBirths, Protocol, ReportToParent, SettledItem, User,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
@@ -25,8 +24,7 @@ use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ReplyDelivery,
-    StopOnShutdown,
+    Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, StopOnShutdown,
 };
 
 mod installed_control;
@@ -104,17 +102,8 @@ impl Behavior for Worker {
     }
 }
 
-type Pool = FifoPool<
-    Role,
-    Worker,
-    ImmediateStartup,
-    Never,
-    Infallible,
-    Box<str>,
-    u16,
-    MixedReplies,
-    FailOnInterruption,
->;
+type Pool =
+    FifoPool<Role, Worker, ImmediateStartup, Never, Infallible, Box<str>, u16, FailOnInterruption>;
 type Customer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, Box<str>, u16>>;
 
 fn prepare_worker(_: &Role) -> Result<WorkerSubmission<Worker, ImmediateStartup>, Never> {
@@ -157,7 +146,6 @@ async fn ready_pool() -> (Active<Pool>, CreationId) {
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the declared worker constructs the pool"));
     let initialized = pool.initialize().expect("pool initialization");
@@ -198,7 +186,7 @@ fn submitted_assignment(
     pool: &mut Active<Pool>,
     payload: Box<str>,
 ) -> AssignWorker<Worker, Box<str>> {
-    let customer = Recipient::<Customer>::global(RuntimeAddr(88));
+    let customer = EstablishedRecipient::<Customer>::issued(Endpoint(88));
     let submitted = pool
         .receive(
             RuntimeAddr(7),
@@ -331,15 +319,11 @@ async fn accepted_assignment_returns_its_receipt_before_completion() {
     let completed = pool
         .on(ChildReport::new(worker, completion, Instant::now()))
         .expect("separate completion reaches the pool");
-    let [outcome]: [_; 1] = completed
+    let [delivery]: [_; 1] = completed
         .sends
         .customer_outcomes
-        .into_deliveries()
         .try_into()
         .unwrap_or_else(|_| panic!("one customer outcome"));
-    let ReplyDelivery::Logical(delivery) = outcome else {
-        panic!("the customer route is logical");
-    };
     assert_eq!(delivery.message.kind(), FifoOutcomeKind::Completed);
     assert_eq!(delivery.message.worker_result(), Some(&23));
 }
@@ -414,15 +398,11 @@ async fn concurrent_same_typed_assignments_return_receipts_to_their_own_pools() 
             .expect("second worker completion"),
     ] {
         assert!(finished.sends.diagnostics.is_empty());
-        let [outcome]: [_; 1] = finished
+        let [delivery]: [_; 1] = finished
             .sends
             .customer_outcomes
-            .into_deliveries()
             .try_into()
             .unwrap_or_else(|_| panic!("one customer completion per pool"));
-        let ReplyDelivery::Logical(delivery) = outcome else {
-            panic!("the customer route remains logical");
-        };
         assert_eq!(delivery.message.kind(), FifoOutcomeKind::Completed);
         assert_eq!(delivery.message.worker_result(), Some(&23));
     }
@@ -468,15 +448,11 @@ async fn rejected_assignment_returns_original_customer_job_after_quarantine() {
     let retired = pool
         .on(EstablishedShutdownResolved::<Worker>::accepted(shutdown.id))
         .expect("quarantine shutdown settles");
-    let [outcome]: [_; 1] = retired
+    let [delivery]: [_; 1] = retired
         .sends
         .customer_outcomes
-        .into_deliveries()
         .try_into()
         .unwrap_or_else(|_| panic!("one returned job"));
-    let ReplyDelivery::Logical(delivery) = outcome else {
-        panic!("the customer route is logical");
-    };
     let (_, returned, reason) = delivery
         .message
         .into_returned_queued()

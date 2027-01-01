@@ -1,7 +1,6 @@
 mod installed_control;
 
-use behavior::{Address, EndpointAddress, EstablishedRecipient, Protocol, Recipient};
-use behavior_actors::composition::replies::MixedReplies;
+use behavior::{Address, EndpointAddress, EstablishedRecipient, Protocol};
 use behavior_actors::supervisor::roster::FixedCommand;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -56,12 +55,11 @@ impl Protocol for SearchService {
     type Msg = u8;
 }
 
-fn accepts(_: FixedCommand<RuntimeAddress, SearchRole, SearchService, MixedReplies, MixedReplies>) {
-}
+fn accepts(_: FixedCommand<RuntimeAddress, SearchRole, SearchService>) {}
 
 #[test]
-fn logical_status_reply_infers_without_a_route_type() {
-    accepts(FixedCommand::status(Recipient::global(RuntimeAddress(7))));
+fn exact_status_reply_infers_without_a_route_type() {
+    accepts(FixedCommand::status(EstablishedRecipient::issued(Endpoint)));
 }
 
 #[test]
@@ -81,6 +79,6 @@ fn shutdown_needs_no_reply_placeholder() {
 fn every_domain_role_variant_is_usable() {
     accepts(FixedCommand::capability(
         SearchRole::Index,
-        Recipient::global(RuntimeAddress(9)),
+        EstablishedRecipient::issued(Endpoint),
     ));
 }

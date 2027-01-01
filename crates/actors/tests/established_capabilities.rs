@@ -13,9 +13,9 @@ use behavior_actors::{
     Activate as _, CancelObservation, DeliveryRoute, EstablishedObservation,
     EstablishedTerminationMonitor, Exit, InterpretEstablishedObservation,
     InterpretEstablishedShutdown, ObservationAuthority, ObservationId, ObservationRejection,
-    ObserveEstablished, ObserveEstablishedCreation, ReceiveTimeout, ReplyRoute,
-    ShutdownEstablished, ShutdownId, ShutdownRejection, ShutdownRequested, StopOnShutdown,
-    TerminationMonitorError, TerminationObservation, UnlimitedStash,
+    ObserveEstablished, ObserveEstablishedCreation, ReceiveTimeout, ShutdownEstablished,
+    ShutdownId, ShutdownRejection, ShutdownRequested, StopOnShutdown, TerminationMonitorError,
+    TerminationObservation, UnlimitedStash,
 };
 use core::future::{Future, ready};
 use core::marker::PhantomData;
@@ -764,7 +764,6 @@ fn exact_monitor_retains_cancel_rejection_and_reacts_once_in_both_arrival_orders
                 panic!("foreign Started must return its complete original grant");
             };
             assert!(authority.relationship() == &foreign_relationship);
-            drop(authority);
         }
         let started = behavior::delegate_transition(
             &mut observer,
@@ -872,7 +871,6 @@ fn exact_monitor_retains_cancel_rejection_and_reacts_once_in_both_arrival_orders
             .unwrap_or_else(|_| panic!("whole rejected cancellation"));
         assert_eq!(reason, ObservationRejection::NotObserved);
         assert!(request.relationship() == &relationship);
-        drop((request, relationship));
     }
 }
 
@@ -948,18 +946,14 @@ fn cancelled_monitor_returns_late_stopped_without_a_terminal_reaction() {
 }
 
 #[tokio::test]
-async fn mixed_reply_routes_preserve_capability_and_interpretation_order() {
-    let mut sends =
-        ReplyRoute::<WorkerProtocol>::logical(Recipient::global(RuntimeAddr(1))).deliver(10);
-    sends.append(
-        ReplyRoute::established(EstablishedRecipient::issued(Endpoint::new(
-            RuntimeAddr(2),
-            7,
-        )))
-        .deliver(20),
-    );
-    sends.append(
-        ReplyRoute::<WorkerProtocol>::logical(Recipient::global(RuntimeAddr(3))).deliver(30),
+async fn layered_logical_and_exact_deliveries_preserve_capability_and_interpretation_order() {
+    let sends = SendLayer::new(
+        Recipient::<WorkerProtocol>::global(RuntimeAddr(3)).deliver(30),
+        SendLayer::new(
+            EstablishedRecipient::<WorkerProtocol>::issued(Endpoint::new(RuntimeAddr(2), 7))
+                .deliver(20),
+            Recipient::<WorkerProtocol>::global(RuntimeAddr(1)).deliver(10),
+        ),
     );
 
     let mut runtime = DeliveryRuntime::default();
@@ -1268,7 +1262,6 @@ fn outer_shutdown_preserves_whole_rejected_cancel_after_both_report_orders() {
         assert!(published_relationship == relationship);
         assert_eq!(outcome, Err(behavior_actors::Crash::Panicked));
         assert_eq!(published_at, at);
-        drop(original);
     }
 }
 
@@ -1384,7 +1377,6 @@ fn inner_shutdown_preserves_whole_rejected_cancel_after_both_report_orders() {
         assert!(published_relationship == relationship);
         assert_eq!(outcome, Err(behavior_actors::Crash::Panicked));
         assert_eq!(published_at, at);
-        drop(original);
     }
 }
 

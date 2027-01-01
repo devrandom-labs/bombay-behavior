@@ -2,7 +2,7 @@ use behavior_actors::pool::router;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use behavior::{MessageProtocol, Recipient};
+use behavior::{EstablishedRecipient, MessageProtocol, Recipient};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::router::{
@@ -14,9 +14,11 @@ use behavior_actors::pool::{
     RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit};
-use behavior_actors::{Activate, ReplyDelivery, ReplyRoute};
+use behavior_actors::{Activate, ReplyRoute};
 
-use super::domain::{Account, RuntimeAddr, SearchJob, SearchResult, SearchRole, prepare_worker};
+use super::domain::{
+    Account, Endpoint, RuntimeAddr, SearchJob, SearchResult, SearchRole, prepare_worker,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SearchDesk {
@@ -122,7 +124,7 @@ fn keyed_construction_and_commands_need_only_domain_types() {
         },
     )
     .unwrap_or_else(|_| panic!("the worker declaration constructs a keyed pool"));
-    super::keyed_pool_requires_its_customer_and_management_hosts(&pool);
+    super::keyed_pool_requires_only_its_customer_host(&pool);
     let initialized = pool
         .initialize()
         .unwrap_or_else(|error| panic!("keyed initialization failed: {error}"));
@@ -131,9 +133,9 @@ fn keyed_construction_and_commands_need_only_domain_types() {
     let customer = Recipient::<
         MessageProtocol<RuntimeAddr, KeyedOutcome<Account, SearchRole, SearchJob, SearchResult>>,
     >::global(RuntimeAddr(80));
-    let management = Recipient::<
+    let management = EstablishedRecipient::<
         MessageProtocol<RuntimeAddr, BindingReply<RuntimeAddr, Account, SearchRole>>,
-    >::global(RuntimeAddr(81));
+    >::issued(Endpoint(81));
 
     let submitted = pool
         .receive(
@@ -185,7 +187,7 @@ fn keyed_construction_and_commands_need_only_domain_types() {
         }
     );
 
-    let rebalanced = pool
+    let mut rebalanced = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::rebalance(
@@ -193,26 +195,22 @@ fn keyed_construction_and_commands_need_only_domain_types() {
                 Account(7),
                 BindingExpectation::Absent,
                 SearchRole::Replica,
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("keyed rebalance failed: {error}"));
     let rebalanced = rebalanced
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("absent rebalance emits one reply"));
-    let replica_binding = match rebalanced {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Bound { request, current } => {
-                assert_eq!(request, BindingRequestId::new(2));
-                assert_eq!(current.role(), &SearchRole::Replica);
-                current
-            }
-            _ => panic!("an absent key becomes bound"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    let replica_binding = match rebalanced.message {
+        BindingReply::Bound { request, current } => {
+            assert_eq!(request, BindingRequestId::new(2));
+            assert_eq!(current.role(), &SearchRole::Replica);
+            current
+        }
+        _ => panic!("an absent key becomes bound"),
     };
     assert_eq!(replica_binding.generation().get(), 2);
     let replica_prediction = directory
@@ -226,7 +224,7 @@ fn keyed_construction_and_commands_need_only_domain_types() {
         }
     );
 
-    let capacity_rejected = pool
+    let mut capacity_rejected = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::rebalance(
@@ -234,33 +232,29 @@ fn keyed_construction_and_commands_need_only_domain_types() {
                 Account(99),
                 BindingExpectation::Absent,
                 SearchRole::Primary,
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("capacity rebalance failed: {error}"));
     let capacity_rejected = capacity_rejected
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("capacity rejection emits one reply"));
-    match capacity_rejected {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Rejected { command, reason } => {
-                assert_eq!(command.request(), BindingRequestId::new(20));
-                assert_eq!(command.key(), &Account(99));
-                assert_eq!(reason, BindingRejection::BindingCapacityExhausted);
-            }
-            _ => panic!("the full binding table returns the command"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    match capacity_rejected.message {
+        BindingReply::Rejected { command, reason } => {
+            assert_eq!(command.request(), BindingRequestId::new(20));
+            assert_eq!(command.key(), &Account(99));
+            assert_eq!(reason, BindingRejection::BindingCapacityExhausted);
+        }
+        _ => panic!("the full binding table returns the command"),
     }
     assert_eq!(
         directory.place(99, SearchDesk::Primary),
         Err(AccountDirectoryError::DirectoryFull)
     );
 
-    let unchanged = pool
+    let mut unchanged = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::rebalance(
@@ -268,25 +262,21 @@ fn keyed_construction_and_commands_need_only_domain_types() {
                 Account(7),
                 BindingExpectation::Exact(replica_binding.generation().clone()),
                 SearchRole::Replica,
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("same-role rebalance failed: {error}"));
     let unchanged = unchanged
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("same-role rebalance emits one reply"));
-    let replica_binding = match unchanged {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Unchanged { request, current } => {
-                assert_eq!(request, BindingRequestId::new(3));
-                current
-            }
-            _ => panic!("same-role affinity preserves its binding"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    let replica_binding = match unchanged.message {
+        BindingReply::Unchanged { request, current } => {
+            assert_eq!(request, BindingRequestId::new(3));
+            current
+        }
+        _ => panic!("same-role affinity preserves its binding"),
     };
     assert_eq!(replica_binding.generation().get(), 2);
     assert_eq!(
@@ -297,7 +287,7 @@ fn keyed_construction_and_commands_need_only_domain_types() {
         })
     );
 
-    let moved = pool
+    let mut moved = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::rebalance(
@@ -305,32 +295,28 @@ fn keyed_construction_and_commands_need_only_domain_types() {
                 Account(7),
                 BindingExpectation::Exact(replica_binding.generation().clone()),
                 SearchRole::Primary,
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("cross-role rebalance failed: {error}"));
     let moved = moved
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("cross-role rebalance emits one reply"));
-    let primary_binding = match moved {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Rebalanced {
-                request,
-                prior,
-                current,
-            } => {
-                assert_eq!(request, BindingRequestId::new(4));
-                assert_eq!(prior.generation().get(), 2);
-                assert_eq!(prior.role(), &SearchRole::Replica);
-                assert_eq!(current.role(), &SearchRole::Primary);
-                current
-            }
-            _ => panic!("cross-role affinity receives a fresh binding"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    let primary_binding = match moved.message {
+        BindingReply::Rebalanced {
+            request,
+            prior,
+            current,
+        } => {
+            assert_eq!(request, BindingRequestId::new(4));
+            assert_eq!(prior.generation().get(), 2);
+            assert_eq!(prior.role(), &SearchRole::Replica);
+            assert_eq!(current.role(), &SearchRole::Primary);
+            current
+        }
+        _ => panic!("cross-role affinity receives a fresh binding"),
     };
     assert_eq!(primary_binding.generation().get(), 3);
     let (prior_prediction, primary_prediction) = directory
@@ -344,7 +330,7 @@ fn keyed_construction_and_commands_need_only_domain_types() {
     );
     assert_eq!(primary_prediction.desk, SearchDesk::Primary);
 
-    let stale = pool
+    let mut stale = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::rebalance(
@@ -352,110 +338,98 @@ fn keyed_construction_and_commands_need_only_domain_types() {
                 Account(7),
                 BindingExpectation::Exact(replica_binding.generation().clone()),
                 SearchRole::Replica,
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("stale rebalance failed: {error}"));
     let stale = stale
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("stale rebalance emits one reply"));
-    match stale {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Rejected { command, reason } => {
-                assert_eq!(command.request(), BindingRequestId::new(5));
-                assert_eq!(command.key(), &Account(7));
-                assert_eq!(
-                    command.expectation(),
-                    &BindingExpectation::Exact(replica_binding.generation().clone())
-                );
-                assert_eq!(
-                    reason,
-                    BindingRejection::StaleExpectation {
-                        actual: BindingExpectation::Exact(primary_binding.generation().clone())
-                    }
-                );
-            }
-            _ => panic!("stale expectation returns its complete command"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    match stale.message {
+        BindingReply::Rejected { command, reason } => {
+            assert_eq!(command.request(), BindingRequestId::new(5));
+            assert_eq!(command.key(), &Account(7));
+            assert_eq!(
+                command.expectation(),
+                &BindingExpectation::Exact(replica_binding.generation().clone())
+            );
+            assert_eq!(
+                reason,
+                BindingRejection::StaleExpectation {
+                    actual: BindingExpectation::Exact(primary_binding.generation().clone())
+                }
+            );
+        }
+        _ => panic!("stale expectation returns its complete command"),
     }
     assert_eq!(directory.placement(7), Some(primary_prediction));
 
-    let unbound = pool
+    let mut unbound = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::unbind(
                 BindingRequestId::new(6),
                 Account(7),
                 BindingExpectation::Exact(primary_binding.generation().clone()),
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("keyed unbind failed: {error}"));
     let unbound = unbound
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("exact unbind emits one reply"));
-    match unbound {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Unbound {
-                request,
-                key,
-                removed,
-            } => {
-                assert_eq!(request, BindingRequestId::new(6));
-                assert_eq!(key, Account(7));
-                assert_eq!(removed.generation(), primary_binding.generation());
-                let removed_entry = directory.remove(7);
-                assert_eq!(
-                    removed_entry,
-                    Some(AccountPlacement {
-                        edition: removed.generation().get(),
-                        desk: SearchDesk::Primary,
-                    })
-                );
-            }
-            _ => panic!("exact unbind returns the retained binding"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    match unbound.message {
+        BindingReply::Unbound {
+            request,
+            key,
+            removed,
+        } => {
+            assert_eq!(request, BindingRequestId::new(6));
+            assert_eq!(key, Account(7));
+            assert_eq!(removed.generation(), primary_binding.generation());
+            let removed_entry = directory.remove(7);
+            assert_eq!(
+                removed_entry,
+                Some(AccountPlacement {
+                    edition: removed.generation().get(),
+                    desk: SearchDesk::Primary,
+                })
+            );
+        }
+        _ => panic!("exact unbind returns the retained binding"),
     }
 
-    let absent = pool
+    let mut absent = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::unbind(
                 BindingRequestId::new(7),
                 Account(7),
                 BindingExpectation::Absent,
-                management,
+                management.clone(),
             ),
         )
         .unwrap_or_else(|error| panic!("already-absent unbind failed: {error}"));
     let absent = absent
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("already-absent unbind emits one reply"));
-    match absent {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::AlreadyUnbound { command } => {
-                assert_eq!(command.request(), BindingRequestId::new(7));
-                assert_eq!(command.key(), &Account(7));
-                assert_eq!(command.expectation(), &BindingExpectation::Absent);
-                assert_eq!(directory.placement(7), None);
-            }
-            _ => panic!("absence is an explicit accepted no-op"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    match absent.message {
+        BindingReply::AlreadyUnbound { command } => {
+            assert_eq!(command.request(), BindingRequestId::new(7));
+            assert_eq!(command.key(), &Account(7));
+            assert_eq!(command.expectation(), &BindingExpectation::Absent);
+            assert_eq!(directory.placement(7), None);
+        }
+        _ => panic!("absence is an explicit accepted no-op"),
     }
 
-    let capacity_released = pool
+    let mut capacity_released = pool
         .receive(
             RuntimeAddr(7),
             KeyedCommand::rebalance(
@@ -470,24 +444,20 @@ fn keyed_construction_and_commands_need_only_domain_types() {
     let capacity_released = capacity_released
         .sends
         .binding_replies
-        .into_deliveries()
         .pop()
         .unwrap_or_else(|| panic!("released capacity emits one reply"));
-    match capacity_released {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
-            BindingReply::Bound { request, current } => {
-                assert_eq!(request, BindingRequestId::new(8));
-                let prediction = directory
-                    .place(99, SearchDesk::Replica)
-                    .unwrap_or_else(|error| {
-                        panic!("the directory reuses released capacity: {error:?}")
-                    });
-                assert_eq!(prediction.edition, current.generation().get());
-                assert_eq!(prediction.desk, SearchDesk::Replica);
-            }
-            _ => panic!("released capacity accepts another key"),
-        },
-        ReplyDelivery::Established(_) => panic!("management uses one logical route"),
+    match capacity_released.message {
+        BindingReply::Bound { request, current } => {
+            assert_eq!(request, BindingRequestId::new(8));
+            let prediction = directory
+                .place(99, SearchDesk::Replica)
+                .unwrap_or_else(|error| {
+                    panic!("the directory reuses released capacity: {error:?}")
+                });
+            assert_eq!(prediction.edition, current.generation().get());
+            assert_eq!(prediction.desk, SearchDesk::Replica);
+        }
+        _ => panic!("released capacity accepts another key"),
     }
 }
 

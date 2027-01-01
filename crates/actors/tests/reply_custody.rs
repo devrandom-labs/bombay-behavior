@@ -6,7 +6,6 @@ use behavior::{
     LogicalDeliveryReason, MessageProtocol, Never, Protocol, Recipient, SettledItem, SourceCustody,
     SourceProgress, SourceSettlementCustody,
 };
-use behavior_actors::composition::{ReplyDeliveries, ReplyDelivery};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RuntimeAddress(u64);
@@ -46,10 +45,8 @@ struct Invoice {
     charges: Box<[u8; 2]>,
 }
 type Invoices = MessageProtocol<RuntimeAddress, Invoice>;
-type ReplySettlements = ReplyDeliveries<
-    ActionItemResult<Delivery<Invoices>>,
-    ActionItemResult<EstablishedDelivery<Invoices>>,
->;
+type ExactReplySettlements = Vec<ActionItemResult<EstablishedDelivery<Invoices>>>;
+type LogicalReplySettlements = Vec<ActionItemResult<Delivery<Invoices>>>;
 
 async fn settle_replies<S>(settlements: S) -> SourceCustody<S>
 where
@@ -99,25 +96,22 @@ async fn exact_vector_retains_the_original_rejected_invoice() {
 }
 
 #[tokio::test]
-async fn mixed_logical_replies_retain_the_original_rejected_invoice() {
+async fn logical_vector_retains_the_original_rejected_invoice() {
     let invoice = Invoice {
         number: 19,
         charges: Box::new([7, 11]),
     };
     let original_charges = core::ptr::from_ref(invoice.charges.as_ref());
     let recipient = Recipient::<Invoices>::global(RuntimeAddress(31));
-    let rows: ReplySettlements = ReplyDeliveries::new(vec![ReplyDelivery::Logical(
-        SettledItem::Attempted(ItemSettlement::Rejected {
-            item: Delivery::new(recipient, invoice),
-            reason: LogicalDeliveryReason::UnknownAddress,
-        }),
-    )]);
-    let SourceCustody::Retained(rows) = settle_replies(rows).await else {
-        panic!("mixed logical rejection must preserve the original invoice");
+    let rows: LogicalReplySettlements = vec![SettledItem::Attempted(ItemSettlement::Rejected {
+        item: Delivery::new(recipient, invoice),
+        reason: LogicalDeliveryReason::UnknownAddress,
+    })];
+    let SourceCustody::Retained(mut rows) = settle_replies(rows).await else {
+        panic!("logical rejection must preserve the original invoice");
     };
-    let mut rows = rows.into_deliveries();
     assert_eq!(rows.len(), 1);
-    let ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Rejected { item, reason })) =
+    let SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) =
         rows.pop().expect("one reply")
     else {
         panic!("the complete original logical rejection remains");
@@ -133,54 +127,17 @@ async fn mixed_logical_replies_retain_the_original_rejected_invoice() {
 }
 
 #[tokio::test]
-async fn mixed_exact_replies_retain_the_original_rejected_invoice() {
-    let invoice = Invoice {
-        number: 23,
-        charges: Box::new([13, 17]),
-    };
-    let original_charges = core::ptr::from_ref(invoice.charges.as_ref());
-    let recipient = EstablishedRecipient::<Invoices>::issued(InvoiceEndpoint(37));
-    let rows: ReplySettlements = ReplyDeliveries::new(vec![ReplyDelivery::Established(
-        SettledItem::Attempted(ItemSettlement::Rejected {
-            item: EstablishedDelivery::new(recipient.clone(), invoice),
-            reason: ExactDeliveryReason::ClosedRecipient,
-        }),
-    )]);
-    let SourceCustody::Retained(rows) = settle_replies(rows).await else {
-        panic!("mixed exact rejection must preserve the original invoice");
-    };
-    let mut rows = rows.into_deliveries();
-    assert_eq!(rows.len(), 1);
-    let ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Rejected {
-        item,
-        reason,
-    })) = rows.pop().expect("one reply")
-    else {
-        panic!("the complete original exact rejection remains");
-    };
-    assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
-    assert_eq!(item.to, recipient);
-    assert_eq!(item.message.number, 23);
-    assert_eq!(*item.message.charges, [13, 17]);
-    assert_eq!(
-        core::ptr::from_ref(item.message.charges.as_ref()),
-        original_charges
-    );
-}
-
-#[tokio::test]
 async fn accepted_unit_receipts_exhaust_without_retirement_residue() {
-    let rows: ReplySettlements = ReplyDeliveries::new(vec![
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Accepted(()))),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Accepted(()))),
-    ]);
+    let rows: ExactReplySettlements = vec![
+        SettledItem::Attempted(ItemSettlement::Accepted(())),
+        SettledItem::Attempted(ItemSettlement::Accepted(())),
+    ];
     let SourceCustody::Exhausted(rows) = settle_replies(rows).await else {
         panic!("accepted unit receipts have no remaining reply custody");
     };
-    for row in rows.into_deliveries() {
+    for row in rows {
         match row {
-            ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Accepted(())))
-            | ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Accepted(()))) => {}
+            SettledItem::Attempted(ItemSettlement::Accepted(())) => {}
             _ => panic!("exhausted reply custody contains only accepted unit receipts"),
         }
     }
@@ -196,35 +153,31 @@ async fn interleaved_failures_and_untouched_replies_preserve_order_and_allocatio
         .each_ref()
         .map(|invoice| core::ptr::from_ref(invoice.charges.as_ref()));
     let [first, second, third, fourth, fifth, sixth] = invoices;
-    let logical = Recipient::<Invoices>::global(RuntimeAddress(71));
     let exact = EstablishedRecipient::<Invoices>::issued(InvoiceEndpoint(73));
-    let rows: ReplySettlements = ReplyDeliveries::new(vec![
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Accepted(()))),
-        ReplyDelivery::Logical(SettledItem::Unattempted(Delivery::new(logical, first))),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Corrupt {
+    let rows: ExactReplySettlements = vec![
+        SettledItem::Attempted(ItemSettlement::Accepted(())),
+        SettledItem::Unattempted(EstablishedDelivery::new(exact.clone(), first)),
+        SettledItem::Attempted(ItemSettlement::Corrupt {
             item: EstablishedDelivery::new(exact.clone(), second),
             fault: InterpreterFault::MissingCapability,
-        })),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Accepted(()))),
-        ReplyDelivery::Established(SettledItem::Unattempted(EstablishedDelivery::new(
-            exact.clone(),
-            third,
-        ))),
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Corrupt {
-            item: Delivery::new(logical, fourth),
+        }),
+        SettledItem::Attempted(ItemSettlement::Accepted(())),
+        SettledItem::Unattempted(EstablishedDelivery::new(exact.clone(), third)),
+        SettledItem::Attempted(ItemSettlement::Corrupt {
+            item: EstablishedDelivery::new(exact.clone(), fourth),
             fault: InterpreterFault::CorruptTraversal,
-        })),
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Accepted(()))),
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Rejected {
-            item: Delivery::new(logical, fifth),
-            reason: LogicalDeliveryReason::ClosedRecipient,
-        })),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Rejected {
+        }),
+        SettledItem::Attempted(ItemSettlement::Accepted(())),
+        SettledItem::Attempted(ItemSettlement::Rejected {
+            item: EstablishedDelivery::new(exact.clone(), fifth),
+            reason: ExactDeliveryReason::ClosedRecipient,
+        }),
+        SettledItem::Attempted(ItemSettlement::Rejected {
             item: EstablishedDelivery::new(exact.clone(), sixth),
             reason: ExactDeliveryReason::ClosedRecipient,
-        })),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Accepted(()))),
-    ]);
+        }),
+        SettledItem::Attempted(ItemSettlement::Accepted(())),
+    ];
     let SourceCustody::Retained(rows) = settle_replies(rows).await else {
         panic!("all six original obligations survive");
     };
@@ -233,49 +186,52 @@ async fn interleaved_failures_and_untouched_replies_preserve_order_and_allocatio
         panic!("offering retained obligations again preserves them");
     };
     let mut progress = Some(SourceProgress::Completed(SourceCustody::Retained(rows)));
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
     let Some(SourceProgress::Completed(SourceCustody::Retained(rows))) = progress else {
         panic!("completed custody is absorbing");
     };
-    let rows = rows.into_deliveries();
     let [
-        ReplyDelivery::Logical(SettledItem::Unattempted(logical_unsent)),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Corrupt {
-            item: exact_corrupt,
+        SettledItem::Unattempted(first_unsent),
+        SettledItem::Attempted(ItemSettlement::Corrupt {
+            item: first_corrupt,
             fault: InterpreterFault::MissingCapability,
-        })),
-        ReplyDelivery::Established(SettledItem::Unattempted(exact_unsent)),
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Corrupt {
-            item: logical_corrupt,
+        }),
+        SettledItem::Unattempted(second_unsent),
+        SettledItem::Attempted(ItemSettlement::Corrupt {
+            item: second_corrupt,
             fault: InterpreterFault::CorruptTraversal,
-        })),
-        ReplyDelivery::Logical(SettledItem::Attempted(ItemSettlement::Rejected {
-            item: logical_rejected,
-            reason: LogicalDeliveryReason::ClosedRecipient,
-        })),
-        ReplyDelivery::Established(SettledItem::Attempted(ItemSettlement::Rejected {
-            item: exact_rejected,
+        }),
+        SettledItem::Attempted(ItemSettlement::Rejected {
+            item: first_rejected,
             reason: ExactDeliveryReason::ClosedRecipient,
-        })),
+        }),
+        SettledItem::Attempted(ItemSettlement::Rejected {
+            item: second_rejected,
+            reason: ExactDeliveryReason::ClosedRecipient,
+        }),
     ] = rows.as_slice()
     else {
         panic!("authored interleaving, attempt status, reasons and faults remain exact");
     };
-    for delivery in [logical_unsent, logical_corrupt, logical_rejected] {
-        assert_eq!(delivery.to, logical);
-    }
-    for delivery in [exact_corrupt, exact_unsent, exact_rejected] {
+    for delivery in [
+        first_unsent,
+        first_corrupt,
+        second_unsent,
+        second_corrupt,
+        first_rejected,
+        second_rejected,
+    ] {
         assert_eq!(delivery.to, exact);
     }
     let returned = [
-        &logical_unsent.message,
-        &exact_corrupt.message,
-        &exact_unsent.message,
-        &logical_corrupt.message,
-        &logical_rejected.message,
-        &exact_rejected.message,
+        &first_unsent.message,
+        &first_corrupt.message,
+        &second_unsent.message,
+        &second_corrupt.message,
+        &first_rejected.message,
+        &second_rejected.message,
     ];
     for ((invoice, original_charges), position) in
         returned.into_iter().zip(original_charges).zip(0..6)
@@ -289,66 +245,62 @@ async fn interleaved_failures_and_untouched_replies_preserve_order_and_allocatio
     }
 }
 
-#[test]
-fn direct_phase_completion_retains_original_replies_and_empty_custody_stays_empty() {
+#[tokio::test]
+async fn premature_finish_preserves_unfinished_phases_and_empty_custody_exhausts() {
     let reports = || {
-        ReplyDeliveries::new(vec![ReplyDelivery::Logical(SettledItem::Unattempted(
-            Delivery::<Invoices>::new(
-                Recipient::global(RuntimeAddress(79)),
-                Invoice {
-                    number: 83,
-                    charges: Box::new([89, 97]),
-                },
-            ),
-        ))])
+        vec![SettledItem::Unattempted(EstablishedDelivery::new(
+            EstablishedRecipient::<Invoices>::issued(InvoiceEndpoint(79)),
+            Invoice {
+                number: 83,
+                charges: Box::new([89, 97]),
+            },
+        ))]
     };
-    let phases: [SourceProgress<ReplySettlements, ReplySettlements>; 2] = [
-        SourceProgress::Original(reports()),
-        SourceProgress::Offering(reports()),
-    ];
-    for phase in phases {
-        let original_charges = match &phase {
-            SourceProgress::Original(rows) | SourceProgress::Offering(rows) => {
-                match rows.as_slice() {
-                    [ReplyDelivery::Logical(SettledItem::Unattempted(item))] => {
-                        core::ptr::from_ref(item.message.charges.as_ref())
-                    }
-                    _ => panic!("one actual unsent reply"),
-                }
-            }
-            SourceProgress::Completed(_) => panic!("the fixture starts with unfinished custody"),
-        };
-        let mut progress = Some(phase);
-        <ReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
-        <ReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
-        let Some(SourceProgress::Completed(SourceCustody::Retained(rows))) = progress else {
-            panic!("both unfinished phases preserve their original input");
-        };
-        let mut rows = rows.into_deliveries();
-        assert_eq!(rows.len(), 1);
-        let ReplyDelivery::Logical(SettledItem::Unattempted(item)) =
-            rows.pop().expect("one complete reply")
-        else {
-            panic!("the original reply remains unattempted");
-        };
-        assert_eq!(item.to.address(), RuntimeAddress(79));
-        assert_eq!(item.message.number, 83);
-        assert_eq!(*item.message.charges, [89, 97]);
-        assert_eq!(
-            core::ptr::from_ref(item.message.charges.as_ref()),
-            original_charges
-        );
-    }
+
+    let original = reports();
+    let original_charges = match original.as_slice() {
+        [SettledItem::Unattempted(item)] => core::ptr::from_ref(item.message.charges.as_ref()),
+        _ => panic!("one actual unsent reply"),
+    };
+    let mut progress = Some(SourceProgress::Original(original));
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    assert!(matches!(progress, Some(SourceProgress::Original(_))));
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    let Some(SourceProgress::Offering(custody)) = &mut progress else {
+        panic!("unfinished offering phase preserves its undrained items");
+    };
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::offer_next_to_source(
+        custody,
+        &mut (),
+    )
+    .await;
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    let Some(SourceProgress::Completed(SourceCustody::Retained(mut rows))) = progress else {
+        panic!("drained offering phase completes with retained unattempted reply");
+    };
+    assert_eq!(rows.len(), 1);
+    let SettledItem::Unattempted(item) = rows.pop().expect("one complete reply") else {
+        panic!("the original reply remains unattempted");
+    };
+    assert_eq!(item.to.address(), RuntimeAddress(79));
+    assert_eq!(item.message.number, 83);
+    assert_eq!(*item.message.charges, [89, 97]);
+    assert_eq!(
+        core::ptr::from_ref(item.message.charges.as_ref()),
+        original_charges
+    );
+
     let mut progress = None;
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
     assert!(progress.is_none());
-    let mut progress = Some(SourceProgress::Original(ReplyDeliveries::new(Vec::new())));
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
-    <ReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
+    let mut progress = Some(SourceProgress::Original(ExactReplySettlements::new()));
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::prepare_source(&mut progress);
+    <ExactReplySettlements as SourceSettlementCustody<(), Never>>::finish_source(&mut progress);
     let Some(SourceProgress::Completed(SourceCustody::Exhausted(rows))) = progress else {
         panic!("empty reply custody exhausts");
     };
-    let rows = rows.into_deliveries();
     assert!(rows.is_empty());
 }

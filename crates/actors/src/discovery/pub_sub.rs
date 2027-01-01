@@ -149,14 +149,6 @@ impl<P: Protocol<Addr: EndpointAddress>> ReplySink<P::Msg> for EstablishedRecipi
     }
 }
 
-impl<P: Protocol<Addr: EndpointAddress>> ReplySink<P::Msg> for ReplyRoute<P> {
-    type Sends = <Self as DeliveryRoute>::Sends;
-
-    fn settle(self, outcome: P::Msg) -> Self::Sends {
-        self.deliver(outcome)
-    }
-}
-
 /// Commands accepted by [`PubSub`].
 pub enum PubSubMessage<K, P, Sub: Protocol<Addr: EndpointAddress>, Sink> {
     /// Add one subscriber to a topic, creating the topic if needed.

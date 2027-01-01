@@ -15,11 +15,10 @@ use behavior::{
     ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome, ChildInputReason,
     ChildNamespaceExhausted, ChildReport, CreateChild, CreationId, CreationKind, CreationRejection,
     CreationSequence, CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor,
-    Here, InterpreterFault, ItemSettlement, MessageProtocol, Never, NoBirths, NoSends, Protocol,
-    Recipient, RoutedCreation, SettledItem, Step, User,
+    EstablishedRecipient, Here, InterpreterFault, ItemSettlement, MessageProtocol, Never, NoBirths,
+    NoSends, Protocol, Recipient, RoutedCreation, SettledItem, Step, User,
 };
 use behavior_actors::ZeroCapacity;
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{
@@ -40,9 +39,8 @@ use behavior_actors::worker::{
     WorkerSubmission,
 };
 use behavior_actors::{
-    Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ReplyDelivery, ReplyRoute,
-    ScheduleAfterRejection, ShutdownRequested, TimerElapsed, TimerGeneration, TimerId,
-    TimerScheduled,
+    Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ScheduleAfterRejection,
+    ShutdownRequested, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
 };
 use tokio::sync::oneshot;
 
@@ -70,8 +68,8 @@ impl Address for SearchAddress {
     type Nonce = u64;
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct SearchEndpoint;
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SearchEndpoint(SearchAddress);
 
 impl EndpointAddress for SearchAddress {
     type Established<P>
@@ -94,12 +92,11 @@ impl EndpointAddress for SearchAddress {
         installed.endpoint().clone()
     }
 
-    fn address<P>(_: &SearchEndpoint) -> Self
+    fn address<P>(endpoint: &SearchEndpoint) -> Self
     where
         P: Protocol<Addr = Self>,
     {
-        // Every endpoint of this fixture belongs to one actor.
-        SearchAddress(0)
+        endpoint.0
     }
 }
 
@@ -201,7 +198,7 @@ fn committed_proxy(
             creation,
             kind,
             behavior::EstablishedActor::issued(installed_control::InstalledControl::new(
-                SearchEndpoint,
+                SearchEndpoint(SearchAddress(0)),
             )),
         )),
     ));
@@ -270,19 +267,15 @@ fn dispatched_cancellable_search_start() -> (
             DynamicCommand::Start {
                 key: key.clone(),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(recipient)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(recipient)),
             },
         )
         .unwrap_or_else(|_| panic!("start is admitted"));
-    let [ReplyDelivery::Logical(reply)]: [_; 1] = starting
+    let [reply]: [_; 1] = starting
         .sends
         .start_replies
-        .into_deliveries()
         .try_into()
-        .unwrap_or_else(|_| panic!("start returns its authority"))
-    else {
-        panic!("the reply is logical")
-    };
+        .unwrap_or_else(|_| panic!("start returns its authority"));
     let authority = reply
         .message
         .unwrap_or_else(|_| panic!("the key was free"))
@@ -312,8 +305,9 @@ fn dispatched_search_start() -> (
 #[tokio::test]
 async fn cancellation_returns_the_exact_stop_with_the_original_startup_in_flight() {
     let (mut supervisor, child, operation, authority) = dispatched_cancellable_search_start();
-    let endpoint =
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint));
+    let endpoint = EstablishedActor::issued(installed_control::InstalledControl::new(
+        SearchEndpoint(SearchAddress(0)),
+    ));
     let (_, control, receipt) = admit_proxy_operation(operation, endpoint.clone());
     let (mut proxy, ready) = ready_search_proxy(control).await;
     let ProxyOutcome::Initial {
@@ -349,7 +343,7 @@ async fn cancellation_returns_the_exact_stop_with_the_original_startup_in_flight
             SearchAddress(13),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(13))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(13))),
             },
         )
         .unwrap_or_else(|_| panic!("the original authority still cancels startup"));
@@ -412,7 +406,9 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
     let (mut failed, creation, operation) = dispatched_search_start();
     let (_, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let mut proxy = StableProxy::new()
         .initialize()
@@ -455,8 +451,9 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
 #[tokio::test]
 async fn shutdown_keeps_readiness_reported_before_the_original_receipt() {
     let (mut supervisor, child, operation) = dispatched_search_start();
-    let endpoint =
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint));
+    let endpoint = EstablishedActor::issued(installed_control::InstalledControl::new(
+        SearchEndpoint(SearchAddress(0)),
+    ));
     let (_, control, receipt) = admit_proxy_operation(operation, endpoint.clone());
     let (mut proxy, ready) = ready_search_proxy(control).await;
     let ProxyOutcome::Initial {
@@ -542,7 +539,9 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
     let (mut supervisor, creation, operation) = dispatched_search_start();
     let (target, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     assert_eq!(target, creation);
     let (mut proxy, ready) = ready_search_proxy(control).await;
@@ -564,7 +563,9 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
     let (mut foreign, _, operation) = dispatched_search_start();
     let (_, foreign_control, foreign_receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let Err(DynamicSupervisorEvent::ProxyInputSettled(returned)) =
         supervisor.on(accepted_search_input(foreign_receipt))
@@ -638,12 +639,12 @@ async fn exact_worker_exit_vetoes_unpublished_dynamic_readiness() {
             SearchAddress(13),
             DynamicCommand::Query {
                 key: SearchKey("index"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(14))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(14))),
             },
         )
         .unwrap_or_else(|_| panic!("the exact input is accepted"));
     assert!(matches!(queried.sends.query_replies.as_slice(),
-        [ReplyDelivery::Logical(delivery)] if matches!(delivery.message,
+        [delivery] if matches!(delivery.message,
             QueryReply::Known { status: DynamicStatus::Empty, .. })));
     let duplicate = supervisor
         .on(ChildReport::new(
@@ -665,7 +666,9 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
         let recipient = SearchAddress(14);
         let (target, control, receipt) = admit_proxy_operation(
             operation,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         assert_eq!(target, creation);
         let (_proxy, outcome) = ready_search_proxy(control).await;
@@ -695,13 +698,13 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
                 sender,
                 DynamicCommand::Query {
                     key: key.clone(),
-                    reply_to: ReplyRoute::logical(Recipient::global(recipient)),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(recipient)),
                 },
             )
             .unwrap_or_else(|_| panic!("startup remains queryable"));
         assert!(matches!(
             queried.sends.query_replies.as_slice(),
-            [ReplyDelivery::Logical(delivery)]
+            [delivery]
                 if matches!(delivery.message, QueryReply::Known {
                     status: DynamicStatus::AwaitingProxy, ..
                 })
@@ -764,7 +767,7 @@ fn prepare_search_worker<P: StartupPlan>(
                     creation,
                     kind,
                     behavior::EstablishedActor::issued(installed_control::InstalledControl::new(
-                        SearchEndpoint,
+                        SearchEndpoint(SearchAddress(0)),
                     )),
                 )),
             ))]
@@ -839,7 +842,6 @@ type SearchSupervisor = Active<
                 DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>,
             >,
         >,
-        MixedReplies,
     >,
 >;
 
@@ -857,7 +859,6 @@ fn search_supervisor(
         lifecycle: peers.lifecycle,
         diagnostics: DiagnosticDisposition::deliver_to(peers.diagnostics),
     })
-    .replies_by_address()
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"))
     .behavior
@@ -951,7 +952,7 @@ impl ProxyControlAdmission<SearchWorker, SearchStartup> for DynamicProxyHost {
             .unwrap_or_else(|_| panic!("the exact dynamic proxy accepts its initial control"));
         self.worker_creations += actions.creates.len();
         ItemSettlement::Accepted(EstablishedActor::issued(
-            installed_control::InstalledControl::new(SearchEndpoint),
+            installed_control::InstalledControl::new(SearchEndpoint(SearchAddress(0))),
         ))
     }
 }
@@ -973,7 +974,7 @@ fn dynamic_start_settles_exact_proxy_control_before_owner_admission() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(804))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(804))),
             },
         )
         .unwrap_or_else(|_| panic!("the dynamic supervisor stages one proxy"));
@@ -1036,7 +1037,6 @@ fn admit_search_replacement(
                     DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>,
                 >,
             >,
-            MixedReplies,
         >,
     >,
 ) {
@@ -1046,7 +1046,7 @@ fn admit_search_replacement(
             DynamicCommand::Replace {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(91))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(91))),
             },
         )
         .unwrap_or_else(|_| panic!("the current service accepts replacement"));
@@ -1058,7 +1058,9 @@ fn admit_search_replacement(
         .unwrap_or_else(|| panic!("one replacement input is emitted"));
     let (_creation, _control, operation) = admit_proxy_operation(
         replacement,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(operation))
@@ -1087,59 +1089,16 @@ fn role_first_construction_returns_the_complete_behavior() {
         lifecycle: peers.lifecycle,
         diagnostics: DiagnosticDisposition::deliver_to(peers.diagnostics),
     })
-    .replies_by_address()
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"))
     .behavior;
-    type Start = MessageProtocol<
-        SearchAddress,
-        Result<
-            WorkerChangeReceipt<SearchKey>,
-            WorkerChangeRejection<SearchKey, SearchWorker, SearchStartup, StartRejection>,
-        >,
-    >;
-    type Replace = MessageProtocol<
-        SearchAddress,
-        Result<
-            WorkerChangeReceipt<SearchKey>,
-            WorkerChangeRejection<
-                SearchKey,
-                SearchWorker,
-                SearchStartup,
-                behavior_actors::supervisor::directory::ReplaceRejection,
-            >,
-        >,
-    >;
-    type Stop = MessageProtocol<
-        SearchAddress,
-        Result<SearchKey, behavior_actors::supervisor::directory::StopRejection<SearchKey>>,
-    >;
-    type Query =
-        MessageProtocol<SearchAddress, QueryReply<SearchKey, <SearchWorker as Behavior>::Protocol>>;
-    type Cancel =
-        MessageProtocol<SearchAddress, CancellationReceipt<SearchKey, SearchWorker, SearchStartup>>;
     type Lifecycle =
         MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>>;
     type Diagnostic =
         MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>>;
     type Expected = behavior::BirthProtocol<
-        Start,
-        behavior::BirthProtocol<
-            Replace,
-            behavior::BirthProtocol<
-                Stop,
-                behavior::BirthProtocol<
-                    Query,
-                    behavior::BirthProtocol<
-                        Cancel,
-                        behavior::BirthProtocol<
-                            Lifecycle,
-                            behavior::BirthProtocol<Diagnostic, behavior::NoBirthProtocols>,
-                        >,
-                    >,
-                >,
-            >,
-        >,
+        Lifecycle,
+        behavior::BirthProtocol<Diagnostic, behavior::NoBirthProtocols>,
     >;
 
     trait Same<T> {}
@@ -1199,12 +1158,12 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(4))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(4))),
             },
         )
         .unwrap_or_else(|_| panic!("the vacant supervisor accepts its first service"));
-    let authority = match starting.sends.start_replies.into_deliveries().pop() {
-        Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+    let authority = match starting.sends.start_replies.into_iter().next() {
+        Some(delivery) => match delivery.message {
             Ok(receipt) => receipt.cancel,
             Err(_) => panic!("start returns its cancellation authority"),
         },
@@ -1245,13 +1204,13 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
             SearchAddress(5),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(6))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(6))),
             },
         )
         .unwrap_or_else(|_| panic!("query remains available during shutdown"));
     assert!(matches!(
         &queried.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, QueryReply::Known { status: DynamicStatus::Draining, .. })
     ));
     let cancelled = supervisor
@@ -1259,13 +1218,13 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
             SearchAddress(7),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(8))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(8))),
             },
         )
         .unwrap_or_else(|_| panic!("cancellation reports shutdown ownership"));
     assert!(matches!(
         &cancelled.sends.cancel_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, CancellationReceipt::Draining { .. })
     ));
     let rejected = supervisor
@@ -1274,13 +1233,13 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
             DynamicCommand::Start {
                 key: SearchKey("cache"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(10))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(10))),
             },
         )
         .unwrap_or_else(|_| panic!("closed start returns its complete submission"));
     assert!(matches!(
         &rejected.sends.start_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(
                 delivery.message,
                 Err(WorkerChangeRejection {
@@ -1303,7 +1262,9 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
         .unwrap_or_else(|| panic!("the committed late proxy is shut down once"));
     let (_shutdown_creation, _control, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let settled = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -1343,7 +1304,7 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(106))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(106))),
             },
         )
         .unwrap_or_else(|_| panic!("start is admitted before shutdown"));
@@ -1352,8 +1313,8 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("start retains one pending proxy creation"));
-    let authority = match starting.sends.start_replies.into_deliveries().pop() {
-        Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+    let authority = match starting.sends.start_replies.into_iter().next() {
+        Some(delivery) => match delivery.message {
             Ok(receipt) => receipt.cancel,
             Err(_) => panic!("accepted start returns cancellation authority"),
         },
@@ -1364,12 +1325,12 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
             SearchAddress(107),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(108))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(108))),
             },
         )
         .unwrap_or_else(|_| panic!("pending creation permits local cancellation"));
-    let (authority, submission) = match cancelled.sends.cancel_replies.into_deliveries().pop() {
-        Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+    let (authority, submission) = match cancelled.sends.cancel_replies.into_iter().next() {
+        Some(delivery) => match delivery.message {
             CancellationReceipt::Returned {
                 authority,
                 submission,
@@ -1390,12 +1351,12 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
             SearchAddress(109),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(110))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(110))),
             },
         )
         .unwrap_or_else(|_| panic!("shutdown owns cancellation admission"));
-    let draining_authority = match draining.sends.cancel_replies.into_deliveries().pop() {
-        Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+    let draining_authority = match draining.sends.cancel_replies.into_iter().next() {
+        Some(delivery) => match delivery.message {
             CancellationReceipt::Draining { authority } => authority,
             _ => panic!("cancellation remains closed during shutdown"),
         },
@@ -1416,7 +1377,9 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
         .unwrap_or_else(|| panic!("late proxy is shut down once"));
     let (_shutdown_creation, _control, operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let awaiting_exit = supervisor
         .on(accepted_search_input(operation))
@@ -1471,7 +1434,7 @@ fn shutdown_deadline_rejection_and_elapsed_force_retirement() {
                 DynamicCommand::Start {
                     key: SearchKey("search"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(14))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(14))),
                 },
             )
             .unwrap_or_else(|_| panic!("one unresolved proxy creation keeps shutdown live"));
@@ -1545,7 +1508,7 @@ fn stop_waits_for_pending_proxy_creation() {
                 DynamicCommand::Start {
                     key: SearchKey("search"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(58))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(58))),
                 },
             )
             .unwrap_or_else(|_| panic!("the keyed start is accepted"));
@@ -1556,14 +1519,14 @@ fn stop_waits_for_pending_proxy_creation() {
                 SearchAddress(59),
                 DynamicCommand::Stop {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(60))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(60))),
                 },
             )
             .unwrap_or_else(|_| panic!("stop is total while proxy creation is pending"));
         assert!(stopping.sends.proxy_operations.is_empty());
         assert!(matches!(
             &stopping.sends.stop_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery) if matches!(delivery.message, Ok(SearchKey("search")))
+            delivery if matches!(delivery.message, Ok(SearchKey("search")))
         ));
 
         let draining = supervisor
@@ -1583,13 +1546,13 @@ fn stop_waits_for_pending_proxy_creation() {
                 SearchAddress(61),
                 DynamicCommand::Query {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(62))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(62))),
                 },
             )
             .unwrap_or_else(|_| panic!("the pending stop remains queryable"));
         assert!(matches!(
             &queried.sends.query_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(
                     delivery.message,
                     QueryReply::Known {
@@ -1694,13 +1657,13 @@ fn stop_waits_for_pending_proxy_creation() {
                 SearchAddress(63),
                 DynamicCommand::Query {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(64))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(64))),
                 },
             )
             .unwrap_or_else(|_| panic!("the retired key is queryable"));
         assert!(matches!(
             &retired.sends.query_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(delivery.message, QueryReply::Unknown { .. })
         ));
     }
@@ -1724,7 +1687,7 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
                 DynamicCommand::Start {
                     key: SearchKey("occupied"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(68))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(68))),
                 },
             )
             .unwrap_or_else(|_| panic!("the first start occupies startup capacity"));
@@ -1745,7 +1708,9 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
             .unwrap_or_else(|| panic!("the first worker input is emitted"));
         let (_occupied_creation, _, occupied_operation) = admit_proxy_operation(
             occupied_input,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let occupied = supervisor
             .on(accepted_search_input(occupied_operation))
@@ -1757,7 +1722,7 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
                 DynamicCommand::Start {
                     key: SearchKey("waiting"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(70))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(70))),
                 },
             )
             .unwrap_or_else(|_| panic!("the second start is admitted"));
@@ -1777,13 +1742,13 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
                 SearchAddress(71),
                 DynamicCommand::Stop {
                     key: SearchKey("waiting"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(72))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(72))),
                 },
             )
             .unwrap_or_else(|_| panic!("the waiting start accepts stop"));
         assert!(matches!(
             &stopping.sends.stop_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery) if matches!(delivery.message, Ok(SearchKey("waiting")))
+            delivery if matches!(delivery.message, Ok(SearchKey("waiting")))
         ));
         assert!(matches!(
             &stopping.sends.lifecycle[0].message,
@@ -1801,7 +1766,9 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
             .unwrap_or_else(|| panic!("the waiting proxy receives one shutdown"));
         let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
             shutdown,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let lifecycle = match order {
             StopOrder::ReceiptFirst => {
@@ -1867,7 +1834,7 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
             DynamicCommand::Start {
                 key: SearchKey("occupied"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(110))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(110))),
             },
         )
         .unwrap_or_else(|_| panic!("the first start occupies startup capacity"));
@@ -1888,7 +1855,9 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
         .unwrap_or_else(|| panic!("the first worker input is emitted"));
     let (_occupying_creation, _occupying_control, occupying_operation) = admit_proxy_operation(
         occupying_input,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let occupied = supervisor
         .on(accepted_search_input(occupying_operation))
@@ -1901,7 +1870,7 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
             DynamicCommand::Start {
                 key: SearchKey("waiting"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(112))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(112))),
             },
         )
         .unwrap_or_else(|_| panic!("the second start is admitted"));
@@ -1921,7 +1890,7 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
             SearchAddress(113),
             DynamicCommand::Stop {
                 key: SearchKey("waiting"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(114))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(114))),
             },
         )
         .unwrap_or_else(|_| panic!("the waiting start accepts Stop"));
@@ -1974,13 +1943,13 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
             SearchAddress(115),
             DynamicCommand::Query {
                 key: SearchKey("waiting"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(116))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(116))),
             },
         )
         .unwrap_or_else(|_| panic!("the completed Stop releases its key"));
     assert!(matches!(
         &queried.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, QueryReply::Unknown { .. })
     ));
 }
@@ -2002,7 +1971,7 @@ fn global_shutdown_retains_a_worker_rejected_after_proxy_input_transfer() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(76))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(76))),
             },
         )
         .unwrap_or_else(|_| panic!("the initial service is admitted"));
@@ -2050,7 +2019,9 @@ fn global_shutdown_retains_a_worker_rejected_after_proxy_input_transfer() {
     ));
     let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -2101,7 +2072,7 @@ fn global_shutdown_retains_the_exact_late_proxy_result() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(82))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(82))),
             },
         )
         .unwrap_or_else(|_| panic!("the initial service is admitted"));
@@ -2122,7 +2093,9 @@ fn global_shutdown_retains_the_exact_late_proxy_result() {
         .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
     let (_input_creation, _, input_operation) = admit_proxy_operation(
         initial,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(input_operation))
@@ -2152,7 +2125,9 @@ fn global_shutdown_retains_the_exact_late_proxy_result() {
     assert!(exited.sends.lifecycle.is_empty());
     let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let retired = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -2200,7 +2175,7 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(204))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(204))),
             },
         )
         .unwrap_or_else(|_| panic!("the initial service is admitted"));
@@ -2221,7 +2196,9 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
         .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
     let (_input_creation, control, input_operation) = admit_proxy_operation(
         initial,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(input_operation))
@@ -2242,7 +2219,7 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
             DynamicCommand::Replace {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(206))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(206))),
             },
         )
         .unwrap_or_else(|_| panic!("the ready service accepts replacement"));
@@ -2285,7 +2262,9 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
     ));
     let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let settled = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -2337,7 +2316,7 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(214))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(214))),
             },
         )
         .unwrap_or_else(|_| panic!("the initial service is admitted"));
@@ -2358,7 +2337,9 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
         .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
     let (_input_creation, control, input_operation) = admit_proxy_operation(
         initial,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(input_operation))
@@ -2389,7 +2370,7 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
             DynamicCommand::Replace {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(216))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(216))),
             },
         )
         .unwrap_or_else(|_| panic!("the ready service accepts replacement"));
@@ -2401,7 +2382,9 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
         .unwrap_or_else(|| panic!("one replacement input is emitted"));
     let (_replacement_creation, _, replacement_operation) = admit_proxy_operation(
         replacement,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(replacement_operation))
@@ -2442,7 +2425,9 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
     assert!(exited.sends.lifecycle.is_empty());
     let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let retired = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -2488,7 +2473,7 @@ async fn global_shutdown_retires_an_available_service_once() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(224))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(224))),
             },
         )
         .unwrap_or_else(|_| panic!("the service is admitted"));
@@ -2509,7 +2494,9 @@ async fn global_shutdown_retires_an_available_service_once() {
         .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
     let (_input_creation, control, input_operation) = admit_proxy_operation(
         input,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(input_operation))
@@ -2536,7 +2523,9 @@ async fn global_shutdown_retires_an_available_service_once() {
         .unwrap_or_else(|| panic!("the available proxy receives one shutdown"));
     let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -2577,7 +2566,7 @@ fn global_shutdown_preserves_start_failure_retirement() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(234))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(234))),
             },
         )
         .unwrap_or_else(|_| panic!("the service is admitted"));
@@ -2614,7 +2603,9 @@ fn global_shutdown_preserves_start_failure_retirement() {
     assert!(draining.sends.lifecycle.is_empty());
     let (_shutdown_creation, _, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -2654,7 +2645,7 @@ fn rejected_shutdown_finishes_stop_before_exact_proxy_exit() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(88))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(88))),
             },
         )
         .unwrap_or_else(|_| panic!("the initial service is admitted"));
@@ -2678,7 +2669,7 @@ fn rejected_shutdown_finishes_stop_before_exact_proxy_exit() {
             SearchAddress(89),
             DynamicCommand::Stop {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(88))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(88))),
             },
         )
         .unwrap_or_else(|_| panic!("stop is accepted while proxy input is pending"));
@@ -2772,12 +2763,12 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 DynamicCommand::Start {
                     key: SearchKey("search"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(34))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(34))),
                 },
             )
             .unwrap_or_else(|_| panic!("the initial service is admitted"));
-        let authority = match starting.sends.start_replies.into_deliveries().pop() {
-            Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+        let authority = match starting.sends.start_replies.into_iter().next() {
+            Some(delivery) => match delivery.message {
                 Ok(receipt) => receipt.cancel,
                 Err(_) => panic!("the initial service is accepted"),
             },
@@ -2800,7 +2791,9 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
             .unwrap_or_else(|| panic!("one initial input is emitted"));
         let (_input_creation, control, operation) = admit_proxy_operation(
             initial,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let accepted = supervisor
             .on(accepted_search_input(operation))
@@ -2830,15 +2823,15 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 DynamicCommand::Replace {
                     key: SearchKey("search"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(36))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(36))),
                 },
             )
             .unwrap_or_else(|_| panic!("a ready service accepts replacement"));
 
         assert!(replacing.creates.is_empty());
         assert_eq!(replacing.sends.proxy_operations.len(), 1);
-        let authority = match replacing.sends.replace_replies.into_deliveries().pop() {
-            Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+        let authority = match replacing.sends.replace_replies.into_iter().next() {
+            Some(delivery) => match delivery.message {
                 Ok(WorkerChangeReceipt { key, cancel }) => {
                     assert_eq!(key.0, "search");
                     assert_eq!(cancel.key().0, "search");
@@ -2856,7 +2849,9 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
             .unwrap_or_else(|| panic!("one replacement input is emitted"));
         let (_input_creation, _control, operation) = admit_proxy_operation(
             replacement,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let accepted = supervisor
             .on(accepted_search_input(operation))
@@ -2929,13 +2924,13 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(37),
                 DynamicCommand::Cancel {
                     authority,
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(38))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(38))),
                 },
             )
             .unwrap_or_else(|_| panic!("the completed replacement remains correlated"));
         assert!(matches!(
             &committed.sends.cancel_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(delivery.message, CancellationReceipt::Committed { .. })
         ));
 
@@ -2945,12 +2940,12 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 DynamicCommand::Replace {
                     key: SearchKey("search"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(40))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(40))),
                 },
             )
             .unwrap_or_else(|_| panic!("the retained ready service accepts another replacement"));
-        let authority = match replacing.sends.replace_replies.into_deliveries().pop() {
-            Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+        let authority = match replacing.sends.replace_replies.into_iter().next() {
+            Some(delivery) => match delivery.message {
                 Ok(receipt) => receipt.cancel,
                 Err(_) => panic!("the replacement is accepted before proxy input rejection"),
             },
@@ -2981,13 +2976,13 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(41),
                 DynamicCommand::Cancel {
                     authority,
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(42))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(42))),
                 },
             )
             .unwrap_or_else(|_| panic!("the rejected input leaves a terminal operation result"));
         assert!(matches!(
             &committed.sends.cancel_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(delivery.message, CancellationReceipt::Committed { .. })
         ));
 
@@ -3022,13 +3017,13 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(43),
                 DynamicCommand::Query {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(44))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(44))),
                 },
             )
             .unwrap_or_else(|_| panic!("the pre-birth failure remains queryable"));
         assert!(matches!(
             &queried.sends.query_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(delivery.message, QueryReply::Known { status: DynamicStatus::Empty, .. })
         ));
 
@@ -3175,14 +3170,14 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(49),
                 DynamicCommand::Stop {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(50))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(50))),
                 },
             )
             .unwrap_or_else(|_| panic!("an empty service accepts explicit stop"));
         assert_eq!(stopping.sends.proxy_operations.len(), 1);
         assert!(matches!(
             &stopping.sends.stop_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery) if matches!(delivery.message, Ok(SearchKey("search")))
+            delivery if matches!(delivery.message, Ok(SearchKey("search")))
         ));
         let shutdown = stopping
             .sends
@@ -3216,7 +3211,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(51),
                 DynamicCommand::Stop {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(52))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(52))),
                 },
             )
             .unwrap_or_else(|_| panic!("the restored service accepts another stop"));
@@ -3248,7 +3243,9 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
         assert_eq!(foreign.sends.diagnostics.len(), 1);
         let (_shutdown_creation, _control, shutdown_operation) = admit_proxy_operation(
             shutdown,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let retired = match order {
             StopOrder::ReceiptFirst => {
@@ -3312,13 +3309,13 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(53),
                 DynamicCommand::Query {
                     key: SearchKey("search"),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(54))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(54))),
                 },
             )
             .unwrap_or_else(|_| panic!("retirement releases the keyed entry"));
         assert!(matches!(
             &queried.sends.query_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(delivery.message, QueryReply::Unknown { .. })
         ));
         drop(proxy);
@@ -3345,7 +3342,6 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
             >,
         >::global(SearchAddress(102))),
     })
-    .replies_by_address()
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"));
     let mut supervisor = initialized.behavior;
@@ -3355,7 +3351,7 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(104))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(104))),
             },
         )
         .unwrap_or_else(|_| panic!("the service start is admitted"));
@@ -3376,7 +3372,9 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
         .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
     let (_input_creation, control, input_operation) = admit_proxy_operation(
         initial,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(input_operation))
@@ -3426,7 +3424,9 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
         .unwrap_or_else(|| panic!("retire policy shuts down the exact stable proxy"));
     let (_shutdown_creation, _shutdown_control, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let awaiting_proxy_exit = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -3452,13 +3452,13 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
             SearchAddress(105),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(106))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(106))),
             },
         )
         .unwrap_or_else(|_| panic!("retirement releases the keyed service"));
     assert!(matches!(
         &queried.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, QueryReply::Unknown { .. })
     ));
     drop(worker_proxy);
@@ -3481,7 +3481,7 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(114))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(114))),
             },
         )
         .unwrap_or_else(|_| panic!("the service start is admitted"));
@@ -3502,7 +3502,9 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
         .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
     let (_input_creation, control, input_operation) = admit_proxy_operation(
         initial,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(input_operation))
@@ -3522,7 +3524,7 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
             SearchAddress(115),
             DynamicCommand::Stop {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(116))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(116))),
             },
         )
         .unwrap_or_else(|_| panic!("the ready service accepts explicit stop"));
@@ -3571,13 +3573,13 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
             SearchAddress(117),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(118))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(118))),
             },
         )
         .unwrap_or_else(|_| panic!("the restored service remains queryable"));
     assert!(matches!(
         &ready_after_corruption.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, QueryReply::Known {
                 status: DynamicStatus::Ready { .. },
                 ..
@@ -3589,7 +3591,7 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
             SearchAddress(119),
             DynamicCommand::Stop {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(120))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(120))),
             },
         )
         .unwrap_or_else(|_| panic!("the restored service accepts another stop"));
@@ -3627,13 +3629,13 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
             SearchAddress(121),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(122))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(122))),
             },
         )
         .unwrap_or_else(|_| panic!("the twice-restored service remains queryable"));
     assert!(matches!(
         &ready_after_skip.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, QueryReply::Known {
                 status: DynamicStatus::Ready { .. },
                 ..
@@ -3660,7 +3662,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
             DynamicCommand::Start {
                 key: ServiceName::Search.key(),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(126))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(126))),
             },
         )
         .unwrap_or_else(|_| panic!("the search service start is admitted"));
@@ -3681,7 +3683,9 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
         .unwrap_or_else(|| panic!("one search worker input is emitted"));
     let (_search_input_creation, search_control, search_operation) = admit_proxy_operation(
         search_input,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let search_input_accepted = supervisor
         .on(accepted_search_input(search_operation))
@@ -3709,7 +3713,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
             DynamicCommand::Start {
                 key: ServiceName::Cache.key(),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(128))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(128))),
             },
         )
         .unwrap_or_else(|_| panic!("the cache service start is admitted"));
@@ -3730,7 +3734,9 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
         .unwrap_or_else(|| panic!("one cache worker input is emitted"));
     let (_cache_input_creation, cache_control, cache_operation) = admit_proxy_operation(
         cache_input,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let cache_input_accepted = supervisor
         .on(accepted_search_input(cache_operation))
@@ -3796,13 +3802,13 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
                 sender,
                 DynamicCommand::Query {
                     key: service.key(),
-                    reply_to: ReplyRoute::logical(Recipient::global(reply)),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(reply)),
                 },
             )
             .unwrap_or_else(|_| panic!("the unaffected service remains queryable"));
         assert!(matches!(
             &queried.sends.query_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
+            delivery
                 if matches!(delivery.message, QueryReply::Known {
                     status: DynamicStatus::Ready { .. },
                     ..
@@ -3832,12 +3838,11 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             >,
         >::global(SearchAddress(2))),
     })
-    .replies_by_address()
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"));
     assert!(initialized.actions.creates.is_empty());
     let mut supervisor = initialized.behavior;
-    let reply = ReplyRoute::logical(Recipient::global(SearchAddress(3)));
+    let reply = EstablishedRecipient::issued(SearchEndpoint(SearchAddress(3)));
     let acted = supervisor
         .receive(
             SearchAddress(4),
@@ -3903,13 +3908,13 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             SearchAddress(11),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(12))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(12))),
             },
         )
         .unwrap_or_else(|_| panic!("the retained service remains queryable"));
     assert!(matches!(
         &queried.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(
                 delivery.message,
                 QueryReply::Known {
@@ -3929,34 +3934,32 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
         .next()
         .unwrap_or_else(|| panic!("one exact proxy creation is retained"));
     match &acted.sends.start_replies.as_slice()[0] {
-        ReplyDelivery::Logical(delivery) => match &delivery.message {
+        delivery => match &delivery.message {
             Ok(WorkerChangeReceipt { key, cancel }) => {
                 assert_eq!(key.0, "search");
                 assert_eq!(cancel.key().0, "search");
             }
             Err(_) => panic!("accepted start returns a receipt"),
         },
-        ReplyDelivery::Established(_) => panic!("the reply retains its submitted logical route"),
     }
     let authority = match acted
         .sends
         .start_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("one start reply is retained"))
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
+        delivery => match delivery.message {
             Ok(receipt) => receipt.cancel,
             Err(_) => panic!("accepted start returns cancellation authority"),
         },
-        ReplyDelivery::Established(_) => panic!("the logical route stays logical"),
     };
     let cancelled = supervisor
         .receive(
             SearchAddress(5),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(6))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(6))),
             },
         )
         .unwrap_or_else(|_| panic!("pre-transfer cancellation is accepted"));
@@ -3965,18 +3968,17 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
     let returned_authority = match cancelled
         .sends
         .cancel_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("cancellation returns one reply"))
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
+        delivery => match delivery.message {
             CancellationReceipt::Returned { authority, .. } => {
                 assert_eq!(authority.key().0, "search");
                 authority
             }
             _ => panic!("pre-transfer cancellation returns the worker submission"),
         },
-        ReplyDelivery::Established(_) => panic!("the cancellation route stays logical"),
     };
 
     let cancelled_again = supervisor
@@ -3984,7 +3986,7 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             SearchAddress(61),
             DynamicCommand::Cancel {
                 authority: returned_authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(62))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(62))),
             },
         )
         .unwrap_or_else(|_| panic!("the current cancelled operation remains correlated"));
@@ -4002,15 +4004,14 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
     let cancelled_authority = match cancelled_again
         .sends
         .cancel_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("replayed cancellation returns one reply"))
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
+        delivery => match delivery.message {
             CancellationReceipt::Cancelled { authority } => authority,
             _ => panic!("the current cancellation is already cancelled"),
         },
-        ReplyDelivery::Established(_) => panic!("the cancellation route stays logical"),
     };
 
     let (_creation, committed) = committed_proxy(proxy_creation);
@@ -4025,7 +4026,9 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
         .unwrap_or_else(|| panic!("late birth emits one proxy shutdown"));
     let (creation, _shutdown, operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let waiting_for_exit = supervisor
         .on(accepted_search_input(operation))
@@ -4052,7 +4055,7 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             SearchAddress(63),
             DynamicCommand::Cancel {
                 authority: cancelled_authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(64))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(64))),
             },
         )
         .unwrap_or_else(|_| panic!("a retired operation returns its authority as stale"));
@@ -4070,15 +4073,14 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
     let stale_authority = match stale
         .sends
         .cancel_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("stale cancellation returns one reply"))
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
+        delivery => match delivery.message {
             CancellationReceipt::Stale { authority } => authority,
             _ => panic!("retirement makes the old cancellation authority stale"),
         },
-        ReplyDelivery::Established(_) => panic!("the cancellation route stays logical"),
     };
 
     let restarted = supervisor
@@ -4087,7 +4089,7 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(8))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(8))),
             },
         )
         .unwrap_or_else(|_| panic!("complete retirement releases entry capacity"));
@@ -4099,15 +4101,14 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
     let second_authority = match restarted
         .sends
         .start_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("reused key returns cancellation authority"))
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
+        delivery => match delivery.message {
             Ok(receipt) => receipt.cancel,
             Err(_) => panic!("reused key is accepted"),
         },
-        ReplyDelivery::Established(_) => panic!("the logical route stays logical"),
     };
 
     let stale_after_reuse = supervisor
@@ -4115,7 +4116,7 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             SearchAddress(65),
             DynamicCommand::Cancel {
                 authority: stale_authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(66))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(66))),
             },
         )
         .unwrap_or_else(|_| panic!("same-key reuse cannot revive an old authority"));
@@ -4142,43 +4143,41 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
     match stale_after_reuse
         .sends
         .cancel_replies
-        .into_deliveries()
-        .pop()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("same-key stale cancellation returns one reply"))
     {
-        ReplyDelivery::Logical(delivery) => match delivery.message {
+        delivery => match delivery.message {
             CancellationReceipt::Stale { authority } => {
                 assert_eq!(authority.key().0, "search");
             }
             _ => panic!("the old authority stays stale after same-key reuse"),
         },
-        ReplyDelivery::Established(_) => panic!("the cancellation route stays logical"),
     }
     let reused_status = supervisor
         .receive(
             SearchAddress(67),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(68))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(68))),
             },
         )
         .unwrap_or_else(|_| panic!("stale cancellation leaves the reused entry unchanged"));
     match &reused_status.sends.query_replies.as_slice()[0] {
-        ReplyDelivery::Logical(delivery) => match &delivery.message {
+        delivery => match &delivery.message {
             QueryReply::Known {
                 status: DynamicStatus::CreatingProxy,
                 ..
             } => {}
             _ => panic!("the reused entry still owns its pending proxy creation"),
         },
-        ReplyDelivery::Established(_) => panic!("the query route stays logical"),
     }
     let second_cancelled = supervisor
         .receive(
             SearchAddress(9),
             DynamicCommand::Cancel {
                 authority: second_authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(10))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(10))),
             },
         )
         .unwrap_or_else(|_| panic!("the reused entry is cancelled"));
@@ -4203,7 +4202,9 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
     assert!(stopped_first.sends.lifecycle.is_empty());
     let (_second_creation, _shutdown, second_operation) = admit_proxy_operation(
         second_shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let second_retired = supervisor
         .on(accepted_search_input(second_operation))
@@ -4240,7 +4241,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
             DynamicCommand::Start {
                 key: SearchKey("index"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(14))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(14))),
             },
         )
         .unwrap_or_else(|_| panic!("start is admitted"));
@@ -4275,7 +4276,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
                 DynamicCommand::Start {
                     key,
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(reply)),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(reply)),
                 },
             )
             .unwrap_or_else(|_| panic!("entry capacity accepts the waiting service"));
@@ -4300,7 +4301,9 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
 
     let (_operation_creation, control, operation_id) = admit_proxy_operation(
         operation,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let settled = supervisor
         .on(accepted_search_input(operation_id))
@@ -4328,7 +4331,9 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
                         worker_creation,
                         worker_kind,
                         behavior::EstablishedActor::issued(
-                            installed_control::InstalledControl::new(SearchEndpoint),
+                            installed_control::InstalledControl::new(SearchEndpoint(
+                                SearchAddress(0),
+                            )),
                         ),
                     )),
                 ))]
@@ -4398,19 +4403,18 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
             SearchAddress(15),
             DynamicCommand::Query {
                 key: SearchKey("index"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(16))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(16))),
             },
         )
         .unwrap_or_else(|_| panic!("query remains total"));
     match &queried.sends.query_replies.as_slice()[0] {
-        ReplyDelivery::Logical(delivery) => match &delivery.message {
+        delivery => match &delivery.message {
             QueryReply::Known {
                 status: DynamicStatus::Ready { .. },
                 ..
             } => {}
             _ => panic!("the committed worker is publicly ready"),
         },
-        ReplyDelivery::Established(_) => panic!("query retains its submitted logical route"),
     }
 }
 
@@ -4439,7 +4443,7 @@ fn activation_capacity_two_preserves_admission_order() {
                 DynamicCommand::Start {
                     key,
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(sender)),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(sender)),
                 },
             )
             .unwrap_or_else(|_| panic!("entry capacity accepts three services"));
@@ -4548,7 +4552,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             DynamicCommand::Start {
                 key: SearchKey("service"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(96))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(96))),
             },
         )
         .unwrap_or_else(|_| panic!("the service start is admitted"));
@@ -4569,7 +4573,9 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
         .unwrap_or_else(|| panic!("one service input is emitted"));
     let (_creation, control, operation) = admit_proxy_operation(
         service_input,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let accepted = supervisor
         .on(accepted_search_input(operation))
@@ -4590,7 +4596,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             DynamicCommand::Start {
                 key: SearchKey("occupied"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(98))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(98))),
             },
         )
         .unwrap_or_else(|_| panic!("the occupied start is admitted"));
@@ -4611,7 +4617,9 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
         .unwrap_or_else(|| panic!("the occupied input is emitted"));
     let (_creation, _, operation) = admit_proxy_operation(
         occupied_input,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let occupied = supervisor
         .on(accepted_search_input(operation))
@@ -4624,7 +4632,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             DynamicCommand::Start {
                 key: SearchKey("waiting"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(100))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(100))),
             },
         )
         .unwrap_or_else(|_| panic!("the waiting start is admitted"));
@@ -4645,7 +4653,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             DynamicCommand::Replace {
                 key: SearchKey("service"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(102))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(102))),
             },
         )
         .unwrap_or_else(|_| panic!("replacement waits behind occupied capacity"));
@@ -4702,12 +4710,12 @@ fn cancelled_transferred_start_retains_its_rejected_input_outcome() {
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(120))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(120))),
             },
         )
         .unwrap_or_else(|_| panic!("the service start is admitted"));
-    let authority = match starting.sends.start_replies.into_deliveries().pop() {
-        Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+    let authority = match starting.sends.start_replies.into_iter().next() {
+        Some(delivery) => match delivery.message {
             Ok(receipt) => receipt.cancel,
             Err(_) => panic!("the accepted start returns cancellation authority"),
         },
@@ -4733,13 +4741,13 @@ fn cancelled_transferred_start_retains_its_rejected_input_outcome() {
             SearchAddress(121),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(122))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(122))),
             },
         )
         .unwrap_or_else(|_| panic!("post-transfer cancellation is admitted"));
     assert!(matches!(
         &cancelling.sends.cancel_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, CancellationReceipt::Pending { .. })
     ));
     let shutdown = cancelling
@@ -4764,7 +4772,9 @@ fn cancelled_transferred_start_retains_its_rejected_input_outcome() {
     ));
     let (_shutdown_creation, _shutdown_control, shutdown_operation) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     );
     let awaiting_proxy_exit = supervisor
         .on(accepted_search_input(shutdown_operation))
@@ -4799,13 +4809,13 @@ fn cancelled_transferred_start_retains_its_rejected_input_outcome() {
             SearchAddress(123),
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(124))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(124))),
             },
         )
         .unwrap_or_else(|_| panic!("completed cancellation releases its key"));
     assert!(matches!(
         &queried.sends.query_replies.as_slice()[0],
-        ReplyDelivery::Logical(delivery)
+        delivery
             if matches!(delivery.message, QueryReply::Unknown { .. })
     ));
 }
@@ -4831,12 +4841,12 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
                 DynamicCommand::Start {
                     key: SearchKey("search"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(24))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(24))),
                 },
             )
             .unwrap_or_else(|_| panic!("the initial service is admitted"));
-        let authority = match starting.sends.start_replies.into_deliveries().pop() {
-            Some(ReplyDelivery::Logical(delivery)) => match delivery.message {
+        let authority = match starting.sends.start_replies.into_iter().next() {
+            Some(delivery) => match delivery.message {
                 Ok(receipt) => receipt.cancel,
                 Err(_) => panic!("the initial service is accepted"),
             },
@@ -4858,7 +4868,9 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
             .unwrap_or_else(|| panic!("one initial proxy input is emitted"));
         let (_operation_creation, _control, operation) = admit_proxy_operation(
             emitted,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let accepted = supervisor
             .on(accepted_search_input(operation))
@@ -4871,7 +4883,7 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
                 DynamicCommand::Start {
                     key: SearchKey("cache"),
                     submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(26))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(26))),
                 },
             )
             .unwrap_or_else(|_| panic!("the waiting service is admitted"));
@@ -4891,16 +4903,15 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
                 SearchAddress(27),
                 DynamicCommand::Cancel {
                     authority,
-                    reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(28))),
+                    reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(28))),
                 },
             )
             .unwrap_or_else(|_| panic!("post-transfer cancellation is admitted"));
         match &cancelling.sends.cancel_replies.as_slice()[0] {
-            ReplyDelivery::Logical(delivery) => match delivery.message {
+            delivery => match delivery.message {
                 CancellationReceipt::Pending { .. } => {}
                 _ => panic!("a transferred worker cannot be returned"),
             },
-            ReplyDelivery::Established(_) => panic!("the cancellation reply route stays logical"),
         }
         let shutdown = cancelling
             .sends
@@ -4910,7 +4921,9 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
             .unwrap_or_else(|| panic!("cancellation shuts down the exact proxy"));
         let (_shutdown_creation, _control, shutdown_operation) = admit_proxy_operation(
             shutdown,
-            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+            EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+                SearchAddress(0),
+            ))),
         );
         let (authorized, lifecycle) = match order {
             CancellationOrder::ReportFirst => {
@@ -5014,7 +5027,7 @@ fn admission_queries_match_one_customer_catalogue(bytes: Vec<u8>) {
                         DynamicCommand::Start {
                             key: service.key(),
                             submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                            reply_to: ReplyRoute::logical(Recipient::global(sender)),
+                            reply_to: EstablishedRecipient::issued(SearchEndpoint(sender)),
                         },
                     )
                     .unwrap_or_else(|_| panic!("start admission is total"));
@@ -5029,13 +5042,11 @@ fn admission_queries_match_one_customer_catalogue(bytes: Vec<u8>) {
                 assert!(acted.sends.diagnostics.is_empty());
                 assert!(matches!(acted.become_, behavior::Step::Continue));
 
-                let mut replies = acted.sends.start_replies.into_deliveries().into_iter();
+                let mut replies = acted.sends.start_replies.into_iter();
                 let reply = replies.next().expect("every start receives one reply");
                 let remaining_replies = replies.next();
                 assert!(remaining_replies.is_none());
-                let ReplyDelivery::Logical(delivery) = reply else {
-                    panic!("the customer supplied a logical reply route");
-                };
+                let delivery = reply;
                 match (expected, delivery.message) {
                     (Ok(()), Ok(receipt)) => {
                         assert_eq!(receipt.key.0, service.key().0);
@@ -5071,7 +5082,7 @@ fn admission_queries_match_one_customer_catalogue(bytes: Vec<u8>) {
                         sender,
                         DynamicCommand::Query {
                             key: service.key(),
-                            reply_to: ReplyRoute::logical(Recipient::global(sender)),
+                            reply_to: EstablishedRecipient::issued(SearchEndpoint(sender)),
                         },
                     )
                     .unwrap_or_else(|_| panic!("query is total"));
@@ -5088,13 +5099,11 @@ fn admission_queries_match_one_customer_catalogue(bytes: Vec<u8>) {
                 assert!(acted.sends.diagnostics.is_empty());
                 assert!(matches!(acted.become_, behavior::Step::Continue));
 
-                let mut replies = acted.sends.query_replies.into_deliveries().into_iter();
+                let mut replies = acted.sends.query_replies.into_iter();
                 let reply = replies.next().expect("every query receives one reply");
                 let remaining_replies = replies.next();
                 assert!(remaining_replies.is_none());
-                let ReplyDelivery::Logical(delivery) = reply else {
-                    panic!("the customer supplied a logical reply route");
-                };
+                let delivery = reply;
                 match (&catalogue, delivery.message) {
                     (
                         CustomerCatalogue::Pending {
@@ -5258,7 +5267,6 @@ fn cancel_held_search_startup(
             >,
         >::global(SearchAddress(22))),
     })
-    .replies_by_address()
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"))
     .behavior;
@@ -5270,20 +5278,16 @@ fn cancel_held_search_startup(
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, HeldSearchStartup(held)),
-                reply_to: ReplyRoute::logical(Recipient::global(customer)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
         .unwrap_or_else(|_| panic!("the first start is admitted"));
     assert!(starting.sends.lifecycle.is_empty());
-    let [ReplyDelivery::Logical(reply)]: [_; 1] = starting
+    let [reply]: [_; 1] = starting
         .sends
         .start_replies
-        .into_deliveries()
         .try_into()
-        .unwrap_or_else(|_| panic!("one start reply is delivered"))
-    else {
-        panic!("the start uses its logical reply address");
-    };
+        .unwrap_or_else(|_| panic!("one start reply is delivered"));
     let authority = reply
         .message
         .unwrap_or_else(|_| panic!("the key was free"))
@@ -5298,8 +5302,9 @@ fn cancel_held_search_startup(
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"))
         .behavior;
-    let endpoint =
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint));
+    let endpoint = EstablishedActor::issued(installed_control::InstalledControl::new(
+        SearchEndpoint(SearchAddress(0)),
+    ));
     let committed = ChildCreationOutcome::Established(behavior::CommittedChild::new(
         creation,
         kind,
@@ -5406,20 +5411,16 @@ fn cancel_held_search_startup(
             customer,
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(customer)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
         .unwrap_or_else(|_| panic!("the original authority cancels the pending start"));
     assert!(cancelling.sends.lifecycle.is_empty());
-    let [ReplyDelivery::Logical(reply)]: [_; 1] = cancelling
+    let [reply]: [_; 1] = cancelling
         .sends
         .cancel_replies
-        .into_deliveries()
         .try_into()
-        .unwrap_or_else(|_| panic!("one cancellation reply is delivered"))
-    else {
-        panic!("cancellation uses its logical reply address");
-    };
+        .unwrap_or_else(|_| panic!("one cancellation reply is delivered"));
     let CancellationReceipt::Pending {
         authority,
         phase: DynamicStatus::AwaitingProxy,
@@ -5462,21 +5463,17 @@ fn cancel_held_search_startup(
             customer,
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(customer)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
         .unwrap_or_else(|_| panic!("the original operation remains correlated while draining"));
     assert!(repeated.sends.proxy_operations.is_empty());
     assert!(repeated.sends.lifecycle.is_empty());
-    let [ReplyDelivery::Logical(reply)]: [_; 1] = repeated
+    let [reply]: [_; 1] = repeated
         .sends
         .cancel_replies
-        .into_deliveries()
         .try_into()
-        .unwrap_or_else(|_| panic!("one repeated cancellation reply is delivered"))
-    else {
-        panic!("cancellation uses its logical reply address");
-    };
+        .unwrap_or_else(|_| panic!("one repeated cancellation reply is delivered"));
     let CancellationReceipt::Cancelled { authority } = reply.message else {
         panic!("a repeated cancellation returns the same authority");
     };
@@ -5599,11 +5596,11 @@ fn cancel_held_search_startup(
             customer,
             DynamicCommand::Query {
                 key: SearchKey("search"),
-                reply_to: ReplyRoute::logical(Recipient::global(customer)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
         .unwrap_or_else(|_| panic!("retired key can be queried"));
-    let [ReplyDelivery::Logical(reply)] = query.sends.query_replies.as_slice() else {
+    let [reply] = query.sends.query_replies.as_slice() else {
         panic!("one query reply is delivered");
     };
     assert!(matches!(
@@ -5619,7 +5616,7 @@ fn cancel_held_search_startup(
             DynamicCommand::Start {
                 key: SearchKey("search"),
                 submission: WorkerSubmission::with_startup(SearchWorker, HeldSearchStartup(next)),
-                reply_to: ReplyRoute::logical(Recipient::global(customer)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
         .unwrap_or_else(|_| panic!("the same key can be reused"));
@@ -5634,7 +5631,9 @@ fn cancel_held_search_startup(
     let committed = ChildCreationOutcome::Established(behavior::CommittedChild::new(
         fresh,
         kind,
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint)),
+        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint(
+            SearchAddress(0),
+        ))),
     ));
     let authorized = supervisor
         .on(CreationsSettled::new(CreationSettlement::Settled(
@@ -5667,11 +5666,11 @@ fn cancel_held_search_startup(
             customer,
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(customer)),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
         .unwrap_or_else(|_| panic!("the old authority cannot cancel the new key"));
-    let [ReplyDelivery::Logical(reply)] = stale.sends.cancel_replies.as_slice() else {
+    let [reply] = stale.sends.cancel_replies.as_slice() else {
         panic!("one stale cancellation reply is delivered");
     };
     assert!(matches!(reply.message, CancellationReceipt::Stale { .. }));
@@ -5681,8 +5680,9 @@ fn cancel_held_search_startup(
 #[test]
 fn cancellation_closes_when_the_proxy_keeps_the_original_startup() {
     let (mut supervisor, child, operation, authority) = dispatched_cancellable_search_start();
-    let endpoint =
-        EstablishedActor::issued(installed_control::InstalledControl::new(SearchEndpoint));
+    let endpoint = EstablishedActor::issued(installed_control::InstalledControl::new(
+        SearchEndpoint(SearchAddress(0)),
+    ));
     let (_, control, receipt) = admit_proxy_operation(operation, endpoint.clone());
     let mut proxy = StableProxy::new()
         .initialize()
@@ -5696,7 +5696,7 @@ fn cancellation_closes_when_the_proxy_keeps_the_original_startup() {
             SearchAddress(13),
             DynamicCommand::Cancel {
                 authority,
-                reply_to: ReplyRoute::logical(Recipient::global(SearchAddress(13))),
+                reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(13))),
             },
         )
         .unwrap_or_else(|_| panic!("the original startup is cancelled"));

@@ -3,7 +3,6 @@
 use core::convert::Infallible;
 use std::time::Instant;
 
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{InitialWorkerOutcome, ProxyOutcome, StableProxy, WorkerStartResult};
@@ -32,18 +31,8 @@ pub(crate) struct ReadySupervisor<Source>
 where
     Source: WorkerSource<Role, Worker, ImmediateStartup>,
 {
-    pub(crate) supervisor: Active<
-        FixedSupervisor<
-            Role,
-            Worker,
-            ImmediateStartup,
-            Source,
-            Infallible,
-            Infallible,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    pub(crate) supervisor:
+        Active<FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible>>,
     pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
     pub(crate) proxy_id: CreationId,
     pub(crate) worker: WorkerAttempt,
@@ -92,8 +81,6 @@ where
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the initial worker is prepared"))
     .initialize()

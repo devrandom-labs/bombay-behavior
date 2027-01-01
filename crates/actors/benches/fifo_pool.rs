@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use behavior::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
     ChildHead, ChildReport, CommittedChild, CreationSettlement, CreationsSettled, EndpointAddress,
-    EstablishedActor, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
-    Protocol, Recipient, ReportToParent, SettledItem, Step, User,
+    EstablishedActor, EstablishedRecipient, InterpreterRequests, ItemSettlement, MessageProtocol,
+    Never, NoBirths, Protocol, ReportToParent, SettledItem, Step, User,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -179,7 +179,6 @@ async fn measure() -> f64 {
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the worker declaration constructs a FIFO pool"));
 
@@ -253,9 +252,9 @@ async fn measure() -> f64 {
         panic!("worker readiness must not emit application work");
     }
 
-    let customer = Recipient::<
+    let customer = EstablishedRecipient::<
         MessageProtocol<RuntimeAddr, FifoOutcome<SearchRole, SearchJob, SearchResult>>,
-    >::global(RuntimeAddr(88));
+    >::issued(Endpoint(88));
     let iterations = iterations();
     assert!(iterations > 0, "a benchmark needs at least one iteration");
     let started = Instant::now();
@@ -269,7 +268,7 @@ async fn measure() -> f64 {
                 FifoCommand::submit(
                     SubmissionId::new(ordinal),
                     SearchJob(black_box(ordinal)),
-                    customer,
+                    customer.clone(),
                     Admission::at(Instant::now()),
                 ),
             )

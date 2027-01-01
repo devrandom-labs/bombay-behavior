@@ -2,7 +2,9 @@ mod installed_control;
 
 use std::time::Instant;
 
-use behavior::{Address, EndpointAddress, MessageProtocol, Protocol, Recipient};
+use behavior::{
+    Address, EndpointAddress, EstablishedRecipient, MessageProtocol, Protocol, Recipient,
+};
 use behavior_actors::pool::router::{
     BindingExpectation, BindingReply, BindingRequestId, KeyedAdmissionRejection, KeyedCommand,
     KeyedOutcome,
@@ -69,9 +71,9 @@ fn commands_use_only_domain_values_and_typed_recipients() {
     let customer = Recipient::<
         MessageProtocol<RuntimeAddr, KeyedOutcome<Account, SearchRole, SearchJob, SearchResult>>,
     >::global(RuntimeAddr(80));
-    let management = Recipient::<
+    let management = EstablishedRecipient::<
         MessageProtocol<RuntimeAddr, BindingReply<RuntimeAddr, Account, SearchRole>>,
-    >::global(RuntimeAddr(81));
+    >::issued(Endpoint(81));
 
     accept_command(KeyedCommand::submit(
         SubmissionId::new(1),
@@ -85,7 +87,7 @@ fn commands_use_only_domain_values_and_typed_recipients() {
         Account(7),
         BindingExpectation::Absent,
         SearchRole::Replica,
-        management,
+        management.clone(),
     ));
     accept_command(KeyedCommand::unbind(
         BindingRequestId::new(3),
