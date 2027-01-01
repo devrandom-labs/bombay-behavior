@@ -14,11 +14,9 @@ use crate::templates::pool::worker::{
     CurrentWorker, WorkerPreparationError, WorkerReplacementError,
 };
 use crate::templates::pool::{Admission, Assignment, JobId, SubmissionId};
-use crate::templates::worker::{WorkerStartupGrant, WorkerStartupOutcome};
 use crate::worker::{
-    StartupPermit, StartupPlan, WorkerAttempt, WorkerCreationRejection, WorkerSubmission,
+    WorkerAttempt, WorkerCreationRejection, WorkerPreparation, WorkerSource, WorkerSubmission,
 };
-use crate::worker::{WorkerPreparation, WorkerSource};
 
 /// Exact reason a submitted job never entered pool ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -432,13 +430,12 @@ where
     dead_code,
     reason = "diagnostic disposition transfers complete affine values to their next owner"
 )]
-pub(super) enum FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult>
+pub(super) enum FifoDiagnosticCause<Role, W, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
     W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
@@ -447,17 +444,15 @@ where
         FifoEvent<
             Role,
             W,
-            P,
             Job,
             WorkerResult,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-            WorkerPreparation<Source, Role, W, P>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+            WorkerPreparation<Source, Role, W>,
         >,
     ),
     WorkerCreationRejected {
         role: RoleName<Role>,
         rejection: WorkerCreationRejection<W>,
-        startup: P,
         stopped: Option<crate::ChildStopped<BehaviorAddr<W>>>,
     },
     AssignmentCorrupt {
@@ -465,27 +460,15 @@ where
         fault: InterpreterFault,
     },
     WorkersReturned(behavior::CreationsSettled<BehaviorAddr<W>, crate::StopOnShutdown<W>>),
-    UnusedStartup {
-        role: RoleName<Role>,
-        permit: Option<StartupPermit<W>>,
-        startup: P,
-    },
     StoppedWorkerEstablished {
         role: RoleName<Role>,
         worker: CurrentWorker<W>,
-        startup: P,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     },
     UnmatchedWorkerReturn {
         id: behavior::CreationId,
         kind: behavior::CreationKind,
         rejection: WorkerCreationRejection<W>,
-    },
-    WorkerStartupReturned {
-        role: RoleName<Role>,
-        worker: WorkerAttempt,
-        startup: WorkerStartupGrant<W, P>,
-        outcome: WorkerStartupOutcome<W, P>,
     },
     WorkerShutdownRejected {
         role: RoleName<Role>,
@@ -502,7 +485,7 @@ where
         role: RoleName<Role>,
         previous: crate::worker::WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         returned_source: Option<Source>,
         error: WorkerReplacementError,
     },
@@ -517,33 +500,31 @@ where
 /// worker or source rejection with [`Self::into_worker_rejection`] or
 /// [`Self::into_source_rejection`]. Each projection retains
 /// shared role ownership and returns every other complete diagnostic unchanged.
-pub struct FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>
+pub struct FifoDiagnostic<Role, W, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
     W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    cause: FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult>,
+    cause: FifoDiagnosticCause<Role, W, Source, Job, WorkerResult>,
 }
 
-impl<Role, W, P, Source, Job, WorkerResult> FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult> FifoDiagnostic<Role, W, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
     W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
     pub(super) const fn new(
-        cause: FifoDiagnosticCause<Role, W, P, Source, Job, WorkerResult>,
+        cause: FifoDiagnosticCause<Role, W, Source, Job, WorkerResult>,
     ) -> Self {
         Self { cause }
     }
@@ -554,9 +535,7 @@ where
         match &self.cause {
             FifoDiagnosticCause::WorkerCreationRejected { role, .. }
             | FifoDiagnosticCause::AssignmentCorrupt { role, .. }
-            | FifoDiagnosticCause::UnusedStartup { role, .. }
             | FifoDiagnosticCause::StoppedWorkerEstablished { role, .. }
-            | FifoDiagnosticCause::WorkerStartupReturned { role, .. }
             | FifoDiagnosticCause::WorkerShutdownRejected { role, .. }
             | FifoDiagnosticCause::WorkerPreparationFailed { role, .. }
             | FifoDiagnosticCause::WorkerReplacementFailed { role, .. } => Some(role.role()),
@@ -623,14 +602,13 @@ where
     }
 }
 
-impl<Role, W, P, Source, Job, WorkerResult> core::fmt::Debug
-    for FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult> core::fmt::Debug
+    for FifoDiagnostic<Role, W, Source, Job, WorkerResult>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
     W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
@@ -657,15 +635,16 @@ mod live_startup_correlation {
     };
     use crate::templates::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
     use crate::templates::pool::worker::startup_pool_correlation::{
-        StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, initialized_startup,
+        StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
     };
     use crate::templates::pool::worker::{CurrentWorker, Member, MemberState, Worker, WorkerPhase};
     use crate::templates::pool::{DwellClock, FairQueue, ShutdownSequence};
     use crate::templates::restart::RecoveryCount;
     use crate::templates::restart::RestartBudget;
     use crate::templates::roster::RoleName;
-    use crate::templates::worker::WorkerStartupOutcome;
-    use crate::worker::{ImmediateStartup, StartupLimit, WorkerAttempt};
+    use crate::worker::{
+        StartupLimit, WorkerAttempt, WorkerInitializationOutcome, WorkerInitializationReport,
+    };
     use crate::{
         Active, ChildStopped, DiagnosticAction, DiagnosticDisposition, Exit, StopOnShutdown,
     };
@@ -699,36 +678,28 @@ mod live_startup_correlation {
                 phase: WorkerPhase::Idle,
             }),
         });
-        let pool: FifoPool<
-            u64,
-            StartupWorker,
-            ImmediateStartup,
-            Never,
-            Infallible,
-            u8,
-            u16,
-            RetryOnInterruption,
-        > = FifoPool {
-            state: PoolState::Operating(FifoOperating {
-                members: workers.into(),
-                backlog: FairQueue::new(BacklogCapacity::new(1)),
-                cursor: 0,
-            }),
-            startup: StartupLimit::new(1).expect("one startup slot is valid"),
-            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-            restarts: RestartBudget::empty(),
-            backlog: BacklogCapacity::new(1),
-            interruption: PhantomData,
-            clock: DwellClock::new(None),
-            actor_drain: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
-            lifecycle: None,
-            creations,
-            jobs: AcceptedJobSequence::new(),
-            assignments: AssignmentSequence::with_one_remaining(),
-            shutdowns: ShutdownSequence::new(),
-            next_restart_timer: 1,
-        };
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, RetryOnInterruption> =
+            FifoPool {
+                state: PoolState::Operating(FifoOperating {
+                    members: workers.into(),
+                    backlog: FairQueue::new(BacklogCapacity::new(1)),
+                    cursor: 0,
+                }),
+                startup: StartupLimit::new(1).expect("one startup slot is valid"),
+                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
+                restarts: RestartBudget::empty(),
+                backlog: BacklogCapacity::new(1),
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
+                actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                creations,
+                jobs: AcceptedJobSequence::new(),
+                assignments: AssignmentSequence::with_one_remaining(),
+                shutdowns: ShutdownSequence::new(),
+                next_restart_timer: 1,
+            };
         let mut pool = Active { behavior: pool };
         let customer = EstablishedRecipient::issued(StartupEndpoint(88));
         let mut outcomes = Vec::new();
@@ -809,656 +780,18 @@ mod live_startup_correlation {
         assert!(cancelled.sends.worker_assignments.is_empty());
     }
 
-    #[tokio::test]
-    async fn fifo_dispatched_live_returns_the_original_foreign_startup_twice() {
+    #[test]
+    fn fifo_initializing_live_returns_the_original_foreign_initialization_twice() {
         let mut creations = CreationSequence::new();
         let creation = creations.issue().expect("one original worker creation");
         let worker = WorkerAttempt::issued(creation);
         let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
         let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let foreign = initialized_startup(worker.clone(), actor.recipient());
-        let original_attempt = original.attempt();
-        let foreign_attempt = foreign.attempt();
-        assert!(original_attempt != foreign_attempt);
-        let inputs = [
-            (
-                foreign.started(),
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
-            ),
-            (
-                foreign.start(Instant::now).await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
-                    readiness: (),
-                    at: Instant::now(),
-                },
-            ),
-        ];
-        for (input, report) in inputs {
-            let role = RoleName::new(23_u64);
-            let expected_role = role.clone().into_role();
-            let member = Member {
-                role,
-                recoveries: RecoveryCount::default(),
-                state: MemberState::Worker(Worker {
-                    current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
-                    phase: WorkerPhase::StartupRequested {
-                        attempt: original_attempt.clone(),
-                        stopped: None,
-                    },
-                }),
-            };
-            let pool: FifoPool<
-                u64,
-                StartupWorker,
-                ImmediateStartup,
-                Never,
-                Infallible,
-                u8,
-                u16,
-                FailOnInterruption,
-            > = FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
-                startup: StartupLimit::new(1).expect("one actual startup slot"),
-                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-                restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
-                clock: DwellClock::new(None),
-                actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
-                creations: CreationSequence::new(),
-                jobs: AcceptedJobSequence::new(),
-                assignments: AssignmentSequence::new(),
-                shutdowns: ShutdownSequence::new(),
-                next_restart_timer: 1,
-            };
-            let mut pool = Active { behavior: pool };
-            let mut returned = input;
-            for _ in 0..2 {
-                let actions = pool
-                    .transition(FifoEvent::WorkerStartupReported(returned))
-                    .unwrap_or_else(|error| {
-                        panic!("the startup fold returns its real Actions: {error}")
-                    });
-                let Actions {
-                    sends,
-                    creates,
-                    become_,
-                } = actions;
-                let FifoRequests {
-                    worker_observations,
-                    worker_initializations,
-                    worker_startups,
-                    customer_outcomes,
-                    cancel_replies,
-                    worker_assignments,
-                    worker_preparations,
-                    restart_schedules,
-                    worker_shutdowns,
-                    lifecycle: behavior::NoSends,
-                    diagnostics,
-                } = sends;
-                assert!(worker_observations.is_empty());
-                assert!(worker_initializations.is_empty());
-                assert!(worker_startups.is_empty());
-                assert!(customer_outcomes.as_slice().is_empty());
-                assert!(cancel_replies.as_slice().is_empty());
-                assert!(worker_assignments.is_empty());
-                assert!(worker_preparations.is_empty());
-                assert!(restart_schedules.is_empty());
-                assert!(worker_shutdowns.is_empty());
-                assert!(creates.is_empty());
-                assert!(matches!(become_, Step::Continue));
-                let mut diagnostics = diagnostics.into_requests();
-                assert_eq!(diagnostics.len(), 1);
-                let DiagnosticAction::Terminal {
-                    diagnostic:
-                        FifoDiagnostic {
-                            cause:
-                                FifoDiagnosticCause::Unexpected(FifoEvent::WorkerStartupReported(input)),
-                        },
-                } = diagnostics.remove(0)
-                else {
-                    panic!(
-                        "a foreign attempt returns the complete original startup through the existing Unexpected policy"
-                    )
-                };
-                assert_eq!(input.worker(), worker);
-                assert!(input.attempt() == &foreign_attempt);
-                returned = input;
-                let PoolState::Operating(operating) = &pool.definition().state else {
-                    panic!("foreign startup must not retire the original pool")
-                };
-                assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.len() == 0);
-                assert_eq!(operating.cursor, 0);
-                let member = &operating.members[0];
-                let role = member.role.clone().into_role();
-                assert!(Arc::ptr_eq(&role, &expected_role));
-                assert_eq!(*role, 23);
-                assert_eq!(member.recoveries, RecoveryCount::default());
-                let MemberState::Worker(Worker {
-                    current,
-                    phase: WorkerPhase::StartupRequested { attempt, stopped },
-                }) = &member.state
-                else {
-                    panic!("foreign report preserves the exact original worker phase")
-                };
-                assert_current_worker(current, &worker, &expected_actor);
-                assert!(attempt == &original_attempt);
-                assert!(stopped.is_none());
-            }
-            let (returned_worker, returned_attempt, outcome) = returned.into_parts();
-            assert_eq!(returned_worker, worker);
-            assert!(returned_attempt == foreign_attempt);
-            match (report, outcome) {
-                (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
-                _ => panic!("the original complete startup outcome is preserved"),
-            }
-        }
-        drop(original);
-    }
+        let (original_attempt, _original) = issue_initialization(worker.clone(), actor.recipient());
+        let (foreign_attempt, foreign_request) =
+            issue_initialization(worker.clone(), actor.recipient());
+        assert_ne!(original_attempt, foreign_attempt);
 
-    #[tokio::test]
-    async fn fifo_dispatched_stopped_returns_the_original_foreign_startup_twice() {
-        let mut creations = CreationSequence::new();
-        let creation = creations.issue().expect("one original worker creation");
-        let worker = WorkerAttempt::issued(creation);
-        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
-        let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let foreign = initialized_startup(worker.clone(), actor.recipient());
-        let original_attempt = original.attempt();
-        let foreign_attempt = foreign.attempt();
-        assert!(original_attempt != foreign_attempt);
-        let stopped_at = Instant::now();
-        let inputs = [
-            (
-                foreign.started(),
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
-            ),
-            (
-                foreign.start(Instant::now).await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
-                    readiness: (),
-                    at: Instant::now(),
-                },
-            ),
-        ];
-        for (input, report) in inputs {
-            let role = RoleName::new(23_u64);
-            let expected_role = role.clone().into_role();
-            let member = Member {
-                role,
-                recoveries: RecoveryCount::default(),
-                state: MemberState::Worker(Worker {
-                    current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
-                    phase: WorkerPhase::StartupRequested {
-                        attempt: original_attempt.clone(),
-                        stopped: Some(ChildStopped::new(creation, Ok(Exit::Normal), stopped_at)),
-                    },
-                }),
-            };
-            let pool: FifoPool<
-                u64,
-                StartupWorker,
-                ImmediateStartup,
-                Never,
-                Infallible,
-                u8,
-                u16,
-                FailOnInterruption,
-            > = FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
-                startup: StartupLimit::new(1).expect("one actual startup slot"),
-                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-                restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
-                clock: DwellClock::new(None),
-                actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
-                creations: CreationSequence::new(),
-                jobs: AcceptedJobSequence::new(),
-                assignments: AssignmentSequence::new(),
-                shutdowns: ShutdownSequence::new(),
-                next_restart_timer: 1,
-            };
-            let mut pool = Active { behavior: pool };
-            let mut returned = input;
-            for _ in 0..2 {
-                let actions = pool
-                    .transition(FifoEvent::WorkerStartupReported(returned))
-                    .unwrap_or_else(|error| {
-                        panic!("the startup fold returns its real Actions: {error}")
-                    });
-                let Actions {
-                    sends,
-                    creates,
-                    become_,
-                } = actions;
-                let FifoRequests {
-                    worker_observations,
-                    worker_initializations,
-                    worker_startups,
-                    customer_outcomes,
-                    cancel_replies,
-                    worker_assignments,
-                    worker_preparations,
-                    restart_schedules,
-                    worker_shutdowns,
-                    lifecycle: behavior::NoSends,
-                    diagnostics,
-                } = sends;
-                assert!(worker_observations.is_empty());
-                assert!(worker_initializations.is_empty());
-                assert!(worker_startups.is_empty());
-                assert!(customer_outcomes.as_slice().is_empty());
-                assert!(cancel_replies.as_slice().is_empty());
-                assert!(worker_assignments.is_empty());
-                assert!(worker_preparations.is_empty());
-                assert!(restart_schedules.is_empty());
-                assert!(worker_shutdowns.is_empty());
-                assert!(creates.is_empty());
-                assert!(matches!(become_, Step::Continue));
-                let mut diagnostics = diagnostics.into_requests();
-                assert_eq!(diagnostics.len(), 1);
-                let DiagnosticAction::Terminal {
-                    diagnostic:
-                        FifoDiagnostic {
-                            cause:
-                                FifoDiagnosticCause::Unexpected(FifoEvent::WorkerStartupReported(input)),
-                        },
-                } = diagnostics.remove(0)
-                else {
-                    panic!(
-                        "a foreign attempt returns the complete original startup through the existing Unexpected policy"
-                    )
-                };
-                assert_eq!(input.worker(), worker);
-                assert!(input.attempt() == &foreign_attempt);
-                returned = input;
-                let PoolState::Operating(operating) = &pool.definition().state else {
-                    panic!("foreign startup must not retire the original pool")
-                };
-                assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.len() == 0);
-                assert_eq!(operating.cursor, 0);
-                let member = &operating.members[0];
-                let role = member.role.clone().into_role();
-                assert!(Arc::ptr_eq(&role, &expected_role));
-                assert_eq!(*role, 23);
-                assert_eq!(member.recoveries, RecoveryCount::default());
-                let MemberState::Worker(Worker {
-                    current,
-                    phase: WorkerPhase::StartupRequested { attempt, stopped },
-                }) = &member.state
-                else {
-                    panic!("foreign report preserves the exact original worker phase")
-                };
-                assert_current_worker(current, &worker, &expected_actor);
-                assert!(attempt == &original_attempt);
-                let Some(stopped) = stopped else {
-                    panic!("the original stopped child remains owned")
-                };
-                assert_eq!(stopped.child, creation);
-                assert!(matches!(&stopped.outcome, Ok(Exit::Normal)));
-                assert_eq!(stopped.at, stopped_at);
-            }
-            let (returned_worker, returned_attempt, outcome) = returned.into_parts();
-            assert_eq!(returned_worker, worker);
-            assert!(returned_attempt == foreign_attempt);
-            match (report, outcome) {
-                (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
-                _ => panic!("the original complete startup outcome is preserved"),
-            }
-        }
-        drop(original);
-    }
-
-    #[tokio::test]
-    async fn fifo_starting_live_returns_the_original_foreign_startup_twice() {
-        let mut creations = CreationSequence::new();
-        let creation = creations.issue().expect("one original worker creation");
-        let worker = WorkerAttempt::issued(creation);
-        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
-        let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let foreign = initialized_startup(worker.clone(), actor.recipient());
-        let original_attempt = original.attempt();
-        let foreign_attempt = foreign.attempt();
-        assert!(original_attempt != foreign_attempt);
-        let inputs = [
-            (
-                foreign.started(),
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
-            ),
-            (
-                foreign.start(Instant::now).await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
-                    readiness: (),
-                    at: Instant::now(),
-                },
-            ),
-        ];
-        for (input, report) in inputs {
-            let role = RoleName::new(23_u64);
-            let expected_role = role.clone().into_role();
-            let member = Member {
-                role,
-                recoveries: RecoveryCount::default(),
-                state: MemberState::Worker(Worker {
-                    current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
-                    phase: WorkerPhase::Starting {
-                        attempt: original_attempt.clone(),
-                        stopped: None,
-                    },
-                }),
-            };
-            let pool: FifoPool<
-                u64,
-                StartupWorker,
-                ImmediateStartup,
-                Never,
-                Infallible,
-                u8,
-                u16,
-                FailOnInterruption,
-            > = FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
-                startup: StartupLimit::new(1).expect("one actual startup slot"),
-                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-                restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
-                clock: DwellClock::new(None),
-                actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
-                creations: CreationSequence::new(),
-                jobs: AcceptedJobSequence::new(),
-                assignments: AssignmentSequence::new(),
-                shutdowns: ShutdownSequence::new(),
-                next_restart_timer: 1,
-            };
-            let mut pool = Active { behavior: pool };
-            let mut returned = input;
-            for _ in 0..2 {
-                let actions = pool
-                    .transition(FifoEvent::WorkerStartupReported(returned))
-                    .unwrap_or_else(|error| {
-                        panic!("the startup fold returns its real Actions: {error}")
-                    });
-                let Actions {
-                    sends,
-                    creates,
-                    become_,
-                } = actions;
-                let FifoRequests {
-                    worker_observations,
-                    worker_initializations,
-                    worker_startups,
-                    customer_outcomes,
-                    cancel_replies,
-                    worker_assignments,
-                    worker_preparations,
-                    restart_schedules,
-                    worker_shutdowns,
-                    lifecycle: behavior::NoSends,
-                    diagnostics,
-                } = sends;
-                assert!(worker_observations.is_empty());
-                assert!(worker_initializations.is_empty());
-                assert!(worker_startups.is_empty());
-                assert!(customer_outcomes.as_slice().is_empty());
-                assert!(cancel_replies.as_slice().is_empty());
-                assert!(worker_assignments.is_empty());
-                assert!(worker_preparations.is_empty());
-                assert!(restart_schedules.is_empty());
-                assert!(worker_shutdowns.is_empty());
-                assert!(creates.is_empty());
-                assert!(matches!(become_, Step::Continue));
-                let mut diagnostics = diagnostics.into_requests();
-                assert_eq!(diagnostics.len(), 1);
-                let DiagnosticAction::Terminal {
-                    diagnostic:
-                        FifoDiagnostic {
-                            cause:
-                                FifoDiagnosticCause::Unexpected(FifoEvent::WorkerStartupReported(input)),
-                        },
-                } = diagnostics.remove(0)
-                else {
-                    panic!(
-                        "a foreign attempt returns the complete original startup through the existing Unexpected policy"
-                    )
-                };
-                assert_eq!(input.worker(), worker);
-                assert!(input.attempt() == &foreign_attempt);
-                returned = input;
-                let PoolState::Operating(operating) = &pool.definition().state else {
-                    panic!("foreign startup must not retire the original pool")
-                };
-                assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.len() == 0);
-                assert_eq!(operating.cursor, 0);
-                let member = &operating.members[0];
-                let role = member.role.clone().into_role();
-                assert!(Arc::ptr_eq(&role, &expected_role));
-                assert_eq!(*role, 23);
-                assert_eq!(member.recoveries, RecoveryCount::default());
-                let MemberState::Worker(Worker {
-                    current,
-                    phase: WorkerPhase::Starting { attempt, stopped },
-                }) = &member.state
-                else {
-                    panic!("foreign report preserves the exact original worker phase")
-                };
-                assert_current_worker(current, &worker, &expected_actor);
-                assert!(attempt == &original_attempt);
-                assert!(stopped.is_none());
-            }
-            let (returned_worker, returned_attempt, outcome) = returned.into_parts();
-            assert_eq!(returned_worker, worker);
-            assert!(returned_attempt == foreign_attempt);
-            match (report, outcome) {
-                (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
-                _ => panic!("the original complete startup outcome is preserved"),
-            }
-        }
-        drop(original);
-    }
-
-    #[tokio::test]
-    async fn fifo_starting_stopped_returns_the_original_foreign_startup_twice() {
-        let mut creations = CreationSequence::new();
-        let creation = creations.issue().expect("one original worker creation");
-        let worker = WorkerAttempt::issued(creation);
-        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
-        let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let foreign = initialized_startup(worker.clone(), actor.recipient());
-        let original_attempt = original.attempt();
-        let foreign_attempt = foreign.attempt();
-        assert!(original_attempt != foreign_attempt);
-        let stopped_at = Instant::now();
-        let inputs = [
-            (
-                foreign.started(),
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
-            ),
-            (
-                foreign.start(Instant::now).await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
-                    readiness: (),
-                    at: Instant::now(),
-                },
-            ),
-        ];
-        for (input, report) in inputs {
-            let role = RoleName::new(23_u64);
-            let expected_role = role.clone().into_role();
-            let member = Member {
-                role,
-                recoveries: RecoveryCount::default(),
-                state: MemberState::Worker(Worker {
-                    current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
-                    phase: WorkerPhase::Starting {
-                        attempt: original_attempt.clone(),
-                        stopped: Some(ChildStopped::new(creation, Ok(Exit::Normal), stopped_at)),
-                    },
-                }),
-            };
-            let pool: FifoPool<
-                u64,
-                StartupWorker,
-                ImmediateStartup,
-                Never,
-                Infallible,
-                u8,
-                u16,
-                FailOnInterruption,
-            > = FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
-                startup: StartupLimit::new(1).expect("one actual startup slot"),
-                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-                restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
-                clock: DwellClock::new(None),
-                actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
-                creations: CreationSequence::new(),
-                jobs: AcceptedJobSequence::new(),
-                assignments: AssignmentSequence::new(),
-                shutdowns: ShutdownSequence::new(),
-                next_restart_timer: 1,
-            };
-            let mut pool = Active { behavior: pool };
-            let mut returned = input;
-            for _ in 0..2 {
-                let actions = pool
-                    .transition(FifoEvent::WorkerStartupReported(returned))
-                    .unwrap_or_else(|error| {
-                        panic!("the startup fold returns its real Actions: {error}")
-                    });
-                let Actions {
-                    sends,
-                    creates,
-                    become_,
-                } = actions;
-                let FifoRequests {
-                    worker_observations,
-                    worker_initializations,
-                    worker_startups,
-                    customer_outcomes,
-                    cancel_replies,
-                    worker_assignments,
-                    worker_preparations,
-                    restart_schedules,
-                    worker_shutdowns,
-                    lifecycle: behavior::NoSends,
-                    diagnostics,
-                } = sends;
-                assert!(worker_observations.is_empty());
-                assert!(worker_initializations.is_empty());
-                assert!(worker_startups.is_empty());
-                assert!(customer_outcomes.as_slice().is_empty());
-                assert!(cancel_replies.as_slice().is_empty());
-                assert!(worker_assignments.is_empty());
-                assert!(worker_preparations.is_empty());
-                assert!(restart_schedules.is_empty());
-                assert!(worker_shutdowns.is_empty());
-                assert!(creates.is_empty());
-                assert!(matches!(become_, Step::Continue));
-                let mut diagnostics = diagnostics.into_requests();
-                assert_eq!(diagnostics.len(), 1);
-                let DiagnosticAction::Terminal {
-                    diagnostic:
-                        FifoDiagnostic {
-                            cause:
-                                FifoDiagnosticCause::Unexpected(FifoEvent::WorkerStartupReported(input)),
-                        },
-                } = diagnostics.remove(0)
-                else {
-                    panic!(
-                        "a foreign attempt returns the complete original startup through the existing Unexpected policy"
-                    )
-                };
-                assert_eq!(input.worker(), worker);
-                assert!(input.attempt() == &foreign_attempt);
-                returned = input;
-                let PoolState::Operating(operating) = &pool.definition().state else {
-                    panic!("foreign startup must not retire the original pool")
-                };
-                assert_eq!(operating.members.len(), 1);
-                assert!(operating.backlog.len() == 0);
-                assert_eq!(operating.cursor, 0);
-                let member = &operating.members[0];
-                let role = member.role.clone().into_role();
-                assert!(Arc::ptr_eq(&role, &expected_role));
-                assert_eq!(*role, 23);
-                assert_eq!(member.recoveries, RecoveryCount::default());
-                let MemberState::Worker(Worker {
-                    current,
-                    phase: WorkerPhase::Starting { attempt, stopped },
-                }) = &member.state
-                else {
-                    panic!("foreign report preserves the exact original worker phase")
-                };
-                assert_current_worker(current, &worker, &expected_actor);
-                assert!(attempt == &original_attempt);
-                let Some(stopped) = stopped else {
-                    panic!("the original stopped child remains owned")
-                };
-                assert_eq!(stopped.child, creation);
-                assert!(matches!(&stopped.outcome, Ok(Exit::Normal)));
-                assert_eq!(stopped.at, stopped_at);
-            }
-            let (returned_worker, returned_attempt, outcome) = returned.into_parts();
-            assert_eq!(returned_worker, worker);
-            assert!(returned_attempt == foreign_attempt);
-            match (report, outcome) {
-                (WorkerStartupOutcome::Started, WorkerStartupOutcome::Started)
-                | (WorkerStartupOutcome::Ready { .. }, WorkerStartupOutcome::Ready { .. }) => {}
-                _ => panic!("the original complete startup outcome is preserved"),
-            }
-        }
-        drop(original);
-    }
-
-    #[tokio::test]
-    async fn fifo_original_startup_started_then_ready_preserves_all_lanes() {
-        let mut creations = CreationSequence::new();
-        let creation = creations.issue().expect("one original worker creation");
-        let worker = WorkerAttempt::issued(creation);
-        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
-        let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let original_attempt = original.attempt();
-        let started = original.started();
         let role = RoleName::new(23_u64);
         let expected_role = role.clone().into_role();
         let member = Member {
@@ -1466,62 +799,41 @@ mod live_startup_correlation {
             recoveries: RecoveryCount::default(),
             state: MemberState::Worker(Worker {
                 current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
-                phase: WorkerPhase::StartupRequested {
-                    attempt: original_attempt.clone(),
+                phase: WorkerPhase::Initializing {
+                    initialization: original_attempt.clone(),
                     stopped: None,
                 },
             }),
         };
-        let pool: FifoPool<
-            u64,
-            StartupWorker,
-            ImmediateStartup,
-            Never,
-            Infallible,
-            u8,
-            u16,
-            RetryOnInterruption,
-        > = FifoPool {
-            state: PoolState::Operating(FifoOperating {
-                members: vec![member],
-                backlog: FairQueue::new(BacklogCapacity::new(2)),
-                cursor: 0,
-            }),
-            startup: StartupLimit::new(1).expect("one actual startup slot"),
-            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-            restarts: RestartBudget::empty(),
-            backlog: BacklogCapacity::new(2),
-            interruption: PhantomData,
-            clock: DwellClock::new(None),
-            actor_drain: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
-            lifecycle: None,
-            creations: CreationSequence::new(),
-            jobs: AcceptedJobSequence::new(),
-            assignments: AssignmentSequence::new(),
-            shutdowns: ShutdownSequence::new(),
-            next_restart_timer: 1,
-        };
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, FailOnInterruption> =
+            FifoPool {
+                state: PoolState::Operating(FifoOperating {
+                    members: vec![member],
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
+                    cursor: 0,
+                }),
+                startup: StartupLimit::new(1).expect("one actual startup slot"),
+                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
+                restarts: RestartBudget::empty(),
+                backlog: BacklogCapacity::new(2),
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
+                actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                creations: CreationSequence::new(),
+                jobs: AcceptedJobSequence::new(),
+                assignments: AssignmentSequence::new(),
+                shutdowns: ShutdownSequence::new(),
+                next_restart_timer: 1,
+            };
         let mut pool = Active { behavior: pool };
-
-        let inputs = [
-            (
-                started,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Started,
-            ),
-            (
-                original.start(Instant::now).await,
-                WorkerStartupOutcome::<StartupWorker, ImmediateStartup>::Ready {
-                    readiness: (),
-                    at: Instant::now(),
-                },
-            ),
-        ];
-        for (input, report) in inputs {
+        let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
+        for _ in 0..2 {
             let actions = pool
-                .transition(FifoEvent::WorkerStartupReported(input))
+                .transition(FifoEvent::WorkerInitialization(returned))
                 .unwrap_or_else(|error| {
-                    panic!("the original startup returns complete Actions: {error}")
+                    panic!("the initialization transition returns its real Actions: {error}")
                 });
             let Actions {
                 sends,
@@ -1531,7 +843,6 @@ mod live_startup_correlation {
             let FifoRequests {
                 worker_observations,
                 worker_initializations,
-                worker_startups,
                 customer_outcomes,
                 cancel_replies,
                 worker_assignments,
@@ -1543,45 +854,287 @@ mod live_startup_correlation {
             } = sends;
             assert!(worker_observations.is_empty());
             assert!(worker_initializations.is_empty());
-            assert!(worker_startups.is_empty());
             assert!(customer_outcomes.as_slice().is_empty());
             assert!(cancel_replies.as_slice().is_empty());
             assert!(worker_assignments.is_empty());
             assert!(worker_preparations.is_empty());
             assert!(restart_schedules.is_empty());
             assert!(worker_shutdowns.is_empty());
-            assert!(diagnostics.is_empty());
             assert!(creates.is_empty());
             assert!(matches!(become_, Step::Continue));
+            let mut diagnostics = diagnostics.into_requests();
+            assert_eq!(diagnostics.len(), 1);
+            let DiagnosticAction::Terminal {
+                diagnostic:
+                    FifoDiagnostic {
+                        cause:
+                            FifoDiagnosticCause::Unexpected(FifoEvent::WorkerInitialization(input)),
+                    },
+            } = diagnostics.remove(0)
+            else {
+                panic!("a foreign attempt returns the complete original report through Unexpected")
+            };
+            assert_eq!(input.worker(), &worker);
+            assert_eq!(input.initialization(), &foreign_attempt);
+            assert!(matches!(input, WorkerInitializationReport::Ready { .. }));
+            returned = input;
             let PoolState::Operating(operating) = &pool.definition().state else {
-                panic!("original startup leaves the pool operating")
+                panic!("foreign initialization must not retire the original pool")
             };
             assert_eq!(operating.members.len(), 1);
             assert!(operating.backlog.len() == 0);
             assert_eq!(operating.cursor, 0);
             let member = &operating.members[0];
-            let actual_role = member.role.clone().into_role();
-            assert!(Arc::ptr_eq(&actual_role, &expected_role));
-            assert_eq!(*actual_role, 23);
+            let role = member.role.clone().into_role();
+            assert!(Arc::ptr_eq(&role, &expected_role));
+            assert_eq!(*role, 23);
             assert_eq!(member.recoveries, RecoveryCount::default());
-            let MemberState::Worker(Worker { current, phase }) = &member.state else {
-                panic!("the actual original worker stays owned")
+            let MemberState::Worker(Worker {
+                current,
+                phase:
+                    WorkerPhase::Initializing {
+                        initialization,
+                        stopped,
+                    },
+            }) = &member.state
+            else {
+                panic!("foreign report preserves the exact original worker phase")
             };
             assert_current_worker(current, &worker, &expected_actor);
-            match (report, phase) {
-                (
-                    WorkerStartupOutcome::Started,
-                    WorkerPhase::Starting {
-                        attempt,
-                        stopped: None,
-                    },
-                ) => {
-                    assert!(attempt == &original_attempt);
-                }
-                (WorkerStartupOutcome::Ready { .. }, WorkerPhase::Idle) => {}
-                _ => panic!("actual Started enters Starting and actual Ready enters Idle"),
-            }
+            assert_eq!(initialization, &original_attempt);
+            assert!(stopped.is_none());
         }
+    }
+
+    #[test]
+    fn fifo_initializing_stopped_returns_the_original_foreign_initialization_twice() {
+        let mut creations = CreationSequence::new();
+        let creation = creations.issue().expect("one original worker creation");
+        let worker = WorkerAttempt::issued(creation);
+        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
+        let expected_actor = actor.clone();
+        let (original_attempt, _original) = issue_initialization(worker.clone(), actor.recipient());
+        let (foreign_attempt, foreign_request) =
+            issue_initialization(worker.clone(), actor.recipient());
+        assert_ne!(original_attempt, foreign_attempt);
+        let stopped_at = Instant::now();
+
+        let role = RoleName::new(23_u64);
+        let expected_role = role.clone().into_role();
+        let member = Member {
+            role,
+            recoveries: RecoveryCount::default(),
+            state: MemberState::Worker(Worker {
+                current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
+                phase: WorkerPhase::Initializing {
+                    initialization: original_attempt.clone(),
+                    stopped: Some(ChildStopped::new(creation, Ok(Exit::Normal), stopped_at)),
+                },
+            }),
+        };
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, FailOnInterruption> =
+            FifoPool {
+                state: PoolState::Operating(FifoOperating {
+                    members: vec![member],
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
+                    cursor: 0,
+                }),
+                startup: StartupLimit::new(1).expect("one actual startup slot"),
+                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
+                restarts: RestartBudget::empty(),
+                backlog: BacklogCapacity::new(2),
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
+                actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                creations: CreationSequence::new(),
+                jobs: AcceptedJobSequence::new(),
+                assignments: AssignmentSequence::new(),
+                shutdowns: ShutdownSequence::new(),
+                next_restart_timer: 1,
+            };
+        let mut pool = Active { behavior: pool };
+        let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
+        for _ in 0..2 {
+            let actions = pool
+                .transition(FifoEvent::WorkerInitialization(returned))
+                .unwrap_or_else(|error| {
+                    panic!("the initialization transition returns its real Actions: {error}")
+                });
+            let Actions {
+                sends,
+                creates,
+                become_,
+            } = actions;
+            let FifoRequests {
+                worker_observations,
+                worker_initializations,
+                customer_outcomes,
+                cancel_replies,
+                worker_assignments,
+                worker_preparations,
+                restart_schedules,
+                worker_shutdowns,
+                lifecycle: behavior::NoSends,
+                diagnostics,
+            } = sends;
+            assert!(worker_observations.is_empty());
+            assert!(worker_initializations.is_empty());
+            assert!(customer_outcomes.as_slice().is_empty());
+            assert!(cancel_replies.as_slice().is_empty());
+            assert!(worker_assignments.is_empty());
+            assert!(worker_preparations.is_empty());
+            assert!(restart_schedules.is_empty());
+            assert!(worker_shutdowns.is_empty());
+            assert!(creates.is_empty());
+            assert!(matches!(become_, Step::Continue));
+            let mut diagnostics = diagnostics.into_requests();
+            assert_eq!(diagnostics.len(), 1);
+            let DiagnosticAction::Terminal {
+                diagnostic:
+                    FifoDiagnostic {
+                        cause:
+                            FifoDiagnosticCause::Unexpected(FifoEvent::WorkerInitialization(input)),
+                    },
+            } = diagnostics.remove(0)
+            else {
+                panic!("a foreign attempt returns the complete original report through Unexpected")
+            };
+            assert_eq!(input.worker(), &worker);
+            assert_eq!(input.initialization(), &foreign_attempt);
+            assert!(matches!(input, WorkerInitializationReport::Ready { .. }));
+            returned = input;
+            let PoolState::Operating(operating) = &pool.definition().state else {
+                panic!("foreign initialization must not retire the original pool")
+            };
+            assert_eq!(operating.members.len(), 1);
+            assert!(operating.backlog.len() == 0);
+            assert_eq!(operating.cursor, 0);
+            let member = &operating.members[0];
+            let role = member.role.clone().into_role();
+            assert!(Arc::ptr_eq(&role, &expected_role));
+            assert_eq!(*role, 23);
+            assert_eq!(member.recoveries, RecoveryCount::default());
+            let MemberState::Worker(Worker {
+                current,
+                phase:
+                    WorkerPhase::Initializing {
+                        initialization,
+                        stopped,
+                    },
+            }) = &member.state
+            else {
+                panic!("foreign report preserves the exact original worker phase")
+            };
+            assert_current_worker(current, &worker, &expected_actor);
+            assert_eq!(initialization, &original_attempt);
+            let Some(stopped) = stopped else {
+                panic!("the original stopped child remains owned")
+            };
+            assert_eq!(stopped.child, creation);
+            assert!(matches!(&stopped.outcome, Ok(Exit::Normal)));
+            assert_eq!(stopped.at, stopped_at);
+        }
+    }
+
+    #[test]
+    fn fifo_original_initialization_ready_preserves_all_lanes() {
+        let mut creations = CreationSequence::new();
+        let creation = creations.issue().expect("one original worker creation");
+        let worker = WorkerAttempt::issued(creation);
+        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
+        let expected_actor = actor.clone();
+        let (original_attempt, original_request) =
+            issue_initialization(worker.clone(), actor.recipient());
+        let role = RoleName::new(23_u64);
+        let expected_role = role.clone().into_role();
+        let member = Member {
+            role,
+            recoveries: RecoveryCount::default(),
+            state: MemberState::Worker(Worker {
+                current: CurrentWorker::new(worker.clone(), expected_actor.clone()),
+                phase: WorkerPhase::Initializing {
+                    initialization: original_attempt,
+                    stopped: None,
+                },
+            }),
+        };
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, RetryOnInterruption> =
+            FifoPool {
+                state: PoolState::Operating(FifoOperating {
+                    members: vec![member],
+                    backlog: FairQueue::new(BacklogCapacity::new(2)),
+                    cursor: 0,
+                }),
+                startup: StartupLimit::new(1).expect("one actual startup slot"),
+                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
+                restarts: RestartBudget::empty(),
+                backlog: BacklogCapacity::new(2),
+                interruption: PhantomData,
+                clock: DwellClock::new(None),
+                actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                creations: CreationSequence::new(),
+                jobs: AcceptedJobSequence::new(),
+                assignments: AssignmentSequence::new(),
+                shutdowns: ShutdownSequence::new(),
+                next_restart_timer: 1,
+            };
+        let mut pool = Active { behavior: pool };
+
+        let actions = pool
+            .transition(FifoEvent::WorkerInitialization(
+                original_request.resolve(WorkerInitializationOutcome::Ready),
+            ))
+            .unwrap_or_else(|error| {
+                panic!("the original initialization returns complete Actions: {error}")
+            });
+        let Actions {
+            sends,
+            creates,
+            become_,
+        } = actions;
+        let FifoRequests {
+            worker_observations,
+            worker_initializations,
+            customer_outcomes,
+            cancel_replies,
+            worker_assignments,
+            worker_preparations,
+            restart_schedules,
+            worker_shutdowns,
+            lifecycle: behavior::NoSends,
+            diagnostics,
+        } = sends;
+        assert!(worker_observations.is_empty());
+        assert!(worker_initializations.is_empty());
+        assert!(customer_outcomes.as_slice().is_empty());
+        assert!(cancel_replies.as_slice().is_empty());
+        assert!(worker_assignments.is_empty());
+        assert!(worker_preparations.is_empty());
+        assert!(restart_schedules.is_empty());
+        assert!(worker_shutdowns.is_empty());
+        assert!(diagnostics.is_empty());
+        assert!(creates.is_empty());
+        assert!(matches!(become_, Step::Continue));
+        let PoolState::Operating(operating) = &pool.definition().state else {
+            panic!("original initialization leaves the pool operating")
+        };
+        assert_eq!(operating.members.len(), 1);
+        assert!(operating.backlog.len() == 0);
+        assert_eq!(operating.cursor, 0);
+        let member = &operating.members[0];
+        let actual_role = member.role.clone().into_role();
+        assert!(Arc::ptr_eq(&actual_role, &expected_role));
+        assert_eq!(*actual_role, 23);
+        assert_eq!(member.recoveries, RecoveryCount::default());
+        let MemberState::Worker(Worker { current, phase }) = &member.state else {
+            panic!("the actual original worker stays owned")
+        };
+        assert_current_worker(current, &worker, &expected_actor);
+        assert!(matches!(phase, WorkerPhase::Idle));
     }
 }
 
@@ -1595,7 +1148,7 @@ mod rejection_custody {
     use crate::templates::pool::worker::WorkerPreparationError;
     use crate::templates::pool::worker::startup_pool_correlation::StartupWorker;
     use crate::templates::roster::RoleName;
-    use crate::worker::{ImmediateStartup, WorkerAttempt, WorkerSource};
+    use crate::worker::{WorkerAttempt, WorkerSource};
     use crate::{ChildStopped, Exit};
     use behavior::CreationSequence;
     use std::sync::Arc;
@@ -1605,7 +1158,7 @@ mod rejection_custody {
         retained: Box<Vec<u64>>,
     }
 
-    impl WorkerSource<u64, StartupWorker, ImmediateStartup> for WorkerWorkshop {
+    impl WorkerSource<u64, StartupWorker> for WorkerWorkshop {
         type WorkerRejection = Box<Vec<u64>>;
         type SourceRejection = Box<Vec<u64>>;
     }
@@ -1626,16 +1179,15 @@ mod rejection_custody {
         let original_attempt = previous.clone();
         let at = Instant::now();
         let stopped = ChildStopped::new(creation, Ok(Exit::Normal), at);
-        let diagnostic =
-            FifoDiagnostic::<_, StartupWorker, ImmediateStartup, WorkerWorkshop, u8, u16>::new(
-                FifoDiagnosticCause::WorkerPreparationFailed {
-                    role,
-                    previous,
-                    stopped,
-                    returned_source: Some(source),
-                    error: WorkerPreparationError::WorkerRejected(reason),
-                },
-            );
+        let diagnostic = FifoDiagnostic::<_, StartupWorker, WorkerWorkshop, u8, u16>::new(
+            FifoDiagnosticCause::WorkerPreparationFailed {
+                role,
+                previous,
+                stopped,
+                returned_source: Some(source),
+                error: WorkerPreparationError::WorkerRejected(reason),
+            },
+        );
         let diagnostic = match diagnostic.into_source_rejection() {
             Err(original) => original,
             Ok(_) => panic!("the other rejection category cannot be accepted"),
@@ -1672,16 +1224,15 @@ mod rejection_custody {
         let original_attempt = previous.clone();
         let at = Instant::now();
         let stopped = ChildStopped::new(creation, Ok(Exit::Normal), at);
-        let diagnostic =
-            FifoDiagnostic::<_, StartupWorker, ImmediateStartup, WorkerWorkshop, u8, u16>::new(
-                FifoDiagnosticCause::WorkerPreparationFailed {
-                    role,
-                    previous,
-                    stopped,
-                    returned_source: Some(source),
-                    error: WorkerPreparationError::SourceRejected(reason),
-                },
-            );
+        let diagnostic = FifoDiagnostic::<_, StartupWorker, WorkerWorkshop, u8, u16>::new(
+            FifoDiagnosticCause::WorkerPreparationFailed {
+                role,
+                previous,
+                stopped,
+                returned_source: Some(source),
+                error: WorkerPreparationError::SourceRejected(reason),
+            },
+        );
         let diagnostic = match diagnostic.into_worker_rejection() {
             Err(original) => original,
             Ok(_) => panic!("the other rejection category cannot be accepted"),

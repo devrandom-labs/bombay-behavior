@@ -22,17 +22,16 @@ mod protocol;
 mod state;
 mod worker;
 
-use super::worker::WorkerAttempt;
-use super::worker::WorkerStartupGrant;
-use super::worker::{ImmediateStartup, StartWorker, StartupPlan, StartupRejection, WorkerStartup};
 use super::worker::{
-    InitializationAttempt, InitializeWorker, StartupPermit, WorkerInitializationFailure,
+    InitializationAttempt, InitializeWorker, WorkerAttempt, WorkerInitializationFailure,
     WorkerInitializationReport,
 };
 pub use effects::ProxyEffects;
 pub(crate) use operation::ProxyOperationId;
 pub(crate) use operation::ProxyOperationWitness;
-pub(in crate::templates) use operation::{InitialProxyReport, PendingProxyInput};
+pub(in crate::templates) use operation::{
+    InitialProxyReport, PendingProxyInput, SettledInitialProxy,
+};
 pub use operation::{ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation};
 use protocol::{InitialOwner, ProxyCommand, ProxyEvent};
 pub use protocol::{
@@ -40,41 +39,27 @@ pub use protocol::{
     ReplacementOutcome,
 };
 use state::{
-    PreReadyFailure, PredecessorReturn, PredecessorShutdown, ProxyReplacement, ProxyRetirement,
-    ProxyShutdown, ProxyState, ReplacementCompletion, StartupDuringDeparture, StartupProgress,
-    WorkerInitializationRetirement, WorkerInitializationShutdown, WorkerStart, WorkerStartKind,
-    WorkerStartPhase, WorkerStartRetirement, WorkerStartupRetirement, WorkerStartupShutdown,
+    PredecessorReturn, PredecessorShutdown, ProxyReplacement, ProxyRetirement, ProxyShutdown,
+    ProxyState, ReplacementCompletion, WorkerInitializationRetirement,
+    WorkerInitializationShutdown, WorkerStart, WorkerStartKind, WorkerStartPhase,
+    WorkerStartRetirement,
 };
 pub use worker::WorkerStartResult;
 use worker::{CurrentWorker, PendingWorker, StoppedWorker, WorkerCreation, WorkerStopping};
 
 /// One stable service identity backed by zero or one exact current worker.
-pub struct StableProxy<W, P>
+pub struct StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    state: ProxyState<W, P>,
+    state: ProxyState<W>,
     creations: CreationSequence,
 }
 
-impl<W> StableProxy<W, ImmediateStartup>
+impl<W> StableProxy<W>
 where
     W: Behavior,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    /// Construct an empty proxy for workers needing no startup work.
-    #[must_use]
-    pub const fn immediate() -> Self {
-        Self::dormant()
-    }
-}
-
-impl<W, P> StableProxy<W, P>
-where
-    W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     const fn dormant() -> Self {
@@ -84,10 +69,10 @@ where
         }
     }
 
-    /// Construct an empty proxy whose worker submission supplies a startup plan.
+    /// Construct an empty proxy.
     ///
     /// Construction starts no worker and performs no runtime effect. Readiness
-    /// follows only after fresh creation, initialization and startup succeed.
+    /// follows only after fresh creation and initialization settle.
     #[must_use]
     pub const fn new() -> Self {
         Self::dormant()
@@ -100,6 +85,16 @@ where
     }
 }
 
+impl<W> Default for StableProxy<W>
+where
+    W: Behavior,
+    BehaviorAddr<W>: EndpointAddress,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod shutdown_ownership_tests {
     use std::sync::{Arc, Mutex, mpsc};
@@ -108,15 +103,22 @@ mod shutdown_ownership_tests {
     use core::ops::ControlFlow;
 
     use behavior::{
-        Actions, ActiveTurn, Address, Behavior, BehaviorActed, CreationSequence, EndpointAddress,
-        EstablishedActor, Never, NoBirths, Protocol, User,
+        Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+        ChildHead, ChildNamespaceExhausted, CommittedChild, CreationId, CreationSequence,
+        CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement,
+        Never, NoBirths, Protocol, SettledItem, Step, Stopped, User,
     };
 
-    use crate::{ChildStopped, Exit, StopOnShutdown};
+    use crate::worker::{WorkerInitializationOutcome, WorkerInitializationReport};
+    use crate::{
+        Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ProxyPhase, ShutdownId,
+        StopOnShutdown,
+    };
 
     use super::{
-        CurrentWorker, ImmediateStartup, InitializationAttempt, StableProxy, WorkerAttempt,
-        WorkerInitializationRetirement, WorkerInitializationShutdown, WorkerStopping,
+        CurrentWorker, InitializationAttempt, ProxyControl, ProxyOutcome, ReplacementOutcome,
+        StableProxy, WorkerAttempt, WorkerInitializationRetirement, WorkerInitializationShutdown,
+        WorkerStopping,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,6 +191,14 @@ mod shutdown_ownership_tests {
         type Msg = ();
     }
 
+    impl BehaviorBase for SearchWorker {
+        type Base = Self;
+
+        fn base(&self) -> &Self::Base {
+            self
+        }
+    }
+
     impl Behavior for SearchWorker {
         type Protocol = Self;
         type Event = User<SearchAddress, ()>;
@@ -230,23 +240,21 @@ mod shutdown_ownership_tests {
             Err(_) => panic!("the proxy stop belongs to the current worker"),
         };
 
-        let retained = StableProxy::<SearchWorker, ImmediateStartup>::retain_initialization_stop(
+        let (retained, contradictory) = StableProxy::<SearchWorker>::retain_initialization_stop(
             departing,
             worker,
             initialization,
-            ImmediateStartup,
             initialization_stop,
         );
+        assert!(contradictory.is_none());
         let shutdown = match retained {
-            Ok(ControlFlow::Continue(shutdown)) => shutdown,
-            Ok(ControlFlow::Break(_)) => panic!("shutdown still awaits its settlement"),
-            Err(_) => panic!("the initialization stop belongs to the current worker"),
+            ControlFlow::Continue(shutdown) => shutdown,
+            ControlFlow::Break(_) => panic!("shutdown still awaits its settlement"),
         };
         let WorkerInitializationShutdown::Departing {
             initialization:
                 Some(WorkerInitializationRetirement::Stopped {
                     initialization_stop: Some(retained_stop),
-                    ..
                 }),
             departure,
         } = shutdown
@@ -276,23 +284,21 @@ mod shutdown_ownership_tests {
         let (departing, _shutdown) = WorkerStopping::begin(current);
         let initialization_stop = ChildStopped::new(creation, Ok(Exit::Normal), Instant::now());
 
-        let retained = StableProxy::<SearchWorker, ImmediateStartup>::retain_initialization_stop(
+        let (retained, contradictory) = StableProxy::<SearchWorker>::retain_initialization_stop(
             departing,
             worker,
             initialization,
-            ImmediateStartup,
             initialization_stop,
         );
+        assert!(contradictory.is_none());
         let shutdown = match retained {
-            Ok(ControlFlow::Continue(shutdown)) => shutdown,
-            Ok(ControlFlow::Break(_)) => panic!("shutdown still awaits its settlement"),
-            Err(_) => panic!("the initialization stop belongs to the current worker"),
+            ControlFlow::Continue(shutdown) => shutdown,
+            ControlFlow::Break(_) => panic!("shutdown still awaits its settlement"),
         };
         let WorkerInitializationShutdown::Departing {
             initialization:
                 Some(WorkerInitializationRetirement::Stopped {
                     initialization_stop: None,
-                    ..
                 }),
             departure,
         } = shutdown
@@ -302,12 +308,342 @@ mod shutdown_ownership_tests {
 
         assert_eq!(departure.stopped(), Some(&initialization_stop));
     }
+
+    fn ready_search_proxy() -> (Active<StableProxy<SearchWorker>>, CreationId) {
+        let mut proxy = StableProxy::<SearchWorker>::new()
+            .initialize()
+            .expect("proxy initializes")
+            .behavior;
+        let creating = proxy
+            .on(ProxyControl::start(SearchWorker))
+            .expect("initial worker start");
+        let created = creating
+            .creates
+            .into_iter()
+            .next()
+            .expect("initial worker creation");
+        let (worker_id, _def, kind) = created.into_parts();
+        let actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
+        let init_actions = proxy
+            .on(CreationsSettled::new(CreationSettlement::Settled(
+                [SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(CommittedChild::<
+                        StopOnShutdown<SearchWorker>,
+                        ChildHead,
+                    >::new(
+                        worker_id, kind, actor
+                    )),
+                ))]
+                .into_iter()
+                .collect(),
+            )))
+            .expect("worker birth settled");
+        let init_req = init_actions
+            .sends
+            .worker_initializations
+            .into_requests()
+            .pop()
+            .expect("worker initialization requested");
+        let _ready = proxy
+            .on(init_req.resolve(WorkerInitializationOutcome::Ready))
+            .expect("worker initialization ready");
+        assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
+        (proxy, worker_id)
+    }
+
+    fn foreign_shutdown_id() -> ShutdownId {
+        let now = Instant::now();
+        let (mut other_proxy, w1_id) = ready_search_proxy();
+        let first_replace = other_proxy
+            .on(ProxyControl::replace(SearchWorker))
+            .expect("other proxy first replace");
+        let first_id = first_replace
+            .sends
+            .worker_shutdowns
+            .into_requests()
+            .pop()
+            .expect("first shutdown id")
+            .id;
+        let _ack1 = other_proxy
+            .on(EstablishedShutdownResolved::accepted(first_id))
+            .expect("first shutdown settled");
+        let creating2 = other_proxy
+            .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+            .expect("first worker stopped");
+        let (w2_id, _def, w2_kind) = creating2
+            .creates
+            .into_iter()
+            .next()
+            .expect("second worker birth")
+            .into_parts();
+        let w2_actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
+        let init2 = other_proxy
+            .on(CreationsSettled::new(CreationSettlement::Settled(
+                [SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(CommittedChild::<
+                        StopOnShutdown<SearchWorker>,
+                        ChildHead,
+                    >::new(
+                        w2_id, w2_kind, w2_actor
+                    )),
+                ))]
+                .into_iter()
+                .collect(),
+            )))
+            .expect("second worker birth settled");
+        let init_req2 = init2
+            .sends
+            .worker_initializations
+            .into_requests()
+            .pop()
+            .expect("second worker init");
+        let _ready2 = other_proxy
+            .on(init_req2.resolve(WorkerInitializationOutcome::Ready))
+            .expect("second worker ready");
+        let shutting_down = other_proxy
+            .on(ProxyControl::shutdown())
+            .expect("other proxy second shutdown");
+        let second_id = shutting_down
+            .sends
+            .worker_shutdowns
+            .into_requests()
+            .pop()
+            .expect("second shutdown request")
+            .id;
+        assert_ne!(second_id, first_id);
+        second_id
+    }
+
+    #[test]
+    fn behavior_base_returns_active_proxy_and_admit_initialization_checks_both_attempts() {
+        let (proxy, _worker_id) = ready_search_proxy();
+        assert_eq!(proxy.definition().base().phase(), ProxyPhase::Ready);
+
+        let mut creations = CreationSequence::new();
+        let c1 = creations.issue().expect("creation 1");
+        let c2 = creations.issue().expect("creation 2");
+        let attempt_a = WorkerAttempt::issued(c1);
+        let attempt_b = WorkerAttempt::issued(c2);
+        let init_a1 = InitializationAttempt::issued(&attempt_a);
+        let init_a2 = InitializationAttempt::issued(&attempt_a);
+        let current = CurrentWorker {
+            attempt: attempt_a.clone(),
+            initialization: init_a1.clone(),
+            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
+                SearchEndpoint,
+            )),
+        };
+
+        let mismatched_init: WorkerInitializationReport<SearchWorker> =
+            WorkerInitializationReport::Ready {
+                worker: attempt_a.clone(),
+                initialization: init_a2,
+            };
+        let rejected_init = current.admit_initialization(mismatched_init);
+        assert!(rejected_init.is_err());
+
+        let mismatched_worker: WorkerInitializationReport<SearchWorker> =
+            WorkerInitializationReport::Ready {
+                worker: attempt_b,
+                initialization: init_a1.clone(),
+            };
+        let rejected_worker = current.admit_initialization(mismatched_worker);
+        assert!(rejected_worker.is_err());
+
+        let exact_report: WorkerInitializationReport<SearchWorker> =
+            WorkerInitializationReport::Ready {
+                worker: attempt_a,
+                initialization: init_a1,
+            };
+        let accepted = current.admit_initialization(exact_report);
+        assert!(accepted.is_ok());
+    }
+
+    #[test]
+    fn predecessor_shutdown_correlation_rejects_foreign_ids_across_replacement_and_drain() {
+        let now = Instant::now();
+        let foreign_id = foreign_shutdown_id();
+
+        // 1. Starting(Replacement { predecessor_shutdown: Awaiting { id } })
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 1");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 1")
+                .id;
+            let _creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 1");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 1");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 1");
+            assert!(exact.sends.diagnostics.is_empty());
+        }
+
+        // 2. ProxyShutdown::WaitingForCreation (ProxyShutdown::settle_predecessor)
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 2");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 2")
+                .id;
+            let creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 2");
+            let w2_creates = creating_w2.creates;
+            let _draining = proxy
+                .on(ProxyControl::shutdown())
+                .expect("owner shutdown 2");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 2");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 2");
+            assert!(exact.sends.diagnostics.is_empty());
+
+            let terminal = proxy
+                .on(CreationsSettled::new(CreationSettlement::Rejected {
+                    creations: w2_creates,
+                    reason: ChildNamespaceExhausted,
+                }))
+                .expect("w2 creation rejected 2");
+            assert_eq!(terminal.become_, Step::Stop(Stopped));
+        }
+
+        // 3. ProxyReplacement::SuccessorResultAwaitingShutdown
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 3");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 3")
+                .id;
+            let creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 3");
+            let (w2_id, _def, w2_kind) = creating_w2
+                .creates
+                .into_iter()
+                .next()
+                .expect("w2 birth 3")
+                .into_parts();
+            let w2_actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
+            let w2_init = proxy
+                .on(CreationsSettled::new(CreationSettlement::Settled(
+                    [SettledItem::Attempted(ItemSettlement::Accepted(
+                        ChildCreationOutcome::Established(CommittedChild::<
+                            StopOnShutdown<SearchWorker>,
+                            ChildHead,
+                        >::new(
+                            w2_id, w2_kind, w2_actor
+                        )),
+                    ))]
+                    .into_iter()
+                    .collect(),
+                )))
+                .expect("w2 birth settled 3");
+            let w2_init_req = w2_init
+                .sends
+                .worker_initializations
+                .into_requests()
+                .pop()
+                .expect("w2 init req 3");
+            let _awaiting_pred = proxy
+                .on(w2_init_req.resolve(WorkerInitializationOutcome::Ready))
+                .expect("w2 ready awaiting predecessor 3");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 3");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+            assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 3");
+            assert!(exact.sends.diagnostics.is_empty());
+            assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
+        }
+
+        // 4. ProxyShutdown::WaitingForPredecessor
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 4");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 4")
+                .id;
+            let creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 4");
+            let _w2_failed = proxy
+                .on(CreationsSettled::new(CreationSettlement::Rejected {
+                    creations: creating_w2.creates,
+                    reason: ChildNamespaceExhausted,
+                }))
+                .expect("w2 creation rejected 4");
+            let _draining = proxy
+                .on(ProxyControl::shutdown())
+                .expect("owner shutdown 4");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 4");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+            assert_eq!(foreign.become_, Step::Continue);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 4");
+            assert!(exact.sends.diagnostics.is_empty());
+            assert_eq!(exact.become_, Step::Stop(Stopped));
+            let outcomes = exact.sends.owner_outcomes.into_requests();
+            assert_eq!(outcomes.len(), 1);
+            assert!(matches!(
+                &outcomes[0].report,
+                ProxyOutcome::Replacement {
+                    outcome: ReplacementOutcome::RetainedByProxy { replaces, .. },
+                } if replaces.creation() == w1_id
+            ));
+        }
+    }
 }
 
-impl<W, P> BehaviorBase for StableProxy<W, P>
+impl<W> BehaviorBase for StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     type Base = Self;
@@ -317,10 +653,9 @@ where
     }
 }
 
-impl<W, P> StableProxy<W, P>
+impl<W> StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Copy + Eq,
     StopOnShutdown<W>:
@@ -330,19 +665,13 @@ where
     <W::Birth as BirthMode>::Child: ChildCreationProduct<BehaviorAddr<W>, ChildHead>,
     EstablishedRecipient<W::Protocol>: Send,
 {
-    fn accept(
-        current: StableProxy<W, P>,
-        event: ProxyEvent<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    fn accept(current: StableProxy<W>, event: ProxyEvent<W>) -> (StableProxy<W>, ProxyActions<W>) {
         match event {
             ProxyEvent::Service(service) => Self::service(current, service),
             ProxyEvent::Owner(control) => Self::owner(current, control),
             ProxyEvent::WorkerCreationsSettled(workers) => Self::workers_created(current, workers),
             ProxyEvent::WorkerInitialization(initialization) => {
                 Self::worker_initialized(current, initialization)
-            }
-            ProxyEvent::WorkerStartupReported(startup) => {
-                Self::settle_worker_startup(current, startup)
             }
             ProxyEvent::WorkerShutdownResolved(shutdown) => {
                 Self::worker_shutdown_resolved(current, shutdown)
@@ -351,26 +680,10 @@ where
         }
     }
 
-    fn admit_startup(
-        progress: &StartupProgress<W, P>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<WorkerStartup<W, P>, WorkerStartup<W, P>> {
-        let expected = match progress {
-            StartupProgress::WaitingForStart(attempt) | StartupProgress::Running(attempt) => {
-                attempt
-            }
-        };
-        if input.attempt() == expected {
-            Ok(input)
-        } else {
-            Err(input)
-        }
-    }
-
     fn service(
-        current: StableProxy<W, P>,
+        current: StableProxy<W>,
         service: User<BehaviorAddr<W>, <W::Protocol as Protocol>::Msg>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Ready { worker } => {
                 let delivery = EstablishedDelivery::new(worker.actor.recipient(), service.message);
@@ -382,7 +695,6 @@ where
                     Actions::send(ProxyEffects {
                         worker_observations: InterpreterRequests::empty(),
                         worker_initializations: InterpreterRequests::empty(),
-                        worker_startups: InterpreterRequests::empty(),
                         worker_shutdowns: InterpreterRequests::empty(),
                         worker_deliveries: vec![delivery],
                         owner_outcomes: InterpreterRequests::empty(),
@@ -408,36 +720,29 @@ where
     }
 
     fn owner(
-        current: StableProxy<W, P>,
-        control: ProxyControl<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        current: StableProxy<W>,
+        control: ProxyControl<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match control.command {
             ProxyCommand::Start(submission, owner) => {
-                Self::start_initial(current, submission.worker, submission.startup, owner)
+                Self::start_initial(current, submission.worker, owner)
             }
-            ProxyCommand::Replace(submission) => {
-                Self::replace_worker(current, submission.worker, submission.startup)
-            }
+            ProxyCommand::Replace(submission) => Self::replace_worker(current, submission.worker),
             ProxyCommand::Shutdown => Self::owner_shutdown(current),
         }
     }
 
     fn start_initial(
-        current: StableProxy<W, P>,
+        current: StableProxy<W>,
         worker: W,
-        startup: P,
         owner: InitialOwner,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
-            ProxyState::Dormant => Self::begin_initial(current.creations, worker, startup, owner),
+            ProxyState::Dormant => Self::begin_initial(current.creations, worker, owner),
             state => {
                 let phase = state.phase();
                 let outcome = ProxyOutcome::Initial {
-                    outcome: InitialWorkerOutcome::Overlap {
-                        worker,
-                        startup,
-                        phase,
-                    },
+                    outcome: InitialWorkerOutcome::Overlap { worker, phase },
                 };
                 (
                     StableProxy {
@@ -453,10 +758,9 @@ where
     fn begin_initial(
         mut creations: CreationSequence,
         worker: W,
-        startup: P,
         owner: InitialOwner,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        match PendingWorker::birth(&mut creations, worker, startup) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
+        match PendingWorker::birth(&mut creations, worker) {
             Ok((pending_worker, creation)) => {
                 let observation = ObserveChild::new(pending_worker.creation());
                 (
@@ -470,59 +774,37 @@ where
                         }),
                         creations,
                     },
-                    Actions::new(
-                        ProxyEffects {
-                            worker_observations: InterpreterRequests::one(observation),
-                            worker_initializations: InterpreterRequests::empty(),
-                            worker_startups: InterpreterRequests::empty(),
-                            worker_shutdowns: InterpreterRequests::empty(),
-                            worker_deliveries: Vec::new(),
-                            owner_outcomes: InterpreterRequests::empty(),
-                            diagnostics: InterpreterRequests::empty(),
-                        },
-                        Creations::one(creation),
-                        behavior::Step::Continue,
-                    ),
+                    Self::create_worker(observation, creation),
                 )
             }
-            Err((worker, startup)) => (
+            Err(worker) => (
                 StableProxy {
                     state: ProxyState::Dormant,
                     creations,
                 },
                 Self::report(ProxyOutcome::Initial {
-                    outcome: InitialWorkerOutcome::WorkerAttemptsExhausted { worker, startup },
+                    outcome: InitialWorkerOutcome::WorkerAttemptsExhausted { worker },
                 }),
             ),
         }
     }
 
     fn workers_created(
-        current: StableProxy<W, P>,
+        current: StableProxy<W>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Starting(WorkerStart {
                 kind,
                 phase: WorkerStartPhase::Creating { worker, stopped },
             }) => match worker.created(workers, stopped) {
-                WorkerCreation::Initializing {
-                    worker,
-                    startup,
-                    stopped,
-                } => Self::await_initialization(current.creations, kind, worker, startup, stopped),
-                WorkerCreation::Rejected {
-                    rejection,
-                    startup,
-                    stopped,
-                } => Self::worker_creation_rejected(
+                WorkerCreation::Initializing { worker, stopped } => {
+                    Self::await_initialization(current.creations, kind, worker, stopped)
+                }
+                WorkerCreation::Rejected { rejection, stopped } => Self::worker_creation_rejected(
                     current.creations,
                     kind,
-                    WorkerStartResult::CreationRejected {
-                        rejection,
-                        startup,
-                        stopped,
-                    },
+                    WorkerStartResult::CreationRejected { rejection, stopped },
                 ),
                 WorkerCreation::Unexpected {
                     worker,
@@ -560,9 +842,9 @@ where
     }
 
     fn worker_stopped(
-        current: StableProxy<W, P>,
+        current: StableProxy<W>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Starting(start) => {
                 Self::worker_start_stopped(current.creations, start, stopped)
@@ -605,9 +887,9 @@ where
 
     fn worker_start_stopped(
         creations: CreationSequence,
-        start: WorkerStart<W, P>,
+        start: WorkerStart<W>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let WorkerStart { kind, phase } = start;
         match phase {
             WorkerStartPhase::ReturningWorker { departure, failure } => {
@@ -657,10 +939,9 @@ where
     }
 
     fn admit_pre_ready_stop(
-        phase: WorkerStartPhase<W, P>,
+        phase: WorkerStartPhase<W>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> Result<WorkerStartPhase<W, P>, (WorkerStartPhase<W, P>, ChildStopped<BehaviorAddr<W>>)>
-    {
+    ) -> Result<WorkerStartPhase<W>, (WorkerStartPhase<W>, ChildStopped<BehaviorAddr<W>>)> {
         match phase {
             WorkerStartPhase::Creating {
                 worker,
@@ -694,34 +975,15 @@ where
                     stopped,
                 )),
             },
-            WorkerStartPhase::Starting {
-                worker,
-                progress,
-                stopped: None,
-            } => match worker.admit_stop(stopped) {
-                Ok(stopped) => Ok(WorkerStartPhase::Starting {
-                    worker,
-                    progress,
-                    stopped: Some(stopped),
-                }),
-                Err(stopped) => Err((
-                    WorkerStartPhase::Starting {
-                        worker,
-                        progress,
-                        stopped: None,
-                    },
-                    stopped,
-                )),
-            },
             phase => Err((phase, stopped)),
         }
     }
 
     fn unexpected_stop(
         creations: CreationSequence,
-        state: ProxyState<W, P>,
+        state: ProxyState<W>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let phase = state.phase();
         (
             StableProxy { state, creations },
@@ -733,14 +995,12 @@ where
         creations: CreationSequence,
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        let request = InitializeWorker::<W, P>::new(
+    ) -> (StableProxy<W>, ProxyActions<W>) {
+        let request = InitializeWorker::<W>::new(
             worker.attempt.clone(),
             worker.initialization.clone(),
             worker.actor.recipient(),
-            startup,
         );
         (
             StableProxy {
@@ -750,23 +1010,15 @@ where
                 }),
                 creations,
             },
-            Actions::send(ProxyEffects {
-                worker_observations: InterpreterRequests::empty(),
-                worker_initializations: InterpreterRequests::one(request),
-                worker_startups: InterpreterRequests::empty(),
-                worker_shutdowns: InterpreterRequests::empty(),
-                worker_deliveries: Vec::new(),
-                owner_outcomes: InterpreterRequests::empty(),
-                diagnostics: InterpreterRequests::empty(),
-            }),
+            Self::request_initialization(request),
         )
     }
 
     fn worker_creation_rejected(
         creations: CreationSequence,
         kind: WorkerStartKind,
-        result: WorkerStartResult<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        result: WorkerStartResult<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match kind {
             WorkerStartKind::Initial(_) => (
                 StableProxy {
@@ -796,8 +1048,8 @@ where
         creations: CreationSequence,
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
-        result: WorkerStartResult<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        result: WorkerStartResult<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match kind {
             WorkerStartKind::Initial(_) => (
                 StableProxy {
@@ -824,8 +1076,8 @@ where
         creations: CreationSequence,
         kind: WorkerStartKind,
         previous: WorkerAttempt,
-        result: WorkerStartResult<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        result: WorkerStartResult<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match kind {
             WorkerStartKind::Initial(_) => (
                 StableProxy {
@@ -854,12 +1106,11 @@ where
     fn create_worker(
         observation: ObserveChild<W::Protocol, ChildHead>,
         creation: CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
-    ) -> ProxyActions<W, P> {
+    ) -> ProxyActions<W> {
         Actions::new(
             ProxyEffects {
                 worker_observations: InterpreterRequests::one(observation),
                 worker_initializations: InterpreterRequests::empty(),
-                worker_startups: InterpreterRequests::empty(),
                 worker_shutdowns: InterpreterRequests::empty(),
                 worker_deliveries: Vec::new(),
                 owner_outcomes: InterpreterRequests::empty(),
@@ -870,11 +1121,10 @@ where
         )
     }
 
-    fn report(outcome: ProxyOutcome<W, P>) -> ProxyActions<W, P> {
+    fn report(outcome: ProxyOutcome<W>) -> ProxyActions<W> {
         Actions::send(ProxyEffects {
             worker_observations: InterpreterRequests::empty(),
             worker_initializations: InterpreterRequests::empty(),
-            worker_startups: InterpreterRequests::empty(),
             worker_shutdowns: InterpreterRequests::empty(),
             worker_deliveries: Vec::new(),
             owner_outcomes: InterpreterRequests::one(ReportToParent::new(outcome)),
@@ -882,11 +1132,10 @@ where
         })
     }
 
-    fn diagnose(diagnostic: ProxyDiagnostic<W, P>) -> ProxyActions<W, P> {
+    fn diagnose(diagnostic: ProxyDiagnostic<W>) -> ProxyActions<W> {
         Actions::send(ProxyEffects {
             worker_observations: InterpreterRequests::empty(),
             worker_initializations: InterpreterRequests::empty(),
-            worker_startups: InterpreterRequests::empty(),
             worker_shutdowns: InterpreterRequests::empty(),
             worker_deliveries: Vec::new(),
             owner_outcomes: InterpreterRequests::empty(),
@@ -895,10 +1144,9 @@ where
     }
 }
 
-impl<W, P> Behavior for StableProxy<W, P>
+impl<W> Behavior for StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Copy + Eq + Send,
     StopOnShutdown<W>:
@@ -909,15 +1157,14 @@ where
     EstablishedRecipient<W::Protocol>: Send,
 {
     type Protocol = W::Protocol;
-    type Event = ProxyEvent<W, P>;
+    type Event = ProxyEvent<W>;
     type Sends = ProxyEffects<
         InterpreterRequests<ObserveChild<W::Protocol, ChildHead>>,
-        InterpreterRequests<InitializeWorker<W, P>>,
-        InterpreterRequests<StartWorker<W, P>>,
+        InterpreterRequests<InitializeWorker<W>>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
         Vec<EstablishedDelivery<W::Protocol>>,
-        InterpreterRequests<ReportToParent<ProxyOutcome<W, P>>>,
-        InterpreterRequests<ReportToParent<ProxyDiagnostic<W, P>>>,
+        InterpreterRequests<ReportToParent<ProxyOutcome<W>>>,
+        InterpreterRequests<ReportToParent<ProxyDiagnostic<W>>>,
     >;
     type Ph = Never;
     type Error = Never;
@@ -931,26 +1178,24 @@ where
     }
 }
 
-type ProxyActions<W, P> = Actions<
+type ProxyActions<W> = Actions<
     BehaviorAddr<W>,
     Never,
     ProxyEffects<
         InterpreterRequests<ObserveChild<<W as Behavior>::Protocol, ChildHead>>,
-        InterpreterRequests<InitializeWorker<W, P>>,
-        InterpreterRequests<StartWorker<W, P>>,
+        InterpreterRequests<InitializeWorker<W>>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
         Vec<EstablishedDelivery<<W as Behavior>::Protocol>>,
-        InterpreterRequests<ReportToParent<ProxyOutcome<W, P>>>,
-        InterpreterRequests<ReportToParent<ProxyDiagnostic<W, P>>>,
+        InterpreterRequests<ReportToParent<ProxyOutcome<W>>>,
+        InterpreterRequests<ReportToParent<ProxyDiagnostic<W>>>,
     >,
     Births<StopOnShutdown<W>>,
 >;
 
 // Worker replacement transitions.
-impl<W, P> StableProxy<W, P>
+impl<W> StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Copy + Eq,
     StopOnShutdown<W>:
@@ -960,23 +1205,14 @@ where
     <W::Birth as BirthMode>::Child: ChildCreationProduct<BehaviorAddr<W>, ChildHead>,
     EstablishedRecipient<W::Protocol>: Send,
 {
-    fn replace_worker(
-        current: StableProxy<W, P>,
-        worker: W,
-        startup: P,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    fn replace_worker(current: StableProxy<W>, worker: W) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Ready {
                 worker: current_worker,
             } => {
                 let replaces = current_worker.attempt.clone();
                 let mut creations = current.creations;
-                match PendingWorker::replacement(
-                    &mut creations,
-                    replaces.creation(),
-                    worker,
-                    startup,
-                ) {
+                match PendingWorker::replacement(&mut creations, replaces.creation(), worker) {
                     Ok((successor, creation)) => {
                         let (departure, shutdown) = WorkerStopping::begin(current_worker);
                         (
@@ -993,7 +1229,7 @@ where
                             Self::request_worker_shutdown(shutdown),
                         )
                     }
-                    Err((worker, startup)) => (
+                    Err(worker) => (
                         StableProxy {
                             state: ProxyState::Ready {
                                 worker: current_worker,
@@ -1004,7 +1240,6 @@ where
                             outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                                 replaces,
                                 worker,
-                                startup,
                             },
                         }),
                     ),
@@ -1012,12 +1247,7 @@ where
             }
             ProxyState::EmptyAfter { previous } => {
                 let mut creations = current.creations;
-                match PendingWorker::replacement(
-                    &mut creations,
-                    previous.creation(),
-                    worker,
-                    startup,
-                ) {
+                match PendingWorker::replacement(&mut creations, previous.creation(), worker) {
                     Ok((pending_worker, creation)) => {
                         let observation = ObserveChild::new(pending_worker.creation());
                         (
@@ -1037,7 +1267,7 @@ where
                             Self::create_worker(observation, creation),
                         )
                     }
-                    Err((worker, startup)) => (
+                    Err(worker) => (
                         StableProxy {
                             state: ProxyState::EmptyAfter {
                                 previous: previous.clone(),
@@ -1048,7 +1278,6 @@ where
                             outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                                 replaces: previous,
                                 worker,
-                                startup,
                             },
                         }),
                     ),
@@ -1062,11 +1291,7 @@ where
                         creations: current.creations,
                     },
                     Self::report(ProxyOutcome::Replacement {
-                        outcome: ReplacementOutcome::NotReplaceable {
-                            worker,
-                            startup,
-                            phase,
-                        },
+                        outcome: ReplacementOutcome::NotReplaceable { worker, phase },
                     }),
                 )
             }
@@ -1075,9 +1300,9 @@ where
 
     fn replacement_worker_stopped(
         creations: CreationSequence,
-        replacement: ProxyReplacement<W, P>,
+        replacement: ProxyReplacement<W>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match replacement {
             ProxyReplacement::ReturningPredecessor {
                 departure,
@@ -1171,9 +1396,9 @@ where
 
     fn replacement_shutdown_resolved(
         creations: CreationSequence,
-        replacement: ProxyReplacement<W, P>,
+        replacement: ProxyReplacement<W>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match replacement {
             ProxyReplacement::ReturningPredecessor {
                 departure,
@@ -1236,8 +1461,8 @@ where
         creations: CreationSequence,
         replaces: WorkerAttempt,
         predecessor_shutdown: PredecessorShutdown,
-        completion: ReplacementCompletion<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        completion: ReplacementCompletion<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match predecessor_shutdown {
             PredecessorShutdown::Awaiting { id } => (
                 StableProxy {
@@ -1261,8 +1486,8 @@ where
     fn publish_replacement(
         creations: CreationSequence,
         replaces: WorkerAttempt,
-        completion: ReplacementCompletion<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        completion: ReplacementCompletion<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match completion {
             ReplacementCompletion::Ready { worker, result } => (
                 StableProxy {
@@ -1309,10 +1534,10 @@ where
         creations: CreationSequence,
         replaces: WorkerAttempt,
         predecessor_shutdown: PredecessorShutdown,
-        successor: PendingWorker<P>,
+        successor: PendingWorker,
         creation: CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let observation = ObserveChild::new(successor.creation());
         (
             StableProxy {
@@ -1332,7 +1557,6 @@ where
                 ProxyEffects {
                     worker_observations: InterpreterRequests::one(observation),
                     worker_initializations: InterpreterRequests::empty(),
-                    worker_startups: InterpreterRequests::empty(),
                     worker_shutdowns: InterpreterRequests::empty(),
                     worker_deliveries: Vec::new(),
                     owner_outcomes: InterpreterRequests::one(ReportToParent::new(
@@ -1351,11 +1575,10 @@ where
 
     fn request_worker_shutdown(
         shutdown: ShutdownEstablished<StopOnShutdown<W>, Here>,
-    ) -> ProxyActions<W, P> {
+    ) -> ProxyActions<W> {
         Actions::send(ProxyEffects {
             worker_observations: InterpreterRequests::empty(),
             worker_initializations: InterpreterRequests::empty(),
-            worker_startups: InterpreterRequests::empty(),
             worker_shutdowns: InterpreterRequests::one(shutdown),
             worker_deliveries: Vec::new(),
             owner_outcomes: InterpreterRequests::empty(),
@@ -1363,11 +1586,10 @@ where
         })
     }
 
-    fn report_pair(earlier: ProxyOutcome<W, P>, later: ProxyOutcome<W, P>) -> ProxyActions<W, P> {
+    fn report_pair(earlier: ProxyOutcome<W>, later: ProxyOutcome<W>) -> ProxyActions<W> {
         Actions::send(ProxyEffects {
             worker_observations: InterpreterRequests::empty(),
             worker_initializations: InterpreterRequests::empty(),
-            worker_startups: InterpreterRequests::empty(),
             worker_shutdowns: InterpreterRequests::empty(),
             worker_deliveries: Vec::new(),
             owner_outcomes: InterpreterRequests::new(vec![
@@ -1380,10 +1602,9 @@ where
 }
 
 // Owner shutdown and terminal custody transitions.
-impl<W, P> StableProxy<W, P>
+impl<W> StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Copy + Eq,
     StopOnShutdown<W>:
@@ -1393,7 +1614,7 @@ where
     <W::Birth as BirthMode>::Child: ChildCreationProduct<BehaviorAddr<W>, behavior::ChildHead>,
     EstablishedRecipient<W::Protocol>: Send,
 {
-    fn owner_shutdown(current: StableProxy<W, P>) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    fn owner_shutdown(current: StableProxy<W>) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Dormant | ProxyState::EmptyInitial => {
                 Self::stop_with(current.creations, ProxyRetirement::Empty { previous: None })
@@ -1431,8 +1652,8 @@ where
 
     fn shutdown_start(
         creations: CreationSequence,
-        start: WorkerStart<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        start: WorkerStart<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match start {
             WorkerStart {
                 kind,
@@ -1475,28 +1696,6 @@ where
             },
             WorkerStart {
                 kind,
-                phase:
-                    WorkerStartPhase::Starting {
-                        worker,
-                        progress,
-                        stopped,
-                    },
-            } => {
-                let (startup, shutdown) = Self::begin_startup_shutdown(worker, progress, stopped);
-                let actions = match shutdown {
-                    Some(shutdown) => Self::request_worker_shutdown(shutdown),
-                    None => Actions::cont(),
-                };
-                (
-                    StableProxy {
-                        state: ProxyState::ShuttingDown(ProxyShutdown::Starting { kind, startup }),
-                        creations,
-                    },
-                    actions,
-                )
-            }
-            WorkerStart {
-                kind,
                 phase: WorkerStartPhase::ReturningWorker { departure, failure },
             } => (
                 StableProxy {
@@ -1521,8 +1720,8 @@ where
 
     fn shutdown_replacement(
         creations: CreationSequence,
-        replacement: ProxyReplacement<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        replacement: ProxyReplacement<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match replacement {
             ProxyReplacement::ReturningPredecessor {
                 departure,
@@ -1530,7 +1729,7 @@ where
                 creation,
             } => {
                 let replaces = departure.worker().attempt.clone();
-                let (successor_attempt, worker, startup) = successor.cancel(creation);
+                let (successor_attempt, worker) = successor.cancel(creation);
                 (
                     StableProxy {
                         state: ProxyState::ShuttingDown(ProxyShutdown::ReturningPredecessor {
@@ -1541,11 +1740,7 @@ where
                         creations,
                     },
                     Self::report(ProxyOutcome::Replacement {
-                        outcome: ReplacementOutcome::CancelledBeforeBirth {
-                            replaces,
-                            worker,
-                            startup,
-                        },
+                        outcome: ReplacementOutcome::CancelledBeforeBirth { replaces, worker },
                     }),
                 )
             }
@@ -1588,29 +1783,22 @@ where
 
     fn shutdown_workers_created(
         creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
+        shutdown: ProxyShutdown<W>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match shutdown {
             ProxyShutdown::WaitingForCreation(WorkerStart {
                 kind,
                 phase: WorkerStartPhase::Creating { worker, stopped },
             }) => match worker.created(workers, stopped) {
-                WorkerCreation::Initializing {
-                    worker,
-                    startup,
-                    stopped,
-                } => Self::begin_shutdown_initialization(creations, kind, worker, startup, stopped),
-                WorkerCreation::Rejected {
-                    rejection,
-                    startup,
-                    stopped,
-                } => Self::finish_start_retirement(
+                WorkerCreation::Initializing { worker, stopped } => {
+                    Self::begin_shutdown_initialization(creations, kind, worker, stopped)
+                }
+                WorkerCreation::Rejected { rejection, stopped } => Self::finish_start_retirement(
                     creations,
                     kind,
                     WorkerStartRetirement::Result(WorkerStartResult::CreationRejected {
                         rejection,
-                        startup,
                         stopped,
                     }),
                 ),
@@ -1635,14 +1823,12 @@ where
         creations: CreationSequence,
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let request = InitializeWorker::new(
             worker.attempt.clone(),
             worker.initialization.clone(),
             worker.actor.recipient(),
-            startup,
         );
         match stopped {
             Some(stopped) => {
@@ -1684,22 +1870,42 @@ where
 
     fn shutdown_worker_initialized(
         creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
-        initialization: WorkerInitializationReport<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        shutdown: ProxyShutdown<W>,
+        initialization: WorkerInitializationReport<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match shutdown {
             ProxyShutdown::Initializing {
                 kind,
                 initialization: current,
-            } => match Self::continue_initialization_shutdown(
-                creations,
-                kind,
-                Self::admit_worker_initialized_during_shutdown(current, initialization),
-            ) {
-                Ok(changed) => changed,
-                Err((creations, shutdown, input)) => {
-                    Self::unexpected_initialization(creations, shutdown, input)
-                }
+            } => match Self::admit_worker_initialized_during_shutdown(current, initialization) {
+                Ok((progress, contradictory)) => match Self::continue_initialization_shutdown(
+                    creations,
+                    kind,
+                    Ok::<_, (WorkerInitializationShutdown<W>, Never)>(progress),
+                ) {
+                    Ok((proxy, mut actions)) => {
+                        if let Some(initialization) = contradictory {
+                            actions.sends.diagnostics.append(InterpreterRequests::one(
+                                ReportToParent::new(
+                                    ProxyDiagnostic::UnexpectedWorkerInitialization {
+                                        phase: ProxyPhase::ShuttingDown,
+                                        initialization,
+                                    },
+                                ),
+                            ));
+                        }
+                        (proxy, actions)
+                    }
+                    Err((_, _, never)) => match never {},
+                },
+                Err((current, input)) => Self::unexpected_initialization(
+                    creations,
+                    ProxyShutdown::Initializing {
+                        kind,
+                        initialization: current,
+                    },
+                    input,
+                ),
             },
             shutdown => Self::unexpected_initialization(creations, shutdown, initialization),
         }
@@ -1707,9 +1913,9 @@ where
 
     fn unexpected_initialization(
         creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
-        initialization: WorkerInitializationReport<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        shutdown: ProxyShutdown<W>,
+        initialization: WorkerInitializationReport<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         (
             StableProxy {
                 state: ProxyState::ShuttingDown(shutdown),
@@ -1726,11 +1932,10 @@ where
         creations: CreationSequence,
         kind: WorkerStartKind,
         changed: Result<
-            ControlFlow<WorkerStartRetirement<W, P>, WorkerInitializationShutdown<W, P>>,
-            (WorkerInitializationShutdown<W, P>, I),
+            ControlFlow<WorkerStartRetirement<W>, WorkerInitializationShutdown<W>>,
+            (WorkerInitializationShutdown<W>, I),
         >,
-    ) -> Result<(StableProxy<W, P>, ProxyActions<W, P>), (CreationSequence, ProxyShutdown<W, P>, I)>
-    {
+    ) -> Result<(StableProxy<W>, ProxyActions<W>), (CreationSequence, ProxyShutdown<W>, I)> {
         match changed {
             Ok(ControlFlow::Continue(initialization)) => Ok((
                 StableProxy {
@@ -1757,13 +1962,16 @@ where
     }
 
     fn admit_worker_initialized_during_shutdown(
-        current: WorkerInitializationShutdown<W, P>,
-        input: WorkerInitializationReport<W, P>,
+        current: WorkerInitializationShutdown<W>,
+        input: WorkerInitializationReport<W>,
     ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerInitializationShutdown<W, P>>,
         (
-            WorkerInitializationShutdown<W, P>,
-            WorkerInitializationReport<W, P>,
+            ControlFlow<WorkerStartRetirement<W>, WorkerInitializationShutdown<W>>,
+            Option<WorkerInitializationReport<W>>,
+        ),
+        (
+            WorkerInitializationShutdown<W>,
+            WorkerInitializationReport<W>,
         ),
     > {
         match current {
@@ -1771,7 +1979,9 @@ where
                 initialization: None,
                 departure,
             } => match departure.worker().admit_initialization(input) {
-                Ok(input) => Self::retain_initialization_while_departing(departure, input),
+                Ok(input) => Ok(Self::retain_initialization_while_departing(
+                    departure, input,
+                )),
                 Err(input) => Err((
                     WorkerInitializationShutdown::Departing {
                         initialization: None,
@@ -1795,24 +2005,19 @@ where
                 shutdown,
                 stopped,
             } => match worker.admit_initialization(input) {
-                Ok(input) => match Self::classify_initialization_after_stop(&worker, input) {
-                    Ok(initialization) => {
-                        Ok(ControlFlow::Break(WorkerStartRetirement::Initialization {
+                Ok(input) => {
+                    let (initialization, contradictory) =
+                        Self::classify_initialization_after_stop(&worker, input);
+                    Ok((
+                        ControlFlow::Break(WorkerStartRetirement::Initialization {
                             initialization,
                             worker,
                             shutdown,
                             stopped,
-                        }))
-                    }
-                    Err(input) => Err((
-                        WorkerInitializationShutdown::WaitingForInitialization {
-                            worker,
-                            shutdown,
-                            stopped,
-                        },
-                        input,
-                    )),
-                },
+                        }),
+                        contradictory,
+                    ))
+                }
                 Err(input) => Err((
                     WorkerInitializationShutdown::WaitingForInitialization {
                         worker,
@@ -1826,11 +2031,11 @@ where
     }
 
     fn rejoin_initialization_departure<I>(
-        initialization: Option<WorkerInitializationRetirement<W, P>>,
+        initialization: Option<WorkerInitializationRetirement<W>>,
         admitted: Result<ControlFlow<StoppedWorker<W>, WorkerStopping<W>>, (WorkerStopping<W>, I)>,
     ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerInitializationShutdown<W, P>>,
-        (WorkerInitializationShutdown<W, P>, I),
+        ControlFlow<WorkerStartRetirement<W>, WorkerInitializationShutdown<W>>,
+        (WorkerInitializationShutdown<W>, I),
     > {
         match admitted {
             Ok(ControlFlow::Continue(departure)) => Ok(ControlFlow::Continue(
@@ -1880,43 +2085,31 @@ where
 
     fn retain_initialization_while_departing(
         departure: WorkerStopping<W>,
-        input: WorkerInitializationReport<W, P>,
-    ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerInitializationShutdown<W, P>>,
-        (
-            WorkerInitializationShutdown<W, P>,
-            WorkerInitializationReport<W, P>,
-        ),
-    > {
+        input: WorkerInitializationReport<W>,
+    ) -> (
+        ControlFlow<WorkerStartRetirement<W>, WorkerInitializationShutdown<W>>,
+        Option<WorkerInitializationReport<W>>,
+    ) {
         match input {
-            WorkerInitializationReport::ReadyForStartup {
-                permit, startup, ..
-            } => Ok(ControlFlow::Continue(
-                Self::wait_for_initialization_departure(
+            WorkerInitializationReport::Ready { .. } => (
+                ControlFlow::Continue(Self::wait_for_initialization_departure(
                     departure,
-                    WorkerInitializationRetirement::Initialized { permit, startup },
-                ),
-            )),
-            WorkerInitializationReport::EffectsRejected {
-                failure, startup, ..
-            } => Ok(ControlFlow::Continue(
-                Self::wait_for_initialization_departure(
+                    WorkerInitializationRetirement::Initialized,
+                )),
+                None,
+            ),
+            WorkerInitializationReport::EffectsRejected { failure, .. } => (
+                ControlFlow::Continue(Self::wait_for_initialization_departure(
                     departure,
-                    WorkerInitializationRetirement::EffectsRejected { failure, startup },
-                ),
-            )),
+                    WorkerInitializationRetirement::EffectsRejected { failure },
+                )),
+                None,
+            ),
             WorkerInitializationReport::Stopped {
                 worker,
                 initialization,
-                startup,
                 stopped,
-            } => Self::retain_initialization_stop(
-                departure,
-                worker,
-                initialization,
-                startup,
-                stopped,
-            ),
+            } => Self::retain_initialization_stop(departure, worker, initialization, stopped),
         }
     }
 
@@ -1924,416 +2117,133 @@ where
         departure: WorkerStopping<W>,
         worker: WorkerAttempt,
         initialization: InitializationAttempt,
-        startup: P,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerInitializationShutdown<W, P>>,
-        (
-            WorkerInitializationShutdown<W, P>,
-            WorkerInitializationReport<W, P>,
-        ),
-    > {
+    ) -> (
+        ControlFlow<WorkerStartRetirement<W>, WorkerInitializationShutdown<W>>,
+        Option<WorkerInitializationReport<W>>,
+    ) {
         match departure.stopped() {
             Some(_) => match departure.worker().admit_stop(stopped) {
-                Ok(stopped) => Ok(ControlFlow::Continue(
-                    Self::wait_for_initialization_departure(
+                Ok(stopped) => (
+                    ControlFlow::Continue(Self::wait_for_initialization_departure(
                         departure,
                         WorkerInitializationRetirement::Stopped {
-                            startup,
                             initialization_stop: Some(stopped),
                         },
-                    ),
-                )),
-                Err(stopped) => Err(Self::return_unrelated_initialization_stop(
-                    departure,
-                    worker,
-                    initialization,
-                    startup,
-                    stopped,
-                )),
+                    )),
+                    None,
+                ),
+                Err(stopped) => (
+                    ControlFlow::Continue(Self::wait_for_initialization_departure(
+                        departure,
+                        WorkerInitializationRetirement::EffectsRejected {
+                            failure: WorkerInitializationFailure::InterpreterCorrupt,
+                        },
+                    )),
+                    Some(WorkerInitializationReport::Stopped {
+                        worker,
+                        initialization,
+                        stopped,
+                    }),
+                ),
             },
             None => match departure.worker_stopped(stopped) {
-                Ok(ControlFlow::Continue(departure)) => Ok(ControlFlow::Continue(
-                    Self::wait_for_initialization_departure(
+                Ok(ControlFlow::Continue(departure)) => (
+                    ControlFlow::Continue(Self::wait_for_initialization_departure(
                         departure,
                         WorkerInitializationRetirement::Stopped {
-                            startup,
                             initialization_stop: None,
                         },
-                    ),
-                )),
+                    )),
+                    None,
+                ),
                 Ok(ControlFlow::Break(StoppedWorker {
                     worker,
                     shutdown,
                     stopped,
-                })) => Ok(ControlFlow::Break(WorkerStartRetirement::Initialization {
-                    initialization: WorkerInitializationRetirement::Stopped {
-                        startup,
-                        initialization_stop: None,
-                    },
-                    worker,
-                    shutdown: Some(shutdown),
-                    stopped,
-                })),
-                Err((departure, input)) => Err(Self::return_unrelated_initialization_stop(
-                    departure,
-                    worker,
-                    initialization,
-                    startup,
-                    input,
-                )),
+                })) => (
+                    ControlFlow::Break(WorkerStartRetirement::Initialization {
+                        initialization: WorkerInitializationRetirement::Stopped {
+                            initialization_stop: None,
+                        },
+                        worker,
+                        shutdown: Some(shutdown),
+                        stopped,
+                    }),
+                    None,
+                ),
+                Err((departure, input)) => (
+                    ControlFlow::Continue(Self::wait_for_initialization_departure(
+                        departure,
+                        WorkerInitializationRetirement::EffectsRejected {
+                            failure: WorkerInitializationFailure::InterpreterCorrupt,
+                        },
+                    )),
+                    Some(WorkerInitializationReport::Stopped {
+                        worker,
+                        initialization,
+                        stopped: input,
+                    }),
+                ),
             },
         }
     }
 
     fn classify_initialization_after_stop(
         worker: &CurrentWorker<W>,
-        input: WorkerInitializationReport<W, P>,
-    ) -> Result<WorkerInitializationRetirement<W, P>, WorkerInitializationReport<W, P>> {
+        input: WorkerInitializationReport<W>,
+    ) -> (
+        WorkerInitializationRetirement<W>,
+        Option<WorkerInitializationReport<W>>,
+    ) {
         match input {
-            WorkerInitializationReport::ReadyForStartup {
-                permit, startup, ..
-            } => Ok(WorkerInitializationRetirement::Initialized { permit, startup }),
-            WorkerInitializationReport::EffectsRejected {
-                failure, startup, ..
-            } => Ok(WorkerInitializationRetirement::EffectsRejected { failure, startup }),
+            WorkerInitializationReport::Ready { .. } => {
+                (WorkerInitializationRetirement::Initialized, None)
+            }
+            WorkerInitializationReport::EffectsRejected { failure, .. } => (
+                WorkerInitializationRetirement::EffectsRejected { failure },
+                None,
+            ),
             WorkerInitializationReport::Stopped {
                 worker: attempt,
                 initialization,
-                startup,
                 stopped,
             } => match worker.admit_stop(stopped) {
-                Ok(stopped) => Ok(WorkerInitializationRetirement::Stopped {
-                    startup,
-                    initialization_stop: Some(stopped),
-                }),
-                Err(stopped) => Err(WorkerInitializationReport::Stopped {
-                    worker: attempt,
-                    initialization,
-                    startup,
-                    stopped,
-                }),
+                Ok(stopped) => (
+                    WorkerInitializationRetirement::Stopped {
+                        initialization_stop: Some(stopped),
+                    },
+                    None,
+                ),
+                Err(stopped) => (
+                    WorkerInitializationRetirement::EffectsRejected {
+                        failure: WorkerInitializationFailure::InterpreterCorrupt,
+                    },
+                    Some(WorkerInitializationReport::Stopped {
+                        worker: attempt,
+                        initialization,
+                        stopped,
+                    }),
+                ),
             },
         }
     }
 
     fn wait_for_initialization_departure(
         departure: WorkerStopping<W>,
-        initialization: WorkerInitializationRetirement<W, P>,
-    ) -> WorkerInitializationShutdown<W, P> {
+        initialization: WorkerInitializationRetirement<W>,
+    ) -> WorkerInitializationShutdown<W> {
         WorkerInitializationShutdown::Departing {
             initialization: Some(initialization),
             departure,
         }
     }
 
-    fn return_unrelated_initialization_stop(
-        departure: WorkerStopping<W>,
-        worker: WorkerAttempt,
-        initialization: InitializationAttempt,
-        startup: P,
-        stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (
-        WorkerInitializationShutdown<W, P>,
-        WorkerInitializationReport<W, P>,
-    ) {
-        (
-            WorkerInitializationShutdown::Departing {
-                initialization: None,
-                departure,
-            },
-            WorkerInitializationReport::Stopped {
-                worker,
-                initialization,
-                startup,
-                stopped,
-            },
-        )
-    }
-
-    fn begin_startup_shutdown(
-        worker: CurrentWorker<W>,
-        startup: StartupProgress<W, P>,
-        stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    ) -> (
-        WorkerStartupShutdown<W, P>,
-        Option<crate::ShutdownEstablished<StopOnShutdown<W>, behavior::Here>>,
-    ) {
-        match stopped {
-            Some(stopped) => (
-                WorkerStartupShutdown::WaitingForStartup {
-                    startup,
-                    worker,
-                    shutdown: None,
-                    stopped,
-                },
-                None,
-            ),
-            None => {
-                let (departure, shutdown) = WorkerStopping::begin(worker);
-                (
-                    WorkerStartupShutdown::Departing {
-                        startup: StartupDuringDeparture::Pending(startup),
-                        departure,
-                    },
-                    Some(shutdown),
-                )
-            }
-        }
-    }
-
-    fn continue_startup_shutdown<I>(
-        creations: CreationSequence,
-        kind: WorkerStartKind,
-        changed: Result<
-            ControlFlow<WorkerStartRetirement<W, P>, WorkerStartupShutdown<W, P>>,
-            (WorkerStartupShutdown<W, P>, I),
-        >,
-    ) -> Result<(StableProxy<W, P>, ProxyActions<W, P>), (CreationSequence, ProxyShutdown<W, P>, I)>
-    {
-        match changed {
-            Ok(ControlFlow::Continue(startup)) => Ok((
-                StableProxy {
-                    state: ProxyState::ShuttingDown(ProxyShutdown::Starting { kind, startup }),
-                    creations,
-                },
-                Actions::cont(),
-            )),
-            Ok(ControlFlow::Break(retirement)) => {
-                Ok(Self::finish_start_retirement(creations, kind, retirement))
-            }
-            Err((startup, input)) => {
-                Err((creations, ProxyShutdown::Starting { kind, startup }, input))
-            }
-        }
-    }
-
-    fn admit_worker_startup_during_shutdown(
-        current: WorkerStartupShutdown<W, P>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerStartupShutdown<W, P>>,
-        (WorkerStartupShutdown<W, P>, WorkerStartup<W, P>),
-    > {
-        match current {
-            WorkerStartupShutdown::Departing {
-                startup: StartupDuringDeparture::Pending(progress),
-                departure,
-            } => match Self::admit_startup(&progress, input) {
-                Ok(input) => Self::retain_startup_while_departing(progress, departure, input),
-                Err(input) => Err((
-                    WorkerStartupShutdown::Departing {
-                        startup: StartupDuringDeparture::Pending(progress),
-                        departure,
-                    },
-                    input,
-                )),
-            },
-            WorkerStartupShutdown::Departing { startup, departure } => Err((
-                WorkerStartupShutdown::Departing { startup, departure },
-                input,
-            )),
-            WorkerStartupShutdown::WaitingForStartup {
-                startup,
-                worker,
-                shutdown,
-                stopped,
-            } => match Self::admit_startup(&startup, input) {
-                Ok(input) => {
-                    Self::retain_startup_after_worker(startup, worker, shutdown, stopped, input)
-                }
-                Err(input) => Err((
-                    WorkerStartupShutdown::WaitingForStartup {
-                        startup,
-                        worker,
-                        shutdown,
-                        stopped,
-                    },
-                    input,
-                )),
-            },
-        }
-    }
-
-    fn advance_startup_during_shutdown(
-        progress: StartupProgress<W, P>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<StartupDuringDeparture<W, P>, (StartupProgress<W, P>, WorkerStartup<W, P>)> {
-        match progress {
-            StartupProgress::WaitingForStart(attempt) => match input.into_started() {
-                Ok(()) => Ok(StartupDuringDeparture::Pending(StartupProgress::Running(
-                    attempt,
-                ))),
-                Err(input) => match input.into_start_rejection() {
-                    Ok((request, reason)) => Ok(StartupDuringDeparture::Returned(
-                        WorkerStartupRetirement::StartRejected { request, reason },
-                    )),
-                    Err(input) => Err((StartupProgress::WaitingForStart(attempt), input)),
-                },
-            },
-            StartupProgress::Running(attempt) => match input.into_ready() {
-                Ok(readiness) => Ok(StartupDuringDeparture::Returned(
-                    WorkerStartupRetirement::Ready { readiness },
-                )),
-                Err(input) => match input.into_rejection() {
-                    Ok(rejection) => Ok(StartupDuringDeparture::Returned(
-                        WorkerStartupRetirement::Rejected { rejection },
-                    )),
-                    Err(input) => Err((StartupProgress::Running(attempt), input)),
-                },
-            },
-        }
-    }
-
-    fn retain_startup_while_departing(
-        progress: StartupProgress<W, P>,
-        departure: WorkerStopping<W>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerStartupShutdown<W, P>>,
-        (WorkerStartupShutdown<W, P>, WorkerStartup<W, P>),
-    > {
-        match Self::advance_startup_during_shutdown(progress, input) {
-            Ok(startup) => Ok(ControlFlow::Continue(WorkerStartupShutdown::Departing {
-                startup,
-                departure,
-            })),
-            Err((progress, input)) => Err((
-                WorkerStartupShutdown::Departing {
-                    startup: StartupDuringDeparture::Pending(progress),
-                    departure,
-                },
-                input,
-            )),
-        }
-    }
-
-    fn retain_startup_after_worker(
-        progress: StartupProgress<W, P>,
-        worker: CurrentWorker<W>,
-        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
-        stopped: ChildStopped<BehaviorAddr<W>>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerStartupShutdown<W, P>>,
-        (WorkerStartupShutdown<W, P>, WorkerStartup<W, P>),
-    > {
-        match Self::advance_startup_during_shutdown(progress, input) {
-            Ok(StartupDuringDeparture::Pending(startup)) => Ok(ControlFlow::Continue(
-                WorkerStartupShutdown::WaitingForStartup {
-                    startup,
-                    worker,
-                    shutdown,
-                    stopped,
-                },
-            )),
-            Ok(StartupDuringDeparture::Returned(startup)) => {
-                Ok(ControlFlow::Break(WorkerStartRetirement::Startup {
-                    startup,
-                    worker,
-                    shutdown,
-                    stopped,
-                }))
-            }
-            Err((progress, input)) => Err((
-                WorkerStartupShutdown::WaitingForStartup {
-                    startup: progress,
-                    worker,
-                    shutdown,
-                    stopped,
-                },
-                input,
-            )),
-        }
-    }
-
-    fn rejoin_startup_departure<I>(
-        startup: StartupDuringDeparture<W, P>,
-        admitted: Result<ControlFlow<StoppedWorker<W>, WorkerStopping<W>>, (WorkerStopping<W>, I)>,
-    ) -> Result<
-        ControlFlow<WorkerStartRetirement<W, P>, WorkerStartupShutdown<W, P>>,
-        (WorkerStartupShutdown<W, P>, I),
-    > {
-        match admitted {
-            Ok(ControlFlow::Continue(departure)) => {
-                Ok(ControlFlow::Continue(WorkerStartupShutdown::Departing {
-                    startup,
-                    departure,
-                }))
-            }
-            Ok(ControlFlow::Break(StoppedWorker {
-                worker,
-                shutdown,
-                stopped,
-            })) => match startup {
-                StartupDuringDeparture::Pending(startup) => Ok(ControlFlow::Continue(
-                    WorkerStartupShutdown::WaitingForStartup {
-                        startup,
-                        worker,
-                        shutdown: Some(shutdown),
-                        stopped,
-                    },
-                )),
-                StartupDuringDeparture::Returned(startup) => {
-                    Ok(ControlFlow::Break(WorkerStartRetirement::Startup {
-                        startup,
-                        worker,
-                        shutdown: Some(shutdown),
-                        stopped,
-                    }))
-                }
-            },
-            Err((departure, input)) => Err((
-                WorkerStartupShutdown::Departing { startup, departure },
-                input,
-            )),
-        }
-    }
-
-    fn settle_shutdown_startup(
-        creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
-        input: WorkerStartup<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        match shutdown {
-            ProxyShutdown::Starting { kind, startup } => {
-                match Self::continue_startup_shutdown(
-                    creations,
-                    kind,
-                    Self::admit_worker_startup_during_shutdown(startup, input),
-                ) {
-                    Ok(changed) => changed,
-                    Err((creations, shutdown, input)) => {
-                        Self::unexpected_shutdown_startup(creations, shutdown, input)
-                    }
-                }
-            }
-            shutdown => Self::unexpected_shutdown_startup(creations, shutdown, input),
-        }
-    }
-
-    fn unexpected_shutdown_startup(
-        creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
-        startup: WorkerStartup<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        (
-            StableProxy {
-                state: ProxyState::ShuttingDown(shutdown),
-                creations,
-            },
-            Self::diagnose(ProxyDiagnostic::UnexpectedWorkerStartup {
-                phase: ProxyPhase::ShuttingDown,
-                startup,
-            }),
-        )
-    }
-
     fn shutdown_resolved(
         creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
+        shutdown: ProxyShutdown<W>,
         resolution: EstablishedShutdownResolved<W::Protocol>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let shutdown = match shutdown.settle_predecessor(resolution.id()) {
             Ok(shutdown) => {
                 return (
@@ -2503,37 +2413,13 @@ where
                     resolution,
                 ),
             },
-            ProxyShutdown::Starting { kind, startup } => {
-                let changed = match startup {
-                    WorkerStartupShutdown::Departing { startup, departure } => {
-                        Self::rejoin_startup_departure(
-                            startup,
-                            departure.shutdown_resolved(resolution),
-                        )
-                    }
-                    startup => Err((startup, resolution)),
-                };
-                match Self::continue_startup_shutdown(creations, kind, changed) {
-                    Ok(changed) => changed,
-                    Err((creations, shutdown, input)) => Self::unexpected_shutdown(
-                        creations,
-                        ProxyState::ShuttingDown(shutdown),
-                        input,
-                    ),
-                }
-            }
             ProxyShutdown::WaitingForPredecessor {
                 replaces,
                 shutdown: expected,
                 retirement,
             } => match resolution.id() {
-                id if id == expected => Self::stop_with(
-                    creations,
-                    ProxyRetirement::ReplacementAfterPredecessor {
-                        replaces,
-                        predecessor: resolution,
-                        retirement,
-                    },
+                id if id == expected => Self::finish_replacement_after_predecessor(
+                    creations, replaces, resolution, retirement,
                 ),
                 _ => Self::unexpected_shutdown(
                     creations,
@@ -2545,7 +2431,7 @@ where
                     resolution,
                 ),
             },
-            shutdown => {
+            shutdown @ ProxyShutdown::WaitingForCreation(_) => {
                 Self::unexpected_shutdown(creations, ProxyState::ShuttingDown(shutdown), resolution)
             }
         }
@@ -2556,9 +2442,9 @@ where
         replaces: WorkerAttempt,
         predecessor: PredecessorReturn<W>,
         departure: WorkerStopping<W>,
-        result: WorkerStartResult<W, P>,
+        result: WorkerStartResult<W>,
         resolution: EstablishedShutdownResolved<W::Protocol>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match departure.shutdown_resolved(resolution) {
             Ok(ControlFlow::Continue(departure)) => (
                 StableProxy {
@@ -2592,9 +2478,9 @@ where
         creations: CreationSequence,
         replaces: WorkerAttempt,
         predecessor: PredecessorReturn<W>,
-        result: WorkerStartResult<W, P>,
+        result: WorkerStartResult<W>,
         departure: StoppedWorker<W>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let retirement = WorkerStartRetirement::ReadyWorker { result, departure };
         match predecessor {
             PredecessorReturn::Awaiting { shutdown } => (
@@ -2608,22 +2494,41 @@ where
                 },
                 Actions::cont(),
             ),
-            PredecessorReturn::Returned { resolution } => Self::stop_with(
-                creations,
-                ProxyRetirement::ReplacementAfterPredecessor {
-                    replaces,
-                    predecessor: resolution,
-                    retirement,
-                },
-            ),
+            PredecessorReturn::Returned { resolution } => {
+                Self::finish_replacement_after_predecessor(
+                    creations, replaces, resolution, retirement,
+                )
+            }
         }
+    }
+
+    fn finish_replacement_after_predecessor(
+        creations: CreationSequence,
+        replaces: WorkerAttempt,
+        predecessor: EstablishedShutdownResolved<W::Protocol>,
+        retirement: WorkerStartRetirement<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
+        let (proxy, mut actions) = Self::stop_with(
+            creations,
+            ProxyRetirement::ReplacementAfterPredecessor {
+                replaces: replaces.clone(),
+                predecessor,
+                retirement,
+            },
+        );
+        actions.sends.owner_outcomes = Self::report(ProxyOutcome::Replacement {
+            outcome: ReplacementOutcome::RetainedByProxy { replaces },
+        })
+        .sends
+        .owner_outcomes;
+        (proxy, actions)
     }
 
     fn shutdown_worker_stopped(
         creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
+        shutdown: ProxyShutdown<W>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match shutdown {
             ProxyShutdown::ReturningWorker(departure) => match departure.worker_stopped(stopped) {
                 Ok(ControlFlow::Continue(departure)) => (
@@ -2767,20 +2672,6 @@ where
                     stopped,
                 ),
             },
-            ProxyShutdown::Starting { kind, startup } => {
-                let changed = match startup {
-                    WorkerStartupShutdown::Departing { startup, departure } => {
-                        Self::rejoin_startup_departure(startup, departure.worker_stopped(stopped))
-                    }
-                    startup => Err((startup, stopped)),
-                };
-                match Self::continue_startup_shutdown(creations, kind, changed) {
-                    Ok(changed) => changed,
-                    Err((creations, shutdown, input)) => {
-                        Self::unexpected_stop(creations, ProxyState::ShuttingDown(shutdown), input)
-                    }
-                }
-            }
             ProxyShutdown::WaitingForCreation(WorkerStart { kind, phase }) => {
                 match Self::admit_pre_ready_stop(phase, stopped) {
                     Ok(phase) => (
@@ -2813,7 +2704,7 @@ where
         worker: CurrentWorker<W>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         Self::stop_with(
             creations,
             ProxyRetirement::Worker(StoppedWorker {
@@ -2827,39 +2718,40 @@ where
     fn finish_worker_start_shutdown(
         creations: CreationSequence,
         kind: WorkerStartKind,
-        failure: PreReadyFailure<W, P>,
+        failure: WorkerInitializationFailure,
         departure: StoppedWorker<W>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let StoppedWorker {
             worker,
             shutdown,
             stopped,
         } = departure;
-        let result = Self::worker_return_result(worker.attempt.clone(), failure, shutdown, stopped);
-        match (kind, result) {
-            (
-                WorkerStartKind::Initial(_),
-                result @ WorkerStartResult::Unavailable {
-                    drain: ProxyDrain::StartupRejected { .. },
-                    ..
-                },
-            ) => Self::report_initial_start_retirement(creations, worker, result),
-            (kind, result) => Self::finish_start_retirement(
-                creations,
-                kind,
-                WorkerStartRetirement::Result(result),
-            ),
-        }
+        let result = Self::worker_return_result(worker.attempt, failure, shutdown, stopped);
+        Self::finish_start_retirement(creations, kind, WorkerStartRetirement::Result(result))
     }
 
     fn finish_start_retirement(
         creations: CreationSequence,
         kind: WorkerStartKind,
-        retirement: WorkerStartRetirement<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        retirement: WorkerStartRetirement<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match kind {
             WorkerStartKind::Initial(owner) => {
-                Self::finish_initial_start_retirement(creations, retirement, owner)
+                let (proxy, mut actions) = Self::stop_with(
+                    creations,
+                    ProxyRetirement::WorkerStart {
+                        replaces: None,
+                        retirement,
+                    },
+                );
+                if let InitialOwner::Supervisor = owner {
+                    actions.sends.owner_outcomes = Self::report(ProxyOutcome::Initial {
+                        outcome: InitialWorkerOutcome::RetainedByProxy {},
+                    })
+                    .sends
+                    .owner_outcomes;
+                }
+                (proxy, actions)
             }
             WorkerStartKind::Replacement {
                 replaces,
@@ -2896,86 +2788,11 @@ where
         }
     }
 
-    fn finish_initial_start_retirement(
-        creations: CreationSequence,
-        retirement: WorkerStartRetirement<W, P>,
-        owner: InitialOwner,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        let (worker, drain) = match retirement {
-            WorkerStartRetirement::Startup {
-                startup: WorkerStartupRetirement::Ready { readiness },
-                worker,
-                shutdown,
-                stopped,
-            } => (
-                worker,
-                ProxyDrain::StartupCompleted {
-                    readiness,
-                    shutdown,
-                    stopped,
-                },
-            ),
-            WorkerStartRetirement::Startup {
-                startup: WorkerStartupRetirement::Rejected { rejection },
-                worker,
-                shutdown,
-                stopped,
-            } => (
-                worker,
-                ProxyDrain::StartupRejected {
-                    rejection,
-                    shutdown,
-                    stopped,
-                },
-            ),
-            retirement => {
-                let (proxy, mut actions) = Self::stop_with(
-                    creations,
-                    ProxyRetirement::WorkerStart {
-                        replaces: None,
-                        retirement,
-                    },
-                );
-                if let InitialOwner::Supervisor = owner {
-                    actions.sends.owner_outcomes = Self::report(ProxyOutcome::Initial {
-                        outcome: InitialWorkerOutcome::RetainedByProxy {},
-                    })
-                    .sends
-                    .owner_outcomes;
-                }
-                return (proxy, actions);
-            }
-        };
-        let result = WorkerStartResult::Unavailable {
-            attempt: worker.attempt.clone(),
-            drain,
-        };
-        Self::report_initial_start_retirement(creations, worker, result)
-    }
-
-    fn report_initial_start_retirement(
-        creations: CreationSequence,
-        worker: CurrentWorker<W>,
-        result: WorkerStartResult<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        let mut actions = Self::report(ProxyOutcome::Initial {
-            outcome: InitialWorkerOutcome::Resolved { result },
-        });
-        actions.become_ = behavior::Step::Stop(behavior::Stopped);
-        (
-            StableProxy {
-                state: ProxyState::Stopped(ProxyRetirement::ReportedStartup { worker }),
-                creations,
-            },
-            actions,
-        )
-    }
-
     fn unexpected_worker_start(
         creations: CreationSequence,
-        shutdown: ProxyShutdown<W, P>,
+        shutdown: ProxyShutdown<W>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         (
             StableProxy {
                 state: ProxyState::ShuttingDown(shutdown),
@@ -2988,11 +2805,10 @@ where
         )
     }
 
-    fn request_initialization(initialization: InitializeWorker<W, P>) -> ProxyActions<W, P> {
+    fn request_initialization(initialization: InitializeWorker<W>) -> ProxyActions<W> {
         Actions::send(ProxyEffects {
             worker_observations: InterpreterRequests::empty(),
             worker_initializations: InterpreterRequests::one(initialization),
-            worker_startups: InterpreterRequests::empty(),
             worker_shutdowns: InterpreterRequests::empty(),
             worker_deliveries: Vec::new(),
             owner_outcomes: InterpreterRequests::empty(),
@@ -3001,13 +2817,12 @@ where
     }
 
     fn initialize_and_shutdown(
-        initialization: InitializeWorker<W, P>,
+        initialization: InitializeWorker<W>,
         shutdown: ShutdownEstablished<StopOnShutdown<W>, Here>,
-    ) -> ProxyActions<W, P> {
+    ) -> ProxyActions<W> {
         Actions::send(ProxyEffects {
             worker_observations: InterpreterRequests::empty(),
             worker_initializations: InterpreterRequests::one(initialization),
-            worker_startups: InterpreterRequests::empty(),
             worker_shutdowns: InterpreterRequests::one(shutdown),
             worker_deliveries: Vec::new(),
             owner_outcomes: InterpreterRequests::empty(),
@@ -3022,7 +2837,7 @@ where
         predecessor: CurrentWorker<W>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         Self::stop_with(
             creations,
             ProxyRetirement::ReplacementCancelled {
@@ -3039,8 +2854,8 @@ where
 
     fn stop_with(
         creations: CreationSequence,
-        retirement: ProxyRetirement<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        retirement: ProxyRetirement<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         (
             StableProxy {
                 state: ProxyState::Stopped(retirement),
@@ -3051,223 +2866,10 @@ where
     }
 }
 
-// Worker startup transitions.
-impl<W, P> StableProxy<W, P>
-where
-    W: Behavior,
-    P: StartupPlan,
-    BehaviorAddr<W>: EndpointAddress,
-    <BehaviorAddr<W> as Address>::Nonce: Copy + Eq,
-    StopOnShutdown<W>:
-        Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
-    <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
-    <StopOnShutdown<W> as Behavior>::Sends: SendSettlements,
-    <W::Birth as BirthMode>::Child: ChildCreationProduct<BehaviorAddr<W>, behavior::ChildHead>,
-    EstablishedRecipient<W::Protocol>: Send,
-{
-    fn settle_worker_startup(
-        current: StableProxy<W, P>,
-        input: WorkerStartup<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        match current.state {
-            ProxyState::Starting(WorkerStart {
-                kind,
-                phase:
-                    WorkerStartPhase::Starting {
-                        worker,
-                        progress,
-                        stopped,
-                    },
-            }) => match Self::admit_startup(&progress, input) {
-                Ok(input) => match progress {
-                    StartupProgress::WaitingForStart(startup) => Self::startup_waiting(
-                        current.creations,
-                        kind,
-                        worker,
-                        startup,
-                        stopped,
-                        input,
-                    ),
-                    StartupProgress::Running(startup) => Self::startup_running(
-                        current.creations,
-                        kind,
-                        worker,
-                        startup,
-                        stopped,
-                        input,
-                    ),
-                },
-                Err(input) => Self::unexpected_startup(
-                    current.creations,
-                    ProxyState::Starting(WorkerStart {
-                        kind,
-                        phase: WorkerStartPhase::Starting {
-                            worker,
-                            progress,
-                            stopped,
-                        },
-                    }),
-                    input,
-                ),
-            },
-            ProxyState::ShuttingDown(shutdown) => {
-                Self::settle_shutdown_startup(current.creations, shutdown, input)
-            }
-            state => Self::unexpected_startup(current.creations, state, input),
-        }
-    }
-
-    fn startup_waiting(
-        creations: CreationSequence,
-        kind: WorkerStartKind,
-        worker: CurrentWorker<W>,
-        startup: WorkerStartupGrant<W, P>,
-        stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-        input: WorkerStartup<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        match input.into_started() {
-            Ok(()) => (
-                StableProxy {
-                    state: ProxyState::Starting(WorkerStart {
-                        kind,
-                        phase: WorkerStartPhase::Starting {
-                            worker,
-                            progress: StartupProgress::Running(startup),
-                            stopped,
-                        },
-                    }),
-                    creations,
-                },
-                Actions::cont(),
-            ),
-            Err(input) => match input.into_start_rejection() {
-                Ok((request, reason)) => match stopped {
-                    Some(stopped) => Self::worker_start_empty(
-                        creations,
-                        kind,
-                        worker.attempt.clone(),
-                        WorkerStartResult::Unavailable {
-                            attempt: worker.attempt,
-                            drain: ProxyDrain::StartupRefused {
-                                request,
-                                reason,
-                                shutdown: None,
-                                stopped,
-                            },
-                        },
-                    ),
-                    None => Self::return_worker(
-                        creations,
-                        kind,
-                        worker,
-                        PreReadyFailure::StartupRefused { request, reason },
-                    ),
-                },
-                Err(input) => Self::unexpected_startup(
-                    creations,
-                    ProxyState::Starting(WorkerStart {
-                        kind,
-                        phase: WorkerStartPhase::Starting {
-                            worker,
-                            progress: StartupProgress::WaitingForStart(startup),
-                            stopped,
-                        },
-                    }),
-                    input,
-                ),
-            },
-        }
-    }
-
-    fn startup_running(
-        creations: CreationSequence,
-        kind: WorkerStartKind,
-        worker: CurrentWorker<W>,
-        startup: WorkerStartupGrant<W, P>,
-        stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-        input: WorkerStartup<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        match input.into_ready() {
-            Ok(readiness) => match stopped {
-                Some(stopped) => Self::worker_start_empty(
-                    creations,
-                    kind,
-                    worker.attempt.clone(),
-                    WorkerStartResult::Unavailable {
-                        attempt: worker.attempt,
-                        drain: ProxyDrain::StartupCompleted {
-                            readiness,
-                            shutdown: None,
-                            stopped,
-                        },
-                    },
-                ),
-                None => {
-                    let attempt = worker.attempt.clone();
-                    Self::worker_start_ready(
-                        creations,
-                        kind,
-                        worker,
-                        WorkerStartResult::Ready { attempt, readiness },
-                    )
-                }
-            },
-            Err(input) => match input.into_rejection() {
-                Ok(rejection) => match stopped {
-                    Some(stopped) => Self::worker_start_empty(
-                        creations,
-                        kind,
-                        worker.attempt.clone(),
-                        WorkerStartResult::Unavailable {
-                            attempt: worker.attempt,
-                            drain: ProxyDrain::StartupRejected {
-                                rejection,
-                                shutdown: None,
-                                stopped,
-                            },
-                        },
-                    ),
-                    None => Self::return_worker(
-                        creations,
-                        kind,
-                        worker,
-                        PreReadyFailure::StartupRejected { rejection },
-                    ),
-                },
-                Err(input) => Self::unexpected_startup(
-                    creations,
-                    ProxyState::Starting(WorkerStart {
-                        kind,
-                        phase: WorkerStartPhase::Starting {
-                            worker,
-                            progress: StartupProgress::Running(startup),
-                            stopped,
-                        },
-                    }),
-                    input,
-                ),
-            },
-        }
-    }
-
-    fn unexpected_startup(
-        creations: CreationSequence,
-        state: ProxyState<W, P>,
-        startup: WorkerStartup<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
-        let phase = state.phase();
-        (
-            StableProxy { state, creations },
-            Self::diagnose(ProxyDiagnostic::UnexpectedWorkerStartup { phase, startup }),
-        )
-    }
-}
-
 // Worker initialization transitions.
-impl<W, P> StableProxy<W, P>
+impl<W> StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Copy + Eq,
     StopOnShutdown<W>:
@@ -3278,9 +2880,9 @@ where
     EstablishedRecipient<W::Protocol>: Send,
 {
     fn worker_initialized(
-        current: StableProxy<W, P>,
-        initialization: WorkerInitializationReport<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        current: StableProxy<W>,
+        initialization: WorkerInitializationReport<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Starting(WorkerStart {
                 kind,
@@ -3325,47 +2927,30 @@ where
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-        initialization: WorkerInitializationReport<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        initialization: WorkerInitializationReport<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match initialization {
-            WorkerInitializationReport::ReadyForStartup {
-                startup, permit, ..
-            } => match stopped {
+            WorkerInitializationReport::Ready { .. } => match stopped {
                 Some(stopped) => Self::worker_start_empty(
                     creations,
                     kind,
                     worker.attempt.clone(),
                     WorkerStartResult::Unavailable {
                         attempt: worker.attempt,
-                        drain: ProxyDrain::InitializationCompleted {
-                            permit,
-                            startup,
-                            stopped,
-                        },
+                        drain: ProxyDrain::InitializationCompleted { stopped },
                     },
                 ),
                 None => {
-                    let request = StartWorker::new(startup, permit);
-                    let startup = request.attempt();
-                    (
-                        StableProxy {
-                            state: ProxyState::Starting(WorkerStart {
-                                kind,
-                                phase: WorkerStartPhase::Starting {
-                                    worker,
-                                    progress: StartupProgress::WaitingForStart(startup),
-                                    stopped: None,
-                                },
-                            }),
-                            creations,
-                        },
-                        Self::begin_startup(request),
+                    let attempt = worker.attempt.clone();
+                    Self::worker_start_ready(
+                        creations,
+                        kind,
+                        worker,
+                        WorkerStartResult::Ready { attempt },
                     )
                 }
             },
-            WorkerInitializationReport::EffectsRejected {
-                startup, failure, ..
-            } => match stopped {
+            WorkerInitializationReport::EffectsRejected { failure, .. } => match stopped {
                 Some(stopped) => Self::worker_start_empty(
                     creations,
                     kind,
@@ -3374,28 +2959,20 @@ where
                         attempt: worker.attempt,
                         drain: ProxyDrain::InitializationRejected {
                             failure,
-                            startup,
                             shutdown: None,
                             stopped,
                         },
                     },
                 ),
-                None => Self::return_worker(
-                    creations,
-                    kind,
-                    worker,
-                    PreReadyFailure::InitializationEffects { failure, startup },
-                ),
+                None => Self::return_worker(creations, kind, worker, failure),
             },
             WorkerInitializationReport::Stopped {
                 worker: worker_attempt,
                 initialization,
-                startup,
                 stopped: returned_stop,
             } => match worker.admit_stop(returned_stop) {
                 Ok(returned_stop) => {
                     let drain = ProxyDrain::InitializationStopped {
-                        startup,
                         observed: stopped,
                         returned: returned_stop,
                     };
@@ -3409,7 +2986,7 @@ where
                         },
                     )
                 }
-                Err(returned_stop) => Self::unexpected_start_initialization(
+                Err(returned_stop) => Self::contradictory_initialization_stop(
                     creations,
                     kind,
                     worker,
@@ -3417,7 +2994,6 @@ where
                     WorkerInitializationReport::Stopped {
                         worker: worker_attempt,
                         initialization,
-                        startup,
                         stopped: returned_stop,
                     },
                 ),
@@ -3425,13 +3001,49 @@ where
         }
     }
 
+    fn contradictory_initialization_stop(
+        creations: CreationSequence,
+        kind: WorkerStartKind,
+        worker: CurrentWorker<W>,
+        stopped: Option<ChildStopped<BehaviorAddr<W>>>,
+        initialization: WorkerInitializationReport<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
+        let failure = WorkerInitializationFailure::InterpreterCorrupt;
+        let (proxy, mut actions) = match stopped {
+            Some(stopped) => Self::worker_start_empty(
+                creations,
+                kind,
+                worker.attempt.clone(),
+                WorkerStartResult::Unavailable {
+                    attempt: worker.attempt,
+                    drain: ProxyDrain::InitializationRejected {
+                        failure,
+                        shutdown: None,
+                        stopped,
+                    },
+                },
+            ),
+            None => Self::return_worker(creations, kind, worker, failure),
+        };
+        actions
+            .sends
+            .diagnostics
+            .append(InterpreterRequests::one(ReportToParent::new(
+                ProxyDiagnostic::UnexpectedWorkerInitialization {
+                    phase: ProxyPhase::Initializing,
+                    initialization,
+                },
+            )));
+        (proxy, actions)
+    }
+
     fn unexpected_start_initialization(
         creations: CreationSequence,
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-        initialization: WorkerInitializationReport<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        initialization: WorkerInitializationReport<W>,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let phase = ProxyPhase::Initializing;
         (
             StableProxy {
@@ -3448,24 +3060,12 @@ where
         )
     }
 
-    fn begin_startup(request: StartWorker<W, P>) -> ProxyActions<W, P> {
-        Actions::send(ProxyEffects {
-            worker_observations: InterpreterRequests::empty(),
-            worker_initializations: InterpreterRequests::empty(),
-            worker_startups: InterpreterRequests::one(request),
-            worker_shutdowns: InterpreterRequests::empty(),
-            worker_deliveries: Vec::new(),
-            owner_outcomes: InterpreterRequests::empty(),
-            diagnostics: InterpreterRequests::empty(),
-        })
-    }
-
     fn return_worker(
         creations: CreationSequence,
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
-        failure: PreReadyFailure<W, P>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+        failure: WorkerInitializationFailure,
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let (departure, shutdown) = WorkerStopping::begin(worker);
         (
             StableProxy {
@@ -3481,10 +3081,9 @@ where
 }
 
 // Worker shutdown settlement transitions.
-impl<W, P> StableProxy<W, P>
+impl<W> StableProxy<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Copy + Eq,
     StopOnShutdown<W>:
@@ -3495,9 +3094,9 @@ where
     EstablishedRecipient<W::Protocol>: Send,
 {
     fn worker_shutdown_resolved(
-        current: StableProxy<W, P>,
+        current: StableProxy<W>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match current.state {
             ProxyState::Starting(WorkerStart {
                 kind:
@@ -3535,9 +3134,9 @@ where
     fn worker_start_shutdown_resolved(
         creations: CreationSequence,
         kind: WorkerStartKind,
-        phase: WorkerStartPhase<W, P>,
+        phase: WorkerStartPhase<W>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         match phase {
             WorkerStartPhase::ReturningWorker { departure, failure } => {
                 match departure.shutdown_resolved(shutdown) {
@@ -3578,9 +3177,9 @@ where
 
     fn unexpected_shutdown(
         creations: CreationSequence,
-        state: ProxyState<W, P>,
+        state: ProxyState<W>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let phase = state.phase();
         (
             StableProxy { state, creations },
@@ -3592,10 +3191,10 @@ where
         creations: CreationSequence,
         kind: WorkerStartKind,
         worker: CurrentWorker<W>,
-        failure: PreReadyFailure<W, P>,
+        failure: WorkerInitializationFailure,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> (StableProxy<W, P>, ProxyActions<W, P>) {
+    ) -> (StableProxy<W>, ProxyActions<W>) {
         let worker_attempt = worker.attempt;
         let result = Self::worker_return_result(worker_attempt.clone(), failure, shutdown, stopped);
         Self::worker_start_empty(creations, kind, worker_attempt, result)
@@ -3603,40 +3202,17 @@ where
 
     fn worker_return_result(
         worker_attempt: WorkerAttempt,
-        failure: PreReadyFailure<W, P>,
+        failure: WorkerInitializationFailure,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> WorkerStartResult<W, P> {
-        let result = match failure {
-            PreReadyFailure::InitializationEffects { failure, startup } => {
-                WorkerStartResult::Unavailable {
-                    attempt: worker_attempt,
-                    drain: ProxyDrain::InitializationRejected {
-                        failure,
-                        startup,
-                        shutdown: Some(shutdown),
-                        stopped,
-                    },
-                }
-            }
-            PreReadyFailure::StartupRefused { request, reason } => WorkerStartResult::Unavailable {
-                attempt: worker_attempt,
-                drain: ProxyDrain::StartupRefused {
-                    request,
-                    reason,
-                    shutdown: Some(shutdown),
-                    stopped,
-                },
+    ) -> WorkerStartResult<W> {
+        WorkerStartResult::Unavailable {
+            attempt: worker_attempt,
+            drain: ProxyDrain::InitializationRejected {
+                failure,
+                shutdown: Some(shutdown),
+                stopped,
             },
-            PreReadyFailure::StartupRejected { rejection } => WorkerStartResult::Unavailable {
-                attempt: worker_attempt,
-                drain: ProxyDrain::StartupRejected {
-                    rejection,
-                    shutdown: Some(shutdown),
-                    stopped,
-                },
-            },
-        };
-        result
+        }
     }
 }

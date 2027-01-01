@@ -6,8 +6,8 @@ use behavior::{
 };
 
 use crate::{
-    ChildStopped, InitialWorkerOutcome, ProxyOutcome, ProxyPhase, StableProxy, StartupPlan,
-    WorkerAttempt, WorkerCreationRejection, WorkerSubmission,
+    ChildStopped, InitialWorkerOutcome, ProxyOutcome, ProxyPhase, StableProxy, WorkerAttempt,
+    WorkerCreationRejection, WorkerSubmission,
 };
 
 use crate::templates::proxy_creation::StableProxyCreationSettlement;
@@ -99,91 +99,80 @@ pub enum WorkerChangeInterruption {
 }
 
 /// Complete worker-custody result of one cancelled management operation.
-pub enum CancellationOutcome<Worker, Plan>
+pub enum CancellationOutcome<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// The complete worker submission returned through the cancellation reply.
     WorkerReturned,
     /// The emitted proxy input was rejected and moved to diagnostic custody.
     ProxyInputRejected,
     /// The proxy produced a late result retained by the lifecycle owner.
-    ProxyReported { outcome: ProxyOutcome<Worker, Plan> },
+    ProxyReported { outcome: ProxyOutcome<Worker> },
 }
 
 /// Complete worker disposition when a start is interrupted before availability.
-pub enum InterruptedWorker<Worker, Plan>
+pub enum InterruptedWorker<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// The worker never left the supervisor's local submission.
-    Submission(WorkerSubmission<Worker, Plan>),
+    Submission(WorkerSubmission<Worker>),
     /// The emitted proxy input was rejected and moved to diagnostic custody.
     ProxyInputRejected,
     /// The proxy returned the exact result of the interrupted input.
-    ProxyReported(ProxyOutcome<Worker, Plan>),
+    ProxyReported(ProxyOutcome<Worker>),
 }
 
 /// Exact replacement failure values not retained by the next service state.
-pub enum ReplacementFailure<Worker, Plan>
+pub enum ReplacementFailure<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// StableProxy refused the input without changing its current worker.
-    ProxyRefused {
-        worker: Worker,
-        startup: Plan,
-        phase: ProxyPhase,
-    },
+    ProxyRefused { worker: Worker, phase: ProxyPhase },
     /// StableProxy returned the worker after exhausting fresh attempt IDs.
-    WorkerAttemptsExhausted { worker: Worker, startup: Plan },
+    WorkerAttemptsExhausted { worker: Worker },
     /// Successor creation failed before a worker was committed.
     WorkerCreationRejected {
         rejection: WorkerCreationRejection<Worker>,
-        startup: Plan,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
     /// A committed successor could not become available and was drained.
-    WorkerUnavailable {
-        drain: crate::ProxyDrain<Worker, Plan>,
-    },
+    WorkerUnavailable { drain: crate::ProxyDrain<Worker> },
 }
 
 /// Durable dynamic-supervisor lifecycle message.
-pub enum DynamicLifecycle<Key, Worker, Plan>
+pub enum DynamicLifecycle<Key, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Started {
         key: Key,
         generation: u64,
         operation: u64,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
     },
     StartCreationRejected {
         key: Key,
         generation: u64,
-        submission: WorkerSubmission<Worker, Plan>,
-        creation: StableProxyCreationSettlement<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
+        creation: StableProxyCreationSettlement<Worker>,
     },
     WorkerChangeInterrupted {
         key: Key,
         generation: u64,
         operation: u64,
         interruption: WorkerChangeInterruption,
-        worker: InterruptedWorker<Worker, Plan>,
+        worker: InterruptedWorker<Worker>,
     },
     StartInputRejected {
         key: Key,
@@ -198,32 +187,31 @@ where
         key: Key,
         generation: u64,
         operation: u64,
-        outcome: InitialWorkerOutcome<Worker, Plan>,
+        outcome: InitialWorkerOutcome<Worker>,
     },
     Replaced {
         key: Key,
         generation: u64,
         operation: u64,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
     },
     ReplacementFailed {
         key: Key,
         generation: u64,
         operation: u64,
-        failure: ReplacementFailure<Worker, Plan>,
+        failure: ReplacementFailure<Worker>,
     },
     StopFinished {
         key: Key,
         generation: u64,
         operation: u64,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         result: Result<ChildStopped<BehaviorAddr<Worker>>, EntryStopFailure<BehaviorAddr<Worker>>>,
     },
     UnexpectedWorkerStopped {
         key: Key,
         generation: u64,
         worker: WorkerAttempt,
-        readiness: Plan::Ready,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
         disposition: super::UnexpectedExit,
     },
@@ -239,7 +227,7 @@ where
         generation: u64,
         operation: u64,
         change: WorkerChange,
-        outcome: CancellationOutcome<Worker, Plan>,
+        outcome: CancellationOutcome<Worker>,
     },
     EntryRetired {
         key: Key,

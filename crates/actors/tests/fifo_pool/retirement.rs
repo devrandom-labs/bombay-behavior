@@ -285,11 +285,11 @@ async fn compare_sequence(sequence: &[DeskInput]) {
     let roles = OrderedRoles::new(Arc::clone(&role_owner), [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::immediate(SearchWorker)),
+        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -321,22 +321,9 @@ async fn compare_sequence(sequence: &[DeskInput]) {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let mut worker = Some(initialization.worker().creation());
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(ready.sends.worker_assignments.is_empty());
 
     let draining = pool
@@ -346,7 +333,6 @@ async fn compare_sequence(sequence: &[DeskInput]) {
     assert!(draining.creates.is_empty());
     assert!(draining.sends.worker_observations.is_empty());
     assert!(draining.sends.worker_initializations.is_empty());
-    assert!(draining.sends.worker_startups.is_empty());
     assert!(draining.sends.customer_outcomes.as_slice().is_empty());
     assert!(draining.sends.worker_assignments.is_empty());
     assert!(draining.sends.worker_preparations.is_empty());
@@ -427,7 +413,6 @@ async fn compare_sequence(sequence: &[DeskInput]) {
         assert!(acted.creates.is_empty());
         assert!(acted.sends.worker_observations.is_empty());
         assert!(acted.sends.worker_initializations.is_empty());
-        assert!(acted.sends.worker_startups.is_empty());
         assert!(acted.sends.customer_outcomes.as_slice().is_empty());
         assert!(acted.sends.worker_assignments.is_empty());
         assert!(acted.sends.worker_preparations.is_empty());

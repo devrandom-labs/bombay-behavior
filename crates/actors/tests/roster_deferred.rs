@@ -6,10 +6,7 @@ mod installed_control;
 mod proxy_control;
 
 use core::convert::Infallible;
-use core::future::Future;
 use core::ops::ControlFlow;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,9 +35,9 @@ use behavior_actors::supervisor::roster::{
     WorkerUnavailableParts,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease,
-    StartingWorkerPreparation, StartupLimit, WorkerAttempt, WorkerInitializationOutcome,
-    WorkerPreparation, WorkerSource, WorkerSubmission,
+    OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartingWorkerPreparation,
+    StartupLimit, WorkerAttempt, WorkerInitializationOutcome, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 use behavior_actors::{
     Activate as _, Active, ChildStopped, Crash, Exit, ScheduleAfter, ScheduleAfterRejection,
@@ -164,24 +161,23 @@ impl Drop for Workshop {
     }
 }
 
-impl WorkerSource<Shop, ShopWorker, ImmediateStartup> for Workshop {
+impl WorkerSource<Shop, ShopWorker> for Workshop {
     type WorkerRejection = WorkerRefused;
     type SourceRejection = SourceRefused;
 }
 
-type Proxy = StableProxy<ShopWorker, ImmediateStartup>;
-type Outcome = ProxyOutcome<ShopWorker, ImmediateStartup>;
-type Operation = ProxyOperation<Here, ShopWorker, ImmediateStartup>;
+type Proxy = StableProxy<ShopWorker>;
+type Outcome = ProxyOutcome<ShopWorker>;
+type Operation = ProxyOperation<Here, ShopWorker>;
 type Peers = EstablishedRoster<Shop, Service>;
-type Request = PrepareWorkers<Workshop, Shop, ShopWorker, ImmediateStartup, Peers>;
-type Starting = StartingWorkerPreparation<Workshop, Shop, ShopWorker, ImmediateStartup, Peers>;
-type Prepared = WorkerPreparation<Workshop, Shop, ShopWorker, ImmediateStartup>;
-type Event =
-    FixedSupervisorEvent<Shop, ShopWorker, ImmediateStartup, ActionItemResult<Request>, Prepared>;
-type Diagnostic = FixedDiagnostic<Shop, ShopWorker, ImmediateStartup, Workshop>;
-type Lifecycle = FixedLifecycle<Shop, ShopWorker, ImmediateStartup>;
+type Request = PrepareWorkers<Workshop, Shop, ShopWorker, Peers>;
+type Starting = StartingWorkerPreparation<Workshop, Shop, ShopWorker, Peers>;
+type Prepared = WorkerPreparation<Workshop, Shop, ShopWorker>;
+type Event = FixedSupervisorEvent<Shop, ShopWorker, ActionItemResult<Request>, Prepared>;
+type Diagnostic = FixedDiagnostic<Shop, ShopWorker, Workshop>;
+type Lifecycle = FixedLifecycle<Shop, ShopWorker>;
 type Supervisor<Route, LifecycleRoute = EstablishedRecipient<LifecycleInbox>> =
-    FixedSupervisor<Shop, ShopWorker, ImmediateStartup, Workshop, Route, LifecycleRoute>;
+    FixedSupervisor<Shop, ShopWorker, Workshop, Route, LifecycleRoute>;
 type DiagnosticRecipient = EstablishedRecipient<DiagnosticInbox>;
 type ProxyBirths = Creations<CreateChild<RuntimeAddr, Proxy>>;
 type Acted<Route> =
@@ -239,13 +235,6 @@ fn shops() -> OrderedRoles<Shop> {
     OrderedRoles::new(Shop::Gateway, [Shop::Catalog, Shop::Ledger]).expect("the roles are unique")
 }
 
-fn finish<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("immediate startup never waits"),
-    }
-}
-
 /// Initialize a deferred supervisor and return its uninterpreted proxy births.
 fn begin<Recurrent, Route>(
     config: roster::Config<Recurrent, Route>,
@@ -262,7 +251,7 @@ where
         .publish_lifecycle(EstablishedRecipient::<LifecycleInbox>::issued(Endpoint(
             901,
         )))
-        .build_deferred::<ShopWorker, ImmediateStartup>()
+        .build_deferred::<ShopWorker>()
         .initialize()
         .unwrap_or_else(|_| panic!("deferred initialization emits only proxies"));
     let actions = initialized.actions;
@@ -423,10 +412,8 @@ fn prepare_all(starting: Starting) -> (Prepared, Vec<Vec<EstablishedRecipient<Se
     }
 }
 
-fn submission(
-    peers: &[EstablishedRecipient<Service>],
-) -> WorkerSubmission<ShopWorker, ImmediateStartup> {
-    WorkerSubmission::immediate(ShopWorker {
+fn submission(peers: &[EstablishedRecipient<Service>]) -> WorkerSubmission<ShopWorker> {
+    WorkerSubmission::new(ShopWorker {
         peers: peers.to_vec(),
         drops: None,
     })
@@ -534,7 +521,7 @@ struct Member {
 }
 
 /// Drive a real proxy from its initial control until its worker is ready.
-fn ready_outcome(control: ProxyControl<ShopWorker, ImmediateStartup>) -> (Outcome, WorkerAttempt) {
+fn ready_outcome(control: ProxyControl<ShopWorker>) -> (Outcome, WorkerAttempt) {
     let mut proxy = dormant_proxy();
     let creating = proxy
         .on(control)
@@ -565,22 +552,9 @@ fn ready_outcome(control: ProxyControl<ShopWorker, ImmediateStartup>) -> (Outcom
         .into_requests()
         .pop()
         .expect("one initialization is requested");
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("the initialized worker starts"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("one startup is requested");
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("the startup begins once"));
-    assert!(started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(finish(startup.start(Instant::now)))
-        .unwrap_or_else(|_| panic!("the started worker is ready"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|_| panic!("the initialized worker is ready"));
     let outcome = ready
         .sends
         .owner_outcomes
@@ -591,7 +565,7 @@ fn ready_outcome(control: ProxyControl<ShopWorker, ImmediateStartup>) -> (Outcom
     let Outcome::Initial {
         outcome:
             InitialWorkerOutcome::Resolved {
-                result: WorkerStartResult::Ready { attempt, .. },
+                result: WorkerStartResult::Ready { attempt },
             },
     } = &outcome
     else {
@@ -1061,7 +1035,7 @@ fn a_dormant_proxy_returns_its_command_as_a_diagnostic_without_a_lifecycle_route
             deliver(),
         ),
     )
-    .build_deferred::<ShopWorker, ImmediateStartup>()
+    .build_deferred::<ShopWorker>()
     .initialize()
     .unwrap_or_else(|_| panic!("deferred initialization emits only proxies"));
     let mut supervisor: Active<Supervisor<DiagnosticRecipient, Infallible>> = initialized.behavior;
@@ -2450,11 +2424,11 @@ fn a_deferred_roster_answers_queries_before_proxies_commit() {
             DiagnosticDisposition::terminate(),
         ),
     )
-    .build_deferred::<ShopWorker, ImmediateStartup>()
+    .build_deferred::<ShopWorker>()
     .initialize()
     .unwrap_or_else(|_| panic!("deferred initialization emits only proxies"));
     let mut supervisor: Active<
-        FixedSupervisor<Shop, ShopWorker, ImmediateStartup, Workshop, Infallible, Infallible>,
+        FixedSupervisor<Shop, ShopWorker, Workshop, Infallible, Infallible>,
     > = initialized.behavior;
     let mut queried = supervisor
         .receive(
@@ -2758,8 +2732,8 @@ type Counts = [Arc<AtomicUsize>; THREE];
 fn counted(
     peers: &[EstablishedRecipient<Service>],
     drops: &Arc<AtomicUsize>,
-) -> WorkerSubmission<ShopWorker, ImmediateStartup> {
-    WorkerSubmission::immediate(ShopWorker {
+) -> WorkerSubmission<ShopWorker> {
+    WorkerSubmission::new(ShopWorker {
         peers: peers.to_vec(),
         drops: Some(DropCount(Arc::clone(drops))),
     })
@@ -3832,7 +3806,7 @@ enum Outstanding {
     Replacement,
 }
 
-type InputResult = ProxyInputResult<Here, ShopWorker, ImmediateStartup>;
+type InputResult = ProxyInputResult<Here, ShopWorker>;
 
 fn accept_input(operation: Operation) -> InputResult {
     let endpoint = installed_at(operation.creation());
@@ -3873,10 +3847,7 @@ fn outstanding(
         Outstanding::Initial => (
             ledger,
             Outcome::Initial {
-                outcome: InitialWorkerOutcome::WorkerAttemptsExhausted {
-                    worker,
-                    startup: ImmediateStartup,
-                },
+                outcome: InitialWorkerOutcome::WorkerAttemptsExhausted { worker },
             },
         ),
         Outstanding::Replacement => {
@@ -3891,7 +3862,6 @@ fn outstanding(
                     outcome: ReplacementOutcome::CancelledBeforeBirth {
                         replaces: member.worker,
                         worker,
-                        startup: ImmediateStartup,
                     },
                 },
             )
@@ -4048,7 +4018,6 @@ fn a_report_that_a_retired_role_does_not_owe_returns_whole() {
                         peers: Vec::new(),
                         drops: None,
                     },
-                    startup: ImmediateStartup,
                 },
             },
             Instant::now(),

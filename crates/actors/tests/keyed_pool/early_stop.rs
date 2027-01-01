@@ -5,7 +5,6 @@
 //! recovery policy may replace that worker. When it may not, the role returns
 //! its queued jobs and loses its bindings at once, not when the drain ends.
 
-use core::future::ready;
 use core::ops::ControlFlow;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
@@ -27,9 +26,8 @@ use behavior_actors::pool::{
     RecoveryPolicy, RetryOnInterruption, SubmissionId,
 };
 use behavior_actors::worker::{
-    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartWorker,
-    StartupLimit, StartupPlan, StartupRejection, WorkerInitializationFailure,
-    WorkerInitializationOutcome, WorkerSource, WorkerSubmission,
+    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationFailure, WorkerInitializationOutcome, WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{
     Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, Exit, ShutdownId,
@@ -52,37 +50,19 @@ const REPLICA_KEY: u64 = 3;
 
 struct SearchSource;
 
-impl WorkerSource<SearchRole, SearchWorker, IndexStartup> for SearchSource {
+impl WorkerSource<SearchRole, SearchWorker> for SearchSource {
     type WorkerRejection = behavior::Never;
     type SourceRejection = behavior::Never;
 }
 
-#[derive(Debug)]
-enum IndexRefusal {
-    Missing,
-}
-
-struct IndexStartup;
-
-impl StartupPlan for IndexStartup {
-    type Ready = ();
-    type Rejection = IndexRefusal;
-
-    fn start(self) -> impl Future<Output = Result<(), IndexRefusal>> + Send {
-        ready(Ok(()))
-    }
-}
-
 type Creation = CreateChild<RuntimeAddr, StopOnShutdown<SearchWorker>>;
-type Initialization = InitializeWorker<SearchWorker, IndexStartup>;
-type Startup = StartWorker<SearchWorker, IndexStartup>;
-type Preparation = PrepareWorkers<SearchSource, SearchRole, SearchWorker, IndexStartup>;
+type Initialization = InitializeWorker<SearchWorker>;
+type Preparation = PrepareWorkers<SearchSource, SearchRole, SearchWorker>;
 type Job = AssignWorker<<SearchWorker as Behavior>::Protocol, SearchJob>;
 type Pool = Active<
     KeyedPool<
         SearchRole,
         SearchWorker,
-        IndexStartup,
         SearchSource,
         fn(&Account) -> SearchRole,
         Infallible,
@@ -98,30 +78,17 @@ type Pool = Active<
 enum Outstanding {
     Creation,
     Initialization,
-    StartupReceipt,
-    Readiness,
 }
 
-const OUTSTANDING: [Outstanding; 4] = [
-    Outstanding::Creation,
-    Outstanding::Initialization,
-    Outstanding::StartupReceipt,
-    Outstanding::Readiness,
-];
+const OUTSTANDING: [Outstanding; 2] = [Outstanding::Creation, Outstanding::Initialization];
 
 /// Report that refuses a worker's start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartFailure {
     Initialization,
-    StartupReceipt,
-    Startup,
 }
 
-const START_FAILURES: [StartFailure; 3] = [
-    StartFailure::Initialization,
-    StartFailure::StartupReceipt,
-    StartFailure::Startup,
-];
+const START_FAILURES: [StartFailure; 1] = [StartFailure::Initialization];
 
 /// What a customer and the binding manager observe during the wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,7 +107,6 @@ type Management = BindingReply<RuntimeAddr, Account, SearchRole>;
 struct Turn {
     creations: Vec<Creation>,
     initializations: Vec<Initialization>,
-    startups: Vec<Startup>,
     outcomes: Vec<Customer>,
     replies: Vec<Management>,
     assignments: Vec<Job>,
@@ -157,7 +123,6 @@ macro_rules! read_turn {
         Turn {
             creations: actions.creates.into_iter().collect(),
             initializations: sends.worker_initializations.into_requests(),
-            startups: sends.worker_startups.into_requests(),
             outcomes: sends
                 .customer_outcomes
                 .into_requests()
@@ -285,9 +250,7 @@ impl Desk {
             _ => SearchRole::Primary,
         };
         let initialized = router::new(
-            |_: &SearchRole| {
-                Ok::<_, behavior::Never>(WorkerSubmission::with_startup(SearchWorker, IndexStartup))
-            },
+            |_: &SearchRole| Ok::<_, behavior::Never>(WorkerSubmission::new(SearchWorker)),
             OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
                 .unwrap_or_else(|_| panic!("two distinct roles are a valid roster")),
             selector,
@@ -332,17 +295,6 @@ impl Desk {
             self.pool
                 .on(initialization.resolve(outcome))
                 .unwrap_or_else(|error| panic!("worker initialization failed: {error}"))
-        )
-    }
-
-    fn report_startup(
-        &mut self,
-        report: behavior_actors::worker::WorkerStartup<SearchWorker, IndexStartup>,
-    ) -> Turn {
-        read_turn!(
-            self.pool
-                .on(report)
-                .unwrap_or_else(|error| panic!("worker startup failed: {error}"))
         )
     }
 
@@ -418,44 +370,28 @@ impl Desk {
 
     /// Advance the primary worker until `outstanding` is its next report.
     fn start_until(&mut self, creation: Creation, outstanding: Outstanding) -> StartReport {
-        if outstanding == Outstanding::Creation {
-            return StartReport::Creation(creation);
+        match outstanding {
+            Outstanding::Creation => StartReport::Creation(creation),
+            Outstanding::Initialization => {
+                StartReport::Initialization(only(self.create(creation).initializations))
+            }
         }
-        let initialization = only(self.create(creation).initializations);
-        if outstanding == Outstanding::Initialization {
-            return StartReport::Initialization(initialization);
-        }
-        let initialized =
-            self.initialize(initialization, WorkerInitializationOutcome::ReadyForStartup);
-        let startup = only(initialized.startups);
-        if outstanding == Outstanding::StartupReceipt {
-            return StartReport::Startup(startup);
-        }
-        let started = self.report_startup(startup.started());
-        assert_eq!(started.diagnostics, 0);
-        StartReport::Startup(startup)
     }
 
     /// Return the outstanding report and every later one the pool asks for.
-    async fn return_report(&mut self, report: StartReport) -> Turn {
-        let initialization = match report {
-            StartReport::Creation(creation) => only(self.create(creation).initializations),
-            StartReport::Initialization(initialization) => initialization,
-            StartReport::Startup(startup) => {
-                return self.report_startup(startup.start(Instant::now).await);
+    fn return_report(&mut self, report: StartReport) -> Turn {
+        match report {
+            StartReport::Creation(creation) => self.create(creation),
+            StartReport::Initialization(initialization) => {
+                self.initialize(initialization, WorkerInitializationOutcome::Ready)
             }
-        };
-        self.initialize(initialization, WorkerInitializationOutcome::ReadyForStartup)
+        }
     }
 
     /// Fail the primary worker's start; the pool shuts that worker down.
     fn fail_start(&mut self, creation: Creation, failure: StartFailure) -> Turn {
-        let outstanding = match failure {
-            StartFailure::Initialization => Outstanding::Initialization,
-            StartFailure::StartupReceipt => Outstanding::StartupReceipt,
-            StartFailure::Startup => Outstanding::Readiness,
-        };
-        match self.start_until(creation, outstanding) {
+        let StartFailure::Initialization = failure;
+        match self.start_until(creation, Outstanding::Initialization) {
             StartReport::Creation(_) => panic!("a failed start has an installed worker"),
             StartReport::Initialization(initialization) => self.initialize(
                 initialization,
@@ -463,18 +399,6 @@ impl Desk {
                     WorkerInitializationFailure::EffectsRejected,
                 ),
             ),
-            StartReport::Startup(startup) => {
-                let refused = match failure {
-                    StartFailure::Initialization | StartFailure::StartupReceipt => {
-                        startup.start_rejected(StartupRejection::OwnerStopped)
-                    }
-                    StartFailure::Startup => {
-                        let (_, _, grant) = startup.into_parts();
-                        grant.resolve(Err(IndexRefusal::Missing), Instant::now())
-                    }
-                };
-                self.report_startup(refused)
-            }
         }
     }
 
@@ -516,7 +440,7 @@ impl Desk {
     }
 
     /// Start the primary's replacement and return its first assignment turn.
-    async fn replace(&mut self, preparation: Preparation) -> Turn {
+    fn replace(&mut self, preparation: Preparation) -> Turn {
         let (receipt, starting) = preparation.start();
         let started = read_turn!(
             self.pool
@@ -526,8 +450,7 @@ impl Desk {
                 .unwrap_or_else(|error| panic!("preparation start failed: {error}"))
         );
         assert_eq!(started.diagnostics, 0);
-        let ControlFlow::Break(returned) =
-            starting.accept(WorkerSubmission::with_startup(SearchWorker, IndexStartup))
+        let ControlFlow::Break(returned) = starting.accept(WorkerSubmission::new(SearchWorker))
         else {
             panic!("one requested role completes its preparation");
         };
@@ -537,8 +460,8 @@ impl Desk {
                 .unwrap_or_else(|error| panic!("preparation return failed: {error}"))
         );
         let creation = only(admitted.creations);
-        let report = self.start_until(creation, Outstanding::Readiness);
-        self.return_report(report).await
+        let report = self.start_until(creation, Outstanding::Initialization);
+        self.return_report(report)
     }
 }
 
@@ -546,7 +469,6 @@ impl Desk {
 enum StartReport {
     Creation(Creation),
     Initialization(Initialization),
-    Startup(Startup),
 }
 
 #[test]
@@ -585,8 +507,8 @@ fn a_role_closes_when_its_stopped_worker_will_not_be_replaced() {
     }
 }
 
-#[tokio::test]
-async fn a_stop_without_replacement_returns_the_roles_work_before_its_report() {
+#[test]
+fn a_stop_without_replacement_returns_the_roles_work_before_its_report() {
     for outstanding in OUTSTANDING {
         for (recovery, outcome) in [(transient(), exited()), (temporary(), crashed())] {
             let (mut desk, creation) = Desk::open(recovery);
@@ -612,16 +534,20 @@ async fn a_stop_without_replacement_returns_the_roles_work_before_its_report() {
                 BindingReply::Unchanged { current, .. } if current.generation() == replica.generation()
             ));
 
-            let retired = desk.return_report(report).await;
+            let retired = desk.return_report(report);
             assert_eq!(retired.outcomes.len(), 0);
-            assert_eq!(retired.diagnostics, 1);
+            let expected_diagnostics = match outstanding {
+                Outstanding::Creation => 0,
+                Outstanding::Initialization => 1,
+            };
+            assert_eq!(retired.diagnostics, expected_diagnostics);
             assert_eq!(retired.preparations.len(), 0);
         }
     }
 }
 
-#[tokio::test]
-async fn work_accepted_while_a_failed_worker_drains_reaches_its_replacement() {
+#[test]
+fn work_accepted_while_a_failed_worker_drains_reaches_its_replacement() {
     for failure in START_FAILURES {
         for (recovery, outcome) in [
             (permanent(), crashed()),
@@ -668,7 +594,7 @@ async fn work_accepted_while_a_failed_worker_drains_reaches_its_replacement() {
             let recovering = desk.settle_shutdown(only(failed.shutdowns));
             assert_eq!(recovering.outcomes.len(), 0);
             assert_eq!(recovering.diagnostics, 0);
-            let ready = desk.replace(only(recovering.preparations)).await;
+            let ready = desk.replace(only(recovering.preparations));
             let (_, delivery) = accepted_assignment(only(ready.assignments));
             assert_eq!(delivery.message.payload(), &SearchJob(11));
         }
@@ -736,8 +662,8 @@ async fn a_role_stays_closed_while_a_ready_worker_drains() {
     let (mut desk, creation) = Desk::open(permanent());
     let worker = creation.id();
     let kept = desk.queue(5, 11);
-    let report = desk.start_until(creation, Outstanding::Readiness);
-    let ready = desk.return_report(report).await;
+    let report = desk.start_until(creation, Outstanding::Initialization);
+    let ready = desk.return_report(report);
 
     let mut host = AssignmentDeliveryHost::<SearchWorker>::rejecting();
     let mut progress = Some(InterpretationProgress::Original(only(ready.assignments)));

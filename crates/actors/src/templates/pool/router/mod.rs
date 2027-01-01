@@ -28,7 +28,6 @@ use crate::templates::pool::assignment::{
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
     Member, MemberState, RetiringWorker, StoppingWorker, Worker, WorkerPhase,
-    WorkerStartupAdmission,
 };
 use crate::templates::pool::{
     Admission, AssignWorker, Assignment, BacklogCapacity, CustomerDelivery, DwellClock, FairQueue,
@@ -37,12 +36,10 @@ use crate::templates::pool::{
 };
 use crate::templates::restart::RecoveryCount;
 use crate::templates::roster::RoleName;
-use crate::templates::worker::WorkerStartupOutcome;
 use crate::worker::{
-    InitializeWorker, PreparedWorker, StartWorker, StartupLimit, StartupPlan, WorkerAttempt,
-    WorkerInitializationReport, WorkerStartup,
+    InitializeWorker, PrepareWorkers, PreparedWorker, StartupLimit, WorkerAttempt,
+    WorkerInitializationReport, WorkerPreparation, WorkerSource,
 };
-use crate::worker::{PrepareWorkers, WorkerPreparation, WorkerSource};
 
 mod assignment;
 mod binding;
@@ -92,13 +89,12 @@ type KeyedQueue<Role, W, Key, Job, WorkerResult> =
 type ManagementRoute<A, Key, Role> =
     behavior::EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>;
 
-type KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> = Actions<
+type KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> = Actions<
     BehaviorAddr<W>,
     Never,
     KeyedRequests<
         InterpreterRequests<ObserveChild<<W as Behavior>::Protocol, behavior::ChildHead>>,
-        InterpreterRequests<InitializeWorker<W, P>>,
-        InterpreterRequests<StartWorker<W, P>>,
+        InterpreterRequests<InitializeWorker<W>>,
         InterpreterRequests<
             CustomerDelivery<
                 MessageProtocol<BehaviorAddr<W>, KeyedOutcome<Key, Role, Job, WorkerResult>>,
@@ -106,33 +102,28 @@ type KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifec
         >,
         <ManagementRoute<BehaviorAddr<W>, Key, Role> as DeliveryRoute>::Sends,
         SourceActions<AssignWorker<<W as Behavior>::Protocol, Job>>,
-        SourceActions<PrepareWorkers<Source, Role, W, P>>,
+        SourceActions<PrepareWorkers<Source, Role, W>>,
         SourceActions<ScheduleAfter>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
         <Lifecycle as LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>>>::Sends,
         InterpreterRequests<
-            DiagnosticAction<
-                Diagnostics,
-                KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>,
-            >,
+            DiagnosticAction<Diagnostics, KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>>,
         >,
     >,
     Births<StopOnShutdown<W>>,
 >;
 
-type KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy> = RoleCell<
+type KeyedRoleCell<Role, W, Key, Job, WorkerResult, Policy> = RoleCell<
     Role,
     W,
-    P,
     Job,
     WorkerResult,
     CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
     Policy,
 >;
 
-type KeyedWorker<Role, W, P, Key, Job, WorkerResult, Policy> = Worker<
+type KeyedWorker<Role, W, Key, Job, WorkerResult, Policy> = Worker<
     W,
-    P,
     AssignedJob<
         <Policy as InterruptionPolicy<Job>>::Retained,
         KeyedCustomer<Role, CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>,
@@ -141,29 +132,21 @@ type KeyedWorker<Role, W, P, Key, Job, WorkerResult, Policy> = Worker<
     >,
 >;
 
-/// Whether a startup report still leaves the worker's final report outstanding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StartupReport {
-    Repeated,
-    Final,
-}
-
-struct KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
+struct KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
-    roles: Vec<KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>>,
+    roles: Vec<KeyedRoleCell<Role, W, Key, Job, WorkerResult, Policy>>,
     bindings: BindingTable<Key, Role>,
 }
 
-impl<Role, W, P, Key, Job, WorkerResult, Policy>
-    KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
+impl<Role, W, Key, Job, WorkerResult, Policy>
+    KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>
 where
     Role: Eq,
     W: Behavior + BehaviorBase,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
@@ -218,16 +201,16 @@ where
     }
 }
 
-enum KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>
+enum KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
-    Constructed(Vec<PreparedWorker<Role, W, P>>),
-    Operating(KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>),
+    Constructed(Vec<PreparedWorker<Role, W>>),
+    Operating(KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>),
     Retiring {
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: crate::templates::drain::ShutdownDeadline,
     },
     Stopped,
@@ -236,7 +219,7 @@ where
             dead_code,
             reason = "Bombay's retirement custodian receives every unresolved worker"
         )]
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         #[expect(
             dead_code,
             reason = "Bombay's retirement custodian receives the exact retirement reason"
@@ -245,12 +228,11 @@ where
     },
 }
 
-impl<Role, W, P, Key, Job, WorkerResult, Policy>
-    KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>
+impl<Role, W, Key, Job, WorkerResult, Policy>
+    KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>
 where
     Key: Clone + Eq + Hash,
     W: Behavior + BehaviorBase,
-    P: StartupPlan,
     Policy: InterruptionPolicy<Job>,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>:
@@ -323,7 +305,6 @@ pub enum KeyedError {
 pub struct KeyedPool<
     Role,
     W,
-    P,
     Source,
     Selector,
     Diagnostics,
@@ -337,7 +318,7 @@ pub struct KeyedPool<
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
-    state: KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
+    state: KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
     selector: Selector,
     startup: StartupLimit,
     recovery: PoolRecoveryState<Source>,
@@ -356,27 +337,13 @@ pub struct KeyedPool<
     next_restart_timer: u64,
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
-    BehaviorBase
-    for KeyedPool<
-        Role,
-        W,
-        P,
-        Source,
-        Selector,
-        Diagnostics,
-        Key,
-        Job,
-        WorkerResult,
-        Policy,
-        Lifecycle,
-    >
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle> BehaviorBase
+    for KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Send + Sync,
     W: Behavior + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     Job: Send,
     Policy: InterruptionPolicy<Job>,
@@ -388,17 +355,15 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     Selector: SelectRole<Key, Role>,
-    Diagnostics:
-        DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
+    Diagnostics: DiagnosticRoute<KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>> + Clone,
     Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
@@ -411,8 +376,8 @@ where
     Policy: InterruptionPolicy<Job>,
     WorkerResult: Send,
 {
-    fn no_effects()
-    -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+    fn no_effects() -> KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>
+    {
         Actions::cont()
     }
 
@@ -420,17 +385,7 @@ where
         &self,
         role: &RoleName<Role>,
         change: RoleChange,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         publish(
             self.lifecycle.as_ref(),
@@ -450,7 +405,7 @@ where
         payload: Job,
         customer: CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
         reason: KeyedAdmissionRejection,
-    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+    ) -> KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let mut actions = Self::no_effects();
         actions.sends.customer_outcomes = InterpreterRequests::one(CustomerDelivery::rejected(
             customer,
@@ -466,13 +421,13 @@ where
 
     fn accept_submission(
         &mut self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: &mut KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         submission: SubmissionId,
         key: Key,
         payload: Job,
         customer: CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
         admission: Admission,
-    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+    ) -> KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let KeyedOperating { roles, bindings } = operating;
         let (position, proposed) = match bindings.entry(key) {
             BindingEntry::Retained(retained) => {
@@ -661,17 +616,7 @@ where
         expires_at: Option<Instant>,
         held: Held,
         route: CustomerRoute<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> KeyedJob<Held, Role, W, Key, Job, WorkerResult> {
         let CommittedBinding { evidence, evicted } = proposed.commit();
         if let Some(generation) = evicted {
@@ -707,17 +652,7 @@ where
         queued: KeyedJob<Job, Role, W, Key, Job, WorkerResult>,
         reason: KeyedQueuedReturnReason,
         bindings: &mut BindingTable<Key, Role>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let CustomerJob {
             id,
@@ -746,17 +681,7 @@ where
         &self,
         queue: &mut KeyedQueue<Role, W, Key, Job, WorkerResult>,
         bindings: &mut BindingTable<Key, Role>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         if let Some(now) = self.clock.latest() {
             Self::return_due(queue, bindings, now, actions);
@@ -769,17 +694,7 @@ where
         queue: &mut KeyedQueue<Role, W, Key, Job, WorkerResult>,
         bindings: &mut BindingTable<Key, Role>,
         deadline: Instant,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         for expired in queue.expire(deadline) {
             Self::return_queued(
@@ -795,18 +710,8 @@ where
     /// pass.
     fn return_every_expired(
         &self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        operating: &mut KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let KeyedOperating { roles, bindings } = operating;
         for cell in roles {
@@ -816,19 +721,9 @@ where
 
     fn fill_role(
         &mut self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: &mut KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let KeyedOperating { roles, bindings } = operating;
         let Some(cell) = roles.get_mut(position) else {
@@ -869,34 +764,25 @@ where
 
     fn authorize_waiting(
         &mut self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        operating: &mut KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let occupied = operating
             .roles
             .iter()
-            .filter_map(|cell| match &cell.member.state {
-                MemberState::Worker(Worker {
-                    phase: WorkerPhase::StartupRequested { .. } | WorkerPhase::Starting { .. },
-                    ..
-                }) => Some(()),
-                MemberState::Creating(_)
-                | MemberState::Worker(_)
-                | MemberState::Recovering(_)
-                | MemberState::Retired => None,
+            .filter(|cell| {
+                matches!(
+                    &cell.member.state,
+                    MemberState::Worker(Worker {
+                        phase: WorkerPhase::Initializing { stopped: None, .. },
+                        ..
+                    })
+                )
             })
             .count();
-        let available = self.startup.maximum().saturating_sub(occupied);
+        let Some(available) = self.startup.maximum().checked_sub(occupied) else {
+            return;
+        };
         for _ in 0..available {
             let position = operating
                 .roles
@@ -904,7 +790,7 @@ where
                 .enumerate()
                 .find_map(|(position, cell)| match &cell.member.state {
                     MemberState::Worker(Worker {
-                        phase: WorkerPhase::WaitingForStartup { .. },
+                        phase: WorkerPhase::WaitingForInitialization { .. },
                         ..
                     }) => Some(position),
                     MemberState::Creating(_)
@@ -916,12 +802,12 @@ where
                 return;
             };
             let RoleCell { member, queue } = operating.roles.remove(position);
-            match member.authorize_startup() {
+            match member.authorize_initialization() {
                 Ok((member, request)) => {
                     operating.roles.insert(position, RoleCell { member, queue });
                     actions
                         .sends
-                        .worker_startups
+                        .worker_initializations
                         .append(InterpreterRequests::one(request));
                 }
                 Err(member) => {
@@ -934,16 +820,16 @@ where
 
     fn accept_initialization(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        input: WorkerInitializationReport<W, P>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        input: WorkerInitializationReport<W>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-            WorkerInitializationReport<W, P>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+            WorkerInitializationReport<W>,
         ),
     > {
         let Some(position) = operating.worker_position(input.worker()) else {
@@ -951,9 +837,17 @@ where
         };
         let RoleCell { member, queue } = operating.roles.remove(position);
         match member.admit_initialization(input) {
-            Ok(member) => {
-                operating.roles.insert(position, RoleCell { member, queue });
+            Ok(direct_worker::ReadyMember { member, recovery }) => {
                 let mut actions = Actions::cont();
+                if let Some(recovery) = recovery {
+                    self.publish(
+                        &member.role,
+                        RoleChange::Restarted { recovery },
+                        &mut actions,
+                    );
+                }
+                operating.roles.insert(position, RoleCell { member, queue });
+                self.fill_role(&mut operating, position, &mut actions);
                 self.authorize_waiting(&mut operating, &mut actions);
                 Ok((KeyedPoolState::Operating(operating), actions))
             }
@@ -966,22 +860,22 @@ where
         }
     }
 
-    /// Settle an initialization report that did not make its worker ready to
-    /// start, or that returned after the worker had already stopped.
+    /// Settle an initialization report that did not make its worker ready, or
+    /// that returned after the worker had already stopped.
     fn accept_failed_initialization(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
-        cell: KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>,
-        input: WorkerInitializationReport<W, P>,
+        cell: KeyedRoleCell<Role, W, Key, Job, WorkerResult, Policy>,
+        input: WorkerInitializationReport<W>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-            WorkerInitializationReport<W, P>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+            WorkerInitializationReport<W>,
         ),
     > {
         let RoleCell {
@@ -1001,7 +895,11 @@ where
                         initialization,
                         stopped,
                     },
-            }) => (current, initialization, stopped),
+            }) if &current.attempt == input.worker()
+                && &initialization == input.initialization() =>
+            {
+                (current, initialization, stopped)
+            }
             state => {
                 operating.roles.insert(
                     position,
@@ -1019,21 +917,9 @@ where
         };
         let mut actions = Self::no_effects();
         match (stopped, input) {
-            (
-                None,
-                WorkerInitializationReport::Stopped {
-                    startup, stopped, ..
-                },
-            ) if stopped.child == current.attempt.creation() => {
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(KeyedDiagnostic::from(
-                        protocol::KeyedDiagnosticCause::UnusedStartup {
-                            role: role.clone(),
-                            permit: None,
-                            startup,
-                        },
-                    )),
-                ));
+            (None, WorkerInitializationReport::Stopped { stopped, .. })
+                if stopped.child == current.attempt.creation() =>
+            {
                 Ok(self.recover_unready_worker(
                     operating,
                     position,
@@ -1064,7 +950,11 @@ where
                     actions,
                 ))
             }
-            (None, returned @ WorkerInitializationReport::EffectsRejected { .. }) => {
+            (
+                None,
+                returned @ (WorkerInitializationReport::EffectsRejected { .. }
+                | WorkerInitializationReport::Stopped { .. }),
+            ) => {
                 actions.sends.diagnostics.append(InterpreterRequests::one(
                     self.diagnostics.action(KeyedDiagnostic::from(
                         protocol::KeyedDiagnosticCause::Unexpected(
@@ -1088,25 +978,8 @@ where
                     actions,
                 ))
             }
-            (None, input) => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member: Member {
-                            role,
-                            recoveries,
-                            state: MemberState::Worker(Worker {
-                                current,
-                                phase: WorkerPhase::Initializing {
-                                    initialization,
-                                    stopped: None,
-                                },
-                            }),
-                        },
-                        queue,
-                    },
-                );
-                Err((operating, input))
+            (None, WorkerInitializationReport::Ready { .. }) => {
+                unreachable!("exact readiness was admitted before failed-initialization handling")
             }
         }
     }
@@ -1125,16 +998,16 @@ where
     /// bindings now. A startup slot is free at once.
     fn stop_unready_worker(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
-        worker: KeyedWorker<Role, W, P, Key, Job, WorkerResult, Policy>,
+        worker: KeyedWorker<Role, W, Key, Job, WorkerResult, Policy>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let Some(shutdown) = self.issue_shutdown() else {
             operating.roles.insert(
@@ -1166,166 +1039,10 @@ where
         (KeyedPoolState::Operating(operating), actions)
     }
 
-    fn accept_startup(
-        &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<
-        (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-        ),
-        (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-            WorkerStartup<W, P>,
-        ),
-    > {
-        let Some(position) = operating.worker_position(&input.worker()) else {
-            return Err((operating, input));
-        };
-        let RoleCell { member, queue } = operating.roles.remove(position);
-        match member.admit_startup(input) {
-            Ok(admission) => {
-                let mut actions = Actions::cont();
-                match admission {
-                    WorkerStartupAdmission::Ready { member, recovery } => {
-                        if let Some(recovery) = recovery {
-                            self.publish(
-                                &member.role,
-                                RoleChange::Restarted { recovery },
-                                &mut actions,
-                            );
-                        }
-                        operating.roles.insert(position, RoleCell { member, queue });
-                        self.fill_role(&mut operating, position, &mut actions);
-                    }
-                    WorkerStartupAdmission::Starting(member) => {
-                        operating.roles.insert(position, RoleCell { member, queue });
-                    }
-                }
-                self.authorize_waiting(&mut operating, &mut actions);
-                Ok((KeyedPoolState::Operating(operating), actions))
-            }
-            Err((member, input)) => {
-                self.accept_failed_startup(operating, position, RoleCell { member, queue }, input)
-            }
-        }
-    }
-
-    /// Settle a startup report that did not make its worker ready, or that
-    /// returned after the worker had already stopped.
-    fn accept_failed_startup(
-        &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        position: usize,
-        cell: KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>,
-        input: WorkerStartup<W, P>,
-    ) -> Result<
-        (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-        ),
-        (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-            WorkerStartup<W, P>,
-        ),
-    > {
-        let RoleCell {
-            member:
-                Member {
-                    role,
-                    recoveries,
-                    state,
-                },
-            queue,
-        } = cell;
-        let Worker { current, phase } = match state {
-            MemberState::Worker(worker) if worker.startup() == Some(input.attempt()) => worker,
-            state => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member: Member {
-                            role,
-                            recoveries,
-                            state,
-                        },
-                        queue,
-                    },
-                );
-                return Err((operating, input));
-            }
-        };
-        let (worker, startup, outcome) = input.into_parts();
-        let report = match &outcome {
-            WorkerStartupOutcome::Started => StartupReport::Repeated,
-            WorkerStartupOutcome::StartRejected { .. }
-            | WorkerStartupOutcome::Ready { .. }
-            | WorkerStartupOutcome::Rejected(_) => StartupReport::Final,
-        };
-        let mut actions = Self::no_effects();
-        actions
-            .sends
-            .diagnostics
-            .append(InterpreterRequests::one(self.diagnostics.action(
-                KeyedDiagnostic::from(protocol::KeyedDiagnosticCause::WorkerStartupReturned {
-                    role: role.clone(),
-                    worker,
-                    startup,
-                    outcome,
-                }),
-            )));
-        match (report, phase) {
-            (
-                StartupReport::Final,
-                WorkerPhase::StartupRequested {
-                    stopped: Some(stopped),
-                    ..
-                }
-                | WorkerPhase::Starting {
-                    stopped: Some(stopped),
-                    ..
-                },
-            ) => Ok(self.recover_unready_worker(
-                operating,
-                position,
-                role,
-                recoveries,
-                current.attempt,
-                stopped,
-                queue,
-                actions,
-            )),
-            (StartupReport::Final, phase) => Ok(self.stop_unready_worker(
-                operating,
-                position,
-                role,
-                recoveries,
-                Worker { current, phase },
-                queue,
-                actions,
-            )),
-            (StartupReport::Repeated, phase) => {
-                operating.roles.insert(
-                    position,
-                    RoleCell {
-                        member: Member {
-                            role,
-                            recoveries,
-                            state: MemberState::Worker(Worker { current, phase }),
-                        },
-                        queue,
-                    },
-                );
-                Ok((KeyedPoolState::Operating(operating), actions))
-            }
-        }
-    }
-
     fn reject_binding(
         command: BindingCommand<BehaviorAddr<W>, Key, Role>,
         reason: BindingRejection,
-    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+    ) -> KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let target = command.reply().clone();
         Self::reply_to_binding(target, BindingReply::Rejected { command, reason })
     }
@@ -1333,7 +1050,7 @@ where
     fn reply_to_binding(
         reply: ManagementRoute<BehaviorAddr<W>, Key, Role>,
         settled: BindingReply<BehaviorAddr<W>, Key, Role>,
-    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+    ) -> KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let mut actions = Self::no_effects();
         actions.sends.binding_replies = reply.deliver(settled);
         actions
@@ -1341,9 +1058,9 @@ where
 
     fn accept_binding(
         &self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: &mut KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         command: BindingCommand<BehaviorAddr<W>, Key, Role>,
-    ) -> KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
+    ) -> KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle> {
         let actual = operating.binding_expectation(command.key());
         if command.expectation() != &actual {
             return Self::reject_binding(command, BindingRejection::StaleExpectation { actual });
@@ -1409,20 +1126,19 @@ where
 
     fn diagnose(
         &self,
-        state: KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
+        state: KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
         input: KeyedEvent<
             Role,
             W,
-            P,
             Key,
             Job,
             WorkerResult,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-            WorkerPreparation<Source, Role, W, P>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+            WorkerPreparation<Source, Role, W>,
         >,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
         actions.sends.diagnostics = InterpreterRequests::one(self.diagnostics.action(
@@ -1432,29 +1148,15 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle> Behavior
-    for KeyedPool<
-        Role,
-        W,
-        P,
-        Source,
-        Selector,
-        Diagnostics,
-        Key,
-        Job,
-        WorkerResult,
-        Policy,
-        Lifecycle,
-    >
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle> Behavior
+    for KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     Selector: SelectRole<Key, Role> + Send,
-    Diagnostics:
-        DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
+    Diagnostics: DiagnosticRoute<KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>> + Clone,
     Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
@@ -1470,12 +1172,11 @@ where
             KeyedEvent<
                 Role,
                 W,
-                P,
                 Key,
                 Job,
                 WorkerResult,
-                behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-                WorkerPreparation<Source, Role, W, P>,
+                behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+                WorkerPreparation<Source, Role, W>,
             >,
         >,
 {
@@ -1486,17 +1187,15 @@ where
     type Event = KeyedEvent<
         Role,
         W,
-        P,
         Key,
         Job,
         WorkerResult,
-        behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-        WorkerPreparation<Source, Role, W, P>,
+        behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+        WorkerPreparation<Source, Role, W>,
     >;
     type Sends = KeyedRequests<
         InterpreterRequests<ObserveChild<W::Protocol, behavior::ChildHead>>,
-        InterpreterRequests<InitializeWorker<W, P>>,
-        InterpreterRequests<StartWorker<W, P>>,
+        InterpreterRequests<InitializeWorker<W>>,
         InterpreterRequests<
             CustomerDelivery<
                 MessageProtocol<BehaviorAddr<W>, KeyedOutcome<Key, Role, Job, WorkerResult>>,
@@ -1504,15 +1203,12 @@ where
         >,
         <ManagementRoute<BehaviorAddr<W>, Key, Role> as DeliveryRoute>::Sends,
         SourceActions<AssignWorker<W::Protocol, Job>>,
-        SourceActions<PrepareWorkers<Source, Role, W, P>>,
+        SourceActions<PrepareWorkers<Source, Role, W>>,
         SourceActions<ScheduleAfter>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
         <Lifecycle as LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>>>::Sends,
         InterpreterRequests<
-            DiagnosticAction<
-                Diagnostics,
-                KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>,
-            >,
+            DiagnosticAction<Diagnostics, KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>>,
         >,
     >;
     type Ph = Never;
@@ -1601,15 +1297,6 @@ where
                     Err((operating, input)) => self.diagnose(
                         KeyedPoolState::Operating(operating),
                         KeyedEvent::WorkerInitialization(input),
-                    ),
-                }
-            }
-            (KeyedPoolState::Operating(operating), KeyedEvent::WorkerStartupReported(input)) => {
-                match self.accept_startup(operating, input) {
-                    Ok(result) => result,
-                    Err((operating, input)) => self.diagnose(
-                        KeyedPoolState::Operating(operating),
-                        KeyedEvent::WorkerStartupReported(input),
                     ),
                 }
             }
@@ -1741,10 +1428,6 @@ where
                 KeyedPoolState::Retiring { workers, deadline },
                 KeyedEvent::WorkerInitialization(input),
             ) => self.accept_worker_initialization(workers, deadline, input),
-            (
-                KeyedPoolState::Retiring { workers, deadline },
-                KeyedEvent::WorkerStartupReported(input),
-            ) => self.accept_worker_startup(workers, deadline, input),
             (
                 KeyedPoolState::Retiring { workers, deadline },
                 KeyedEvent::WorkerPreparationStarted(input),

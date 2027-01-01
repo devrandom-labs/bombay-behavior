@@ -17,7 +17,7 @@ note: multiple `impl`s satisfying `ClerkSends: SendInput<ReportToParent<Completi
 note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>::build`
   --> $BEHAVIOR_ACTORS/src/templates/pool/queue/config.rs
    |
-   |     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
+   |     pub fn build<W, Preparation, Job, WorkerResult, Path>(
    |            ----- required by a bound in this associated function
 ...
    |             behavior::SendInput<behavior::ReportToParent<super::Completion<WorkerResult>>, Path>,
@@ -25,7 +25,7 @@ note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRou
 note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>::build`
   --> $BEHAVIOR_ACTORS/src/templates/pool/queue/config.rs
    |
-   |     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
+   |     pub fn build<W, Preparation, Job, WorkerResult, Path>(
    |            ----- required by a bound in this associated function
 ...
    |         WorkerResult: Send,

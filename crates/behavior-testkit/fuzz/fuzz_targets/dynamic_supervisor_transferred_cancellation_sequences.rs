@@ -12,7 +12,7 @@ use behavior_actors::supervisor::directory::{
     CancellationOutcome, CancellationReceipt, DynamicCommand, DynamicDiagnostic, DynamicLifecycle,
     EntryRetirement, UnexpectedExit, WorkerChange,
 };
-use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate as _, ChildStopped, Exit};
 use behavior_core::{
     ChildInputReason, ChildReport, EstablishedRecipient, ItemSettlement, MessageProtocol,
@@ -49,8 +49,8 @@ impl WorkerDisposition {
 }
 
 enum WorkerArrival {
-    InputRejected(ProxyOperation<behavior_core::Here, Worker, ImmediateStartup>),
-    ProxyReported(ChildReport<ProxyOutcome<Worker, ImmediateStartup>>),
+    InputRejected(ProxyOperation<behavior_core::Here, Worker>),
+    ProxyReported(ChildReport<ProxyOutcome<Worker>>),
 }
 
 #[derive(Clone, Copy)]
@@ -72,20 +72,17 @@ const ARRIVAL_ORDERS: [[Arrival; 3]; 6] = [
 fuzz_target!(|input: &[u8]| {
     for byte in input.iter().copied().take(64) {
         let lifecycle = Recipient::<
-            MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker, ImmediateStartup>>,
+            MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
         let diagnostics = Recipient::<
-            MessageProtocol<
-                RuntimeAddress,
-                DynamicDiagnostic<ServiceKey, Worker, ImmediateStartup>,
-            >,
+            MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
         let initialized = directory::new(directory::Config {
             entries: EntryCapacity::new(2).expect("two entries are valid"),
             startup: StartupLimit::new(1).expect("one startup is valid"),
             exit: UnexpectedExit::KeepEmpty,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle,
+            lifecycle,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         })
         .initialize()
@@ -97,7 +94,7 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Start {
                     key: ServiceKey::Primary,
-                    submission: WorkerSubmission::immediate(Worker),
+                    submission: WorkerSubmission::new(Worker),
                     reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
@@ -142,7 +139,6 @@ fuzz_target!(|input: &[u8]| {
                     ProxyOutcome::Initial {
                         outcome: InitialWorkerOutcome::Overlap {
                             worker: Worker,
-                            startup: ImmediateStartup,
                             phase: ProxyPhase::Ready,
                         },
                     },
@@ -156,7 +152,7 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Start {
                     key: ServiceKey::Waiting,
-                    submission: WorkerSubmission::immediate(Worker),
+                    submission: WorkerSubmission::new(Worker),
                     reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )

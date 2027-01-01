@@ -1,4 +1,4 @@
-//! Independent order model for StableProxy ready-worker shutdown.
+//! Independent order model for StableProxy worker shutdown.
 
 mod installed_control;
 
@@ -7,17 +7,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use behavior::{
-    Actions, ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome, CreateChild,
-    CreationId, CreationSequence, CreationSettlement, CreationsSettled, EndpointAddress,
-    ItemSettlement, Never, NoBirths, Protocol, SettledItem, Step, User,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome,
+    ChildNamespaceExhausted, CreateChild, CreationId, CreationSequence, CreationSettlement,
+    CreationsSettled, EndpointAddress, ItemSettlement, Never, NoBirths, Protocol, SettledItem,
+    Step, User,
 };
 use behavior_actors::proxy::{
-    InitialWorkerOutcome, ProxyControl, ProxyDrain, ProxyOutcome, ProxyPhase, StableProxy,
-    WorkerStartResult,
+    ProxyControl, ProxyOutcome, ProxyPhase, ReplacementOutcome, StableProxy,
 };
 use behavior_actors::worker::{
-    StartWorker, StartupPlan, StartupRejection, WorkerAttempt, WorkerInitializationOutcome,
-    WorkerStartup,
+    InitializeWorker, WorkerAttempt, WorkerInitializationFailure, WorkerInitializationOutcome,
+    WorkerInitializationReport,
 };
 use behavior_actors::{
     Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ShutdownId,
@@ -34,8 +34,36 @@ impl Address for RuntimeAddr {
     type Nonce = u64;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Endpoint;
+struct HeldCustody(Arc<AtomicUsize>);
+
+impl Drop for HeldCustody {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Endpoint {
+    #[expect(
+        dead_code,
+        reason = "drop counter proves retirement custody of the installed worker capability"
+    )]
+    retained: Option<Arc<HeldCustody>>,
+}
+
+impl core::fmt::Debug for Endpoint {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.debug_struct("Endpoint").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Endpoint {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Endpoint {}
 
 impl EndpointAddress for RuntimeAddr {
     type Established<P>
@@ -67,7 +95,26 @@ impl EndpointAddress for RuntimeAddr {
     }
 }
 
-struct Worker;
+#[derive(Default)]
+struct Worker {
+    #[expect(
+        dead_code,
+        reason = "drop counter proves retirement custody of the rejected worker definition"
+    )]
+    retained: Option<HeldCustody>,
+}
+
+impl Worker {
+    const fn plain() -> Self {
+        Self { retained: None }
+    }
+
+    fn tracked(drops: Arc<AtomicUsize>) -> Self {
+        Self {
+            retained: Some(HeldCustody(drops)),
+        }
+    }
+}
 
 impl Protocol for Worker {
     type Addr = RuntimeAddr;
@@ -87,21 +134,15 @@ impl Behavior for Worker {
     }
 }
 
-struct Prepare;
-
-impl StartupPlan for Prepare {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        async { Ok(()) }
-    }
-}
-
 fn created_worker(
     creation: CreateChild<RuntimeAddr, StopOnShutdown<Worker>>,
+) -> CreationsSettled<RuntimeAddr, StopOnShutdown<Worker>> {
+    created_worker_at(creation, Endpoint::default())
+}
+
+fn created_worker_at(
+    creation: CreateChild<RuntimeAddr, StopOnShutdown<Worker>>,
+    endpoint: Endpoint,
 ) -> CreationsSettled<RuntimeAddr, StopOnShutdown<Worker>> {
     let (worker, _, kind) = creation.into_parts();
     CreationsSettled::new(CreationSettlement::Settled(
@@ -110,7 +151,7 @@ fn created_worker(
                 worker,
                 kind,
                 behavior::EstablishedActor::issued(installed_control::InstalledControl::new(
-                    Endpoint,
+                    endpoint,
                 )),
             )),
         ))]
@@ -133,25 +174,6 @@ fn foreign_worker_id(expected: CreationId) -> CreationId {
 
 fn worker_stopped(worker: CreationId) -> ChildStopped<RuntimeAddr> {
     ChildStopped::new(worker, Ok(Exit::Normal), Instant::now())
-}
-
-struct HeldPlan(Arc<AtomicUsize>);
-
-impl Drop for HeldPlan {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl StartupPlan for HeldPlan {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        async { Ok(()) }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,8 +223,8 @@ enum WorkerShutdownCustody {
     Complete,
 }
 
-enum ReturnedActivation {
-    Available(WorkerStartup<Worker, Prepare>),
+enum ReturnedInitialization {
+    Available(WorkerInitializationReport<Worker>),
     Consumed,
 }
 
@@ -289,25 +311,22 @@ impl WorkerShutdownCustody {
     }
 }
 
-impl ReturnedActivation {
-    fn take(&mut self) -> WorkerStartup<Worker, Prepare> {
+impl ReturnedInitialization {
+    fn take(&mut self) -> WorkerInitializationReport<Worker> {
         match core::mem::replace(self, Self::Consumed) {
-            Self::Available(startup) => startup,
-            Self::Consumed => panic!("the model supplied the affine startup return twice"),
+            Self::Available(report) => report,
+            Self::Consumed => panic!("the model supplied the affine initialization return twice"),
         }
     }
 }
 
-fn awaiting_activation_proxy<P>(plan: P) -> (Active<StableProxy<Worker, P>>, StartWorker<Worker, P>)
-where
-    P: StartupPlan,
-{
+fn awaiting_initialization_proxy() -> (Active<StableProxy<Worker>>, InitializeWorker<Worker>) {
     let initialized = StableProxy::new()
         .initialize()
         .expect("proxy initialization is pure");
     let mut proxy = initialized.behavior;
     let creating = proxy
-        .on(ProxyControl::start_with(Worker, plan))
+        .on(ProxyControl::start(Worker::plain()))
         .expect("worker start stages one worker");
     let creation = creating
         .creates
@@ -323,142 +342,96 @@ where
         .into_requests()
         .pop()
         .expect("worker initialization is requested");
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("worker initialization authorizes startup");
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("worker startup is requested");
-    (proxy, startup)
+    (proxy, initialization)
 }
 
-async fn ready_proxy() -> (Active<StableProxy<Worker, Prepare>>, WorkerAttempt) {
-    let (mut proxy, startup) = awaiting_activation_proxy(Prepare);
-    let worker = startup.worker();
-    let admitted = proxy
-        .on(startup.started())
-        .expect("startup starts before it returns");
-    assert!(admitted.sends.owner_outcomes.is_empty());
+fn ready_proxy() -> (Active<StableProxy<Worker>>, WorkerAttempt) {
+    let (mut proxy, initialization) = awaiting_initialization_proxy();
+    let worker = initialization.worker();
     let ready = proxy
-        .on(startup.start(Instant::now).await)
-        .expect("startup readiness opens service");
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .expect("initialization readiness opens service");
     assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     assert_eq!(ready.sends.owner_outcomes.len(), 1);
     (proxy, worker)
 }
 
-fn compare_activation_custody(
-    mut proxy: Active<StableProxy<Worker, Prepare>>,
-    startup: WorkerStartup<Worker, Prepare>,
+fn compare_initialization_custody(
+    mut proxy: Active<StableProxy<Worker>>,
+    worker: CreationId,
+    report: WorkerInitializationReport<Worker>,
     shutdown: ShutdownId,
     order: &[WorkerShutdownArrival],
-    reported_attempt: Option<WorkerAttempt>,
 ) {
     let mut custody = WorkerShutdownCustody::AllExpected;
-    let worker = startup.worker().creation();
     let foreign_worker = foreign_worker_id(worker);
-    let mut startup = ReturnedActivation::Available(startup);
+    let mut report = ReturnedInitialization::Available(report);
 
     for arrival in order {
         let (next, prediction) = custody.accept(*arrival);
         custody = next;
         let actions = match arrival {
             WorkerShutdownArrival::WorkReturned => proxy
-                .on(startup.take())
-                .expect("the exact startup return is total"),
+                .on(report.take())
+                .expect("the exact initialization return is total"),
             WorkerShutdownArrival::WorkerStopped => proxy
                 .on(worker_stopped(worker))
-                .expect("the exact startup worker stop is total"),
+                .expect("the exact initializing worker stop is total"),
             WorkerShutdownArrival::ShutdownReturned => proxy
                 .on(EstablishedShutdownResolved::accepted(shutdown))
-                .expect("the exact startup worker shutdown result is total"),
+                .expect("the exact initializing worker shutdown result is total"),
             WorkerShutdownArrival::ForeignWorkerStop => proxy
                 .on(worker_stopped(foreign_worker))
-                .expect("a foreign startup worker stop is returned"),
+                .expect("a foreign initializing worker stop is returned"),
             WorkerShutdownArrival::ForeignShutdownReturn => proxy
                 .on(EstablishedShutdownResolved::accepted(ShutdownId(999)))
-                .expect("a foreign startup shutdown result is returned"),
+                .expect("a foreign initializing shutdown result is returned"),
         };
-        let reports = actions.sends.owner_outcomes.into_requests();
         match prediction {
             Prediction::Wait => {
                 assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
-                assert!(reports.is_empty());
             }
             Prediction::Reject => {
                 assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
-                assert!(reports.is_empty());
             }
             Prediction::Stop => {
                 assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
-                match &reported_attempt {
-                    None => assert!(reports.is_empty()),
-                    Some(expected) => {
-                        let [report]: [_; 1] = reports.try_into().unwrap_or_else(|_| {
-                            panic!("one completed startup report accompanies the terminal action")
-                        });
-                        let ProxyOutcome::Initial {
-                            outcome:
-                                InitialWorkerOutcome::Resolved {
-                                    result:
-                                        WorkerStartResult::Unavailable {
-                                            attempt,
-                                            drain:
-                                                ProxyDrain::StartupCompleted {
-                                                    readiness: (),
-                                                    shutdown: Some(resolution),
-                                                    stopped,
-                                                },
-                                        },
-                                },
-                        } = report.into_inner()
-                        else {
-                            panic!("the startup report owns the complete drain");
-                        };
-                        assert_eq!(&attempt, expected);
-                        assert_eq!(resolution.id(), shutdown);
-                        assert_eq!(stopped.child, worker);
-                        assert!(matches!(stopped.outcome, Ok(Exit::Normal)));
-                    }
-                }
             }
         }
+        assert!(actions.sends.owner_outcomes.is_empty());
         assert!(actions.sends.worker_shutdowns.is_empty());
         assert!(actions.creates.is_empty());
     }
     assert!(matches!(custody, WorkerShutdownCustody::Complete));
 }
 
-fn waiting_activation_follows(order: &[WorkerShutdownArrival]) {
-    let (mut proxy, startup) = awaiting_activation_proxy(Prepare);
+fn active_initialization_rejected_follows(order: &[WorkerShutdownArrival]) {
+    let (mut proxy, initialization) = awaiting_initialization_proxy();
+    let worker = initialization.worker().creation();
     let draining = proxy
         .on(ProxyControl::shutdown())
-        .expect("shutdown closes startup admission");
+        .expect("shutdown closes initialization readiness");
     let shutdown = draining
         .sends
         .worker_shutdowns
         .into_requests()
         .pop()
-        .expect("waiting startup shutdown emits one worker shutdown");
-    let returned = startup.start_rejected(StartupRejection::OwnerStopped);
-    compare_activation_custody(proxy, returned, shutdown.id, order, None);
+        .expect("active initialization shutdown emits one worker shutdown");
+    let returned = initialization.resolve(WorkerInitializationOutcome::EffectsRejected(
+        WorkerInitializationFailure::EffectsRejected,
+    ));
+    compare_initialization_custody(proxy, worker, returned, shutdown.id, order);
 }
 
-async fn running_activation_follows(order: &[WorkerShutdownArrival]) {
-    let (mut proxy, startup) = awaiting_activation_proxy(Prepare);
-    let admitted = proxy
-        .on(startup.started())
-        .expect("startup admission is total");
-    assert!(admitted.sends.owner_outcomes.is_empty());
+fn active_initialization_ready_follows(order: &[WorkerShutdownArrival]) {
+    let (mut proxy, initialization) = awaiting_initialization_proxy();
+    let worker = initialization.worker().creation();
     let draining = proxy
         .on(ProxyControl::shutdown())
         .expect("shutdown closes readiness publication");
@@ -467,16 +440,15 @@ async fn running_activation_follows(order: &[WorkerShutdownArrival]) {
         .worker_shutdowns
         .into_requests()
         .pop()
-        .expect("running startup shutdown emits one worker shutdown");
-    let worker = startup.worker();
-    let returned = startup.start(Instant::now).await;
-    compare_activation_custody(proxy, returned, shutdown.id, order, Some(worker));
+        .expect("active initialization shutdown emits one worker shutdown");
+    let returned = initialization.resolve(WorkerInitializationOutcome::Ready);
+    compare_initialization_custody(proxy, worker, returned, shutdown.id, order);
 }
 
-async fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {
-    let (mut proxy, predecessor_worker) = ready_proxy().await;
+fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {
+    let (mut proxy, predecessor_worker) = ready_proxy();
     let returning = proxy
-        .on(ProxyControl::replace_with(Worker, Prepare))
+        .on(ProxyControl::replace(Worker::plain()))
         .expect("replacement begins predecessor return");
     let predecessor = returning
         .sends
@@ -504,21 +476,8 @@ async fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {
         .into_requests()
         .pop()
         .expect("successor initialization is requested");
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("successor initialization authorizes startup");
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("successor startup is requested");
-    let admitted = proxy
-        .on(startup.started())
-        .expect("successor startup starts");
-    assert!(admitted.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start(Instant::now).await)
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .expect("successor readiness waits for predecessor return");
     assert!(ready.sends.owner_outcomes.is_empty());
     assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
@@ -558,32 +517,41 @@ async fn completed_replacement_follows(order: &[WorkerShutdownArrival]) {
                 assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert!(actions.sends.diagnostics.is_empty());
+                assert!(actions.sends.owner_outcomes.is_empty());
             }
             Prediction::Reject => {
                 assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
                 assert!(matches!(actions.become_, Step::Continue));
                 assert_eq!(actions.sends.diagnostics.len(), 1);
+                assert!(actions.sends.owner_outcomes.is_empty());
             }
             Prediction::Stop => {
                 assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
                 assert!(matches!(actions.become_, Step::Stop(_)));
                 assert!(actions.sends.diagnostics.is_empty());
+                let outcomes = actions.sends.owner_outcomes.into_requests();
+                assert_eq!(outcomes.len(), 1);
+                assert!(matches!(
+                    &outcomes[0].report,
+                    ProxyOutcome::Replacement {
+                        outcome: ReplacementOutcome::RetainedByProxy { replaces, .. },
+                    } if replaces == &predecessor_worker
+                ));
             }
         }
-        assert!(actions.sends.owner_outcomes.is_empty());
         assert!(actions.sends.worker_shutdowns.is_empty());
         assert!(actions.creates.is_empty());
     }
     assert!(matches!(custody, WorkerShutdownCustody::Complete));
 }
 
-fn initialization_follows(order: &[WorkerShutdownArrival]) {
+fn initialization_after_creation_shutdown_follows(order: &[WorkerShutdownArrival]) {
     let initialized = StableProxy::new()
         .initialize()
         .expect("proxy initialization is pure");
     let mut proxy = initialized.behavior;
     let creating = proxy
-        .on(ProxyControl::start_with(Worker, Prepare))
+        .on(ProxyControl::start(Worker::plain()))
         .expect("worker start stages one worker");
     let creation = creating
         .creates
@@ -591,7 +559,6 @@ fn initialization_follows(order: &[WorkerShutdownArrival]) {
         .next()
         .expect("one fresh worker is staged");
     let worker = creation.id();
-    let foreign_worker = foreign_worker_id(worker);
     let waiting = proxy
         .on(ProxyControl::shutdown())
         .expect("shutdown waits for the emitted creation result");
@@ -611,57 +578,12 @@ fn initialization_follows(order: &[WorkerShutdownArrival]) {
         .into_requests()
         .pop()
         .expect("the committed worker receives one shutdown");
-    let mut initialization =
-        Some(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup));
-    let mut custody = WorkerShutdownCustody::AllExpected;
-
-    for arrival in order {
-        let (next, prediction) = custody.accept(*arrival);
-        custody = next;
-        let actions = match arrival {
-            WorkerShutdownArrival::WorkReturned => proxy
-                .on(initialization.take().expect("initialization returns once"))
-                .expect("the exact initialization return is total"),
-            WorkerShutdownArrival::WorkerStopped => proxy
-                .on(worker_stopped(worker))
-                .expect("the exact initializing worker stop is total"),
-            WorkerShutdownArrival::ShutdownReturned => proxy
-                .on(EstablishedShutdownResolved::accepted(shutdown.id))
-                .expect("the exact initializing worker shutdown result is total"),
-            WorkerShutdownArrival::ForeignWorkerStop => proxy
-                .on(worker_stopped(foreign_worker))
-                .expect("a foreign initializing worker stop is returned"),
-            WorkerShutdownArrival::ForeignShutdownReturn => proxy
-                .on(EstablishedShutdownResolved::accepted(ShutdownId(999)))
-                .expect("a foreign initializing shutdown result is returned"),
-        };
-        match prediction {
-            Prediction::Wait => {
-                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
-                assert!(matches!(actions.become_, Step::Continue));
-                assert!(actions.sends.diagnostics.is_empty());
-            }
-            Prediction::Reject => {
-                assert_eq!(proxy.definition().phase(), ProxyPhase::ShuttingDown);
-                assert!(matches!(actions.become_, Step::Continue));
-                assert_eq!(actions.sends.diagnostics.len(), 1);
-            }
-            Prediction::Stop => {
-                assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
-                assert!(matches!(actions.become_, Step::Stop(_)));
-                assert!(actions.sends.diagnostics.is_empty());
-            }
-        }
-        assert!(actions.sends.owner_outcomes.is_empty());
-        assert!(actions.sends.worker_startups.is_empty());
-        assert!(actions.sends.worker_shutdowns.is_empty());
-        assert!(actions.creates.is_empty());
-    }
-    assert!(matches!(custody, WorkerShutdownCustody::Complete));
+    let report = initialization.resolve(WorkerInitializationOutcome::Ready);
+    compare_initialization_custody(proxy, worker, report, shutdown.id, order);
 }
 
-async fn compare(order: &[Arrival]) {
-    let (mut proxy, worker) = ready_proxy().await;
+fn compare(order: &[Arrival]) {
+    let (mut proxy, worker) = ready_proxy();
     let worker = worker.creation();
     let foreign_worker = foreign_worker_id(worker);
     let draining = proxy
@@ -718,62 +640,58 @@ async fn compare(order: &[Arrival]) {
     assert!(matches!(custody, Custody::Complete));
 }
 
-#[tokio::test]
-async fn independent_custody_model_matches_both_ready_worker_orders() {
-    compare(&[Arrival::WorkerStopped, Arrival::ShutdownReturned]).await;
-    compare(&[Arrival::ShutdownReturned, Arrival::WorkerStopped]).await;
+#[test]
+fn independent_custody_model_matches_both_ready_worker_orders() {
+    compare(&[Arrival::WorkerStopped, Arrival::ShutdownReturned]);
+    compare(&[Arrival::ShutdownReturned, Arrival::WorkerStopped]);
     compare(&[
         Arrival::WorkerStopped,
         Arrival::WorkerStopped,
         Arrival::ShutdownReturned,
-    ])
-    .await;
+    ]);
     compare(&[
         Arrival::ShutdownReturned,
         Arrival::ShutdownReturned,
         Arrival::WorkerStopped,
-    ])
-    .await;
+    ]);
     compare(&[
         Arrival::ForeignWorkerStop,
         Arrival::WorkerStopped,
         Arrival::ShutdownReturned,
-    ])
-    .await;
+    ]);
     compare(&[
         Arrival::ForeignShutdownReturn,
         Arrival::ShutdownReturned,
         Arrival::WorkerStopped,
-    ])
-    .await;
+    ]);
 }
 
-#[tokio::test]
-async fn independent_activation_model_matches_every_return_stop_and_shutdown_order() {
+#[test]
+fn independent_active_initialization_model_matches_every_return_stop_and_shutdown_order() {
     for order in WORKER_SHUTDOWN_ARRIVAL_ORDERS {
-        waiting_activation_follows(&order);
-        running_activation_follows(&order).await;
+        active_initialization_rejected_follows(&order);
+        active_initialization_ready_follows(&order);
     }
 
-    let mut waiting_with_foreign_inputs = vec![
+    let mut rejected_with_foreign_inputs = vec![
         WorkerShutdownArrival::ForeignWorkerStop,
         WorkerShutdownArrival::ForeignShutdownReturn,
     ];
-    waiting_with_foreign_inputs.extend(WORKER_SHUTDOWN_ARRIVAL_ORDERS[0]);
-    waiting_activation_follows(&waiting_with_foreign_inputs);
+    rejected_with_foreign_inputs.extend(WORKER_SHUTDOWN_ARRIVAL_ORDERS[0]);
+    active_initialization_rejected_follows(&rejected_with_foreign_inputs);
 
-    let mut running_with_foreign_inputs = vec![
+    let mut ready_with_foreign_inputs = vec![
         WorkerShutdownArrival::ForeignShutdownReturn,
         WorkerShutdownArrival::ForeignWorkerStop,
     ];
-    running_with_foreign_inputs.extend(WORKER_SHUTDOWN_ARRIVAL_ORDERS[5]);
-    running_activation_follows(&running_with_foreign_inputs).await;
+    ready_with_foreign_inputs.extend(WORKER_SHUTDOWN_ARRIVAL_ORDERS[5]);
+    active_initialization_ready_follows(&ready_with_foreign_inputs);
 }
 
 #[test]
 fn independent_initialization_model_matches_every_return_stop_and_shutdown_order() {
     for order in WORKER_SHUTDOWN_ARRIVAL_ORDERS {
-        initialization_follows(&order);
+        initialization_after_creation_shutdown_follows(&order);
     }
 
     let mut with_foreign_inputs = vec![
@@ -781,13 +699,13 @@ fn independent_initialization_model_matches_every_return_stop_and_shutdown_order
         WorkerShutdownArrival::ForeignShutdownReturn,
     ];
     with_foreign_inputs.extend(WORKER_SHUTDOWN_ARRIVAL_ORDERS[3]);
-    initialization_follows(&with_foreign_inputs);
+    initialization_after_creation_shutdown_follows(&with_foreign_inputs);
 }
 
-#[tokio::test]
-async fn independent_completed_replacement_model_matches_every_return_order() {
+#[test]
+fn independent_completed_replacement_model_matches_every_return_order() {
     for order in WORKER_SHUTDOWN_ARRIVAL_ORDERS {
-        completed_replacement_follows(&order).await;
+        completed_replacement_follows(&order);
     }
 
     let mut with_foreign_inputs = vec![
@@ -795,7 +713,7 @@ async fn independent_completed_replacement_model_matches_every_return_order() {
         WorkerShutdownArrival::ForeignWorkerStop,
     ];
     with_foreign_inputs.extend(WORKER_SHUTDOWN_ARRIVAL_ORDERS[4]);
-    completed_replacement_follows(&with_foreign_inputs).await;
+    completed_replacement_follows(&with_foreign_inputs);
 }
 
 proptest! {
@@ -825,25 +743,19 @@ proptest! {
         sequence.extend((0..repeats).map(|_| opening_arrival));
         sequence.push(closing_arrival);
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("the property runtime is test setup");
-        runtime.block_on(compare(&sequence));
+        compare(&sequence);
     }
 }
 
 #[test]
-fn stopped_proxy_retains_initialized_plan_until_behavior_retirement() {
+fn stopped_proxy_retains_initialized_worker_capability_until_behavior_retirement() {
     let drops = Arc::new(AtomicUsize::new(0));
     let initialized = StableProxy::new()
         .initialize()
         .expect("proxy initialization is pure");
     let mut proxy = initialized.behavior;
     let creating = proxy
-        .on(ProxyControl::start_with(
-            Worker,
-            HeldPlan(Arc::clone(&drops)),
-        ))
+        .on(ProxyControl::start(Worker::plain()))
         .expect("worker start stages one worker");
     let creation = creating
         .creates
@@ -851,8 +763,11 @@ fn stopped_proxy_retains_initialized_plan_until_behavior_retirement() {
         .next()
         .expect("one fresh worker is staged");
     let worker = creation.id();
+    let endpoint = Endpoint {
+        retained: Some(Arc::new(HeldCustody(Arc::clone(&drops)))),
+    };
     let committed = proxy
-        .on(created_worker(creation))
+        .on(created_worker_at(creation, endpoint))
         .expect("worker creation commits");
     let initialization = committed
         .sends
@@ -863,22 +778,23 @@ fn stopped_proxy_retains_initialized_plan_until_behavior_retirement() {
     let draining = proxy
         .on(ProxyControl::shutdown())
         .expect("shutdown begins exact worker departure");
-    let shutdown = draining
+    let shutdown_id = draining
         .sends
         .worker_shutdowns
         .into_requests()
         .pop()
-        .expect("the worker receives one shutdown");
+        .expect("the worker receives one shutdown")
+        .id;
     let returned = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("the initialized plan returns after admission closes");
-    assert!(returned.sends.worker_startups.is_empty());
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .expect("initialization returns after admission closes");
+    assert!(returned.sends.owner_outcomes.is_empty());
     let waiting = proxy
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
         .expect("worker stop waits for shutdown return");
     assert!(matches!(waiting.become_, Step::Continue));
     let terminal = proxy
-        .on(EstablishedShutdownResolved::accepted(shutdown.id))
+        .on(EstablishedShutdownResolved::accepted(shutdown_id))
         .expect("the shutdown return closes proxy admission");
     assert!(matches!(terminal.become_, Step::Stop(_)));
     drop(terminal);
@@ -889,30 +805,26 @@ fn stopped_proxy_retains_initialized_plan_until_behavior_retirement() {
 }
 
 #[test]
-fn stopped_proxy_retains_unaccepted_activation_request_until_behavior_retirement() {
+fn stopped_proxy_retains_rejected_creation_worker_until_behavior_retirement() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let (mut proxy, startup) = awaiting_activation_proxy(HeldPlan(Arc::clone(&drops)));
-    let worker = startup.worker().creation();
+    let initialized = StableProxy::new()
+        .initialize()
+        .expect("proxy initialization is pure");
+    let mut proxy = initialized.behavior;
+    let creating = proxy
+        .on(ProxyControl::start(Worker::tracked(Arc::clone(&drops))))
+        .expect("worker start stages one worker");
     let draining = proxy
         .on(ProxyControl::shutdown())
-        .expect("shutdown closes startup admission");
-    let shutdown = draining
-        .sends
-        .worker_shutdowns
-        .into_requests()
-        .pop()
-        .expect("the worker receives one shutdown");
-    let returned = proxy
-        .on(startup.start_rejected(StartupRejection::OwnerStopped))
-        .expect("the unaccepted startup request returns whole");
-    assert!(returned.sends.owner_outcomes.is_empty());
-    let waiting = proxy
-        .on(EstablishedShutdownResolved::accepted(shutdown.id))
-        .expect("shutdown return waits for exact worker stop");
-    assert!(matches!(waiting.become_, Step::Continue));
+        .expect("shutdown waits for the emitted creation settlement");
+    assert!(draining.sends.worker_shutdowns.is_empty());
     let terminal = proxy
-        .on(worker_stopped(worker))
-        .expect("worker stop closes proxy admission");
+        .on(CreationsSettled::new(CreationSettlement::Rejected {
+            creations: creating.creates,
+            reason: ChildNamespaceExhausted,
+        }))
+        .expect("creation rejection closes terminal proxy ownership");
+    assert!(terminal.sends.owner_outcomes.is_empty());
     assert!(matches!(terminal.become_, Step::Stop(_)));
     drop(terminal);
     assert_eq!(drops.load(Ordering::SeqCst), 0);

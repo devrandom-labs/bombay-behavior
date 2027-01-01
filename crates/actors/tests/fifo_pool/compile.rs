@@ -9,7 +9,7 @@ use behavior_actors::pool::queue;
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
 };
-use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
 use super::RuntimeAddr;
 
@@ -59,10 +59,8 @@ impl Behavior for SearchWorker {
     }
 }
 
-fn prepare_worker(
-    _: &SearchRole,
-) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+fn prepare_worker(_: &SearchRole) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 #[test]
@@ -74,7 +72,7 @@ fn canonical_fifo_worker_and_constructor_need_no_structural_types() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
             dwell: None,
             interruption: RetryOnInterruption,

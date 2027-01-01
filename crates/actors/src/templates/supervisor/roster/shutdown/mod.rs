@@ -27,32 +27,30 @@ use super::recovery::{
     RestartReleaseState, UnissuedReplacements,
 };
 use super::role::RosterPosition;
-use super::{ActorDrainPolicy, RosterPreparation, StartupPlan};
+use super::{ActorDrainPolicy, RosterPreparation};
 use crate::templates::drain::ShutdownDeadline;
 use crate::templates::schedule::ScheduleKey;
 pub(super) use member::{FixedProxyOwnership, FixedShutdownMember};
 
-pub(super) struct FixedShutdown<Role, Worker, Plan>
+pub(super) struct FixedShutdown<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    members: Vec<FixedShutdownMember<Role, Worker, Plan>>,
-    unrouted_proxies: Option<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>>,
+    members: Vec<FixedShutdownMember<Role, Worker>>,
+    unrouted_proxies: Option<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>>,
     cancelled_recoveries: Vec<CancelledRecovery>,
     /// The one source request still outstanding when shutdown began.
     preparation: Option<WorkerPreparationExpectation>,
     deadline: ShutdownDeadline,
 }
 
-impl<Role, Worker, Plan> FixedShutdown<Role, Worker, Plan>
+impl<Role, Worker> FixedShutdown<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn append_status(
         &self,
@@ -137,18 +135,17 @@ impl CancelledRecovery {
     }
 }
 
-impl<Role, Worker, Plan> ProxyCustody<Role, Worker, Plan>
+impl<Role, Worker> ProxyCustody<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn begin_shutdown(
         self,
     ) -> (
-        FixedShutdownMember<Role, Worker, Plan>,
-        ProxyOperation<behavior::Here, Worker, Plan>,
+        FixedShutdownMember<Role, Worker>,
+        ProxyOperation<behavior::Here, Worker>,
     ) {
         let (proxy, operation) = ProxyStoppingMember::begin(self.role, self.creation, self.proxy);
         (
@@ -161,17 +158,16 @@ where
     }
 }
 
-impl<Role, Worker, Plan> RecoveryBatch<Role, Worker, Plan>
+impl<Role, Worker> RecoveryBatch<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn begin_shutdown(
         self,
     ) -> (
-        impl Iterator<Item = ProxyCustody<Role, Worker, Plan>>,
+        impl Iterator<Item = ProxyCustody<Role, Worker>>,
         Option<CancelledRecovery>,
     ) {
         let cancelled = match self.release {
@@ -186,20 +182,19 @@ where
     }
 }
 
-impl<Role, Worker, Plan> FixedShutdown<Role, Worker, Plan>
+impl<Role, Worker> FixedShutdown<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn begin_with_unissued_replacements(
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
-        replacements: UnissuedReplacements<Role, Worker, Plan>,
+        owners: Vec<RosterOwner<Role, Worker>>,
+        replacements: UnissuedReplacements<Role, Worker>,
         actor_drain: ActorDrainPolicy,
     ) -> (
         Self,
-        Vec<(RosterPosition, ProxyOperation<behavior::Here, Worker, Plan>)>,
+        Vec<(RosterPosition, ProxyOperation<behavior::Here, Worker>)>,
         Option<ScheduleAfter>,
     ) {
         let (mut shutdown, mut operations, schedule) = Self::begin(owners, None, actor_drain);
@@ -225,12 +220,12 @@ where
     }
 
     pub(super) fn begin(
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
         mut preparation: Option<WorkerPreparationExpectation>,
         actor_drain: ActorDrainPolicy,
     ) -> (
         Self,
-        Vec<(RosterPosition, ProxyOperation<behavior::Here, Worker, Plan>)>,
+        Vec<(RosterPosition, ProxyOperation<behavior::Here, Worker>)>,
         Option<ScheduleAfter>,
     ) {
         let mut operations = Vec::new();
@@ -295,6 +290,7 @@ where
                 owner @ (RosterOwner::Starting(
                     ProxyStartingMember::WaitingForAuthorization { .. }
                     | ProxyStartingMember::Initial { .. }
+                    | ProxyStartingMember::InitialInputRejected { .. }
                     | ProxyStartingMember::DormantProxy { .. },
                 )
                 | RosterOwner::Online(_)
@@ -463,22 +459,22 @@ where
 
     pub(super) fn accept_preparation_start<Source>(
         mut self,
-        result: ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+        result: ActionItemResult<RosterPreparation<Source, Role, Worker>>,
     ) -> Result<
         ControlFlow<
             (
                 Self,
-                ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+                ActionItemResult<RosterPreparation<Source, Role, Worker>>,
             ),
             Self,
         >,
         (
             Self,
-            ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+            ActionItemResult<RosterPreparation<Source, Role, Worker>>,
         ),
     >
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Role: Send + Sync,
         EstablishedRecipient<Worker::Protocol>: Send,
         Worker: Send,
@@ -516,13 +512,13 @@ where
 
     pub(super) fn accept_preparation_return<Source>(
         mut self,
-        returned: super::WorkerPreparation<Source, Role, Worker, Plan>,
+        returned: super::WorkerPreparation<Source, Role, Worker>,
     ) -> Result<
-        (Self, super::WorkerPreparation<Source, Role, Worker, Plan>),
-        (Self, super::WorkerPreparation<Source, Role, Worker, Plan>),
+        (Self, super::WorkerPreparation<Source, Role, Worker>),
+        (Self, super::WorkerPreparation<Source, Role, Worker>),
     >
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Worker: Send,
     {
         match self
@@ -536,12 +532,12 @@ where
 
     pub(super) fn accept_births(
         self,
-        proxies: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
+        proxies: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> Result<
-        (Self, Vec<ProxyOperation<behavior::Here, Worker, Plan>>),
+        (Self, Vec<ProxyOperation<behavior::Here, Worker>>),
         (
             Self,
-            CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
+            CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>,
         ),
     > {
         let Self {
@@ -633,8 +629,8 @@ where
 
     pub(super) fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+        settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker>)> {
         let Self {
             members,
             unrouted_proxies,
@@ -678,8 +674,8 @@ where
 
     pub(super) fn accept_outcome(
         mut self,
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
-    ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker, Plan>>)> {
+        report: ChildReport<ProxyOutcome<Worker>>,
+    ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker>>)> {
         let declaration = match self
             .members
             .iter()
@@ -727,20 +723,19 @@ where
     }
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn begin_shutdown(
         self,
         actor_drain: ActorDrainPolicy,
     ) -> Result<
         (
-            FixedShutdown<Role, Worker, Plan>,
-            Vec<ProxyOperation<behavior::Here, Worker, Plan>>,
+            FixedShutdown<Role, Worker>,
+            Vec<ProxyOperation<behavior::Here, Worker>>,
             Option<ScheduleAfter>,
         ),
         Self,

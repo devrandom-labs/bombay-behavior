@@ -93,6 +93,24 @@ impl RatePolicy {
             max_partitions: Self::STANDARD_PARTITIONS,
         }
     }
+
+    /// Maximum distinct partitions tracked simultaneously before idle eviction or refusal.
+    #[must_use]
+    pub const fn max_partitions(&self) -> NonZeroUsize {
+        self.max_partitions
+    }
+
+    /// Maximum permits admitted at once on an idle partition.
+    #[must_use]
+    pub fn burst(&self) -> NonZeroU32 {
+        self.quota.burst_size()
+    }
+
+    /// Interval after which one spent permit is replenished.
+    #[must_use]
+    pub fn replenish_interval(&self) -> Duration {
+        self.quota.replenish_interval()
+    }
 }
 
 impl Default for RatePolicy {
@@ -166,27 +184,17 @@ impl Clock for TurnClock {
     }
 }
 
-/// Deterministic partitioned admission by the generic cell rate algorithm.
+/// Route-free deterministic partitioned admission by the generic cell rate algorithm.
 ///
-/// Every partition admits the policy's burst at once and then one value per
-/// replenish interval. A refused value returns to its sender, either with the
-/// exact delay until its partition admits again or because the limiter already
-/// tracks its maximum number of partitions. Partitions never affect each
-/// other's rate.
+/// Every partition admits [`RatePolicy::burst`] values at once and then one
+/// value per [`RatePolicy::replenish_interval`]. A refused value returns to its
+/// caller either with the exact delay until its partition admits again or
+/// because the tracker already retains [`RatePolicy::max_partitions`]
+/// unreplenished partitions.
 ///
-/// Time arrives only as [`RateLimiterMessage::Acquire::at`]. A stamp older than
-/// the latest one counts as no time passed, which can only make the limiter
-/// stricter. Tracking a bounded number of partitions, dropping the ones whose
-/// burst is fully replenished, and refusing further partitions are Bombay
-/// policy. Initialization is empty, no actors are created, and the behavior
-/// never stops by itself.
-pub struct RateLimiter<
-    A: Address,
-    Part: Clone + Eq + Hash,
-    T,
-    TargetRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = T>>,
-    ReplyRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = RateLimiterOutcome<T>>>,
-> {
+/// Time arrives exclusively as `at` on [`Self::admit`]; a stamp older than the
+/// latest seen counts as zero elapsed time.
+pub struct RateTracker<Part: Clone + Eq + Hash> {
     policy: RatePolicy,
     cells:
         KeyedLimiter<Part, HashMapStateStore<Part, RandomState>, TurnClock, NoOpMiddleware<Nanos>>,
@@ -200,20 +208,10 @@ pub struct RateLimiter<
     /// so the bound holds until the next complete pass makes it exact.
     earliest_replenishment: Option<Nanos>,
     acquires_until_sweep: usize,
-    marker: core::marker::PhantomData<fn() -> (A, TargetRoute, ReplyRoute)>,
 }
 
-type RateActions<A, TargetSends, OutcomeSends> =
-    Actions<A, Never, DeliveryOutcomes<TargetSends, OutcomeSends>, NoBirths>;
-
-impl<A, Part, T, TargetRoute, ReplyRoute> RateLimiter<A, Part, T, TargetRoute, ReplyRoute>
-where
-    A: Address,
-    Part: Clone + Eq + Hash,
-    TargetRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = T>>,
-    ReplyRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = RateLimiterOutcome<T>>>,
-{
-    /// Construct a limiter that tracks no partition yet.
+impl<Part: Clone + Eq + Hash> RateTracker<Part> {
+    /// Construct a tracker that retains no partition yet.
     #[must_use]
     pub fn new(policy: RatePolicy) -> Self {
         Self {
@@ -227,11 +225,16 @@ where
             partitions: HashMap::default(),
             earliest_replenishment: None,
             acquires_until_sweep: SWEEP_INTERVAL,
-            marker: core::marker::PhantomData,
         }
     }
 
-    /// Partitions currently tracked, at most the policy's maximum.
+    /// Borrow the configured [`RatePolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &RatePolicy {
+        &self.policy
+    }
+
+    /// Partitions currently tracked, at most [`RatePolicy::max_partitions`].
     #[must_use]
     pub fn partitions(&self) -> usize {
         self.partitions.len()
@@ -287,7 +290,9 @@ where
         };
     }
 
-    fn admit(
+    /// Attempt to spend one permit on `partition` at `at`, returning `Ok(value)`
+    /// when admitted or `Err` carrying `value` and its refusal outcome.
+    pub fn admit<T>(
         &mut self,
         partition: Part,
         at: Instant,
@@ -324,6 +329,63 @@ where
                 retry_after: refused.wait_time_from(now),
             }),
         }
+    }
+}
+
+/// Deterministic partitioned admission by the generic cell rate algorithm.
+///
+/// Every partition admits the policy's burst at once and then one value per
+/// replenish interval. A refused value returns to its sender, either with the
+/// exact delay until its partition admits again or because the limiter already
+/// tracks its maximum number of partitions. Partitions never affect each
+/// other's rate.
+///
+/// Time arrives only as [`RateLimiterMessage::Acquire::at`]. A stamp older than
+/// the latest one counts as no time passed, which can only make the limiter
+/// stricter. Tracking a bounded number of partitions, dropping the ones whose
+/// burst is fully replenished, and refusing further partitions are Bombay
+/// policy. Initialization is empty, no actors are created, and the behavior
+/// never stops by itself.
+pub struct RateLimiter<
+    A: Address,
+    Part: Clone + Eq + Hash,
+    T,
+    TargetRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = T>>,
+    ReplyRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = RateLimiterOutcome<T>>>,
+> {
+    tracker: RateTracker<Part>,
+    marker: core::marker::PhantomData<fn() -> (A, TargetRoute, ReplyRoute)>,
+}
+
+type RateActions<A, TargetSends, OutcomeSends> =
+    Actions<A, Never, DeliveryOutcomes<TargetSends, OutcomeSends>, NoBirths>;
+
+impl<A, Part, T, TargetRoute, ReplyRoute> RateLimiter<A, Part, T, TargetRoute, ReplyRoute>
+where
+    A: Address,
+    Part: Clone + Eq + Hash,
+    TargetRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = T>>,
+    ReplyRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = RateLimiterOutcome<T>>>,
+{
+    /// Construct a limiter that tracks no partition yet.
+    #[must_use]
+    pub fn new(policy: RatePolicy) -> Self {
+        Self {
+            tracker: RateTracker::new(policy),
+            marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Borrow the configured [`RatePolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &RatePolicy {
+        self.tracker.policy()
+    }
+
+    /// Partitions currently tracked, at most the policy's maximum.
+    #[must_use]
+    pub fn partitions(&self) -> usize {
+        self.tracker.partitions()
     }
 }
 
@@ -380,7 +442,7 @@ where
             to,
             reply_to,
         } = event.message;
-        let (deliveries, outcome) = match self.admit(partition, at, value) {
+        let (deliveries, outcome) = match self.tracker.admit(partition, at, value) {
             Ok(value) => (to.deliver(value), RateLimiterOutcome::Admitted),
             Err(refused) => (TargetRoute::Sends::empty(), refused),
         };
@@ -505,6 +567,50 @@ mod tests {
                 burst: NonZeroU32::MIN
             })
         );
+    }
+
+    #[test]
+    fn rate_policy_getters_and_route_free_rate_tracker_preserve_exact_admission() {
+        let burst = NonZeroU32::new(2).expect("2 > 0");
+        let max_parts = NonZeroUsize::new(1).expect("1 > 0");
+        let configured = RatePolicy::new(burst, PERIOD)
+            .expect("valid rate policy")
+            .with_max_partitions(max_parts);
+        assert_eq!(configured.max_partitions(), max_parts);
+        assert_eq!(configured.burst(), burst);
+        assert_eq!(configured.replenish_interval(), PERIOD);
+
+        let origin = Instant::now();
+        let mut tracker = RateTracker::<&'static str>::new(configured);
+        assert_eq!(tracker.policy(), &configured);
+        assert_eq!(tracker.partitions(), 0);
+
+        let first = tracker.admit("alpha", origin, 10_u32);
+        assert_eq!(first, Ok(10));
+        assert_eq!(tracker.partitions(), 1);
+
+        let second = tracker.admit("alpha", origin, 20_u32);
+        assert_eq!(second, Ok(20));
+
+        let throttled = tracker.admit("alpha", origin, 30_u32);
+        assert_eq!(
+            throttled,
+            Err(RateLimiterOutcome::Throttled {
+                value: 30,
+                retry_after: PERIOD,
+            })
+        );
+
+        let exhausted = tracker.admit("beta", origin, 40_u32);
+        assert_eq!(
+            exhausted,
+            Err(RateLimiterOutcome::PartitionsExhausted { value: 40 })
+        );
+
+        // Once both permits of "alpha" replenish, "beta" evicts idle "alpha".
+        let evicted_admit = tracker.admit("beta", origin + PERIOD * 2, 50_u32);
+        assert_eq!(evicted_admit, Ok(50));
+        assert_eq!(tracker.partitions(), 1);
     }
 
     #[test]
@@ -668,7 +774,7 @@ mod tests {
             let observed = acquire(&mut subject, 1, origin + elapsed, 9);
             assert_eq!(observed, expected);
             assert_eq!(subject.definition().partitions(), 1);
-            assert_eq!(subject.definition().cells.len(), 1);
+            assert_eq!(subject.definition().tracker.cells.len(), 1);
         }
     }
 
@@ -692,7 +798,7 @@ mod tests {
             assert_eq!(observed, RateLimiterOutcome::Admitted);
         }
         assert_eq!(subject.definition().partitions(), 1);
-        assert_eq!(subject.definition().cells.len(), 1);
+        assert_eq!(subject.definition().tracker.cells.len(), 1);
     }
 
     /// Independent arithmetic model: one theoretical arrival time per
@@ -807,7 +913,7 @@ mod tests {
                 at += Duration::from_nanos(advance);
                 let _outcome = acquire(&mut subject, partition, at, 0);
                 let limiter = subject.definition();
-                prop_assert!(limiter.cells.len() <= limiter.partitions());
+                prop_assert!(limiter.tracker.cells.len() <= limiter.partitions());
                 prop_assert!(limiter.partitions() <= cap);
             }
         }

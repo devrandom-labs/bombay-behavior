@@ -11,22 +11,21 @@ use crate::templates::proxy::ProxyOperationWitness;
 use crate::templates::roster::RoleName;
 use crate::{ChildStopped, ProxyInputResult, ProxyOperation, ProxyOperationId, StableProxy};
 
-use super::super::StartupPlan;
 use super::super::member::RosterOwner;
 use super::super::role::{MemberRole, RosterPosition};
 use super::super::shutdown::FixedProxyOwnership;
 use super::FixedRoster;
+use super::start::ProxyStartingMember;
 
-enum ProxyShutdown<Worker, Plan>
+enum ProxyShutdown<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Dispatched(ProxyOperationWitness),
     Accepted(ProxyOperationId),
-    Rejected(ProxyInputResult<behavior::Here, Worker, Plan>),
+    Rejected(ProxyInputResult<behavior::Here, Worker>),
 }
 
 /// What one exact proxy exit meant to the roster.
@@ -40,33 +39,28 @@ pub(in super::super) enum ProxyExit<Role> {
 }
 
 /// One live proxy and everything its roster member still owns.
-pub(in super::super) struct ProxyCustody<Role, Worker, Plan>
+pub(in super::super) struct ProxyCustody<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) role: MemberRole<Role>,
     pub(in super::super) creation: CreationId,
-    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-    pub(in super::super) ownership: FixedProxyOwnership<Worker, Plan>,
+    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker>>,
+    pub(in super::super) ownership: FixedProxyOwnership<Worker>,
 }
 
-impl<Role, Worker, Plan> ProxyCustody<Role, Worker, Plan>
+impl<Role, Worker> ProxyCustody<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// Retire a proxy that is already gone; it receives no shutdown request.
     ///
     /// Its member keeps settling the input the proxy left behind.
-    fn retire(
-        self,
-        stopped: ChildStopped<BehaviorAddr<Worker>>,
-    ) -> RosterOwner<Role, Worker, Plan> {
+    fn retire(self, stopped: ChildStopped<BehaviorAddr<Worker>>) -> RosterOwner<Role, Worker> {
         RosterOwner::Retired {
             proxy: RetiredProxyMember::departed(self.role, stopped),
             ownership: self.ownership,
@@ -74,12 +68,11 @@ where
     }
 }
 
-pub(in super::super) struct RetiredProxyMember<Role, Worker, Plan>
+pub(in super::super) struct RetiredProxyMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     role: MemberRole<Role>,
     stopped: ChildStopped<BehaviorAddr<Worker>>,
@@ -91,31 +84,38 @@ where
         )
     )]
     rejected: Option<(
-        EstablishedActor<StableProxy<Worker, Plan>>,
-        ProxyInputResult<behavior::Here, Worker, Plan>,
+        EstablishedActor<StableProxy<Worker>>,
+        ProxyInputResult<behavior::Here, Worker>,
     )>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a prepared replacement paired before retirement remains owned until supervisor retirement"
+        )
+    )]
+    prepared: Option<crate::WorkerSubmission<Worker>>,
 }
 
-pub(in super::super) struct ProxyStoppingMember<Role, Worker, Plan>
+pub(in super::super) struct ProxyStoppingMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     role: MemberRole<Role>,
     creation: CreationId,
-    proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-    shutdown: ProxyShutdown<Worker, Plan>,
+    proxy: EstablishedActor<StableProxy<Worker>>,
+    shutdown: ProxyShutdown<Worker>,
     stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
+    prepared: Option<crate::WorkerSubmission<Worker>>,
 }
 
-impl<Role, Worker, Plan> ProxyStoppingMember<Role, Worker, Plan>
+impl<Role, Worker> ProxyStoppingMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
         match &self.stopped {
@@ -135,8 +135,17 @@ where
     pub(in super::super) fn begin(
         role: MemberRole<Role>,
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-    ) -> (Self, ProxyOperation<behavior::Here, Worker, Plan>) {
+        proxy: EstablishedActor<StableProxy<Worker>>,
+    ) -> (Self, ProxyOperation<behavior::Here, Worker>) {
+        Self::begin_with_prepared(role, creation, proxy, None)
+    }
+
+    pub(in super::super) fn begin_with_prepared(
+        role: MemberRole<Role>,
+        creation: CreationId,
+        proxy: EstablishedActor<StableProxy<Worker>>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
+    ) -> (Self, ProxyOperation<behavior::Here, Worker>) {
         let (witness, operation) = ProxyOperation::shutdown(creation);
         (
             Self {
@@ -145,6 +154,7 @@ where
                 proxy,
                 shutdown: ProxyShutdown::Dispatched(witness),
                 stopped: None,
+                prepared,
             },
             operation,
         )
@@ -152,10 +162,10 @@ where
 
     pub(in super::super) fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
-        ControlFlow<RetiredProxyMember<Role, Worker, Plan>, Self>,
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+        ControlFlow<RetiredProxyMember<Role, Worker>, Self>,
+        (Self, ProxyInputResult<behavior::Here, Worker>),
     > {
         let Self {
             role,
@@ -163,6 +173,7 @@ where
             proxy,
             shutdown,
             stopped,
+            prepared,
         } = self;
         let ProxyShutdown::Dispatched(witness) = shutdown else {
             return Err((
@@ -172,6 +183,7 @@ where
                     proxy,
                     shutdown,
                     stopped,
+                    prepared,
                 },
                 settlement,
             ));
@@ -187,6 +199,7 @@ where
                     proxy,
                     shutdown: ProxyShutdown::Accepted(operation),
                     stopped,
+                    prepared,
                 }
                 .finish())
             }
@@ -196,6 +209,7 @@ where
                 proxy,
                 shutdown: ProxyShutdown::Rejected(input),
                 stopped,
+                prepared,
             }
             .finish()),
             Err((witness, settlement)) => Err((
@@ -205,6 +219,7 @@ where
                     proxy,
                     shutdown: ProxyShutdown::Dispatched(witness),
                     stopped,
+                    prepared,
                 },
                 settlement,
             )),
@@ -226,7 +241,7 @@ where
         self,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Result<
-        ControlFlow<RetiredProxyMember<Role, Worker, Plan>, Self>,
+        ControlFlow<RetiredProxyMember<Role, Worker>, Self>,
         (Self, ChildStopped<BehaviorAddr<Worker>>),
     > {
         let Self {
@@ -235,6 +250,7 @@ where
             proxy,
             shutdown,
             stopped: current,
+            prepared,
         } = self;
         match current {
             None => Ok(Self {
@@ -243,6 +259,7 @@ where
                 proxy,
                 shutdown,
                 stopped: Some(stopped),
+                prepared,
             }
             .finish()),
             Some(current) => Err((
@@ -252,19 +269,21 @@ where
                     proxy,
                     shutdown,
                     stopped: Some(current),
+                    prepared,
                 },
                 stopped,
             )),
         }
     }
 
-    fn finish(self) -> ControlFlow<RetiredProxyMember<Role, Worker, Plan>, Self> {
+    fn finish(self) -> ControlFlow<RetiredProxyMember<Role, Worker>, Self> {
         let Self {
             role,
             creation,
             proxy,
             shutdown,
             stopped,
+            prepared,
         } = self;
         match (shutdown, stopped) {
             (ProxyShutdown::Accepted(_operation), Some(stopped)) => {
@@ -272,6 +291,7 @@ where
                     role,
                     stopped,
                     rejected: None,
+                    prepared,
                 })
             }
             (ProxyShutdown::Rejected(input), Some(stopped)) => {
@@ -279,6 +299,7 @@ where
                     role,
                     stopped,
                     rejected: Some((proxy, input)),
+                    prepared,
                 })
             }
             (shutdown, stopped) => ControlFlow::Continue(Self {
@@ -287,27 +308,37 @@ where
                 proxy,
                 shutdown,
                 stopped,
+                prepared,
             }),
         }
     }
 }
 
-impl<Role, Worker, Plan> RetiredProxyMember<Role, Worker, Plan>
+impl<Role, Worker> RetiredProxyMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// A proxy that stopped on its own.
     pub(in super::super) const fn departed(
         role: MemberRole<Role>,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Self {
+        Self::departed_with_prepared(role, stopped, None)
+    }
+
+    /// A proxy that stopped on its own while retaining a prepared replacement.
+    pub(in super::super) const fn departed_with_prepared(
+        role: MemberRole<Role>,
+        stopped: ChildStopped<BehaviorAddr<Worker>>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
+    ) -> Self {
         Self {
             role,
             stopped,
             rejected: None,
+            prepared,
         }
     }
 
@@ -332,12 +363,11 @@ where
     }
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// Apply one exact proxy exit, or leave the roster unchanged.
     pub(in super::super) fn accept_proxy_stop(
@@ -381,6 +411,18 @@ where
                 ),
                 Err((member, _)) => (RosterOwner::Unrecovered(member), None),
             },
+            RosterOwner::Starting(ProxyStartingMember::InitialInputRejected {
+                role: member_role,
+                prepared,
+                ..
+            }) => (
+                RosterOwner::retired(RetiredProxyMember::departed_with_prepared(
+                    member_role,
+                    stopped,
+                    prepared,
+                )),
+                Some(ProxyExit::Retired(role)),
+            ),
             RosterOwner::Recovery(mut recovery) => {
                 let departed = recovery.release_participant(stopped.child);
                 owners.insert(declaration, RosterOwner::Recovery(recovery));
@@ -409,7 +451,6 @@ mod tests {
         SettledItem, User,
     };
 
-    use crate::worker::ImmediateStartup;
     use crate::{Exit, ProxyInputReceipt, StableProxy};
 
     use super::super::super::role::{MemberRole, RosterPosition};
@@ -507,9 +548,8 @@ mod tests {
     #[test]
     fn proxy_exit_before_shutdown_acceptance_closes_only_after_acceptance() {
         let creation = creation(17);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            TestInstalled::new(TestEndpoint),
-        );
+        let proxy =
+            EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint));
         let (stopping, shutdown) = ProxyStoppingMember::begin(
             MemberRole::declared(RosterPosition::new(0), SearchRole),
             creation,
@@ -529,9 +569,7 @@ mod tests {
         let (creation, _, operation) = shutdown.into_parts();
         let accepted = SettledItem::Attempted(ItemSettlement::Accepted(ProxyInputReceipt::new(
             creation,
-            EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(TestInstalled::new(
-                TestEndpoint,
-            )),
+            EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint)),
             operation,
         )));
         let member = stopping.accept_operation(accepted);
@@ -547,9 +585,8 @@ mod tests {
     #[test]
     fn shutdown_receipt_requires_the_retained_proxy_creation() {
         let exact_creation = creation(19);
-        let exact_proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            TestInstalled::new(TestEndpoint),
-        );
+        let exact_proxy =
+            EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint));
         let (exact_stopping, exact_shutdown) = ProxyStoppingMember::begin(
             MemberRole::declared(RosterPosition::new(0), SearchRole),
             exact_creation,
@@ -568,9 +605,7 @@ mod tests {
         let exact_receipt =
             SettledItem::Attempted(ItemSettlement::Accepted(ProxyInputReceipt::new(
                 exact_creation,
-                EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-                    TestInstalled::new(TestEndpoint),
-                ),
+                EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint)),
                 exact_operation,
             )));
         match exact_stopping.accept_operation(exact_receipt) {
@@ -586,9 +621,8 @@ mod tests {
 
         let retained_creation = creation(31);
         let foreign_creation = creation(32);
-        let retained_proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            TestInstalled::new(TestEndpoint),
-        );
+        let retained_proxy =
+            EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint));
         let (foreign_stopping, foreign_shutdown) = ProxyStoppingMember::begin(
             MemberRole::declared(RosterPosition::new(0), SearchRole),
             retained_creation,
@@ -607,9 +641,7 @@ mod tests {
         let foreign_receipt =
             SettledItem::Attempted(ItemSettlement::Accepted(ProxyInputReceipt::new(
                 foreign_creation,
-                EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-                    TestInstalled::new(TestEndpoint),
-                ),
+                EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint)),
                 foreign_operation,
             )));
         match foreign_stopping.accept_operation(foreign_receipt) {
@@ -630,9 +662,8 @@ mod tests {
     #[test]
     fn rejected_shutdown_after_exit_retains_both_complete_inputs() {
         let creation = creation(23);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            TestInstalled::new(TestEndpoint),
-        );
+        let proxy =
+            EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint));
         let (stopping, shutdown) = ProxyStoppingMember::begin(
             MemberRole::declared(RosterPosition::new(0), SearchRole),
             creation,
@@ -668,9 +699,8 @@ mod tests {
     #[test]
     fn proxy_exit_after_rejected_shutdown_retires_with_both_complete_inputs() {
         let creation = creation(29);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            TestInstalled::new(TestEndpoint),
-        );
+        let proxy =
+            EstablishedActor::<StableProxy<Worker>>::issued(TestInstalled::new(TestEndpoint));
         let (stopping, shutdown) = ProxyStoppingMember::begin(
             MemberRole::declared(RosterPosition::new(0), SearchRole),
             creation,

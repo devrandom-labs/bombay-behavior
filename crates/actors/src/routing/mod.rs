@@ -59,10 +59,11 @@ pub use batcher::{
     BatcherOutcome, BatcherRejection, BatcherSends, FlushCause,
 };
 pub use circuit_breaker::{
-    BreakerAttempt, BreakerCompletion, BreakerConfigError, BreakerError, BreakerMessage,
-    BreakerOutcome, BreakerPhase, BreakerRejection, BreakerSends, CircuitBreaker, ClosedPhase,
-    PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase,
+    BreakerAttempt, BreakerConfigError, BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase,
+    BreakerPolicy, BreakerRejection, BreakerReport, BreakerSends, CircuitBreaker, ClosedPhase,
+    PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase, STANDARD_ATTEMPT_LEASE,
 };
 pub use rate_limiter::{
     RateLimiter, RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
+    RateTracker,
 };

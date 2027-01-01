@@ -23,7 +23,7 @@ use behavior_actors::pool::{
     PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{Activate, Active, StopOnShutdown};
 
@@ -120,7 +120,6 @@ type Pool = Active<
     KeyedPool<
         SearchRole,
         SearchWorker,
-        ImmediateStartup,
         Never,
         fn(&u64) -> SearchRole,
         Infallible,
@@ -142,13 +141,13 @@ impl Admissions {
     async fn new(bindings: usize) -> Self {
         let selector: fn(&u64) -> SearchRole = |_| SearchRole::Primary;
         let initialized = router::new(
-            |_: &SearchRole| Ok::<_, Never>(WorkerSubmission::immediate(SearchWorker)),
+            |_: &SearchRole| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
             OrderedRoles::new(SearchRole::Primary, [])
                 .unwrap_or_else(|_| panic!("one role is a valid roster")),
             selector,
             router::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-                recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
                 backlog: BacklogCapacity::new(0),
                 bindings: BindingCapacity::new(bindings)
                     .unwrap_or_else(|_| panic!("the binding capacity is positive"))
@@ -193,21 +192,10 @@ impl Admissions {
             .into_requests()
             .pop()
             .unwrap_or_else(|| panic!("the created worker requires initialization"));
-        let initialized = pool
-            .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        let ready = pool
+            .on(initialization.resolve(WorkerInitializationOutcome::Ready))
             .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-        let startup = initialized
-            .sends
-            .worker_startups
-            .into_requests()
-            .pop()
-            .unwrap_or_else(|| panic!("the initialized worker requires startup"));
-        for report in [startup.started(), startup.start(Instant::now).await] {
-            let started = pool
-                .on(report)
-                .unwrap_or_else(|error| panic!("worker startup failed: {error}"));
-            assert!(started.sends.customer_outcomes.is_empty());
-        }
+        assert!(ready.sends.customer_outcomes.is_empty());
         Self {
             pool,
             worker,

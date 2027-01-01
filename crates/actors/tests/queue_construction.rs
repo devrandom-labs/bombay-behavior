@@ -24,8 +24,8 @@ use behavior_actors::pool::{
     RetryOnInterruption,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease,
-    StartupLimit, WorkerSource, WorkerSubmission, role_factory,
+    InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease, StartupLimit,
+    WorkerSource, WorkerSubmission, role_factory,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,11 +119,11 @@ impl<Role, Factory, Preparation> ClonedPoolSource<Role, Factory, Preparation> {
     }
 }
 
-impl<Role, Factory, Preparation> WorkerSource<Role, SearchWorker, ImmediateStartup>
+impl<Role, Factory, Preparation> WorkerSource<Role, SearchWorker>
     for ClonedPoolSource<Role, Factory, Preparation>
 where
     Factory: FnMut(&Role) -> Preparation + Send,
-    Preparation: InitialWorkerPreparation<Worker = SearchWorker, Plan = ImmediateStartup>,
+    Preparation: InitialWorkerPreparation<Worker = SearchWorker>,
     Preparation::Rejection: Send,
 {
     type WorkerRejection = Preparation::Rejection;
@@ -136,13 +136,13 @@ fn initial_workers_preserve_roster_order_and_fresh_creation() {
     let declaration = queue::new(
         |_| {
             prepared.set(prepared.get() + 1);
-            WorkerSubmission::immediate(SearchWorker)
+            WorkerSubmission::new(SearchWorker)
         },
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Reserve])
             .expect("two distinct search roles"),
         queue::Config {
             startup: StartupLimit::new(1).expect("one activation"),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -190,9 +190,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     let activation = StartupLimit::new(2).expect("two activations");
     let mut rejection = match queue::new(
         |role| match role {
-            SearchRole::Primary | SearchRole::Reserve => {
-                Ok(WorkerSubmission::immediate(SearchWorker))
-            }
+            SearchRole::Primary | SearchRole::Reserve => Ok(WorkerSubmission::new(SearchWorker)),
             SearchRole::Secondary => Err(Box::new(vec![181_u8, 191])),
         },
         OrderedRoles::new(
@@ -202,7 +200,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
         .expect("three distinct search roles"),
         queue::Config {
             startup: activation,
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -219,7 +217,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(rejection.workers.prepared[0].role, SearchRole::Primary);
     assert_eq!(
         rejection.workers.prepared[0].submission,
-        WorkerSubmission::immediate(SearchWorker)
+        WorkerSubmission::new(SearchWorker)
     );
     assert_eq!(rejection.workers.role, SearchRole::Secondary);
     assert_eq!(*rejection.workers.reason, [181_u8, 191]);
@@ -227,7 +225,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(rejection.config.startup, activation);
     assert_eq!(
         rejection.config.recovery,
-        PoolRecovery::temporary(PoolFailureReaction::RetireRole)
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole)
     );
     assert_eq!(rejection.config.backlog, BacklogCapacity::new(4));
     assert_eq!(rejection.config.interruption, RetryOnInterruption);
@@ -241,7 +239,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(core::ptr::from_ref(route.as_ref()), route_address);
     assert_eq!(*route, [173_u8, 179]);
     let returned = (rejection.workers.factory)(&SearchRole::Reserve);
-    assert_eq!(returned, Ok(WorkerSubmission::immediate(SearchWorker)));
+    assert_eq!(returned, Ok(WorkerSubmission::new(SearchWorker)));
 }
 
 #[test]
@@ -249,7 +247,7 @@ fn single_role_and_cloned_role_factory_infer_borrowed_role_without_duplicate_clo
     let tag = Arc::new(7_u8);
     let factory = role_factory(move |role| {
         let _ = (*role, *tag);
-        WorkerSubmission::immediate(SearchWorker)
+        WorkerSubmission::new(SearchWorker)
     });
     let pool = queue::new(
         factory.clone(),

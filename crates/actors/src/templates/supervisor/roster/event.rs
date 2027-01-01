@@ -11,22 +11,21 @@ use crate::{
     ChildStopped, ProxyInputResult, ProxyOutcome, ScheduleAfter, StableProxy, TimerElapsed,
 };
 
-use super::{FixedCommand, RosterPreparation, StartupPlan, WorkerPreparation, WorkerSource};
+use super::{FixedCommand, RosterPreparation, WorkerPreparation, WorkerSource};
 
 /// Closed application and child-runtime input sum for one fixed supervisor.
 #[doc(hidden)]
-pub enum FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+pub enum FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Command(User<BehaviorAddr<Worker>, FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol>>),
-    ProxyCreationsSettled(CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>),
-    ProxyInputSettled(ProxyInputResult<behavior::Here, Worker, Plan>),
-    ProxyReported(ChildReport<ProxyOutcome<Worker, Plan>>),
-    ProxyDiagnosed(ChildReport<ProxyDiagnostic<Worker, Plan>>),
+    ProxyCreationsSettled(CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>),
+    ProxyInputSettled(ProxyInputResult<behavior::Here, Worker>),
+    ProxyReported(ChildReport<ProxyOutcome<Worker>>),
+    ProxyDiagnosed(ChildReport<ProxyDiagnostic<Worker>>),
     ProxyStopped(ChildStopped<BehaviorAddr<Worker>>),
     WorkerPreparationStarted(PreparationStart),
     WorkerPreparationReturned(PreparationReturn),
@@ -34,42 +33,37 @@ where
     RestartElapsed(TimerElapsed),
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
     EventIngress<ScheduleAfter, ActionItemResult<ScheduleAfter>>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn ingress(input: ActionItemResult<ScheduleAfter>) -> Self {
         Self::RestartScheduleSettled(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    InjectEvent<TimerElapsed, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn> InjectEvent<TimerElapsed, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn inject_at(input: TimerElapsed) -> Self {
         Self::RestartElapsed(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    RecoverEvent<TimerElapsed, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn> RecoverEvent<TimerElapsed, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn recover(event: Self) -> Result<TimerElapsed, Self> {
         match event {
@@ -79,58 +73,54 @@ where
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    EventIngress<Births<StableProxy<Worker, Plan>>, ChildReport<ProxyOutcome<Worker, Plan>>>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    EventIngress<Births<StableProxy<Worker>>, ChildReport<ProxyOutcome<Worker>>>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn ingress(input: ChildReport<ProxyOutcome<Worker, Plan>>) -> Self {
+    fn ingress(input: ChildReport<ProxyOutcome<Worker>>) -> Self {
         Self::ProxyReported(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    EventIngress<Births<StableProxy<Worker, Plan>>, ChildReport<ProxyDiagnostic<Worker, Plan>>>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    EventIngress<Births<StableProxy<Worker>>, ChildReport<ProxyDiagnostic<Worker>>>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn ingress(input: ChildReport<ProxyDiagnostic<Worker, Plan>>) -> Self {
+    fn ingress(input: ChildReport<ProxyDiagnostic<Worker>>) -> Self {
         Self::ProxyDiagnosed(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    InjectEvent<ChildReport<ProxyDiagnostic<Worker, Plan>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    InjectEvent<ChildReport<ProxyDiagnostic<Worker>>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn inject_at(input: ChildReport<ProxyDiagnostic<Worker, Plan>>) -> Self {
+    fn inject_at(input: ChildReport<ProxyDiagnostic<Worker>>) -> Self {
         Self::ProxyDiagnosed(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    RecoverEvent<ChildReport<ProxyDiagnostic<Worker, Plan>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    RecoverEvent<ChildReport<ProxyDiagnostic<Worker>>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn recover(event: Self) -> Result<ChildReport<ProxyDiagnostic<Worker, Plan>>, Self> {
+    fn recover(event: Self) -> Result<ChildReport<ProxyDiagnostic<Worker>>, Self> {
         match event {
             Self::ProxyDiagnosed(report) => Ok(report),
             input => Err(input),
@@ -138,30 +128,28 @@ where
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    InjectEvent<ChildReport<ProxyOutcome<Worker, Plan>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    InjectEvent<ChildReport<ProxyOutcome<Worker>>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn inject_at(input: ChildReport<ProxyOutcome<Worker, Plan>>) -> Self {
+    fn inject_at(input: ChildReport<ProxyOutcome<Worker>>) -> Self {
         Self::ProxyReported(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    RecoverEvent<ChildReport<ProxyOutcome<Worker, Plan>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    RecoverEvent<ChildReport<ProxyOutcome<Worker>>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn recover(event: Self) -> Result<ChildReport<ProxyOutcome<Worker, Plan>>, Self> {
+    fn recover(event: Self) -> Result<ChildReport<ProxyOutcome<Worker>>, Self> {
         match event {
             Self::ProxyReported(report) => Ok(report),
             input => Err(input),
@@ -169,102 +157,92 @@ where
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    EventIngress<behavior::Here, ProxyInputResult<behavior::Here, Worker, Plan>>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    EventIngress<behavior::Here, ProxyInputResult<behavior::Here, Worker>>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn ingress(input: ProxyInputResult<behavior::Here, Worker, Plan>) -> Self {
+    fn ingress(input: ProxyInputResult<behavior::Here, Worker>) -> Self {
         Self::ProxyInputSettled(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    InjectEvent<ProxyInputResult<behavior::Here, Worker, Plan>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    InjectEvent<ProxyInputResult<behavior::Here, Worker>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn inject_at(input: ProxyInputResult<behavior::Here, Worker, Plan>) -> Self {
+    fn inject_at(input: ProxyInputResult<behavior::Here, Worker>) -> Self {
         Self::ProxyInputSettled(input)
     }
 }
 
-impl<Role, Worker, Plan, Source>
+impl<Role, Worker, Source>
     EventIngress<
-        RosterPreparation<Source, Role, Worker, Plan>,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+        RosterPreparation<Source, Role, Worker>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker>>,
     >
     for FixedSupervisorEvent<
         Role,
         Worker,
-        Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker>>,
+        WorkerPreparation<Source, Role, Worker>,
     >
 where
     Role: Send + Sync,
     Worker: Behavior + Send,
-    Plan: StartupPlan,
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     EstablishedRecipient<Worker::Protocol>: Send,
 {
-    fn ingress(input: ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>) -> Self {
+    fn ingress(input: ActionItemResult<RosterPreparation<Source, Role, Worker>>) -> Self {
         Self::WorkerPreparationStarted(input)
     }
 }
 
-impl<Role, Worker, Plan, Source>
-    InjectEvent<WorkerPreparation<Source, Role, Worker, Plan>, behavior::Here>
+impl<Role, Worker, Source> InjectEvent<WorkerPreparation<Source, Role, Worker>, behavior::Here>
     for FixedSupervisorEvent<
         Role,
         Worker,
-        Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker>>,
+        WorkerPreparation<Source, Role, Worker>,
     >
 where
     Role: Send + Sync,
     Worker: Behavior + Send,
-    Plan: StartupPlan,
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     EstablishedRecipient<Worker::Protocol>: Send,
 {
-    fn inject_at(returned: WorkerPreparation<Source, Role, Worker, Plan>) -> Self {
+    fn inject_at(returned: WorkerPreparation<Source, Role, Worker>) -> Self {
         Self::WorkerPreparationReturned(returned)
     }
 }
 
-impl<Role, Worker, Plan, Source>
-    RecoverEvent<WorkerPreparation<Source, Role, Worker, Plan>, behavior::Here>
+impl<Role, Worker, Source> RecoverEvent<WorkerPreparation<Source, Role, Worker>, behavior::Here>
     for FixedSupervisorEvent<
         Role,
         Worker,
-        Plan,
-        ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-        WorkerPreparation<Source, Role, Worker, Plan>,
+        ActionItemResult<RosterPreparation<Source, Role, Worker>>,
+        WorkerPreparation<Source, Role, Worker>,
     >
 where
     Role: Send + Sync,
     Worker: Behavior + Send,
-    Plan: StartupPlan,
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     EstablishedRecipient<Worker::Protocol>: Send,
 {
-    fn recover(event: Self) -> Result<WorkerPreparation<Source, Role, Worker, Plan>, Self> {
+    fn recover(event: Self) -> Result<WorkerPreparation<Source, Role, Worker>, Self> {
         match event {
             Self::WorkerPreparationReturned(returned) => Ok(returned),
             event => Err(event),
@@ -272,13 +250,12 @@ where
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn> UserEvent
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn> UserEvent
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     type Addr = BehaviorAddr<Worker>;
     type Message = FixedCommand<BehaviorAddr<Worker>, Role, Worker::Protocol>;
@@ -295,48 +272,45 @@ where
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
     EventIngress<
-        Births<StableProxy<Worker, Plan>>,
-        CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
-    > for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+        Births<StableProxy<Worker>>,
+        CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>,
+    > for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn ingress(input: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>) -> Self {
+    fn ingress(input: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>) -> Self {
         Self::ProxyCreationsSettled(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    InjectEvent<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    InjectEvent<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn inject_at(input: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>) -> Self {
+    fn inject_at(input: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>) -> Self {
         Self::ProxyCreationsSettled(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
-    RecoverEvent<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
+    RecoverEvent<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>, behavior::Here>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn recover(
         event: Self,
-    ) -> Result<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>, Self> {
+    ) -> Result<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>, Self> {
         match event {
             Self::ProxyCreationsSettled(proxies) => Ok(proxies),
             input => Err(input),
@@ -344,28 +318,26 @@ where
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
     InjectEvent<ChildStopped<BehaviorAddr<Worker>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn inject_at(input: ChildStopped<BehaviorAddr<Worker>>) -> Self {
         Self::ProxyStopped(input)
     }
 }
 
-impl<Role, Worker, Plan, PreparationStart, PreparationReturn>
+impl<Role, Worker, PreparationStart, PreparationReturn>
     RecoverEvent<ChildStopped<BehaviorAddr<Worker>>, behavior::Here>
-    for FixedSupervisorEvent<Role, Worker, Plan, PreparationStart, PreparationReturn>
+    for FixedSupervisorEvent<Role, Worker, PreparationStart, PreparationReturn>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn recover(event: Self) -> Result<ChildStopped<BehaviorAddr<Worker>>, Self> {
         match event {

@@ -14,8 +14,7 @@ use behavior::{
 };
 use behavior_actors::pool::{AssignWorker, Completion, PoolFailureReaction, PoolRecovery};
 use behavior_actors::worker::{
-    InitializeWorker, StartupRejection, WorkerInitializationFailure, WorkerInitializationOutcome,
-    WorkerSubmission,
+    InitializeWorker, WorkerInitializationFailure, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{ChildStopped, EstablishedShutdownResolved, Exit, ShutdownId};
 use proptest::collection::vec;
@@ -26,21 +25,18 @@ use proptest::{prop_oneof, proptest};
 use super::assignment_delivery::accepted_assignment;
 use super::{
     CreationFate, ExactInbox, Input, KeyAffinity, OpenPool, PoolFamily, Preparation, Progress,
-    Published, Role, RunningPool, SearchSource, SearchStartup, SearchWorker, Session, Setup,
-    SharedQueue, SourceRefusal, StartingPreparation, Startup, StartupGrant, StartupRefusal, Turn,
-    WorkerCreation, WorkerProtocol, WorkerRefusal, crash, endpoint, exact_inbox, policy,
-    workers_settled,
+    Published, Role, RunningPool, SearchSource, SearchWorker, Session, Setup, SharedQueue,
+    SourceRefusal, StartingPreparation, Turn, WorkerCreation, WorkerProtocol, WorkerRefusal, crash,
+    endpoint, exact_inbox, policy, workers_settled,
 };
 
-type Initialization = InitializeWorker<SearchWorker, SearchStartup>;
+type Initialization = InitializeWorker<SearchWorker>;
 type WorkerRecipient = EstablishedRecipient<WorkerProtocol>;
 
 /// One request of a worker's start or replacement that awaits its report.
 enum StartRequest {
     Create(WorkerCreation),
     Initialize(Initialization),
-    AuthorizeStartup(Startup),
-    FinishStartup(StartupGrant),
     BeginPreparation(Preparation),
     FinishPreparation(StartingPreparation),
 }
@@ -269,11 +265,6 @@ impl<P: RunningPool> Runtime<P> {
                 .into_iter()
                 .map(StartRequest::Initialize)
                 .chain(
-                    turn.startups
-                        .into_iter()
-                        .map(StartRequest::AuthorizeStartup),
-                )
-                .chain(
                     turn.preparations
                         .into_iter()
                         .map(StartRequest::BeginPreparation),
@@ -321,44 +312,29 @@ impl<P: RunningPool> Runtime<P> {
             }
             StartRequest::Initialize(initialization) => {
                 let worker = initialization.worker().creation();
-                let outcome = match (fate, self.worker(worker).observed) {
-                    (StartFate::Refused, _) => WorkerInitializationOutcome::EffectsRejected(
-                        WorkerInitializationFailure::EffectsRejected,
+                let (outcome, restarted) = match (fate, self.worker(worker).observed) {
+                    (StartFate::Refused, _) => (
+                        WorkerInitializationOutcome::EffectsRejected(
+                            WorkerInitializationFailure::EffectsRejected,
+                        ),
+                        None,
                     ),
-                    (StartFate::Lost, Observed::Running) => WorkerInitializationOutcome::Stopped(
-                        self.stop_report(worker, StopFate::Crash),
+                    (StartFate::Lost, Observed::Running) => (
+                        WorkerInitializationOutcome::Stopped(
+                            self.stop_report(worker, StopFate::Crash),
+                        ),
+                        None,
                     ),
-                    (StartFate::Accepted, _) | (StartFate::Lost, Observed::Stopped) => {
-                        WorkerInitializationOutcome::ReadyForStartup
-                    }
-                };
-                self.apply(Input::Initialized(initialization.resolve(outcome)), None);
-            }
-            StartRequest::AuthorizeStartup(startup) => {
-                let report = match fate {
-                    StartFate::Accepted => {
-                        let started = startup.started();
-                        let (_, _, grant) = startup.into_parts();
-                        self.starts.push(StartRequest::FinishStartup(grant));
-                        started
-                    }
-                    StartFate::Refused | StartFate::Lost => {
-                        startup.start_rejected(StartupRejection::OwnerStopped)
-                    }
-                };
-                self.apply(Input::Startup(report), None);
-            }
-            StartRequest::FinishStartup(grant) => {
-                let (reply, restarted) = match fate {
-                    StartFate::Accepted => {
-                        (Ok(()), self.restart_completed_by(grant.worker().creation()))
-                    }
-                    StartFate::Refused | StartFate::Lost => {
-                        (Err(StartupRefusal::IndexMissing), None)
+                    (StartFate::Accepted, _) => (
+                        WorkerInitializationOutcome::Ready,
+                        self.restart_completed_by(worker),
+                    ),
+                    (StartFate::Lost, Observed::Stopped) => {
+                        (WorkerInitializationOutcome::Ready, None)
                     }
                 };
                 self.apply(
-                    Input::Startup(grant.resolve(reply, Instant::now())),
+                    Input::Initialized(initialization.resolve(outcome)),
                     restarted,
                 );
             }
@@ -375,8 +351,7 @@ impl<P: RunningPool> Runtime<P> {
             StartRequest::FinishPreparation(starting) => {
                 let returned = match fate {
                     StartFate::Accepted => {
-                        let submission =
-                            WorkerSubmission::with_startup(SearchWorker, SearchStartup);
+                        let submission = WorkerSubmission::new(SearchWorker);
                         let ControlFlow::Break(returned) = starting.accept(submission) else {
                             panic!("one requested role completes its preparation");
                         };

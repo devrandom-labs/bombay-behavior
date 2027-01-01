@@ -64,11 +64,33 @@ pub enum ScheduleAfterRejection {
     QueueSequenceExhausted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+impl TimerId {
+    /// Lowest representable timer identifier (`0`).
+    pub const ZERO: Self = Self(0);
+
+    /// Return the underlying `u64` timer identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerGeneration(pub u64);
+
+impl TimerGeneration {
+    /// Initial timer generation (`0`).
+    pub const ZERO: Self = Self(0);
+
+    /// Return the underlying `u64` timer generation.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 impl From<u64> for TimerId {
     fn from(value: u64) -> Self {
@@ -245,5 +267,25 @@ impl TimerElapsed<Here> {
 impl<Target: TimerTarget> From<(Target, TimerGeneration)> for TimerElapsed<Target> {
     fn from((id, generation): (Target, TimerGeneration)) -> Self {
         Self { id, generation }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TimerGeneration, TimerId};
+
+    #[test]
+    fn timer_id_and_generation_expose_zero_default_getters_and_total_order() {
+        assert_eq!(TimerId::ZERO, TimerId(0));
+        assert_eq!(TimerId::default(), TimerId::ZERO);
+        assert_eq!(TimerId::ZERO.get(), 0);
+        assert_eq!(TimerId(42).get(), 42);
+        assert!(TimerId(1) < TimerId(2));
+
+        assert_eq!(TimerGeneration::ZERO, TimerGeneration(0));
+        assert_eq!(TimerGeneration::default(), TimerGeneration::ZERO);
+        assert_eq!(TimerGeneration::ZERO.get(), 0);
+        assert_eq!(TimerGeneration(99).get(), 99);
+        assert!(TimerGeneration(3) < TimerGeneration(4));
     }
 }

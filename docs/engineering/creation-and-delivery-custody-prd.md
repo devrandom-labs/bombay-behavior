@@ -45,7 +45,7 @@ external regression; compiler fallout cannot invent additional architecture.
 - Explicitly retained acceptance survives continuing turns through the existing
   generic custody path. Ordinary discharged acceptance does not accumulate.
 - Fresh commitment, initialization completion, endpoint publication, and worker
-  activation have distinct, implementable meanings. Initialization runs once.
+  readiness have distinct, implementable meanings. Initialization runs once.
 - Every supported failure has an exact outcome and a surviving owner for every
   value the protocol still owns. Consumed actions are never reconstructed.
 - A downstream fixture using public APIs, real Communication, and real Driver
@@ -95,9 +95,9 @@ Paths in this table are relative to `crates/` in the named repository.
 - Driver already keeps `Retained` settlements across continuing turns and
   sends them to retirement. Fix D3 upstream; do not special-case diagnostics in
   Driver or retain every successful receipt there.
-- `InitializeWorker::resolve` already reunites a host result with the original
-  plan and issues the correlated activation permit. It is not permission to
-  initialize a definition a second time.
+- `InitializeWorker::resolve` already reunites a host initialization outcome
+  (`Ready`, `Stopped`, or `EffectsRejected`) with the correlation evidence. It
+  is not permission to initialize a definition a second time.
 - `WorkerInitializationFailure` already distinguishes rejected effects from
   interpreter corruption. Child action settlements belong in runtime custody,
   not in a new supervisor error sum.
@@ -153,12 +153,12 @@ Use concrete types to express the resulting capabilities and ownership.
 
 ### 4.1 Compare complete ownership equations first
 
-| Dimension | `AssignWorker<P, Job>` | `ProxyOperation<Source, Worker, Plan>` |
+| Dimension | `AssignWorker<P, Job>` | `ProxyOperation<Source, Worker>` |
 |---|---|---|
-| Payload | `Assignment<Job>`, including completion authority | `ProxyControl<Worker, Plan>`; start/replacement carries definition and plan, shutdown does not |
+| Payload | `Assignment<Job>`, including completion authority | `ProxyControl<Worker>`; start/replacement carries worker definition, shutdown does not |
 | Destination | Already-established exact worker recipient | Creator-local proxy creation resolved to an exact private control endpoint |
 | Evidence held by owner | Assignment receipt/correlation | Creation ID, affine operation ID, and static source identity |
-| Accepted receipt | Original assignment receipt | Original creation/operation evidence plus exact resolved `EstablishedActor<StableProxy<...>>` |
+| Accepted receipt | Original assignment receipt | Original creation/operation evidence plus exact resolved `EstablishedActor<StableProxy<Worker>>` |
 | Expected rejection | `ExactDeliveryReason` | `ChildInputReason`, including missing binding or closed control |
 | Subsequent result | Worker completion, possibly racing exit/admission | Proxy outcome, possibly racing exit/admission |
 | Live settlement destination | `Source = Self` | Declared `Source` |
@@ -200,12 +200,12 @@ that held ID and the held creation correlation to acceptance or rejection.
 
 The existing `ChildInput` accepted unit does not provide the exact actor needed
 by `ProxyInputReceipt`. Select one narrow static interpreter seam,
-`ProxyControlAdmission<Worker, Plan>`, with one admission method taking those
+`ProxyControlAdmission<Worker>`, with one admission method taking those
 creation/control values. Its return is the existing `ItemSettlement` shape
 with `ProxyControl` as returned item, exact proxy actor as accepted value,
 `ChildInputReason` as rejection, and `Never` as prerequisite. No new result
 wrapper is needed. The seam is an intentional third-party interpreter port;
-its generic parameters select concrete worker/plan protocols, not policy.
+its generic parameter selects the concrete worker protocol, not policy.
 
 The port's implementation must use the containing `ProxyOperation` interpreter's
 statically selected child occurrence. Equal numeric IDs in different creator
@@ -214,7 +214,7 @@ or guess the child role from the ID.
 
 This specifies an API candidate with one new interpreter trait, not a proven
 signature. Before production, compile the external syntax with two concrete
-worker/plan substitutions and a real proxy control rejection. If existing
+worker substitutions and a real proxy control rejection. If existing
 static child admission can return the same exact evidence without a new seam,
 use it and delete this proposed trait from the ledger. Do not ship both ports.
 No implementation agent may widen the seam to implement lifecycle policy.
@@ -355,16 +355,16 @@ exclusive fresh reservation, absent from logical resolution
   -> ordinary mailbox transitions permitted
 ```
 
-For atomic workers, initialization additionally supplies one activation permit;
-the aggregate's existing `BeginActivation` and activation result decide service
-availability. Worker initialization success is not application readiness. A
+For atomic workers, post-birth readiness is settled by the single
+`InitializeWorker` handshake (`Ready`, `Stopped`, or `EffectsRejected`), while
+asynchronous pre-birth worker preparation runs in `PrepareWorkers`. A
 stable proxy may be publicly present while its worker is unavailable, according
 to its existing service policy.
 
 `Established` proves a fresh concrete child host and committed occurrence/ID
 binding with explicit `CreationKind`. It does **not** prove initialization
-effects accepted, endpoint publicly resolvable, child still live, activation
-finished, or service ready. A child may stop before the creator consumes that
+effects accepted, endpoint publicly resolvable, child still live, initialization
+settled, or service ready. A child may stop before the creator consumes that
 creation result. Success must contain `EstablishedCreation::Installed`; the
 existing nested rejected alternative must never be emitted as successful host
 commitment.
@@ -386,7 +386,7 @@ stops or fails before that point also remains unpublished.
 Replace `SpawnError::from_local`'s unreachable settlement case with an owned
 unpublished terminal return, preserving the existing concrete local outcome:
 final behavior, all action settlements, admitted control/user inputs,
-activation work, descendants, and factual disposition. Do not project it to
+initialization work, descendants, and factual disposition. Do not project it to
 bare `Ended(Completion)` or a coarse reason while dropping the residual. The
 root consumer either receives that product or its exact typed terminal
 projection. The design-stage external fixture must compile this product before
@@ -439,7 +439,7 @@ initialization rejection or panic must never be counted as a successful child.
 | Interpreter returns typed corruption | Still committed `Established` | `EffectsRejected(InterpreterCorrupt)` report; complete prefix, faulting request, untouched suffix, and runtime work remain owned. No publication. |
 | Initialization selects `Stop`, all effects accepted | Still committed `Established` | Settle final effects, produce exact normal stop, never publish or run ordinary ingress; `InitializeWorker` resolves `Stopped`. |
 | Initialization selects `Stop` with rejected/corrupt effects | Still committed `Established` | Corruption outranks rejection; either outranks stop for initialization classification. Preserve the stop decision in settlement and independent termination evidence. |
-| Successful continuing initialization | `Established` | Record success, settle source custody, permit publication; later request can resolve `ReadyForStartup` once with its plan and permit. |
+| Successful continuing initialization | `Established` | Record success, settle source custody, permit publication; `InitializeWorker` resolves `Ready` once. |
 | Cooperative owner shutdown before child fold | No false commitment | Return untouched creation using existing environment-failure projection; retain exact cancellation disposition in runtime custody. Do not relabel it as initialization failure. |
 | Cooperative owner shutdown after fold, before commitment | `HostRejected` | Return current child and untouched Actions with environment-failure projection, retaining cancellation disposition downstream. |
 | Shutdown after commitment, before publication | Committed birth remains true | Close publication/ingress, settle or retain accepted work, then exact cancellation/stop and complete retirement. Return plan/report if source has closed. |
@@ -489,9 +489,9 @@ merely by where it stores its task locals, repair that runtime path.
 
 ### 6.5 `InitializeWorker` is settlement observation
 
-Accepting this request transfers the original plan to the already committed
-child's host. The host observes its actual initialization result, then calls
-`resolve` once. It must never invoke `initialize`, replay effects, or create a
+Accepting this request registers initialization observation on the already
+committed child's host. The host observes its actual initialization result, then
+calls `resolve` once. It must never invoke `initialize`, replay effects, or create a
 replacement child to satisfy this request.
 
 | Available evidence when the request is resolved | Report |
@@ -499,8 +499,8 @@ replacement child to satisfy this request.
 | Initialization corrupt | `EffectsRejected(InterpreterCorrupt)` |
 | Initialization rejected/blocked | `EffectsRejected(EffectsRejected)` |
 | No initialization failure, exact termination already known | `Stopped` with that exact stop |
-| Successful continuing initialization, no terminal evidence yet | `ReadyForStartup` with original plan and one permit |
-| Initialization still executing | Keep the request/plan owned until an outcome is known; do not fabricate success |
+| Successful continuing initialization, no terminal evidence yet | `Ready` |
+| Initialization still executing | Keep the request owned until an outcome is known; do not fabricate success |
 
 Failure evidence takes priority over a simultaneous stop. If readiness was
 already issued and termination arrives later, keep both facts; do not retract
@@ -511,12 +511,12 @@ host, scoped to its concrete endpoint and retirement lifetime, not in a global
 cache or protocol registry.
 
 A request arriving after child termination must still settle using retained
-host evidence. Closed source admission returns the complete report, including
-plan or permit, to retirement alongside the child's settlement. Missing typed
+host evidence. Closed source admission returns the complete report to retirement
+alongside the child's settlement. Missing typed
 host support is `InterpreterFault::MissingCapability` with the untouched
 request, not successful `Stopped`, empty evidence, or a fabricated mailbox
 rejection. Duplicate/foreign reports remain subject to the existing aggregate
-correlation rules and must not issue another activation permit.
+correlation rules and must not publish duplicate readiness.
 
 ## 7. Repository-wide impact and simplification
 
@@ -529,7 +529,7 @@ correlation rules and must not issue another activation permit.
 | `actors/src/atomic/pool/assignment.rs` | Consuming settle and removal of independent receipt assembly | Customer/job conservation, completion authority, retry order |
 | `actors/src/atomic/stable_proxy/operation.rs` | Consuming settle and private receipt construction; narrow interpreter seam | Source, operation, creation, control, exact endpoint |
 | `actors/src/atomic/diagnostic.rs` | Declare retained versus discharged acceptance | Route-free terminal policy does not stop the actor |
-| `actors/src/atomic/worker/{mod.rs,initialization.rs}` | Panic rejection mapping; settlement-observation documentation | Existing activation plan/permit and failure classification |
+| `actors/src/atomic/worker/{mod.rs,initialization.rs}` | Panic rejection mapping; settlement-observation documentation | Existing initialization correlation and failure classification |
 | `actors/src/{lib.rs,atomic/mod.rs,atomic/stable_proxy/mod.rs}` | Curate the actual interpreter port and remove superseded exports | Small application surface; no duplicate aliases for settlement mechanics |
 | Atomic proxy, pool, supervisor consumers and `proxy_creation.rs` | Exhaustive panic outcome/custody handling after focused proof | No new aggregate engine, policy, or public constructor inputs |
 | `actors/src/send_product.rs`, macros, handwritten equivalents | Prove identical retention, order, and source progression | Named products and inferred application syntax |
@@ -554,10 +554,9 @@ those in the migration ledger rather than treating a library-only build as
 complete. Paths prefixed `atomic/` here are under `crates/actors/src/`.
 
 Related request families must be checked: ordinary logical/exact deliveries,
-`CustomerDelivery`, `PrepareWorkers`, `BeginActivation`, observation, shutdown,
+`CustomerDelivery`, `PrepareWorkers`, `InitializeWorker`, observation, shutdown,
 parent reporting, timers, and `RetirementBirths`. They do not automatically need
-new APIs. `BeginActivation` must respect the existing started-before-plan-poll
-contract in the witness; no new activation framework is in scope.
+new APIs.
 
 The proposed reduction is specific: remove downstream envelope reconstruction,
 public independent receipt assembly, duplicate initialization execution, and
@@ -623,7 +622,7 @@ must fail for the named ownership violation, not unrelated missing bounds.
 | T02 | Closed assignment and close-after-resolution return the exact original FIFO job, target, move-only completion authority, and original correlation. Settlement makes no copy; the pool's documented retry policy already cloned the worker payload. Source may recover/retry under that law. |
 | T03 | Two same-typed assignment requests settle in either order without receipt exchange; external assembly and double settlement fail to compile. |
 | T04 | Proxy start, replacement, and shutdown each use real private-control admission; accepted receipt identifies original operation, creation, and exact proxy. |
-| T05 | Proxy missing binding, closed control, and close race return complete definition/plan/control and original operation/source. Wrong occurrence and forged receipt fail to compile. |
+| T05 | Proxy missing binding, closed control, and close race return complete definition/control and original operation/source. Wrong occurrence and forged receipt fail to compile. |
 | T06 | Emit terminal diagnostic on a continuing turn, process at least three later turns, then retire; recover the exact non-cloneable diagnostic once. No premature drop. |
 | T07 | Many successful ordinary receipts and delivered diagnostics leave no retained receipt history. A routed diagnostic rejection remains complete in terminal custody. |
 | T08 | Mixed product: retained acceptance, source action, creation receipt, independent request. Both legal wrapper orders preserve order; source admission progresses; closure retains every remaining lane. |
@@ -631,15 +630,15 @@ must fail for the named ownership violation, not unrelated missing bounds.
 | T10 | Pure initialization rejection returns current move-only child and exact error, no actions, binding, publication, or successful restart. |
 | T11 | Reservation/host refusal returns the appropriate untouched creation or current child plus complete untouched Actions. No effect is attempted. |
 | T12 | Initialization accepts one effect, rejects the next, accepts an independent later effect; no rollback, no reconstructed Actions, no publication; complete runtime settlement survives to root. |
-| T13 | Initialization accepts a prefix then reports corruption; suffix remains untouched and owned. Ready/activation cannot be manufactured. |
+| T13 | Initialization accepts a prefix then reports corruption; suffix remains untouched and owned. Readiness cannot be manufactured. |
 | T14 | Initialization stops with final effects; effects settle once, no ordinary event runs, no endpoint becomes public, and exact stop reaches observation and initialization consumers. Include stop plus rejection and corruption. |
-| T15 | Initialization succeeds once; `InitializeWorker` arrives before and after completion and after termination. Correct report/plan/permit each time; no second initialization or activation authority. |
+| T15 | Initialization succeeds once; `InitializeWorker` arrives before and after completion and after termination. Correct report each time; no second initialization or duplicate readiness. |
 | T16 | Panic during pure initialization returns typed uncommitted panic outcome and extant child custody. Panic after commitment is exact termination, not creation rejection or a parent panic. Test stated unwind limits explicitly. |
 | T17 | Cooperative cancellation before fold, after fold, during an in-flight effect, after commitment, and just before publication retains actual ownership and prevents false success. |
 | T18 | Termination and initialization report arrive in both orders; independent observer still receives exact terminal evidence. Parent closes before each admission; full values reach root. |
 | T19 | Nested child startup and early private reports progress with bounded mailbox capacity; no parent/child publication deadlock. Public logical self-send while unpublished has the documented rejection. |
 | T20 | Address reserve/competing claim/resolve/publish/release races, registration exhaustion, and stale retirement preserve exclusivity, hidden visibility, and exact generation. |
-| T21 | Shutdown during assignment/proxy/initialization/activation preserves already-admitted work and pending reports/plans through the real retirement barrier. Never-ready work remains explicitly owned; cancellation is not fabricated completion. |
+| T21 | Shutdown during assignment, proxy control, or worker initialization preserves already-admitted work and pending reports through the real retirement barrier. Never-ready work remains explicitly owned; cancellation is not fabricated completion. |
 | T22 | Ordinary creating actor and an atomic owner both work; FIFO plus fixed supervisor provide unrelated template witnesses. Test both `Watch<ReceiveTimeout<B>>` and `ReceiveTimeout<Watch<B>>` with meaningful observation and timing policies. |
 | T23 | Fixed/dynamic supervision, proxy replacement, FIFO/keyed work execute through public Bombay applications after leaf integration. Acceptance cannot masquerade as ready/completed/restarted. |
 | T24 | Handwritten/generated equivalent products, heterogeneous child occurrences, source closure and `RetirementBirths` preserve identical custody without structural application syntax. |
@@ -669,7 +668,7 @@ separate. Do not silently make an unresolved design choice during migration.
 | P2 — Complete delivery | Implement section 4, assignment first and proxy second; compare existing ports before publishing the proxy seam. Narrow old assembly API only after real witnesses pass. | T01–T05; two same-typed concurrent requests; privacy, move, source and occurrence failures. |
 | P3 — Startup ownership proof | Establish Address reservation and private child commitment witness; add pure-initialization panic outcome and smallest ordinary/atomic consumers; specify root unpublished return concretely. | T10–T20; one ownership trace for every row in section 6; no consumed Actions in `HostRejected`. |
 | P4 — Current caller migration | Only after P1–P3 prove APIs, mechanically update all consumers, generated/handwritten products, tests, docs and runtime leaves. | No new abstraction discovered; fixed/dynamic/proxy/FIFO/keyed checks and public syntax preserved. Discovery of new semantic plumbing reopens its design package. |
-| P5 — Integrated runtime and release | Complete actual Bombay leaf interpreters using proven contracts; run shutdown/activation races and all required gates; select immutable compatible dependency graph. | T01–T24 on production runtime; complete terminal ownership at root; reproducible versions and command logs. |
+| P5 — Integrated runtime and release | Complete actual Bombay leaf interpreters using proven contracts; run shutdown/initialization races and all required gates; select immutable compatible dependency graph. | T01–T24 on production runtime; complete terminal ownership at root; reproducible versions and command logs. |
 | P6 — Optional consolidation | Separate follow-up after blockers are closed. Compare complete ownership equations and delete demonstrably repeated machinery. | Independent law proof and measured deletion; no promise that the entire catalogue or Bombay runtime can be collapsed. |
 
 No package may claim complete integration from a local path-patched compile.

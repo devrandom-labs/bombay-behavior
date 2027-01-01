@@ -9,7 +9,7 @@ use super::{DynamicSupervisor, EntryCapacity, SupervisorAvailability, Unexpected
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::StableProxy;
-use crate::worker::{StartupLimit, StartupPlan};
+use crate::worker::StartupLimit;
 
 /// All simultaneous choices for one bounded dynamic supervisor.
 ///
@@ -37,14 +37,13 @@ pub struct Config<LifecycleRoute, DiagnosticRoute> {
 /// Construction performs no worker preparation or runtime effect.
 /// Management replies use direct recipients without reply-protocol hosts.
 #[must_use]
-pub fn new<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>(
+pub fn new<Key, Worker, LifecycleRoute, DiagnosticRoute>(
     config: Config<LifecycleRoute, DiagnosticRoute>,
-) -> DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>
+) -> DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let Config {
         entries,

@@ -55,7 +55,7 @@ use behavior_actors::supervisor::roster::{
     FixedSupervisor, FixedSupervisorEvent, MemberStatus, Recovery, UnavailablePhase,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
     Activate as _, Active, CancelObservation, Crash, DeliveryOutcomes, EstablishedObservation,
@@ -3473,14 +3473,12 @@ enum Dock {
     Annex,
 }
 
-type PorterPlan = Result<WorkerSubmission<Porter, ImmediateStartup>, Never>;
+type PorterPlan = Result<WorkerSubmission<Porter>, Never>;
 type PorterBirth = CreateChild<Port, StopOnShutdown<Porter>>;
-type Queue =
-    FifoPool<Dock, Porter, ImmediateStartup, Never, Infallible, Load, Stowed, FailOnInterruption>;
+type Queue = FifoPool<Dock, Porter, Never, Infallible, Load, Stowed, FailOnInterruption>;
 type Exchange = KeyedPool<
     Dock,
     Porter,
-    ImmediateStartup,
     Never,
     fn(&u64) -> Dock,
     Infallible,
@@ -3494,7 +3492,7 @@ type KeyedCustomer = MessageProtocol<Port, KeyedOutcome<u64, Dock, Load, Stowed>
 type Bindings = BindingReply<Port, u64, Dock>;
 
 fn hire(_: &Dock) -> PorterPlan {
-    Ok(WorkerSubmission::immediate(Porter))
+    Ok(WorkerSubmission::new(Porter))
 }
 
 const fn dock_for(key: &u64) -> Dock {
@@ -3725,20 +3723,11 @@ macro_rules! ready {
             .transition($event::WorkerCreationsSettled(CreationsSettled::new(birth)))
             .unwrap_or_else(|_| panic!("a true birth is accepted"));
         let initialization = only(born.sends.worker_initializations.into_requests());
-        let initialized = $pool
+        let ready = $pool
             .transition($event::WorkerInitialization(
-                initialization.resolve(WorkerInitializationOutcome::ReadyForStartup),
+                initialization.resolve(WorkerInitializationOutcome::Ready),
             ))
             .unwrap_or_else(|_| panic!("an initialization report is accepted"));
-        let startup = only(initialized.sends.worker_startups.into_requests());
-        let begun = $pool
-            .transition($event::WorkerStartupReported(startup.started()))
-            .unwrap_or_else(|_| panic!("a startup receipt is accepted"));
-        assert!(begun.sends.diagnostics.is_empty());
-        let finished = answered(startup.start(Instant::now));
-        let ready = $pool
-            .transition($event::WorkerStartupReported(finished))
-            .unwrap_or_else(|_| panic!("a startup report is accepted"));
         assert!(ready.sends.diagnostics.is_empty());
         id
     }};
@@ -4273,7 +4262,6 @@ impl Counter {
         let sends = acted.sends;
         assert!(sends.worker_observations.is_empty());
         assert!(sends.worker_initializations.is_empty());
-        assert!(sends.worker_startups.is_empty());
         assert!(sends.customer_outcomes.is_empty());
         assert!(sends.worker_assignments.is_empty());
         assert!(sends.worker_shutdowns.is_empty());
@@ -4606,32 +4594,24 @@ fn rebinding_a_key_leaves_its_active_and_queued_jobs_with_their_old_evidence() {
 // ---------------------------------------------------------------------------------------------
 
 type Service = <Skiff as Behavior>::Protocol;
-type Proxy = StableProxy<Skiff, ImmediateStartup>;
+type Proxy = StableProxy<Skiff>;
 type ProxyBatch = CreationSettlement<
     Creations<CreateChild<Port, Proxy>>,
     Creations<SettledItem<RoutedCreation<Port, Proxy>, Birth<Proxy>>>,
 >;
-type Findings = MessageProtocol<Port, FixedDiagnostic<Dock, Skiff, ImmediateStartup, Never>>;
-type Roster = FixedSupervisor<
-    Dock,
-    Skiff,
-    ImmediateStartup,
-    Never,
-    EstablishedRecipient<Findings>,
-    Infallible,
->;
-type Journal = MessageProtocol<Port, DynamicLifecycle<u64, Skiff, ImmediateStartup>>;
-type Directory =
-    DynamicSupervisor<u64, Skiff, ImmediateStartup, EstablishedRecipient<Journal>, Infallible>;
+type Findings = MessageProtocol<Port, FixedDiagnostic<Dock, Skiff, Never>>;
+type Roster = FixedSupervisor<Dock, Skiff, Never, EstablishedRecipient<Findings>, Infallible>;
+type Journal = MessageProtocol<Port, DynamicLifecycle<u64, Skiff>>;
+type Directory = DynamicSupervisor<u64, Skiff, EstablishedRecipient<Journal>, Infallible>;
 type Receipts<Reason> = MessageProtocol<
     Port,
-    Result<WorkerChangeReceipt<u64>, WorkerChangeRejection<u64, Skiff, ImmediateStartup, Reason>>,
+    Result<WorkerChangeReceipt<u64>, WorkerChangeRejection<u64, Skiff, Reason>>,
 >;
 
 fn open_roster() -> (Active<Roster>, Vec<(CreationId, CreationKind)>) {
     let begun = roster::new(
-        |dock: &Dock| -> Result<WorkerSubmission<Skiff, ImmediateStartup>, Never> {
-            Ok(WorkerSubmission::immediate(Skiff::carrying(*dock as u64)))
+        |dock: &Dock| -> Result<WorkerSubmission<Skiff>, Never> {
+            Ok(WorkerSubmission::new(Skiff::carrying(*dock as u64)))
         },
         staff(),
         roster::Config {
@@ -4858,8 +4838,8 @@ struct Registry {
     turn: u64,
 }
 
-fn submission(serial: u64) -> WorkerSubmission<Skiff, ImmediateStartup> {
-    WorkerSubmission::immediate(Skiff::carrying(serial))
+fn submission(serial: u64) -> WorkerSubmission<Skiff> {
+    WorkerSubmission::new(Skiff::carrying(serial))
 }
 
 /// Count the replies of one turn by lane: start, replace, stop, query, cancel.

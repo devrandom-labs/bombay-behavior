@@ -22,9 +22,8 @@ use behavior_actors::supervisor::roster::{
     CapabilityResult, FixedCommand, FixedDiagnostic, FixedSupervisor, FixedSupervisorEvent,
     Recovery, RecoveryPolicy, Strategy, UnavailablePhase,
 };
-use behavior_actors::worker::WorkerSource;
 use behavior_actors::worker::{
-    ImmediateStartup, RestartLimit, RestartRelease, WorkerAttempt, WorkerSubmission,
+    RestartLimit, RestartRelease, WorkerAttempt, WorkerSource, WorkerSubmission,
 };
 use behavior_core::{
     ActionItemResult, ChildReport, CreationId, EstablishedActor, EstablishedRecipient,
@@ -39,24 +38,24 @@ const ROLES: [Role; 3] = [Role::Search, Role::Index, Role::Spellcheck];
 
 struct Workshop;
 
-impl WorkerSource<Role, Worker, ImmediateStartup> for Workshop {
+impl WorkerSource<Role, Worker> for Workshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
 
 struct PendingRecovery {
     proxy_id: CreationId,
-    proxy: Active<StableProxy<Worker, ImmediateStartup>>,
+    proxy: Active<StableProxy<Worker>>,
     previous: WorkerAttempt,
     work: ReplacementWork,
 }
 
 enum ReplacementWork {
     AwaitingDelivery {
-        control: ProxyControl<Worker, ImmediateStartup>,
-        receipt: ProxyInputReceipt<Worker, ImmediateStartup>,
+        control: ProxyControl<Worker>,
+        receipt: ProxyInputReceipt<Worker>,
     },
-    AwaitingReport(ProxyOutcome<Worker, ImmediateStartup>),
+    AwaitingReport(ProxyOutcome<Worker>),
     Ready,
 }
 
@@ -127,13 +126,9 @@ fn begin_recovery(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
         >,
@@ -175,7 +170,7 @@ fn begin_recovery(
         ))
         .unwrap_or_else(|_| panic!("the exact preparation start is accepted"));
     assert!(started.creates.is_empty());
-    let preparation = match starting.accept(WorkerSubmission::immediate(Worker::new(successor))) {
+    let preparation = match starting.accept(WorkerSubmission::new(Worker::new(successor))) {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => panic!("one selected role needs one worker submission"),
     };
@@ -197,7 +192,7 @@ fn begin_recovery(
     };
     let (route, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
+        EstablishedActor::<StableProxy<Worker>>::issued(
             stable_proxy::installed_control::InstalledControl::new(WorkerEndpoint),
         ),
     );
@@ -231,13 +226,9 @@ fn assert_capabilities(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
         >,
@@ -298,13 +289,9 @@ fn return_receipt(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
         >,
@@ -333,13 +320,9 @@ fn return_report(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
         >,
@@ -367,13 +350,9 @@ fn return_cross_report(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Workshop>,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
         >,
@@ -429,7 +408,7 @@ fn exercise(inputs: &[u8]) {
     }
     assert_capabilities(&mut supervisor, &recoveries);
 
-    for bytes in inputs.chunks_exact(3) {
+    for bytes in inputs.as_chunks::<3>().0 {
         match RecoveryInput::from_bytes(bytes) {
             RecoveryInput::ReturnReceipt(role) => {
                 let recovery = recoveries

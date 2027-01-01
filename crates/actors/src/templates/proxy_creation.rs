@@ -7,37 +7,34 @@ use behavior::{
 };
 
 use crate::proxy::StableProxy;
-use crate::worker::StartupPlan;
 
-pub(crate) type StableProxyCreationSettlement<Worker, Plan> = SettledItem<
-    RoutedCreation<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
+pub(crate) type StableProxyCreationSettlement<Worker> = SettledItem<
+    RoutedCreation<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ItemSettlement<
-        RoutedCreation<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
-        ChildCreationOutcome<StableProxy<Worker, Plan>, ChildHead>,
+        RoutedCreation<BehaviorAddr<Worker>, StableProxy<Worker>>,
+        ChildCreationOutcome<StableProxy<Worker>, ChildHead>,
         CreationRejection,
         Never,
     >,
 >;
 
-pub(crate) enum StableProxyCreation<Worker, Plan>
+pub(crate) enum StableProxyCreation<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Committed(EstablishedActor<StableProxy<Worker, Plan>>),
-    Rejected(StableProxyCreationSettlement<Worker, Plan>),
+    Committed(EstablishedActor<StableProxy<Worker>>),
+    Rejected(StableProxyCreationSettlement<Worker>),
 }
 
-pub(crate) fn identity<Worker, Plan>(
-    settlement: &StableProxyCreationSettlement<Worker, Plan>,
+pub(crate) fn identity<Worker>(
+    settlement: &StableProxyCreationSettlement<Worker>,
 ) -> (CreationId, CreationKind)
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     match settlement {
         SettledItem::Attempted(ItemSettlement::Accepted(created)) => match created {
@@ -58,14 +55,13 @@ where
     }
 }
 
-pub(crate) fn resolve<Worker, Plan>(
-    settlement: StableProxyCreationSettlement<Worker, Plan>,
-) -> StableProxyCreation<Worker, Plan>
+pub(crate) fn resolve<Worker>(
+    settlement: StableProxyCreationSettlement<Worker>,
+) -> StableProxyCreation<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let (_, kind) = identity(&settlement);
     match kind {

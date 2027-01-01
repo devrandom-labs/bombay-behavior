@@ -137,7 +137,9 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
             |_: &Account| SearchRole::Primary,
             router::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-                recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+                recovery: PoolRecovery::<behavior::Never>::temporary(
+                    PoolFailureReaction::RetireRole,
+                ),
                 backlog: BacklogCapacity::new(0),
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
@@ -168,22 +170,9 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
             .into_requests()
             .pop()
             .unwrap_or_else(|| panic!("created worker awaits initialization"));
-        let initialized = pool
-            .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-            .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-        let startup = initialized
-            .sends
-            .worker_startups
-            .into_requests()
-            .pop()
-            .unwrap_or_else(|| panic!("initialized worker begins startup"));
-        let started = pool
-            .on(startup.started())
-            .unwrap_or_else(|error| panic!("worker startup start failed: {error}"));
-        assert!(started.sends.worker_assignments.is_empty());
         let ready = pool
-            .on(startup.start(Instant::now).await)
-            .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+            .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+            .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
         assert!(ready.sends.worker_assignments.is_empty());
 
         let customer = Recipient::<

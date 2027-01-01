@@ -15,7 +15,6 @@ use behavior_actors::pool::{
     Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, FailOnInterruption,
     JobId, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
-use behavior_actors::worker::ImmediateStartup;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::prop_assert;
@@ -348,18 +347,7 @@ enum DeliveryCustody {
 }
 
 struct PoolWitness {
-    pool: Active<
-        FifoPool<
-            Role,
-            SearchWorker,
-            ImmediateStartup,
-            Never,
-            Infallible,
-            u8,
-            u16,
-            FailOnInterruption,
-        >,
-    >,
+    pool: Active<FifoPool<Role, SearchWorker, Never, Infallible, u8, u16, FailOnInterruption>>,
     worker: CreationId,
     delivery: DeliveryCustody,
     issued_jobs: Vec<JobId>,
@@ -524,7 +512,6 @@ impl PoolWitness {
         prop_assert!(acted.creates.is_empty());
         prop_assert!(acted.sends.worker_observations.is_empty());
         prop_assert!(acted.sends.worker_initializations.is_empty());
-        prop_assert!(acted.sends.worker_startups.is_empty());
         prop_assert!(acted.sends.worker_preparations.is_empty());
         prop_assert!(acted.sends.restart_schedules.is_empty());
         prop_assert!(acted.sends.worker_shutdowns.is_empty());

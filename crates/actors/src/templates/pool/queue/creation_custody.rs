@@ -9,7 +9,7 @@ use crate::pool::{
     PoolRecovery, SubmissionId,
 };
 use crate::worker::{
-    OrderedRoles, StartupLimit, StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome,
+    OrderedRoles, StartupLimit, WorkerCreationRejection, WorkerInitializationOutcome,
     WorkerSubmission,
 };
 use crate::{Activate as _, ChildStopped, Exit, StopOnShutdown};
@@ -57,7 +57,15 @@ impl EndpointAddress for RuntimeAddr {
     }
 }
 #[derive(Debug)]
-struct SearchWorker;
+struct SearchWorker {
+    definition: Box<u8>,
+    retired: Arc<AtomicUsize>,
+}
+impl Drop for SearchWorker {
+    fn drop(&mut self) {
+        self.retired.fetch_add(1, Ordering::SeqCst);
+    }
+}
 impl Protocol for SearchWorker {
     type Addr = RuntimeAddr;
     type Msg = Assignment<u8>;
@@ -76,25 +84,8 @@ impl Behavior for SearchWorker {
     type Error = Never;
     type Birth = NoBirths;
     fn transition(&mut self, _: ActiveTurn, assignment: Self::Event) -> BehaviorActed<Self> {
-        let result = u16::from(*assignment.message.payload());
+        let result = u16::from(*assignment.message.payload()) + u16::from(*self.definition);
         Ok(Actions::cont().with_send(assignment.message.complete(result)))
-    }
-}
-#[derive(Debug)]
-struct Hydrate {
-    value: Box<u8>,
-    retired: Arc<AtomicUsize>,
-}
-impl Drop for Hydrate {
-    fn drop(&mut self) {
-        self.retired.fetch_add(1, Ordering::SeqCst);
-    }
-}
-impl StartupPlan for Hydrate {
-    type Ready = u8;
-    type Rejection = Never;
-    fn start(self) -> impl core::future::Future<Output = Result<u8, Never>> + Send {
-        async move { Ok(*self.value + 1) }
     }
 }
 fn unavailable<C>(id: CreationId, kind: CreationKind) -> CreationsSettled<RuntimeAddr, C>
@@ -114,37 +105,29 @@ enum Role {
     Search,
     Index,
 }
-#[tokio::test]
-async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_stop() {
+#[test]
+fn fifo_unavailable_diagnostic_preserves_exact_receipt_and_prior_stop() {
     for reaction in [
         PoolFailureReaction::RetireRole,
         PoolFailureReaction::StopPool,
     ] {
         let retired = Arc::new(AtomicUsize::new(0));
-        let plans = retired.clone();
-        let original_plan = Arc::new(AtomicUsize::new(0));
-        let issued_plan = original_plan.clone();
+        let workers = retired.clone();
         let declared = queue::new(
             move |role: &Role| {
-                let value = Box::new(match role {
+                let definition = Box::new(match role {
                     Role::Search => 1,
                     Role::Index => 2,
                 });
-                if *role == Role::Search {
-                    issued_plan.store((&*value as *const u8) as usize, Ordering::SeqCst);
-                }
-                Ok::<_, Never>(WorkerSubmission::with_startup(
-                    SearchWorker,
-                    Hydrate {
-                        value,
-                        retired: plans.clone(),
-                    },
-                ))
+                Ok::<_, Never>(WorkerSubmission::new(SearchWorker {
+                    definition,
+                    retired: workers.clone(),
+                }))
             },
             OrderedRoles::new(Role::Search, [Role::Index]).unwrap(),
             queue::Config {
                 startup: StartupLimit::new(2).unwrap(),
-                recovery: PoolRecovery::temporary(reaction),
+                recovery: PoolRecovery::<Never>::temporary(reaction),
                 backlog: BacklogCapacity::new(4),
                 dwell: None,
                 interruption: FailOnInterruption,
@@ -161,6 +144,7 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
         let (id, _, kind) = failed.into_parts();
         let sibling = creations.next().unwrap();
         let (sibling_id, _, sibling_kind) = sibling.into_parts();
+        assert_eq!(retired.load(Ordering::SeqCst), 2);
         let committed = pool
             .on(CreationsSettled::new(CreationSettlement::Settled(
                 [SettledItem::Attempted(ItemSettlement::Accepted(
@@ -184,31 +168,19 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
             .into_requests()
             .pop()
             .unwrap();
-        let activating = pool
-            .on(init.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        let ready = pool
+            .on(init.resolve(WorkerInitializationOutcome::Ready))
             .unwrap();
-        let startup = activating
-            .sends
-            .worker_startups
-            .into_requests()
-            .pop()
-            .unwrap();
-        let started = pool.on(startup.started()).unwrap();
-        let ready = pool.on(startup.start(Instant::now).await).unwrap();
-        for actions in [started, ready] {
-            assert!(actions.creates.is_empty());
-            assert!(matches!(actions.become_, Step::Continue));
-            assert!(actions.sends.worker_observations.is_empty());
-            assert!(actions.sends.worker_initializations.is_empty());
-            assert!(actions.sends.worker_startups.is_empty());
-            assert!(actions.sends.customer_outcomes.as_slice().is_empty());
-            assert!(actions.sends.worker_assignments.is_empty());
-            assert!(actions.sends.worker_preparations.is_empty());
-            assert!(actions.sends.restart_schedules.is_empty());
-            assert!(actions.sends.worker_shutdowns.is_empty());
-            assert!(actions.sends.diagnostics.is_empty());
-        }
-        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert!(ready.creates.is_empty());
+        assert!(matches!(ready.become_, Step::Continue));
+        assert!(ready.sends.worker_observations.is_empty());
+        assert!(ready.sends.worker_initializations.is_empty());
+        assert!(ready.sends.customer_outcomes.as_slice().is_empty());
+        assert!(ready.sends.worker_assignments.is_empty());
+        assert!(ready.sends.worker_preparations.is_empty());
+        assert!(ready.sends.restart_schedules.is_empty());
+        assert!(ready.sends.worker_shutdowns.is_empty());
+        assert!(ready.sends.diagnostics.is_empty());
         let mut foreign_ids = CreationSequence::new();
         let _ = foreign_ids.issue().unwrap();
         let _ = foreign_ids.issue().unwrap();
@@ -235,7 +207,6 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
         assert!(
             matches!(row,SettledItem::Attempted(ItemSettlement::Accepted(ChildCreationOutcome::Unavailable{id,kind:returned_kind})) if id==foreign && returned_kind==kind)
         );
-        assert_eq!(retired.load(Ordering::SeqCst), 1);
         let at = Instant::now();
         let waiting = pool
             .on(ChildStopped::new(id, Ok(Exit::Normal), at))
@@ -247,8 +218,6 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
         assert!(returned.creates.is_empty());
         assert!(returned.sends.worker_preparations.is_empty());
         assert!(returned.sends.restart_schedules.is_empty());
-        assert!(returned.sends.worker_startups.is_empty());
-        assert_eq!(retired.load(Ordering::SeqCst), 1);
         let diagnostic = match returned.sends.diagnostics.into_requests().pop().unwrap() {
             DiagnosticAction::Terminal { diagnostic } => diagnostic,
             DiagnosticAction::Deliver { .. } => panic!("terminal policy retains diagnostic"),
@@ -261,23 +230,17 @@ async fn fifo_unavailable_diagnostic_preserves_exact_receipt_startup_and_prior_s
                         id: returned_id,
                         kind: returned_kind,
                     },
-                startup,
                 stopped: Some(stopped),
                 role,
             } => {
                 assert_eq!(*returned_id, id);
                 assert_eq!(*returned_kind, kind);
-                assert_eq!(*startup.value, 1);
-                assert_eq!(
-                    (&*startup.value as *const u8) as usize,
-                    original_plan.load(Ordering::SeqCst)
-                );
                 assert_eq!(role.role(), &Role::Search);
                 assert_eq!(stopped.child, id);
                 assert_eq!(stopped.outcome, Ok(Exit::Normal));
                 assert_eq!(stopped.at, at);
             }
-            _ => panic!("exact unavailable receipt, startup and prior stop remain together"),
+            _ => panic!("exact unavailable receipt and prior stop remain together"),
         }
         drop(diagnostic);
         assert_eq!(retired.load(Ordering::SeqCst), 2);

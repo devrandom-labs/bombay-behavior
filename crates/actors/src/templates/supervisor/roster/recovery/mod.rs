@@ -70,17 +70,16 @@ pub(super) enum WorkerSourceCustody<Source, PreparationReturn> {
 }
 
 /// Exact source result retained after supervisor shutdown has closed recovery.
-pub(super) enum WorkerPreparationRetirement<Source, Role, Worker, Plan>
+pub(super) enum WorkerPreparationRetirement<Source, Role, Worker>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Role: Send + Sync,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     EstablishedRecipient<Worker::Protocol>: Send,
 {
-    Start(ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>),
-    Returned(super::WorkerPreparation<Source, Role, Worker, Plan>),
+    Start(ActionItemResult<RosterPreparation<Source, Role, Worker>>),
+    Returned(super::WorkerPreparation<Source, Role, Worker>),
 }
 
 struct AutomaticRecovery<Source, PreparationReturn> {
@@ -122,70 +121,61 @@ pub(super) struct AwaitingWorkerSource {
     correlations: RecoveryCorrelations,
 }
 
-pub(super) enum PreparationAcceptance<Role, Worker, Plan, Source>
+pub(super) enum PreparationAcceptance<Role, Worker, Source>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Prepared {
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
         position: usize,
-        prepared: PreparedRecovery<Role, Worker, Plan>,
+        prepared: PreparedRecovery<Role, Worker>,
         source: Source,
     },
-    Failed(FailedPreparation<Role, Worker, Plan, Source>),
+    Failed(FailedPreparation<Role, Worker, Source>),
 }
 
-pub(super) enum InitialPreparation<Role, Worker, Plan, Source>
+pub(super) enum InitialPreparation<Role, Worker, Source>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Prepared {
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
-        prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
+        prepared: Vec<PreparedWorker<RoleName<Role>, Worker>>,
         source: Source,
     },
-    Failed(FailedPreparation<Role, Worker, Plan, Source>),
+    Failed(FailedPreparation<Role, Worker, Source>),
 }
 
-pub(super) struct FailedPreparation<Role, Worker, Plan, Source>
+pub(super) struct FailedPreparation<Role, Worker, Source>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
+    owners: Vec<RosterOwner<Role, Worker>>,
     /// The stopped worker behind a recovery. Initial preparation has none, and
     /// neither has a recovery whose triggering proxy already stopped.
-    trigger: Option<StoppedMember<Role, Worker, Plan>>,
+    trigger: Option<StoppedMember<Role, Worker>>,
     source: Source,
-    diagnostic: WorkerPreparationFailure<
-        Role,
-        Worker,
-        Plan,
-        Source::WorkerRejection,
-        Source::SourceRejection,
-    >,
+    diagnostic:
+        WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
 }
 
-pub(super) struct UnrecoveredMember<Role, Worker, Plan>
+pub(super) struct UnrecoveredMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    proxy: ProxyStoppingMember<Role, Worker, Plan>,
-    ownership: FixedProxyOwnership<Worker, Plan>,
+    proxy: ProxyStoppingMember<Role, Worker>,
+    ownership: FixedProxyOwnership<Worker>,
 }
 
 impl<Source, PreparationReturn> From<Recovery<Source>>
@@ -359,7 +349,6 @@ mod tests {
     use std::collections::VecDeque;
 
     use crate::templates::pool::worker::startup_pool_correlation::StartupWorker;
-    use crate::worker::ImmediateStartup;
 
     use crate::templates::roster::RoleName;
 
@@ -373,13 +362,12 @@ mod tests {
 
     #[test]
     fn an_admitted_recovery_retires_with_its_last_participant() {
-        let mut recovery =
-            RecoveryRosterOwner::<&str, StartupWorker, ImmediateStartup>::Admitted(RecoveryBatch {
-                ticket: RecoveryTicket(NonZeroU64::MIN),
-                trigger: RoleName::new("gateway"),
-                release: RestartReleaseState::Ready,
-                members: VecDeque::new(),
-            });
+        let mut recovery = RecoveryRosterOwner::<&str, StartupWorker>::Admitted(RecoveryBatch {
+            ticket: RecoveryTicket(NonZeroU64::MIN),
+            trigger: RoleName::new("gateway"),
+            release: RestartReleaseState::Ready,
+            members: VecDeque::new(),
+        });
         let mut returned = Vec::new();
         let retained = recovery.return_failed_startups(&mut returned);
         assert!(!retained);
@@ -422,13 +410,12 @@ mod tests {
 
     const _: () = {
         #[expect(dead_code, reason = "compile-only exhaustive ownership contract")]
-        fn recovery_ownership_is_current<Role, Worker, Plan>(
-            owner: super::RecoveryRosterOwner<Role, Worker, Plan>,
+        fn recovery_ownership_is_current<Role, Worker>(
+            owner: super::RecoveryRosterOwner<Role, Worker>,
         ) where
             Worker: behavior::Behavior,
-            Plan: crate::StartupPlan,
             behavior::BehaviorAddr<Worker>: behavior::EndpointAddress,
-            crate::StableProxy<Worker, Plan>: behavior::Behavior<Protocol = Worker::Protocol>,
+            crate::StableProxy<Worker>: behavior::Behavior<Protocol = Worker::Protocol>,
         {
             match owner {
                 super::RecoveryRosterOwner::Preparing(_)
@@ -438,25 +425,24 @@ mod tests {
     };
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn accept_preparation_start<Source>(
         self,
-        input: ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+        input: ActionItemResult<RosterPreparation<Source, Role, Worker>>,
     ) -> Result<
-        ControlFlow<FailedPreparation<Role, Worker, Plan, Source>, Self>,
+        ControlFlow<FailedPreparation<Role, Worker, Source>, Self>,
         (
             Self,
-            ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+            ActionItemResult<RosterPreparation<Source, Role, Worker>>,
         ),
     >
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Role: Send + Sync,
         EstablishedRecipient<Worker::Protocol>: Send,
     {
@@ -571,13 +557,13 @@ where
 
     pub(super) fn accept_preparation_return<Source>(
         self,
-        returned: super::WorkerPreparation<Source, Role, Worker, Plan>,
+        returned: super::WorkerPreparation<Source, Role, Worker>,
     ) -> Result<
-        PreparationAcceptance<Role, Worker, Plan, Source>,
-        (Self, super::WorkerPreparation<Source, Role, Worker, Plan>),
+        PreparationAcceptance<Role, Worker, Source>,
+        (Self, super::WorkerPreparation<Source, Role, Worker>),
     >
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Role: Send + Sync,
     {
         let Self::Operating(mut owners) = self else {
@@ -636,16 +622,15 @@ where
 }
 
 /// Join the first complete source return with its dormant roster.
-pub(super) fn accept_initial_preparation<Source, Role, Worker, Plan>(
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
-    returned: super::WorkerPreparation<Source, Role, Worker, Plan>,
-) -> InitialPreparation<Role, Worker, Plan, Source>
+pub(super) fn accept_initial_preparation<Source, Role, Worker>(
+    owners: Vec<RosterOwner<Role, Worker>>,
+    returned: super::WorkerPreparation<Source, Role, Worker>,
+) -> InitialPreparation<Role, Worker, Source>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let (source, diagnostic) = match returned.into_parts().1 {
         WorkerPreparationOutcome::Prepared { source, members } => {
@@ -701,19 +686,18 @@ fn selected_roles<Role>(
     remaining
 }
 
-impl<Role, Worker, Plan, Source> FailedPreparation<Role, Worker, Plan, Source>
+impl<Role, Worker, Source> FailedPreparation<Role, Worker, Source>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn unstarted(
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
         trigger_role: Option<RoleName<Role>>,
-        trigger: Option<StoppedMember<Role, Worker, Plan>>,
-        request: RosterPreparation<Source, Role, Worker, Plan>,
+        trigger: Option<StoppedMember<Role, Worker>>,
+        request: RosterPreparation<Source, Role, Worker>,
         fault: Option<InterpreterFault>,
     ) -> Self {
         let (source, first, remaining) = request.into_parts();
@@ -733,15 +717,9 @@ where
     fn into_owners(
         self,
     ) -> (
-        Vec<RosterOwner<Role, Worker, Plan>>,
+        Vec<RosterOwner<Role, Worker>>,
         Source,
-        WorkerPreparationFailure<
-            Role,
-            Worker,
-            Plan,
-            Source::WorkerRejection,
-            Source::SourceRejection,
-        >,
+        WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
     ) {
         let Self {
             mut owners,
@@ -756,15 +734,9 @@ where
     pub(super) fn terminate(
         self,
     ) -> (
-        FixedRoster<Role, Worker, Plan>,
+        FixedRoster<Role, Worker>,
         Source,
-        WorkerPreparationFailure<
-            Role,
-            Worker,
-            Plan,
-            Source::WorkerRejection,
-            Source::SourceRejection,
-        >,
+        WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
     ) {
         let (owners, source, diagnostic) = self.into_owners();
         (
@@ -781,16 +753,10 @@ where
         self,
         actor_drain: super::ActorDrainPolicy,
     ) -> (
-        FixedShutdown<Role, Worker, Plan>,
+        FixedShutdown<Role, Worker>,
         Source,
-        WorkerPreparationFailure<
-            Role,
-            Worker,
-            Plan,
-            Source::WorkerRejection,
-            Source::SourceRejection,
-        >,
-        Vec<ProxyOperation<behavior::Here, Worker, Plan>>,
+        WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
+        Vec<ProxyOperation<behavior::Here, Worker>>,
         Option<ScheduleAfter>,
     ) {
         let (owners, source, diagnostic) = self.into_owners();
@@ -810,16 +776,10 @@ where
     pub(super) fn retire_member(
         self,
     ) -> (
-        FixedRoster<Role, Worker, Plan>,
+        FixedRoster<Role, Worker>,
         Source,
-        WorkerPreparationFailure<
-            Role,
-            Worker,
-            Plan,
-            Source::WorkerRejection,
-            Source::SourceRejection,
-        >,
-        Vec<ProxyOperation<behavior::Here, Worker, Plan>>,
+        WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
+        Vec<ProxyOperation<behavior::Here, Worker>>,
     ) {
         let Self {
             mut owners,
@@ -844,12 +804,11 @@ where
     }
 }
 
-impl<Role, Worker, Plan> UnrecoveredMember<Role, Worker, Plan>
+impl<Role, Worker> UnrecoveredMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn role(&self) -> &Role {
         self.proxy.role()
@@ -864,14 +823,13 @@ where
     }
 
     fn begin(
-        member: StoppedMember<Role, Worker, Plan>,
-    ) -> (Self, ProxyOperation<behavior::Here, Worker, Plan>) {
+        member: StoppedMember<Role, Worker>,
+    ) -> (Self, ProxyOperation<behavior::Here, Worker>) {
         let StoppedMember {
             role,
             creation,
             proxy,
             worker,
-            readiness,
             stopped,
         } = member;
         let (proxy, operation) = ProxyStoppingMember::begin(role, creation, proxy);
@@ -880,7 +838,6 @@ where
                 proxy,
                 ownership: FixedProxyOwnership::WorkerStopped {
                     worker,
-                    readiness,
                     stopped: Some(stopped),
                     prepared: None,
                 },
@@ -892,21 +849,18 @@ where
     pub(super) fn begin_replacement_failure(
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
         worker: WorkerAttempt,
-        readiness: Plan::Ready,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-    ) -> (Self, ProxyOperation<behavior::Here, Worker, Plan>) {
+    ) -> (Self, ProxyOperation<behavior::Here, Worker>) {
         let ownership = match stopped {
             Some(stopped) => FixedProxyOwnership::WorkerStopped {
                 worker,
-                readiness,
                 stopped: Some(stopped),
                 prepared: None,
             },
             None => FixedProxyOwnership::Ready {
                 worker,
-                readiness,
                 prepared: None,
             },
         };
@@ -917,8 +871,8 @@ where
     pub(super) fn begin_after_worker_stop_transfer(
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-    ) -> (Self, ProxyOperation<behavior::Here, Worker, Plan>) {
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
+    ) -> (Self, ProxyOperation<behavior::Here, Worker>) {
         let (proxy, operation) = ProxyStoppingMember::begin(role, creation, proxy);
         (
             Self {
@@ -931,10 +885,10 @@ where
 
     pub(super) fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
-        ControlFlow<RetiredProxyMember<Role, Worker, Plan>, Self>,
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+        ControlFlow<RetiredProxyMember<Role, Worker>, Self>,
+        (Self, ProxyInputResult<behavior::Here, Worker>),
     > {
         let Self { proxy, ownership } = self;
         match proxy.accept_operation(settlement) {
@@ -953,7 +907,7 @@ where
         self,
         stopped_proxy: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Result<
-        ControlFlow<RetiredProxyMember<Role, Worker, Plan>, Self>,
+        ControlFlow<RetiredProxyMember<Role, Worker>, Self>,
         (Self, ChildStopped<BehaviorAddr<Worker>>),
     > {
         let Self { proxy, ownership } = self;
@@ -969,7 +923,7 @@ where
         }
     }
 
-    pub(super) fn into_shutdown(self) -> FixedShutdownMember<Role, Worker, Plan> {
+    pub(super) fn into_shutdown(self) -> FixedShutdownMember<Role, Worker> {
         FixedShutdownMember::Proxy {
             proxy: ControlFlow::Continue(self.proxy),
             ownership: self.ownership,
@@ -977,24 +931,22 @@ where
     }
 }
 
-impl<Role, Worker, Plan> EmptyMember<Role, Worker, Plan>
+impl<Role, Worker> EmptyMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn into_custody(
         self,
-        prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
-    ) -> ProxyCustody<Role, Worker, Plan> {
+        prepared: Option<crate::WorkerSubmission<Worker>>,
+    ) -> ProxyCustody<Role, Worker> {
         ProxyCustody {
             role: self.role,
             creation: self.creation,
             proxy: self.proxy,
             ownership: FixedProxyOwnership::WorkerStopped {
                 worker: self.worker,
-                readiness: self.readiness,
                 stopped: self.stopped,
                 prepared,
             },
@@ -1035,7 +987,7 @@ impl<Source> RecoveryPreparation<Source> {
         }
     }
 
-    pub(super) fn begin<Role, Worker, Plan, PreparationReturn>(
+    pub(super) fn begin<Role, Worker, PreparationReturn>(
         self,
         first: RoleName<Role>,
         remaining: Vec<RoleName<Role>>,
@@ -1043,12 +995,11 @@ impl<Source> RecoveryPreparation<Source> {
     ) -> (
         SupervisorRecovery<Source, PreparationReturn>,
         PreparationTicket,
-        RosterPreparation<Source, Role, Worker, Plan>,
+        RosterPreparation<Source, Role, Worker>,
     )
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Worker: Behavior + Send,
-        Plan: super::StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
     {
         let (expected, request) =
@@ -1068,42 +1019,39 @@ impl<Source> RecoveryPreparation<Source> {
     }
 }
 
-pub(super) enum RecoveryParticipant<Role, Worker, Plan>
+pub(super) enum RecoveryParticipant<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Stopped(StoppedMember<Role, Worker, Plan>),
+    Stopped(StoppedMember<Role, Worker>),
     Initial {
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        pending: PendingProxyInput<Worker, Plan>,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
+        pending: PendingProxyInput<Worker>,
     },
-    Online(OnlineMember<Role, Worker, Plan>),
+    Online(OnlineMember<Role, Worker>),
 }
 
-pub(super) struct PreparedParticipant<Role, Worker, Plan>
+pub(super) struct PreparedParticipant<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(super) member: RecoveryParticipant<Role, Worker, Plan>,
-    pub(super) submission: crate::WorkerSubmission<Worker, Plan>,
+    pub(super) member: RecoveryParticipant<Role, Worker>,
+    pub(super) submission: crate::WorkerSubmission<Worker>,
 }
 
-impl<Role, Worker, Plan> RecoveryParticipant<Role, Worker, Plan>
+impl<Role, Worker> RecoveryParticipant<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn proxy(&self) -> LiveProxy<'_, Role, Worker, Plan> {
+    fn proxy(&self) -> LiveProxy<'_, Role, Worker> {
         match self {
             Self::Stopped(member) => (&member.role, &member.proxy),
             Self::Initial { role, proxy, .. } => (role, proxy),
@@ -1129,14 +1077,15 @@ where
     }
 
     pub(super) fn select(
-        owner: RosterOwner<Role, Worker, Plan>,
-    ) -> Result<Self, RosterOwner<Role, Worker, Plan>> {
+        owner: RosterOwner<Role, Worker>,
+    ) -> Result<Self, RosterOwner<Role, Worker>> {
         match owner {
             RosterOwner::Starting(ProxyStartingMember::Initial {
                 role,
                 creation,
                 proxy,
                 pending,
+                prepared: None,
             }) if !pending.rejected() => Ok(Self::Initial {
                 role,
                 creation,
@@ -1168,8 +1117,8 @@ where
     /// Record the exact stop of a peer that was online when it was selected.
     fn accept_worker_stop(
         self,
-        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
-    ) -> Result<Self, (Self, ChildReport<crate::ProxyOutcome<Worker, Plan>>)> {
+        report: ChildReport<crate::ProxyOutcome<Worker>>,
+    ) -> Result<Self, (Self, ChildReport<crate::ProxyOutcome<Worker>>)> {
         match (self, report.report) {
             (
                 Self::Online(OnlineMember {
@@ -1177,7 +1126,6 @@ where
                     creation,
                     proxy,
                     worker,
-                    readiness,
                 }),
                 crate::ProxyOutcome::WorkerStopped {
                     worker: reported,
@@ -1189,7 +1137,6 @@ where
                     creation,
                     proxy,
                     worker,
-                    readiness,
                     stopped,
                 }))
             }
@@ -1215,20 +1162,18 @@ where
             return self;
         };
         match pending.take_readiness() {
-            Some((worker, readiness, Some(stopped))) => Self::Stopped(StoppedMember {
+            Some((worker, Some(stopped))) => Self::Stopped(StoppedMember {
                 role,
                 creation,
                 proxy,
                 worker,
-                readiness,
                 stopped,
             }),
-            Some((worker, readiness, None)) => Self::Online(OnlineMember {
+            Some((worker, None)) => Self::Online(OnlineMember {
                 role,
                 creation,
                 proxy,
                 worker,
-                readiness,
             }),
             None => Self::Initial {
                 role,
@@ -1241,8 +1186,8 @@ where
 
     pub(super) fn into_custody(
         self,
-        prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
-    ) -> ProxyCustody<Role, Worker, Plan> {
+        prepared: Option<crate::WorkerSubmission<Worker>>,
+    ) -> ProxyCustody<Role, Worker> {
         match self {
             Self::Stopped(member) => member.retain_stop().into_custody(prepared),
             Self::Initial {
@@ -1261,7 +1206,14 @@ where
     }
 
     /// Return the participant to the roster; a stopped one recovers later.
-    pub(super) fn release(self) -> RosterOwner<Role, Worker, Plan> {
+    pub(super) fn release(self) -> RosterOwner<Role, Worker> {
+        self.release_with_prepared(None)
+    }
+
+    pub(super) fn release_with_prepared(
+        self,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
+    ) -> RosterOwner<Role, Worker> {
         match self {
             Self::Stopped(member) => RosterOwner::AwaitingRecovery(member),
             Self::Initial {
@@ -1274,15 +1226,20 @@ where
                 creation,
                 proxy,
                 pending,
+                prepared,
             }),
             Self::Online(member) => RosterOwner::Online(member),
         }
     }
 
+    const fn initial_failed(&self) -> bool {
+        matches!(self, Self::Initial { pending, .. } if pending.failed())
+    }
+
     fn prepared(
         self,
-        submission: crate::WorkerSubmission<Worker, Plan>,
-    ) -> PreparedParticipant<Role, Worker, Plan> {
+        submission: crate::WorkerSubmission<Worker>,
+    ) -> PreparedParticipant<Role, Worker> {
         PreparedParticipant {
             member: self,
             submission,
@@ -1290,55 +1247,51 @@ where
     }
 }
 
-pub(super) struct PreparingRecovery<Role, Worker, Plan>
+pub(super) struct PreparingRecovery<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     expected: WorkerPreparationExpectation,
-    before_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,
+    before_trigger: Vec<RecoveryParticipant<Role, Worker>>,
     trigger_role: RoleName<Role>,
     /// Absent once the triggering role lost its proxy.
-    trigger: Option<StoppedMember<Role, Worker, Plan>>,
-    after_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,
+    trigger: Option<StoppedMember<Role, Worker>>,
+    after_trigger: Vec<RecoveryParticipant<Role, Worker>>,
 }
 
-pub(super) struct PreparedRecovery<Role, Worker, Plan>
+pub(super) struct PreparedRecovery<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    before_trigger: Vec<PreparedParticipant<Role, Worker, Plan>>,
-    trigger: StoppedMember<Role, Worker, Plan>,
-    trigger_submission: crate::WorkerSubmission<Worker, Plan>,
-    after_trigger: Vec<PreparedParticipant<Role, Worker, Plan>>,
+    before_trigger: Vec<PreparedParticipant<Role, Worker>>,
+    trigger: StoppedMember<Role, Worker>,
+    trigger_submission: crate::WorkerSubmission<Worker>,
+    after_trigger: Vec<PreparedParticipant<Role, Worker>>,
 }
 
-pub(super) struct RecoveryFailure<Role, Worker, Plan>
+pub(super) struct RecoveryFailure<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
-    replacements: UnissuedReplacements<Role, Worker, Plan>,
+    owners: Vec<RosterOwner<Role, Worker>>,
+    replacements: UnissuedReplacements<Role, Worker>,
 }
 
-pub(super) struct UnissuedReplacements<Role, Worker, Plan>
+pub(super) struct UnissuedReplacements<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(super) peers: Vec<PreparedParticipant<Role, Worker, Plan>>,
+    pub(super) peers: Vec<PreparedParticipant<Role, Worker>>,
     /// Absent when the triggering role already lost its proxy.
-    pub(super) trigger: Option<ProxyCustody<Role, Worker, Plan>>,
+    pub(super) trigger: Option<ProxyCustody<Role, Worker>>,
 }
 
 pub(super) enum RestartReleaseState {
@@ -1347,205 +1300,189 @@ pub(super) enum RestartReleaseState {
     Waiting { timer: ScheduleKey },
 }
 
-pub(super) enum RecoveryMember<Role, Worker, Plan>
+pub(super) enum RecoveryMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Waiting {
-        member: RecoveryParticipant<Role, Worker, Plan>,
-        submission: crate::WorkerSubmission<Worker, Plan>,
+        member: RecoveryParticipant<Role, Worker>,
+        submission: crate::WorkerSubmission<Worker>,
     },
     Replacing {
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        replacement: WorkerReplacement<Worker, Plan>,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
+        replacement: WorkerReplacement<Worker>,
     },
 }
 
-pub(super) struct WorkerReplacement<Worker, Plan>
+pub(super) struct WorkerReplacement<Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) previous: WorkerAttempt,
-    pub(super) readiness: Plan::Ready,
     pub(super) stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-    pub(super) response: ReplacementResponse<Worker, Plan>,
+    pub(super) response: ReplacementResponse<Worker>,
 }
 
-pub(super) enum ReplacementResponse<Worker, Plan>
+pub(super) enum ReplacementResponse<Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     InputPending(crate::templates::proxy::ProxyOperationWitness),
     EarlyOutcome {
         witness: crate::templates::proxy::ProxyOperationWitness,
-        outcome: ReplacementOutcome<Worker, Plan>,
+        outcome: ReplacementOutcome<Worker>,
     },
     OutcomePending(ProxyOperationId),
-    OutcomeReturned(ReplacementOutcome<Worker, Plan>),
+    OutcomeReturned(ReplacementOutcome<Worker>),
     InputRejected {
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
         reason: ChildInputReason,
     },
 }
 
-pub(super) enum ReplacementCompletion<Role, Worker, Plan>
+pub(super) enum ReplacementCompletion<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Restarted {
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        previous_readiness: Plan::Ready,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
         worker: WorkerAttempt,
-        readiness: Plan::Ready,
         recovery: RecoveryTicket,
     },
     InputRejected {
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
         previous: WorkerAttempt,
-        previous_readiness: Plan::Ready,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
         reason: ChildInputReason,
         recovery: RecoveryTicket,
     },
     ProxyFailed {
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
         previous: WorkerAttempt,
-        previous_readiness: Plan::Ready,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
-        outcome: ReplacementOutcome<Worker, Plan>,
+        outcome: ReplacementOutcome<Worker>,
         recovery: RecoveryTicket,
     },
 }
 
-pub(super) struct RecoveryBatch<Role, Worker, Plan>
+pub(super) struct RecoveryBatch<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) ticket: RecoveryTicket,
     pub(super) trigger: RoleName<Role>,
     pub(super) release: RestartReleaseState,
-    pub(super) members: VecDeque<RecoveryMember<Role, Worker, Plan>>,
+    pub(super) members: VecDeque<RecoveryMember<Role, Worker>>,
 }
 
-enum RecoveryScheduleAdmission<Role, Worker, Plan>
+enum RecoveryScheduleAdmission<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Waiting(RecoveryBatch<Role, Worker, Plan>),
+    Waiting(RecoveryBatch<Role, Worker>),
     Rejected {
         trigger: RoleName<Role>,
-        replacements: UnissuedReplacements<Role, Worker, Plan>,
+        replacements: UnissuedReplacements<Role, Worker>,
         request: ScheduleAfter,
         reason: ScheduleAfterRejection,
     },
     Unrelated {
-        recovery: RecoveryBatch<Role, Worker, Plan>,
+        recovery: RecoveryBatch<Role, Worker>,
         input: ActionItemResult<ScheduleAfter>,
     },
 }
 
-pub(super) enum RestartScheduleAdmission<Role, Worker, Plan>
+pub(super) enum RestartScheduleAdmission<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Waiting(FixedRoster<Role, Worker, Plan>),
-    Rejected(RejectedRestartSchedule<Role, Worker, Plan>),
+    Waiting(FixedRoster<Role, Worker>),
+    Rejected(RejectedRestartSchedule<Role, Worker>),
     Unrelated {
-        roster: FixedRoster<Role, Worker, Plan>,
+        roster: FixedRoster<Role, Worker>,
         input: ActionItemResult<ScheduleAfter>,
     },
 }
 
-pub(super) struct RejectedRestartSchedule<Role, Worker, Plan>
+pub(super) struct RejectedRestartSchedule<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    failed: RecoveryFailure<Role, Worker, Plan>,
+    failed: RecoveryFailure<Role, Worker>,
     trigger: RoleName<Role>,
     request: ScheduleAfter,
     reason: ScheduleAfterRejection,
 }
 
-pub(super) enum PreparedRecoveryDecision<Role, Worker, Plan, Source, PreparationReturn>
+pub(super) enum PreparedRecoveryDecision<Role, Worker, Source, PreparationReturn>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Admitted {
-        roster: FixedRoster<Role, Worker, Plan>,
+        roster: FixedRoster<Role, Worker>,
         recovery: SupervisorRecovery<Source, PreparationReturn>,
         schedule: Option<ScheduleAfter>,
     },
     Denied {
-        failed: RecoveryFailure<Role, Worker, Plan>,
+        failed: RecoveryFailure<Role, Worker>,
         recovery: SupervisorRecovery<Source, PreparationReturn>,
         diagnostic: RecoveryDenied<Role, Worker>,
     },
 }
 
-pub(super) enum RecoveryRosterOwner<Role, Worker, Plan>
+pub(super) enum RecoveryRosterOwner<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Preparing(PreparingRecovery<Role, Worker, Plan>),
-    Admitted(RecoveryBatch<Role, Worker, Plan>),
+    Preparing(PreparingRecovery<Role, Worker>),
+    Admitted(RecoveryBatch<Role, Worker>),
 }
 
-impl<Role, Worker, Plan> PreparedParticipant<Role, Worker, Plan>
+impl<Role, Worker> PreparedParticipant<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn admit(self) -> RecoveryMember<Role, Worker, Plan> {
+    fn admit(self) -> RecoveryMember<Role, Worker> {
         RecoveryMember::Waiting {
             member: self.member,
             submission: self.submission,
         }
     }
 
-    fn cancel(self) -> RosterOwner<Role, Worker, Plan> {
+    fn cancel(self) -> RosterOwner<Role, Worker> {
         let Self {
             member,
             submission: _,
@@ -1554,14 +1491,13 @@ where
     }
 }
 
-impl<Role, Worker, Plan> RecoveryFailure<Role, Worker, Plan>
+impl<Role, Worker> RecoveryFailure<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(super) fn terminate(self) -> FixedRoster<Role, Worker, Plan> {
+    pub(super) fn terminate(self) -> FixedRoster<Role, Worker> {
         FixedRoster::Terminating {
             owners: self.owners,
             unissued: Some(self.replacements),
@@ -1572,8 +1508,8 @@ where
         self,
         actor_drain: super::ActorDrainPolicy,
     ) -> (
-        FixedShutdown<Role, Worker, Plan>,
-        Vec<ProxyOperation<behavior::Here, Worker, Plan>>,
+        FixedShutdown<Role, Worker>,
+        Vec<ProxyOperation<behavior::Here, Worker>>,
         Option<ScheduleAfter>,
     ) {
         let Self {
@@ -1595,8 +1531,8 @@ where
     pub(super) fn retire_member(
         self,
     ) -> (
-        FixedRoster<Role, Worker, Plan>,
-        Option<ProxyOperation<behavior::Here, Worker, Plan>>,
+        FixedRoster<Role, Worker>,
+        Option<ProxyOperation<behavior::Here, Worker>>,
     ) {
         let Self {
             mut owners,
@@ -1621,19 +1557,15 @@ where
     }
 }
 
-impl<Role, Worker, Plan> RejectedRestartSchedule<Role, Worker, Plan>
+impl<Role, Worker> RejectedRestartSchedule<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn into_parts(
         self,
-    ) -> (
-        RecoveryFailure<Role, Worker, Plan>,
-        RestartScheduleFailure<Role>,
-    ) {
+    ) -> (RecoveryFailure<Role, Worker>, RestartScheduleFailure<Role>) {
         (
             self.failed,
             RestartScheduleFailure::new(self.trigger, self.request, self.reason),
@@ -1641,12 +1573,11 @@ where
     }
 }
 
-impl<Role, Worker, Plan> PreparedRecovery<Role, Worker, Plan>
+impl<Role, Worker> PreparedRecovery<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn worker_count(&self) -> core::num::NonZeroUsize {
         let workers = self
@@ -1659,11 +1590,7 @@ where
             .expect("a prepared recovery always owns its triggering worker")
     }
 
-    fn admit(
-        self,
-        ticket: RecoveryTicket,
-        timer: RecoveryTimer,
-    ) -> RecoveryBatch<Role, Worker, Plan> {
+    fn admit(self, ticket: RecoveryTicket, timer: RecoveryTimer) -> RecoveryBatch<Role, Worker> {
         let release = match timer {
             RecoveryTimer::Immediate => RestartReleaseState::Ready,
             RecoveryTimer::Delayed(timer) => RestartReleaseState::Scheduling { timer },
@@ -1695,14 +1622,13 @@ where
     }
 }
 
-impl<Role, Worker, Plan> RecoveryMember<Role, Worker, Plan>
+impl<Role, Worker> RecoveryMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn proxy(&self) -> LiveProxy<'_, Role, Worker, Plan> {
+    fn proxy(&self) -> LiveProxy<'_, Role, Worker> {
         match self {
             Self::Waiting { member, .. } => member.proxy(),
             Self::Replacing { role, proxy, .. } => (role, proxy),
@@ -1733,10 +1659,6 @@ where
 
     fn conflict(&self) -> Option<PeerConflict> {
         match self {
-            Self::Waiting {
-                member: RecoveryParticipant::Initial { pending, .. },
-                ..
-            } if pending.rejected() => Some(PeerConflict::Unrecoverable),
             Self::Waiting { .. } => None,
             Self::Replacing { .. } => Some(PeerConflict::Replacing),
         }
@@ -1754,7 +1676,7 @@ where
         }
     }
 
-    fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker, Plan>>) {
+    fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker>>) {
         let Self::Waiting { member, submission } = self else {
             return (self, None);
         };
@@ -1764,7 +1686,6 @@ where
                 creation,
                 proxy,
                 worker,
-                readiness,
                 stopped,
             }) => {
                 let (witness, operation) = ProxyOperation::replacement(creation, submission);
@@ -1775,7 +1696,6 @@ where
                         proxy,
                         replacement: WorkerReplacement {
                             previous: worker,
-                            readiness,
                             stopped: Some(stopped),
                             response: ReplacementResponse::InputPending(witness),
                         },
@@ -1788,7 +1708,6 @@ where
                 creation,
                 proxy,
                 worker,
-                readiness,
             }) => {
                 let (witness, operation) = ProxyOperation::replacement(creation, submission);
                 (
@@ -1798,7 +1717,6 @@ where
                         proxy,
                         replacement: WorkerReplacement {
                             previous: worker,
-                            readiness,
                             stopped: None,
                             response: ReplacementResponse::InputPending(witness),
                         },
@@ -1812,7 +1730,7 @@ where
         }
     }
 
-    pub(super) fn into_custody(self) -> ProxyCustody<Role, Worker, Plan> {
+    pub(super) fn into_custody(self) -> ProxyCustody<Role, Worker> {
         match self {
             Self::Waiting { member, submission } => member.into_custody(Some(submission)),
             Self::Replacing {
@@ -1829,7 +1747,7 @@ where
         }
     }
 
-    fn into_prepared(self) -> Result<PreparedParticipant<Role, Worker, Plan>, Self> {
+    fn into_prepared(self) -> Result<PreparedParticipant<Role, Worker>, Self> {
         match self {
             Self::Waiting { member, submission } => Ok(PreparedParticipant { member, submission }),
             member => Err(member),
@@ -1839,10 +1757,10 @@ where
     fn accept_replacement_operation(
         self,
         recovery: RecoveryTicket,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
-        ControlFlow<ReplacementCompletion<Role, Worker, Plan>, Self>,
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+        ControlFlow<ReplacementCompletion<Role, Worker>, Self>,
+        (Self, ProxyInputResult<behavior::Here, Worker>),
     > {
         match self {
             Self::Replacing {
@@ -1875,10 +1793,10 @@ where
     fn accept_recovery_report(
         self,
         recovery: RecoveryTicket,
-        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
+        report: ChildReport<crate::ProxyOutcome<Worker>>,
     ) -> Result<
-        ControlFlow<ReplacementCompletion<Role, Worker, Plan>, Self>,
-        (Self, ChildReport<crate::ProxyOutcome<Worker, Plan>>),
+        ControlFlow<ReplacementCompletion<Role, Worker>, Self>,
+        (Self, ChildReport<crate::ProxyOutcome<Worker>>),
     > {
         match (self, report.report) {
             (Self::Waiting { member, submission }, outcome) => {
@@ -1957,13 +1875,12 @@ where
     fn replacement_progress(
         role: super::role::MemberRole<Role>,
         creation: CreationId,
-        proxy: behavior::EstablishedActor<StableProxy<Worker, Plan>>,
-        replacement: WorkerReplacement<Worker, Plan>,
+        proxy: behavior::EstablishedActor<StableProxy<Worker>>,
+        replacement: WorkerReplacement<Worker>,
         recovery: RecoveryTicket,
-    ) -> ControlFlow<ReplacementCompletion<Role, Worker, Plan>, Self> {
+    ) -> ControlFlow<ReplacementCompletion<Role, Worker>, Self> {
         let WorkerReplacement {
             previous,
-            readiness: previous_readiness,
             stopped,
             response,
         } = replacement;
@@ -1971,21 +1888,15 @@ where
             (
                 Some(stopped),
                 ReplacementResponse::OutcomeReturned(ReplacementOutcome::Resolved {
-                    result:
-                        crate::WorkerStartResult::Ready {
-                            attempt: worker,
-                            readiness,
-                        },
+                    result: crate::WorkerStartResult::Ready { attempt: worker },
                     ..
                 }),
             ) => ControlFlow::Break(ReplacementCompletion::Restarted {
                 role,
                 creation,
                 proxy,
-                previous_readiness,
                 stopped,
                 worker,
-                readiness,
                 recovery,
             }),
             (Some(stopped), ReplacementResponse::OutcomeReturned(outcome)) => {
@@ -1994,7 +1905,6 @@ where
                     creation,
                     proxy,
                     previous,
-                    previous_readiness,
                     stopped,
                     outcome,
                     recovery,
@@ -2006,7 +1916,6 @@ where
                     creation,
                     proxy,
                     previous,
-                    previous_readiness,
                     stopped,
                     operation,
                     reason,
@@ -2019,7 +1928,6 @@ where
                 proxy,
                 replacement: WorkerReplacement {
                     previous,
-                    readiness: previous_readiness,
                     stopped,
                     response,
                 },
@@ -2028,20 +1936,18 @@ where
     }
 }
 
-impl<Worker, Plan> WorkerReplacement<Worker, Plan>
+impl<Worker> WorkerReplacement<Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+        settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker>)> {
         let Self {
             previous,
-            readiness,
             stopped,
             response,
         } = self;
@@ -2052,7 +1958,6 @@ where
                 return Err((
                     Self {
                         previous,
-                        readiness,
                         stopped,
                         response: other,
                     },
@@ -2078,7 +1983,6 @@ where
                         };
                         Ok(Self {
                             previous,
-                            readiness,
                             stopped,
                             response: next_response,
                         })
@@ -2086,7 +1990,6 @@ where
                     Err((witness, receipt)) => Err((
                         Self {
                             previous,
-                            readiness,
                             stopped,
                             response: restore(witness, early_outcome),
                         },
@@ -2105,7 +2008,6 @@ where
                     };
                     Ok(Self {
                         previous,
-                        readiness,
                         stopped,
                         response: next_response,
                     })
@@ -2113,7 +2015,6 @@ where
                 Err((witness, operation, reason)) => Err((
                     Self {
                         previous,
-                        readiness,
                         stopped,
                         response: restore(witness, early_outcome),
                     },
@@ -2129,7 +2030,6 @@ where
             | SettledItem::Unattempted(_)) => Err((
                 Self {
                     previous,
-                    readiness,
                     stopped,
                     response: restore(witness, early_outcome),
                 },
@@ -2140,11 +2040,10 @@ where
 
     pub(super) fn accept_outcome(
         self,
-        outcome: ReplacementOutcome<Worker, Plan>,
-    ) -> Result<Self, (Self, ReplacementOutcome<Worker, Plan>)> {
+        outcome: ReplacementOutcome<Worker>,
+    ) -> Result<Self, (Self, ReplacementOutcome<Worker>)> {
         let Self {
             previous,
-            readiness,
             stopped,
             response,
         } = self;
@@ -2161,21 +2060,18 @@ where
                 drop(operation);
                 Ok(Self {
                     previous,
-                    readiness,
                     stopped,
                     response: ReplacementResponse::OutcomeReturned(outcome),
                 })
             }
             ReplacementResponse::InputPending(witness) if matches_previous => Ok(Self {
                 previous,
-                readiness,
                 stopped,
                 response: ReplacementResponse::EarlyOutcome { witness, outcome },
             }),
             other => Err((
                 Self {
                     previous,
-                    readiness,
                     stopped,
                     response: other,
                 },
@@ -2191,21 +2087,18 @@ where
     ) -> Result<Self, (Self, WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)> {
         let Self {
             previous,
-            readiness,
             stopped,
             response,
         } = self;
         match stopped {
             None if worker == previous => Ok(Self {
                 previous,
-                readiness,
                 stopped: Some(stopped_worker),
                 response,
             }),
             stopped => Err((
                 Self {
                     previous,
-                    readiness,
                     stopped,
                     response,
                 },
@@ -2216,17 +2109,13 @@ where
     }
 }
 
-fn into_prepared_members<Role, Worker, Plan>(
-    mut members: VecDeque<RecoveryMember<Role, Worker, Plan>>,
-) -> Result<
-    Vec<PreparedParticipant<Role, Worker, Plan>>,
-    VecDeque<RecoveryMember<Role, Worker, Plan>>,
->
+fn into_prepared_members<Role, Worker>(
+    mut members: VecDeque<RecoveryMember<Role, Worker>>,
+) -> Result<Vec<PreparedParticipant<Role, Worker>>, VecDeque<RecoveryMember<Role, Worker>>>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let mut prepared = Vec::with_capacity(members.len());
     while let Some(member) = members.pop_front() {
@@ -2246,17 +2135,16 @@ where
     Ok(prepared)
 }
 
-fn authorize_recovery_sequence<Role, Worker, Plan>(
-    mut members: VecDeque<RecoveryMember<Role, Worker, Plan>>,
+fn authorize_recovery_sequence<Role, Worker>(
+    mut members: VecDeque<RecoveryMember<Role, Worker>>,
 ) -> (
-    VecDeque<RecoveryMember<Role, Worker, Plan>>,
-    Option<ProxyOperation<behavior::Here, Worker, Plan>>,
+    VecDeque<RecoveryMember<Role, Worker>>,
+    Option<ProxyOperation<behavior::Here, Worker>>,
 )
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let mut examined = VecDeque::new();
     while let Some(member) = members.pop_front() {
@@ -2273,12 +2161,11 @@ where
     (examined, None)
 }
 
-impl<Role, Worker, Plan> RecoveryBatch<Role, Worker, Plan>
+impl<Role, Worker> RecoveryBatch<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn authorization_count(&self) -> usize {
         self.members
@@ -2313,7 +2200,7 @@ where
         &mut self,
         strategy: Strategy,
         trigger: RosterPosition,
-    ) -> Vec<RecoveryParticipant<Role, Worker, Plan>> {
+    ) -> Vec<RecoveryParticipant<Role, Worker>> {
         let mut selected = Vec::new();
         for member in mem::take(&mut self.members) {
             match member {
@@ -2327,7 +2214,7 @@ where
         selected
     }
 
-    fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker, Plan>>) {
+    fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker>>) {
         let Self {
             ticket,
             trigger,
@@ -2362,10 +2249,10 @@ where
 
     fn accept_replacement_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
-        ControlFlow<(Self, ReplacementCompletion<Role, Worker, Plan>), Self>,
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+        ControlFlow<(Self, ReplacementCompletion<Role, Worker>), Self>,
+        (Self, ProxyInputResult<behavior::Here, Worker>),
     > {
         let Self {
             ticket,
@@ -2418,10 +2305,10 @@ where
 
     fn accept_recovery_report(
         self,
-        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
+        report: ChildReport<crate::ProxyOutcome<Worker>>,
     ) -> Result<
-        ControlFlow<(Self, ReplacementCompletion<Role, Worker, Plan>), Self>,
-        (Self, ChildReport<crate::ProxyOutcome<Worker, Plan>>),
+        ControlFlow<(Self, ReplacementCompletion<Role, Worker>), Self>,
+        (Self, ChildReport<crate::ProxyOutcome<Worker>>),
     > {
         let Self {
             ticket,
@@ -2475,7 +2362,7 @@ where
     fn accept_schedule(
         self,
         input: ActionItemResult<ScheduleAfter>,
-    ) -> RecoveryScheduleAdmission<Role, Worker, Plan> {
+    ) -> RecoveryScheduleAdmission<Role, Worker> {
         let Self {
             ticket,
             trigger,
@@ -2590,12 +2477,11 @@ where
     }
 }
 
-impl<Role, Worker, Plan> RecoveryRosterOwner<Role, Worker, Plan>
+impl<Role, Worker> RecoveryRosterOwner<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn append_status(
         &self,
@@ -2631,7 +2517,7 @@ where
         }
     }
 
-    pub(super) fn live_proxies(&self) -> Vec<LiveProxy<'_, Role, Worker, Plan>> {
+    pub(super) fn live_proxies(&self) -> Vec<LiveProxy<'_, Role, Worker>> {
         match self {
             Self::Preparing(recovery) => recovery
                 .before_trigger
@@ -2739,7 +2625,7 @@ where
         }
     }
 
-    pub(super) fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker, Plan>>) {
+    pub(super) fn authorize(self) -> (Self, Option<ProxyOperation<behavior::Here, Worker>>) {
         match self {
             Self::Admitted(recovery) => {
                 let (recovery, operation) = recovery.authorize();
@@ -2753,7 +2639,7 @@ where
     pub(super) fn release_participant(
         &mut self,
         child: CreationId,
-    ) -> Option<ProxyCustody<Role, Worker, Plan>> {
+    ) -> Option<ProxyCustody<Role, Worker>> {
         match self {
             Self::Preparing(recovery) => recovery.release_participant(child),
             Self::Admitted(recovery) => {
@@ -2769,26 +2655,40 @@ where
 
     pub(super) fn return_failed_startups(
         &mut self,
-        returned: &mut Vec<RosterOwner<Role, Worker, Plan>>,
+        returned: &mut Vec<RosterOwner<Role, Worker>>,
     ) -> bool {
-        let Self::Admitted(recovery) = self else {
-            return true;
-        };
-        for member in core::mem::take(&mut recovery.members) {
-            match member {
-                RecoveryMember::Waiting { member, .. } if matches!(&member, RecoveryParticipant::Initial { pending, .. } if pending.failed()) =>
-                {
-                    returned.push(member.release());
+        match self {
+            Self::Preparing(recovery) => {
+                for peers in [&mut recovery.before_trigger, &mut recovery.after_trigger] {
+                    for participant in core::mem::take(peers) {
+                        if participant.initial_failed() {
+                            returned.push(participant.release());
+                        } else {
+                            peers.push(participant);
+                        }
+                    }
                 }
-                member => recovery.members.push_back(member),
+                true
+            }
+            Self::Admitted(recovery) => {
+                for member in core::mem::take(&mut recovery.members) {
+                    match member {
+                        RecoveryMember::Waiting { member, submission }
+                            if member.initial_failed() =>
+                        {
+                            returned.push(member.release_with_prepared(Some(submission)));
+                        }
+                        member => recovery.members.push_back(member),
+                    }
+                }
+                !recovery.is_finished()
             }
         }
-        !recovery.is_finished()
     }
 
     fn initial_participants(
         &mut self,
-    ) -> impl Iterator<Item = &mut RecoveryParticipant<Role, Worker, Plan>> {
+    ) -> impl Iterator<Item = &mut RecoveryParticipant<Role, Worker>> {
         let (preparing, admitted) = match self {
             Self::Preparing(preparing) => (Some(preparing), None),
             Self::Admitted(admitted) => (None, Some(admitted)),
@@ -2815,7 +2715,7 @@ where
     pub(super) fn initial_startup(
         &mut self,
         child: CreationId,
-    ) -> Option<&mut PendingProxyInput<Worker, Plan>> {
+    ) -> Option<&mut PendingProxyInput<Worker>> {
         self.initial_participants().find_map(|member| match member {
             RecoveryParticipant::Initial {
                 creation, pending, ..
@@ -2826,8 +2726,8 @@ where
 
     pub(super) fn accept_initial_operation(
         &mut self,
-        mut settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<(), ProxyInputResult<behavior::Here, Worker, Plan>> {
+        mut settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<(), ProxyInputResult<behavior::Here, Worker>> {
         for member in self.initial_participants() {
             if let RecoveryParticipant::Initial { pending, proxy, .. } = member {
                 match pending.admit(settlement) {
@@ -2855,25 +2755,24 @@ where
     }
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn accept_replacement_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
         ControlFlow<
             (
-                Vec<RosterOwner<Role, Worker, Plan>>,
-                ReplacementCompletion<Role, Worker, Plan>,
+                Vec<RosterOwner<Role, Worker>>,
+                ReplacementCompletion<Role, Worker>,
             ),
             Self,
         >,
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+        (Self, ProxyInputResult<behavior::Here, Worker>),
     > {
         let Self::Operating(mut owners) = self else {
             return Err((self, settlement));
@@ -2918,16 +2817,16 @@ where
 
     pub(super) fn accept_recovery_report(
         self,
-        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
+        report: ChildReport<crate::ProxyOutcome<Worker>>,
     ) -> Result<
         ControlFlow<
             (
-                Vec<RosterOwner<Role, Worker, Plan>>,
-                ReplacementCompletion<Role, Worker, Plan>,
+                Vec<RosterOwner<Role, Worker>>,
+                ReplacementCompletion<Role, Worker>,
             ),
             Self,
         >,
-        (Self, ChildReport<crate::ProxyOutcome<Worker, Plan>>),
+        (Self, ChildReport<crate::ProxyOutcome<Worker>>),
     > {
         let Self::Operating(mut owners) = self else {
             return Err((self, report));
@@ -2984,7 +2883,7 @@ where
     pub(super) fn accept_restart_schedule(
         self,
         input: ActionItemResult<ScheduleAfter>,
-    ) -> RestartScheduleAdmission<Role, Worker, Plan> {
+    ) -> RestartScheduleAdmission<Role, Worker> {
         let Self::Operating(mut owners) = self else {
             return RestartScheduleAdmission::Unrelated {
                 roster: self,
@@ -3069,56 +2968,53 @@ where
     }
 }
 
-enum RecoveryPreparationDecision<Role, Worker, Plan, Source>
+enum RecoveryPreparationDecision<Role, Worker, Source>
 where
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     Worker: Behavior + Send,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Prepared {
-        recovery: PreparedRecovery<Role, Worker, Plan>,
+        recovery: PreparedRecovery<Role, Worker>,
         source: Source,
     },
     Failed {
-        restored_peers: Vec<RosterOwner<Role, Worker, Plan>>,
-        stopped_trigger: Option<StoppedMember<Role, Worker, Plan>>,
+        restored_peers: Vec<RosterOwner<Role, Worker>>,
+        stopped_trigger: Option<StoppedMember<Role, Worker>>,
         source: Source,
         diagnostic: WorkerPreparationFailure<
             Role,
             Worker,
-            Plan,
             Source::WorkerRejection,
             Source::SourceRejection,
         >,
     },
     Rejected {
-        recovery: PreparingRecovery<Role, Worker, Plan>,
-        preparation: super::WorkerPreparation<Source, Role, Worker, Plan>,
+        recovery: PreparingRecovery<Role, Worker>,
+        preparation: super::WorkerPreparation<Source, Role, Worker>,
     },
 }
 
-impl<Role, Worker, Plan> PreparingRecovery<Role, Worker, Plan>
+impl<Role, Worker> PreparingRecovery<Role, Worker>
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn begin<Source, PreparationReturn>(
         preparation: RecoveryPreparation<Source>,
-        before_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,
-        trigger: StoppedMember<Role, Worker, Plan>,
-        after_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,
+        before_trigger: Vec<RecoveryParticipant<Role, Worker>>,
+        trigger: StoppedMember<Role, Worker>,
+        after_trigger: Vec<RecoveryParticipant<Role, Worker>>,
         established: EstablishedRoster<Role, Worker::Protocol>,
     ) -> (
         SupervisorRecovery<Source, PreparationReturn>,
         Self,
-        RosterPreparation<Source, Role, Worker, Plan>,
+        RosterPreparation<Source, Role, Worker>,
     )
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Role: Send + Sync,
         Worker: Send,
     {
@@ -3132,9 +3028,9 @@ where
     }
 
     pub(super) fn selected(
-        before_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,
-        trigger: StoppedMember<Role, Worker, Plan>,
-        after_trigger: Vec<RecoveryParticipant<Role, Worker, Plan>>,
+        before_trigger: Vec<RecoveryParticipant<Role, Worker>>,
+        trigger: StoppedMember<Role, Worker>,
+        after_trigger: Vec<RecoveryParticipant<Role, Worker>>,
         expected: PreparationTicket,
     ) -> Self {
         Self {
@@ -3149,8 +3045,8 @@ where
     /// Record the exact stop of one selected peer while its replacement is prepared.
     fn accept_worker_stop(
         &mut self,
-        report: ChildReport<crate::ProxyOutcome<Worker, Plan>>,
-    ) -> Result<(), ChildReport<crate::ProxyOutcome<Worker, Plan>>> {
+        report: ChildReport<crate::ProxyOutcome<Worker>>,
+    ) -> Result<(), ChildReport<crate::ProxyOutcome<Worker>>> {
         let mut report = report;
         for peers in [&mut self.before_trigger, &mut self.after_trigger] {
             for position in 0..peers.len() {
@@ -3169,10 +3065,7 @@ where
         Err(report)
     }
 
-    fn release_participant(
-        &mut self,
-        child: CreationId,
-    ) -> Option<ProxyCustody<Role, Worker, Plan>> {
+    fn release_participant(&mut self, child: CreationId) -> Option<ProxyCustody<Role, Worker>> {
         for peers in [&mut self.before_trigger, &mut self.after_trigger] {
             if let Some(position) = peers
                 .iter()
@@ -3187,9 +3080,9 @@ where
     }
 
     fn selected_names(
-        before_trigger: &[RecoveryParticipant<Role, Worker, Plan>],
-        trigger: &StoppedMember<Role, Worker, Plan>,
-        after_trigger: &[RecoveryParticipant<Role, Worker, Plan>],
+        before_trigger: &[RecoveryParticipant<Role, Worker>],
+        trigger: &StoppedMember<Role, Worker>,
+        after_trigger: &[RecoveryParticipant<Role, Worker>],
     ) -> (RoleName<Role>, Vec<RoleName<Role>>) {
         match before_trigger.split_first() {
             Some((first, before)) => (
@@ -3215,7 +3108,7 @@ where
         self,
     ) -> (
         WorkerPreparationExpectation,
-        impl Iterator<Item = ProxyCustody<Role, Worker, Plan>>,
+        impl Iterator<Item = ProxyCustody<Role, Worker>>,
     ) {
         let participants = self
             .before_trigger
@@ -3228,10 +3121,10 @@ where
 
     fn accepts_start<Source>(
         &self,
-        input: &ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
+        input: &ActionItemResult<RosterPreparation<Source, Role, Worker>>,
     ) -> bool
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Role: Send + Sync,
         EstablishedRecipient<Worker::Protocol>: Send,
         Worker: Send,
@@ -3251,10 +3144,10 @@ where
 
     fn accept<Source>(
         self,
-        preparation: super::WorkerPreparation<Source, Role, Worker, Plan>,
-    ) -> RecoveryPreparationDecision<Role, Worker, Plan, Source>
+        preparation: super::WorkerPreparation<Source, Role, Worker>,
+    ) -> RecoveryPreparationDecision<Role, Worker, Source>
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Worker: Send,
     {
         if !self.expected.accepts_return(&preparation) {
@@ -3364,9 +3257,9 @@ where
     fn restore_peers_after_preparation_failure(
         self,
     ) -> (
-        Vec<RosterOwner<Role, Worker, Plan>>,
+        Vec<RosterOwner<Role, Worker>>,
         RoleName<Role>,
-        Option<StoppedMember<Role, Worker, Plan>>,
+        Option<StoppedMember<Role, Worker>>,
     ) {
         let Self {
             expected: _,
@@ -3385,20 +3278,19 @@ where
 }
 
 impl AwaitingWorkerSource {
-    pub(super) fn decide_prepared<Role, Worker, Plan, Source, PreparationReturn>(
+    pub(super) fn decide_prepared<Role, Worker, Source, PreparationReturn>(
         self,
-        mut owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        mut owners: Vec<RosterOwner<Role, Worker>>,
         position: usize,
-        mut prepared: PreparedRecovery<Role, Worker, Plan>,
+        mut prepared: PreparedRecovery<Role, Worker>,
         source: Source,
-    ) -> PreparedRecoveryDecision<Role, Worker, Plan, Source, PreparationReturn>
+    ) -> PreparedRecoveryDecision<Role, Worker, Source, PreparationReturn>
     where
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Role: Send + Sync,
         Worker: Behavior + Send,
-        Plan: super::StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     {
         let Self {
             settings,
@@ -3477,19 +3369,15 @@ impl AwaitingWorkerSource {
     }
 }
 
-fn deny_prepared_recovery<Role, Worker, Plan>(
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
-    rejected: PreparedRecovery<Role, Worker, Plan>,
+fn deny_prepared_recovery<Role, Worker>(
+    owners: Vec<RosterOwner<Role, Worker>>,
+    rejected: PreparedRecovery<Role, Worker>,
     reason: RecoveryDenialReason,
-) -> (
-    RecoveryFailure<Role, Worker, Plan>,
-    RecoveryDenied<Role, Worker>,
-)
+) -> (RecoveryFailure<Role, Worker>, RecoveryDenied<Role, Worker>)
 where
     Worker: Behavior,
-    Plan: super::StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let PreparedRecovery {
         mut before_trigger,
@@ -3503,7 +3391,6 @@ where
         creation,
         proxy,
         worker,
-        readiness,
         stopped,
     } = trigger;
     let trigger = EmptyMember {
@@ -3511,7 +3398,6 @@ where
         creation,
         proxy,
         worker,
-        readiness,
         stopped: None,
     };
     let role = trigger.role.name();

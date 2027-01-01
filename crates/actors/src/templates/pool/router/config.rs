@@ -48,22 +48,21 @@ pub struct KeyedConstructionRejected<
     Selector,
     Role,
     W,
-    P,
     Rejection,
     Source,
     Diagnostics,
     Policy,
 > {
     /// Complete initial-worker rejection.
-    pub workers: InitialWorkerRejection<Factory, Role, W, P, Rejection>,
+    pub workers: InitialWorkerRejection<Factory, Role, W, Rejection>,
     /// Complete key selector.
     pub selector: Selector,
     /// Complete named choices, unchanged from construction.
     pub config: Config<Source, Diagnostics, Policy>,
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
+    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
@@ -78,7 +77,7 @@ where
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Route>
+    ) -> KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Route>
     {
         KeyedPool {
             state: self.state,
@@ -115,7 +114,6 @@ pub fn new<
     Selector,
     Role,
     W,
-    P,
     Preparation,
     Source,
     Diagnostics,
@@ -130,13 +128,12 @@ pub fn new<
     selector: Selector,
     config: Config<Source, Diagnostics, Policy>,
 ) -> Result<
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>,
+    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>,
     KeyedConstructionRejected<
         Factory,
         Selector,
         Role,
         W,
-        P,
         Preparation::Rejection,
         Source,
         Diagnostics,
@@ -145,7 +142,7 @@ pub fn new<
 >
 where
     Factory: FnMut(&Role) -> Preparation,
-    Preparation: InitialWorkerPreparation<Worker = W, Plan = P>,
+    Preparation: InitialWorkerPreparation<Worker = W>,
     Selector: SelectRole<Key, Role>,
     Policy: InterruptionPolicy<Job>,
     Role: Eq,

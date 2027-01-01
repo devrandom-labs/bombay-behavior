@@ -3,8 +3,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use behavior_actors::{
-    Activate as _, BreakerAttempt, BreakerCompletion, BreakerError, BreakerMessage, BreakerOutcome,
-    BreakerPhase, BreakerRejection, CircuitBreaker, ClosedPhase, PartitionedBreakerMessage,
+    Activate as _, BreakerAttempt, BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase,
+    BreakerRejection, BreakerReport, CircuitBreaker, ClosedPhase, PartitionedBreakerMessage,
     PartitionedCircuitBreaker, ProbePhase, ReceiveTimeout, ScheduleAfter, StopOnShutdown,
     TimerElapsed, TimerGeneration, TimerId,
 };
@@ -70,7 +70,7 @@ enum CircuitStage {
 #[derive(Clone, Copy, Debug)]
 enum CircuitInput {
     Admit(MailAddr),
-    Complete(BreakerCompletion),
+    Complete(BreakerReport),
     Elapsed(TimerElapsed),
 }
 
@@ -215,10 +215,10 @@ impl CircuitOracle {
         self.draining.get(&attempt).map(|&(_, timer_id)| timer_id)
     }
 
-    fn wrap_completion(attempt: BreakerAttempt, kind: CompletionKind) -> BreakerCompletion {
+    fn wrap_completion(attempt: BreakerAttempt, kind: CompletionKind) -> BreakerReport {
         match kind {
-            CompletionKind::Success => BreakerCompletion::Succeeded { attempt },
-            CompletionKind::Failure => BreakerCompletion::Failed { attempt },
+            CompletionKind::Success => BreakerReport::Succeeded { attempt },
+            CompletionKind::Failure => BreakerReport::Failed { attempt },
         }
     }
 
@@ -286,7 +286,7 @@ impl CircuitOracle {
         }
     }
 
-    fn apply(&mut self, input: CircuitInput) -> Result<CircuitEffects, BreakerCompletion> {
+    fn apply(&mut self, input: CircuitInput) -> Result<CircuitEffects, BreakerReport> {
         match input {
             CircuitInput::Admit(owner) => Ok(self.admit(owner)),
             CircuitInput::Complete(completion) => self.complete(completion),
@@ -380,11 +380,9 @@ impl CircuitOracle {
         }
     }
 
-    fn settle_known(&mut self, completion: BreakerCompletion) -> Option<CircuitEffects> {
+    fn settle_known(&mut self, completion: BreakerReport) -> Option<CircuitEffects> {
         let reported = match completion {
-            BreakerCompletion::Succeeded { attempt } | BreakerCompletion::Failed { attempt } => {
-                attempt
-            }
+            BreakerReport::Succeeded { attempt } | BreakerReport::Failed { attempt } => attempt,
         };
         if let CircuitStage::Running { failures, active } = &mut self.stage
             && let Some((owner, _)) = active.remove(&reported)
@@ -393,7 +391,7 @@ impl CircuitOracle {
             let prior_failures = *failures;
             let mut remaining = core::mem::take(active);
             return match completion {
-                BreakerCompletion::Succeeded { attempt } => {
+                BreakerReport::Succeeded { attempt } => {
                     self.stage = if remaining.is_empty() {
                         CircuitStage::Free { failures: 0 }
                     } else {
@@ -407,7 +405,7 @@ impl CircuitOracle {
                         BreakerOutcome::Succeeded { attempt },
                     ))
                 }
-                BreakerCompletion::Failed { attempt } => {
+                BreakerReport::Failed { attempt } => {
                     let count = prior_failures + 1;
                     if count < self.threshold {
                         self.stage = if remaining.is_empty() {
@@ -469,11 +467,11 @@ impl CircuitOracle {
             self.last_settled = Some(reported);
             self.stage = CircuitStage::Free { failures: 0 };
             return match completion {
-                BreakerCompletion::Succeeded { attempt } => Some(CircuitEffects::reply(
+                BreakerReport::Succeeded { attempt } => Some(CircuitEffects::reply(
                     owner,
                     BreakerOutcome::Succeeded { attempt },
                 )),
-                BreakerCompletion::Failed { attempt } => {
+                BreakerReport::Failed { attempt } => {
                     if self.next_reset_generation >= FIRST_LEASE_GENERATION {
                         self.stage = CircuitStage::Exhausted;
                         return Some(CircuitEffects::reply(
@@ -510,10 +508,10 @@ impl CircuitOracle {
         if let Some((owner, _)) = self.draining.remove(&reported) {
             self.last_settled = Some(reported);
             let outcome = match completion {
-                BreakerCompletion::Succeeded { attempt } => {
+                BreakerReport::Succeeded { attempt } => {
                     BreakerOutcome::DrainedSucceeded { attempt }
                 }
-                BreakerCompletion::Failed { attempt } => BreakerOutcome::DrainedFailed { attempt },
+                BreakerReport::Failed { attempt } => BreakerOutcome::DrainedFailed { attempt },
             };
             return Some(CircuitEffects::reply(owner, outcome));
         }
@@ -521,17 +519,12 @@ impl CircuitOracle {
         None
     }
 
-    fn complete(
-        &mut self,
-        completion: BreakerCompletion,
-    ) -> Result<CircuitEffects, BreakerCompletion> {
+    fn complete(&mut self, completion: BreakerReport) -> Result<CircuitEffects, BreakerReport> {
         if let Some(effects) = self.settle_known(completion) {
             return Ok(effects);
         }
         let attempt = match completion {
-            BreakerCompletion::Succeeded { attempt } | BreakerCompletion::Failed { attempt } => {
-                attempt
-            }
+            BreakerReport::Succeeded { attempt } | BreakerReport::Failed { attempt } => attempt,
         };
         if attempt.0 < self.next_attempt {
             return Ok(CircuitEffects::empty());
@@ -546,7 +539,7 @@ impl CircuitOracle {
                 return CircuitEffects::empty();
             }
             return self
-                .settle_known(BreakerCompletion::Failed { attempt })
+                .settle_known(BreakerReport::Failed { attempt })
                 .unwrap_or_else(CircuitEffects::empty);
         }
         if let CircuitStage::Cooling {
@@ -656,10 +649,10 @@ fn exercise(threshold: u32, max_in_flight: usize, instructions: Vec<Instruction>
                     reply_to: Recipient::global(owner),
                 },
             ),
-            CircuitInput::Complete(BreakerCompletion::Succeeded { attempt }) => {
+            CircuitInput::Complete(BreakerReport::Succeeded { attempt }) => {
                 breaker.receive(MailAddr(0), BreakerMessage::Succeeded { attempt })
             }
-            CircuitInput::Complete(BreakerCompletion::Failed { attempt }) => {
+            CircuitInput::Complete(BreakerReport::Failed { attempt }) => {
                 breaker.receive(MailAddr(0), BreakerMessage::Failed { attempt })
             }
             CircuitInput::Elapsed(elapsed) => breaker.on_path(elapsed),

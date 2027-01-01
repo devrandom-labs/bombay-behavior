@@ -11,7 +11,7 @@ use std::{
 };
 
 use behavior_actors::{
-    Activate, BreakerCompletion, BreakerError, BreakerMessage, BreakerOutcome, CancelObservation,
+    Activate, BreakerError, BreakerMessage, BreakerOutcome, BreakerReport, CancelObservation,
     CircuitBreaker, EstablishedObservation, EstablishedTerminationMonitor, Exit,
     InterpretEstablishedObservation, ObservationAuthority, ObservationId, ObservationOperation,
     ObservationRejection, ObserveEstablished, PartitionedBreakerMessage, PartitionedCircuitBreaker,
@@ -196,8 +196,8 @@ fuzz_target!(|bytes: &[u8]| {
         };
         let attempt = behavior_actors::BreakerAttempt(u64::from(b));
         let submitted_completion = match a % 4 {
-            1 => Some(BreakerCompletion::Succeeded { attempt }),
-            2 => Some(BreakerCompletion::Failed { attempt }),
+            1 => Some(BreakerReport::Succeeded { attempt }),
+            2 => Some(BreakerReport::Failed { attempt }),
             _ => None,
         };
         let breaker_result = match a % 4 {

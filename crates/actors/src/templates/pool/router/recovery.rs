@@ -37,26 +37,27 @@ use crate::templates::restart::{
 use crate::templates::roster::RoleName;
 use crate::templates::schedule::ScheduleKey;
 use crate::templates::worker::{WorkerPreparationExpectation, stop_kind};
-use crate::worker::{PrepareWorkers, WorkerPreparation, WorkerSource};
-use crate::worker::{PreparedWorker, StartupPlan, WorkerAttempt, WorkerSubmission};
+use crate::worker::{
+    PrepareWorkers, PreparedWorker, WorkerAttempt, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
+};
 
-impl<Role, W, P, Key, Job, WorkerResult, Policy>
-    KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>
+impl<Role, W, Key, Job, WorkerResult, Policy>
+    KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>
 where
     Role: Eq,
     W: Behavior + BehaviorBase,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
     fn preparation_start_position<Source>(
         &self,
-        input: &behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        input: &behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> Option<usize>
     where
         Role: Send + Sync,
         W: Send,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         self.roles.iter().position(|cell| match &cell.member.state {
             MemberState::Recovering(direct_worker::RecoveringWorker::Preparing {
@@ -72,12 +73,12 @@ where
 
     fn preparation_return_position<Source>(
         &self,
-        returned: &WorkerPreparation<Source, Role, W, P>,
+        returned: &WorkerPreparation<Source, Role, W>,
     ) -> Option<usize>
     where
         Role: Send + Sync,
         W: Send,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         self.roles.iter().position(|cell| match &cell.member.state {
             MemberState::Recovering(direct_worker::RecoveringWorker::Preparing {
@@ -118,17 +119,15 @@ where
     }
 }
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     Selector: SelectRole<Key, Role>,
-    Diagnostics:
-        DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
+    Diagnostics: DiagnosticRoute<KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>> + Clone,
     Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
@@ -143,15 +142,15 @@ where
 {
     pub(super) fn accept_creations(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
             CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         ),
     > {
@@ -192,18 +191,52 @@ where
         while let Some((position, settlement)) = received.pop_first() {
             let RoleCell { member, queue } = operating.roles.remove(position);
             match member.admit_creation(ChildCreationSettled::new(settlement)) {
-                WorkerCreationAdmission::Initializing { member, request } => {
+                WorkerCreationAdmission::WaitingForInitialization { member } => {
                     operating.roles.insert(position, RoleCell { member, queue });
-                    actions
-                        .sends
-                        .worker_initializations
-                        .append(InterpreterRequests::one(request));
+                    self.authorize_waiting(&mut operating, &mut actions);
+                }
+                WorkerCreationAdmission::StoppedBeforeInitialization {
+                    role,
+                    recoveries,
+                    previous,
+                    stopped,
+                } => {
+                    let (state, mut recovered) = self.recover_worker(
+                        operating, position, role, recoveries, previous, stopped, None, queue,
+                        actions,
+                    );
+                    match state {
+                        KeyedPoolState::Operating(resumed) => {
+                            operating = resumed;
+                            actions = recovered;
+                        }
+                        state if received.is_empty() => return Ok((state, recovered)),
+                        KeyedPoolState::Retiring { workers, deadline } => {
+                            let remaining = CreationsSettled::new(CreationSettlement::Settled(
+                                received.into_values().collect::<Creations<_>>(),
+                            ));
+                            let (state, settled) =
+                                self.accept_worker_creations(workers, deadline, remaining);
+                            recovered.sends.append(settled.sends);
+                            recovered.creates.extend(settled.creates);
+                            recovered.become_ = settled.become_;
+                            return Ok((state, recovered));
+                        }
+                        state => {
+                            let remaining = CreationsSettled::new(CreationSettlement::Settled(
+                                received.into_values().collect::<Creations<_>>(),
+                            ));
+                            let (state, returned) =
+                                self.diagnose(state, KeyedEvent::WorkerCreationsSettled(remaining));
+                            recovered.sends.append(returned.sends);
+                            return Ok((state, recovered));
+                        }
+                    }
                 }
                 WorkerCreationAdmission::Rejected {
                     member,
                     role,
                     rejection,
-                    startup,
                     stopped,
                 } => {
                     let Member { recoveries, .. } = member;
@@ -212,7 +245,6 @@ where
                             protocol::KeyedDiagnosticCause::WorkerCreationRejected {
                                 role: role.clone(),
                                 rejection,
-                                startup,
                                 stopped,
                             },
                         )),
@@ -268,16 +300,16 @@ where
 
     fn reject_creation_batch(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         creations: Creations<CreateChild<BehaviorAddr<W>, StopOnShutdown<W>>>,
         rejection: CreationBatchRejection,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
             CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         ),
     > {
@@ -308,7 +340,6 @@ where
                             protocol::KeyedDiagnosticCause::WorkerCreationRejected {
                                 role: role.clone(),
                                 rejection: rejection.worker(worker.into_inner()),
-                                startup: starting.startup,
                                 stopped: starting.stopped,
                             },
                         )),
@@ -376,19 +407,9 @@ where
     /// arrives, and then has nothing left to return. An open role is unchanged.
     pub(super) fn close_unrecoverable_role(
         &self,
-        operating: &mut KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: &mut KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let KeyedOperating { roles, bindings } = operating;
         let cell = &mut roles[position];
@@ -405,17 +426,7 @@ where
         bindings: &mut BindingTable<Key, Role>,
         role: &RoleName<Role>,
         queue: &mut KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         for queued in queue.drain_in_admission_order() {
             Self::return_queued(
@@ -440,25 +451,15 @@ where
 
     fn retire_role(
         &self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         mut queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         self.publish(&role, RoleChange::Retired, &mut actions);
         self.close_role(&mut operating.bindings, &role, &mut queue, &mut actions);
@@ -483,20 +484,10 @@ where
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         source: Source,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedRoleCell<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedRoleCell<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (ticket, request) = PrepareWorkers::new(source, role.clone(), Vec::new());
         actions.sends.worker_preparations.send(request);
@@ -519,11 +510,11 @@ where
 
     fn prepare_next_waiting(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let Some(position) = operating.waiting_recovery_position() else {
             return (operating, actions);
@@ -566,25 +557,15 @@ where
 
     fn retire_unrecovered_worker(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match self.recovery.failure() {
             PoolFailureReaction::RetireRole => {
@@ -613,7 +594,7 @@ where
 
     fn reject_preparation(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -623,8 +604,8 @@ where
         error: WorkerPreparationError<Source::WorkerRejection, Source::SourceRejection>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (returned_source, error) = match self.recovery.restore_source(source) {
             Ok(()) => (None, error),
@@ -648,30 +629,20 @@ where
 
     fn reject_replacement(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         previous: WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         returned_source: Option<Source>,
         error: WorkerReplacementError,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         actions
             .sends
@@ -691,19 +662,19 @@ where
 
     fn return_source_after_replacement_failure(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         previous: WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         source: Source,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         error: WorkerReplacementError,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (returned_source, error) = match self.recovery.restore_source(source) {
             Ok(()) => (None, error),
@@ -731,17 +702,7 @@ where
         &self,
         customer: KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>,
         bindings: &mut BindingTable<Key, Role>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> Option<KeyedJob<Job, Role, W, Key, Job, WorkerResult>> {
         let (customer, retained) = customer.exchange(());
         match Policy::interrupted(retained) {
@@ -768,7 +729,7 @@ where
 
     pub(super) fn recover_worker(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -776,20 +737,10 @@ where
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         interrupted: Option<KeyedJob<Policy::Retained, Role, W, Key, Job, WorkerResult>>,
         mut queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let retry = interrupted
             .and_then(|customer| self.interrupt(customer, &mut operating.bindings, &mut actions));
@@ -871,17 +822,17 @@ where
     /// authorized after recovery has claimed the stopped worker.
     pub(super) fn recover_unready_worker(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: RecoveryCount,
         previous: WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         queue: KeyedQueue<Role, W, Key, Job, WorkerResult>,
-        actions: KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (state, mut actions) = self.recover_worker(
             operating, position, role, recoveries, previous, stopped, None, queue, actions,
@@ -897,16 +848,16 @@ where
 
     pub(super) fn accept_worker_preparation_start(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
         ),
     > {
         let Some(position) = operating.preparation_start_position(&input) else {
@@ -948,16 +899,16 @@ where
 
     pub(super) fn accept_worker_preparation_return(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        input: WorkerPreparation<Source, Role, W, P>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        input: WorkerPreparation<Source, Role, W>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-            WorkerPreparation<Source, Role, W, P>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+            WorkerPreparation<Source, Role, W>,
         ),
     > {
         let (limit, release) = match &self.recovery {
@@ -1111,15 +1062,15 @@ where
 
     pub(super) fn accept_restart_schedule(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         input: behavior::ActionItemResult<ScheduleAfter>,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
             behavior::ActionItemResult<ScheduleAfter>,
         ),
     > {
@@ -1200,15 +1151,15 @@ where
 
     pub(super) fn accept_restart_timer(
         &mut self,
-        mut operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+        mut operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
         elapsed: crate::TimerElapsed,
     ) -> Result<
         (
-            KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-            KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+            KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+            KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
         ),
         (
-            KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
+            KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
             crate::TimerElapsed,
         ),
     > {

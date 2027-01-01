@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use behavior_actors::{
-    Activate as _, Active, BreakerAttempt, BreakerCompletion, BreakerError, BreakerMessage,
-    BreakerOutcome, BreakerPhase, BreakerRejection, BreakerSends, CircuitBreaker, ClosedPhase,
+    Activate as _, Active, BreakerAttempt, BreakerError, BreakerMessage, BreakerOutcome,
+    BreakerPhase, BreakerRejection, BreakerReport, BreakerSends, CircuitBreaker, ClosedPhase,
     PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase, ScheduleAfter, TimerElapsed,
     TimerGeneration, TimerId,
 };
@@ -144,11 +144,11 @@ const fn reset_request(generation: u64) -> ScheduleAfter {
     ScheduleAfter::new(TIMER, TimerGeneration(generation), RESET_AFTER)
 }
 
-const fn completion(attempt: u64, verdict: Verdict) -> BreakerCompletion {
+const fn completion(attempt: u64, verdict: Verdict) -> BreakerReport {
     let attempt = BreakerAttempt(attempt);
     match verdict {
-        Verdict::Success => BreakerCompletion::Succeeded { attempt },
-        Verdict::Failure => BreakerCompletion::Failed { attempt },
+        Verdict::Success => BreakerReport::Succeeded { attempt },
+        Verdict::Failure => BreakerReport::Failed { attempt },
     }
 }
 

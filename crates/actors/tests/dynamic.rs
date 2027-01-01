@@ -3,9 +3,6 @@ use behavior_actors::supervisor::directory;
 mod installed_control;
 
 use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use proptest::collection::vec;
@@ -35,14 +32,13 @@ use behavior_actors::supervisor::directory::{
     WorkerChangeRejection,
 };
 use behavior_actors::worker::{
-    StartWorker, StartupLimit, StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome,
-    WorkerSubmission,
+    InitializeWorker, StartupLimit, WorkerCreationRejection, WorkerInitializationFailure,
+    WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
     Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ScheduleAfterRejection,
     ShutdownRequested, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
 };
-use tokio::sync::oneshot;
 
 #[path = "support/proxy_control.rs"]
 mod proxy_control;
@@ -119,9 +115,6 @@ impl Behavior for SearchWorker {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct SearchStartup;
-
 #[derive(Clone, Copy)]
 enum CancellationOrder {
     ReportFirst,
@@ -165,20 +158,19 @@ enum CustomerCatalogue {
     Empty,
     Pending {
         service: ServiceName,
-        creation: CreateChild<SearchAddress, StableProxy<SearchWorker, SearchStartup>>,
+        creation: CreateChild<SearchAddress, StableProxy<SearchWorker>>,
         authority: behavior_actors::supervisor::directory::CancelAuthority<SearchKey>,
     },
 }
 
 fn overlapping_initial_report(
     creation: behavior::CreationId,
-) -> ChildReport<ProxyOutcome<SearchWorker, SearchStartup>> {
+) -> ChildReport<ProxyOutcome<SearchWorker>> {
     ChildReport::new(
         creation,
         ProxyOutcome::Initial {
             outcome: InitialWorkerOutcome::Overlap {
                 worker: SearchWorker,
-                startup: SearchStartup,
                 phase: ProxyPhase::Ready,
             },
         },
@@ -187,10 +179,10 @@ fn overlapping_initial_report(
 }
 
 fn committed_proxy(
-    created: CreateChild<SearchAddress, StableProxy<SearchWorker, SearchStartup>>,
+    created: CreateChild<SearchAddress, StableProxy<SearchWorker>>,
 ) -> (
     CreationId,
-    CreationsSettled<SearchAddress, StableProxy<SearchWorker, SearchStartup>>,
+    CreationsSettled<SearchAddress, StableProxy<SearchWorker>>,
 ) {
     let (creation, _proxy, kind) = created.into_parts();
     let settled = SettledItem::Attempted(ItemSettlement::Accepted(
@@ -209,29 +201,25 @@ fn committed_proxy(
 }
 
 fn accepted_search_input(
-    receipt: ProxyInputReceipt<SearchWorker, SearchStartup>,
-) -> ProxyInputResult<Here, SearchWorker, SearchStartup> {
+    receipt: ProxyInputReceipt<SearchWorker>,
+) -> ProxyInputResult<Here, SearchWorker> {
     SettledItem::Attempted(ItemSettlement::Accepted(receipt))
 }
 
 async fn ready_search_proxy(
-    control: ProxyControl<SearchWorker, SearchStartup>,
+    control: ProxyControl<SearchWorker>,
 ) -> (
-    Active<StableProxy<SearchWorker, SearchStartup>>,
-    ProxyOutcome<SearchWorker, SearchStartup>,
+    Active<StableProxy<SearchWorker>>,
+    ProxyOutcome<SearchWorker>,
 ) {
-    let initialized = StableProxy::<SearchWorker, SearchStartup>::new()
+    let initialized = StableProxy::<SearchWorker>::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
     let mut proxy = initialized.behavior;
-    let startup = prepare_search_worker(&mut proxy, control);
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("startup starts"));
-    assert!(started.sends.owner_outcomes.is_empty());
+    let initialization = prepare_search_worker(&mut proxy, control);
     let ready = proxy
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|_| panic!("startup completes"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|_| panic!("initialization completes"));
     let outcome = ready
         .sends
         .owner_outcomes
@@ -246,7 +234,7 @@ async fn ready_search_proxy(
 fn dispatched_cancellable_search_start() -> (
     SearchSupervisor,
     CreationId,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    ProxyOperation<Here, SearchWorker>,
     directory::CancelAuthority<SearchKey>,
 ) {
     let mut supervisor = search_supervisor(
@@ -266,7 +254,7 @@ fn dispatched_cancellable_search_start() -> (
             sender,
             DynamicCommand::Start {
                 key: key.clone(),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(recipient)),
             },
         )
@@ -296,7 +284,7 @@ fn dispatched_cancellable_search_start() -> (
 fn dispatched_search_start() -> (
     SearchSupervisor,
     CreationId,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    ProxyOperation<Here, SearchWorker>,
 ) {
     let (supervisor, creation, operation, _) = dispatched_cancellable_search_start();
     (supervisor, creation, operation)
@@ -443,7 +431,7 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
         key: SearchKey("index"), generation: 1, operation: 1,
         outcome: InitialWorkerOutcome::Resolved { result: WorkerStartResult::CreationRejected {
             rejection: WorkerCreationRejection::NamespaceExhausted { worker: SearchWorker },
-            startup: SearchStartup, stopped: None,
+            stopped: None,
         }},
     })));
 }
@@ -724,7 +712,7 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
                             child,
                             report: ProxyOutcome::Initial {
                                 outcome: InitialWorkerOutcome::Overlap {
-                                    worker: SearchWorker, startup: SearchStartup, phase: ProxyPhase::Ready,
+                                    worker: SearchWorker, phase: ProxyPhase::Ready,
                                 },
                             }, .. },
                     },
@@ -748,10 +736,10 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
     }
 }
 
-fn prepare_search_worker<P: StartupPlan>(
-    proxy: &mut Active<StableProxy<SearchWorker, P>>,
-    control: ProxyControl<SearchWorker, P>,
-) -> StartWorker<SearchWorker, P> {
+fn prepare_search_worker(
+    proxy: &mut Active<StableProxy<SearchWorker>>,
+    control: ProxyControl<SearchWorker>,
+) -> InitializeWorker<SearchWorker> {
     let worker = proxy
         .on(control)
         .unwrap_or_else(|_| panic!("the proxy accepts its owner input"))
@@ -775,73 +763,27 @@ fn prepare_search_worker<P: StartupPlan>(
             .collect(),
         )))
         .unwrap_or_else(|_| panic!("the worker creation commits"));
-    let initialization = initializing
+    initializing
         .sends
         .worker_initializations
         .into_requests()
         .into_iter()
         .next()
-        .unwrap_or_else(|| panic!("the worker initialization is requested"));
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("worker initialization accepts startup"));
-    activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("one startup is requested"))
-}
-
-impl StartupPlan for SearchStartup {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(()))
-    }
-}
-
-struct HeldSearchStartup(oneshot::Receiver<Result<u8, u8>>);
-
-impl StartupPlan for HeldSearchStartup {
-    type Ready = u8;
-    type Rejection = u8;
-
-    async fn start(self) -> Result<Self::Ready, Self::Rejection> {
-        self.0.await.expect("the test releases the startup gate")
-    }
+        .unwrap_or_else(|| panic!("the worker initialization is requested"))
 }
 
 struct RootPeers {
-    lifecycle: Recipient<
-        MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>>,
-    >,
-    diagnostics: Recipient<
-        MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>>,
-    >,
+    lifecycle: Recipient<MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>>,
+    diagnostics:
+        Recipient<MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>>,
 }
 
 type SearchSupervisor = Active<
     DynamicSupervisor<
         SearchKey,
         SearchWorker,
-        SearchStartup,
-        Recipient<
-            MessageProtocol<
-                SearchAddress,
-                DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>,
-            >,
-        >,
-        Recipient<
-            MessageProtocol<
-                SearchAddress,
-                DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>,
-            >,
-        >,
+        Recipient<MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>>,
+        Recipient<MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>>,
     >,
 >;
 
@@ -925,18 +867,18 @@ fn dynamic_supervisor_routes_the_complete_proxy_diagnostic() {
 
 struct DynamicProxyHost {
     creation: CreationId,
-    proxy: Active<StableProxy<SearchWorker, SearchStartup>>,
+    proxy: Active<StableProxy<SearchWorker>>,
     worker_creations: usize,
 }
 
-impl ProxyControlAdmission<SearchWorker, SearchStartup> for DynamicProxyHost {
+impl ProxyControlAdmission<SearchWorker> for DynamicProxyHost {
     fn admit_proxy_control(
         &mut self,
         creation: CreationId,
-        control: ProxyControl<SearchWorker, SearchStartup>,
+        control: ProxyControl<SearchWorker>,
     ) -> ItemSettlement<
-        ProxyControl<SearchWorker, SearchStartup>,
-        EstablishedActor<StableProxy<SearchWorker, SearchStartup>>,
+        ProxyControl<SearchWorker>,
+        EstablishedActor<StableProxy<SearchWorker>>,
         ChildInputReason,
         Never,
     > {
@@ -973,7 +915,7 @@ fn dynamic_start_settles_exact_proxy_control_before_owner_admission() {
             SearchAddress(803),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(804))),
             },
         )
@@ -994,7 +936,7 @@ fn dynamic_start_settles_exact_proxy_control_before_owner_admission() {
         .pop()
         .unwrap_or_else(|| panic!("the dynamic supervisor emits one owner input"));
     assert_eq!(operation.creation(), creation);
-    let proxy = StableProxy::<SearchWorker, SearchStartup>::new()
+    let proxy = StableProxy::<SearchWorker>::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"))
         .behavior;
@@ -1024,19 +966,8 @@ fn admit_search_replacement(
         DynamicSupervisor<
             SearchKey,
             SearchWorker,
-            SearchStartup,
-            Recipient<
-                MessageProtocol<
-                    SearchAddress,
-                    DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>,
-                >,
-            >,
-            Recipient<
-                MessageProtocol<
-                    SearchAddress,
-                    DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>,
-                >,
-            >,
+            Recipient<MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>>,
+            Recipient<MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>>,
         >,
     >,
 ) {
@@ -1045,7 +976,7 @@ fn admit_search_replacement(
             SearchAddress(90),
             DynamicCommand::Replace {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(91))),
             },
         )
@@ -1092,10 +1023,8 @@ fn role_first_construction_returns_the_complete_behavior() {
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"))
     .behavior;
-    type Lifecycle =
-        MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>>;
-    type Diagnostic =
-        MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>>;
+    type Lifecycle = MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>;
+    type Diagnostic = MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>;
     type Expected = behavior::BirthProtocol<
         Lifecycle,
         behavior::BirthProtocol<Diagnostic, behavior::NoBirthProtocols>,
@@ -1157,7 +1086,7 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
             SearchAddress(3),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(4))),
             },
         )
@@ -1232,7 +1161,7 @@ fn global_shutdown_drains_a_pending_proxy_creation_and_closes_management() {
             SearchAddress(9),
             DynamicCommand::Start {
                 key: SearchKey("cache"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(10))),
             },
         )
@@ -1303,7 +1232,7 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
             SearchAddress(105),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(106))),
             },
         )
@@ -1408,10 +1337,7 @@ fn global_shutdown_preserves_a_locally_cancelled_start() {
         }
     ));
     assert_eq!(draining_authority.key().0, "search");
-    assert_eq!(
-        submission,
-        WorkerSubmission::with_startup(SearchWorker, SearchStartup)
-    );
+    assert_eq!(submission, WorkerSubmission::new(SearchWorker));
 }
 
 #[test]
@@ -1433,7 +1359,7 @@ fn shutdown_deadline_rejection_and_elapsed_force_retirement() {
                 SearchAddress(13),
                 DynamicCommand::Start {
                     key: SearchKey("search"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(14))),
                 },
             )
@@ -1507,7 +1433,7 @@ fn stop_waits_for_pending_proxy_creation() {
                 SearchAddress(57),
                 DynamicCommand::Start {
                     key: SearchKey("search"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(58))),
                 },
             )
@@ -1686,7 +1612,7 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
                 SearchAddress(67),
                 DynamicCommand::Start {
                     key: SearchKey("occupied"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(68))),
                 },
             )
@@ -1721,7 +1647,7 @@ fn stop_interrupts_a_worker_waiting_for_activation() {
                 SearchAddress(69),
                 DynamicCommand::Start {
                     key: SearchKey("waiting"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(70))),
                 },
             )
@@ -1833,7 +1759,7 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
             SearchAddress(109),
             DynamicCommand::Start {
                 key: SearchKey("occupied"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(110))),
             },
         )
@@ -1869,7 +1795,7 @@ fn rejected_proxy_shutdown_still_retires_an_interrupted_start_as_stop() {
             SearchAddress(111),
             DynamicCommand::Start {
                 key: SearchKey("waiting"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(112))),
             },
         )
@@ -1970,7 +1896,7 @@ fn global_shutdown_retains_a_worker_rejected_after_proxy_input_transfer() {
             SearchAddress(75),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(76))),
             },
         )
@@ -2071,7 +1997,7 @@ fn global_shutdown_retains_the_exact_late_proxy_result() {
             SearchAddress(81),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(82))),
             },
         )
@@ -2174,7 +2100,7 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
             SearchAddress(203),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(204))),
             },
         )
@@ -2218,7 +2144,7 @@ async fn global_shutdown_retains_a_replacement_awaiting_input_settlement() {
             SearchAddress(205),
             DynamicCommand::Replace {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(206))),
             },
         )
@@ -2315,7 +2241,7 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
             SearchAddress(213),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(214))),
             },
         )
@@ -2369,7 +2295,7 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
             SearchAddress(215),
             DynamicCommand::Replace {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(216))),
             },
         )
@@ -2408,7 +2334,6 @@ async fn global_shutdown_retains_an_accepted_replacement_report() {
                 outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                     replaces: previous,
                     worker: SearchWorker,
-                    startup: SearchStartup,
                 },
             },
             Instant::now(),
@@ -2472,7 +2397,7 @@ async fn global_shutdown_retires_an_available_service_once() {
             SearchAddress(223),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(224))),
             },
         )
@@ -2565,7 +2490,7 @@ fn global_shutdown_preserves_start_failure_retirement() {
             SearchAddress(233),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(234))),
             },
         )
@@ -2644,7 +2569,7 @@ fn rejected_shutdown_finishes_stop_before_exact_proxy_exit() {
             SearchAddress(87),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(88))),
             },
         )
@@ -2762,7 +2687,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(33),
                 DynamicCommand::Start {
                     key: SearchKey("search"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(34))),
                 },
             )
@@ -2822,7 +2747,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(35),
                 DynamicCommand::Replace {
                     key: SearchKey("search"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(36))),
                 },
             )
@@ -2859,7 +2784,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
         assert!(accepted.sends.lifecycle.is_empty());
 
         let (_foreign_proxy, foreign_outcome) =
-            ready_search_proxy(ProxyControl::start_with(SearchWorker, SearchStartup)).await;
+            ready_search_proxy(ProxyControl::start(SearchWorker)).await;
         let foreign = match foreign_outcome {
             ProxyOutcome::Initial {
                 outcome:
@@ -2876,7 +2801,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                     outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                         replaces: foreign,
                         worker: SearchWorker,
-                        startup: SearchStartup,
                     },
                 },
                 Instant::now(),
@@ -2905,7 +2829,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                     outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                         replaces: previous.clone(),
                         worker: SearchWorker,
-                        startup: SearchStartup,
                     },
                 },
                 Instant::now(),
@@ -2939,7 +2862,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                 SearchAddress(39),
                 DynamicCommand::Replace {
                     key: SearchKey("search"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(40))),
                 },
             )
@@ -2997,7 +2920,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                             rejection: WorkerCreationRejection::NamespaceExhausted {
                                 worker: SearchWorker,
                             },
-                            startup: SearchStartup,
                             stopped: None,
                         },
                     },
@@ -3029,7 +2951,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
 
         admit_search_replacement(&mut supervisor);
         let (_successor_proxy, successor_outcome) =
-            ready_search_proxy(ProxyControl::start_with(SearchWorker, SearchStartup)).await;
+            ready_search_proxy(ProxyControl::start(SearchWorker)).await;
         let successor = match successor_outcome {
             ProxyOutcome::Initial {
                 outcome:
@@ -3047,7 +2969,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         replaces: previous.clone(),
                         result: WorkerStartResult::Ready {
                             attempt: successor.clone(),
-                            readiness: (),
                         },
                     },
                 },
@@ -3086,7 +3007,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
 
         admit_search_replacement(&mut supervisor);
         let (_post_birth_proxy, post_birth_outcome) =
-            ready_search_proxy(ProxyControl::start_with(SearchWorker, SearchStartup)).await;
+            ready_search_proxy(ProxyControl::start(SearchWorker)).await;
         let post_birth_worker = match post_birth_outcome {
             ProxyOutcome::Initial {
                 outcome:
@@ -3106,7 +3027,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                         result: WorkerStartResult::Unavailable {
                             attempt: post_birth_worker.clone(),
                             drain: ProxyDrain::InitializationStopped {
-                                startup: SearchStartup,
                                 observed: None,
                                 returned: ChildStopped::new(
                                     post_birth_creation,
@@ -3136,7 +3056,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                     outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                         replaces: empty_worker,
                         worker: SearchWorker,
-                        startup: SearchStartup,
                     },
                 },
                 Instant::now(),
@@ -3151,7 +3070,6 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
                     outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                         replaces: post_birth_worker,
                         worker: SearchWorker,
-                        startup: SearchStartup,
                     },
                 },
                 Instant::now(),
@@ -3330,16 +3248,10 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
         exit: UnexpectedExit::Retire,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         lifecycle: Recipient::<
-            MessageProtocol<
-                SearchAddress,
-                DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>,
-            >,
+            MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>,
         >::global(SearchAddress(101)),
         diagnostics: DiagnosticDisposition::deliver_to(Recipient::<
-            MessageProtocol<
-                SearchAddress,
-                DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>,
-            >,
+            MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>,
         >::global(SearchAddress(102))),
     })
     .initialize()
@@ -3350,7 +3262,7 @@ async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
             SearchAddress(103),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(104))),
             },
         )
@@ -3480,7 +3392,7 @@ async fn corrupt_and_unattempted_proxy_shutdowns_restore_the_ready_service() {
             SearchAddress(113),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(114))),
             },
         )
@@ -3661,7 +3573,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
             SearchAddress(125),
             DynamicCommand::Start {
                 key: ServiceName::Search.key(),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(126))),
             },
         )
@@ -3712,7 +3624,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
             SearchAddress(127),
             DynamicCommand::Start {
                 key: ServiceName::Cache.key(),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(128))),
             },
         )
@@ -3826,16 +3738,10 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
         exit: UnexpectedExit::KeepEmpty,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         lifecycle: Recipient::<
-            MessageProtocol<
-                SearchAddress,
-                DynamicLifecycle<SearchKey, SearchWorker, SearchStartup>,
-            >,
+            MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>,
         >::global(SearchAddress(1)),
         diagnostics: DiagnosticDisposition::deliver_to(Recipient::<
-            MessageProtocol<
-                SearchAddress,
-                DynamicDiagnostic<SearchKey, SearchWorker, SearchStartup>,
-            >,
+            MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>,
         >::global(SearchAddress(2))),
     })
     .initialize()
@@ -3848,7 +3754,7 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             SearchAddress(4),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: reply,
             },
         )
@@ -4088,7 +3994,7 @@ fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
             SearchAddress(7),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(8))),
             },
         )
@@ -4240,7 +4146,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
             SearchAddress(13),
             DynamicCommand::Start {
                 key: SearchKey("index"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(14))),
             },
         )
@@ -4275,7 +4181,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
                 sender,
                 DynamicCommand::Start {
                     key,
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(reply)),
                 },
             )
@@ -4311,7 +4217,7 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
     assert!(settled.creates.is_empty());
     assert!(settled.sends.proxy_operations.is_empty());
 
-    let initialized_proxy = StableProxy::<SearchWorker, SearchStartup>::new()
+    let initialized_proxy = StableProxy::<SearchWorker>::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
     let mut proxy = initialized_proxy.behavior;
@@ -4349,24 +4255,9 @@ async fn committed_proxy_creation_emits_the_exact_initial_worker_input() {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("the worker initialization is requested"));
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("worker initialization accepts startup"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("one startup is requested"));
-    let activation_started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("startup starts"));
-    assert!(activation_started.creates.is_empty());
-    assert!(activation_started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|_| panic!("startup completes"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|_| panic!("initialization completes"));
     let outcome = ready
         .sends
         .owner_outcomes
@@ -4442,7 +4333,7 @@ fn activation_capacity_two_preserves_admission_order() {
                 sender,
                 DynamicCommand::Start {
                     key,
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(sender)),
                 },
             )
@@ -4551,7 +4442,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             SearchAddress(95),
             DynamicCommand::Start {
                 key: SearchKey("service"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(96))),
             },
         )
@@ -4595,7 +4486,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             SearchAddress(97),
             DynamicCommand::Start {
                 key: SearchKey("occupied"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(98))),
             },
         )
@@ -4631,7 +4522,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             SearchAddress(99),
             DynamicCommand::Start {
                 key: SearchKey("waiting"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(100))),
             },
         )
@@ -4652,7 +4543,7 @@ async fn global_shutdown_orders_local_start_and_replacement_by_key() {
             SearchAddress(101),
             DynamicCommand::Replace {
                 key: SearchKey("service"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(102))),
             },
         )
@@ -4709,7 +4600,7 @@ fn cancelled_transferred_start_retains_its_rejected_input_outcome() {
             SearchAddress(119),
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(120))),
             },
         )
@@ -4840,7 +4731,7 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
                 SearchAddress(23),
                 DynamicCommand::Start {
                     key: SearchKey("search"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(24))),
                 },
             )
@@ -4882,7 +4773,7 @@ fn cancelled_transferred_start_reunites_its_late_report_with_proxy_retirement() 
                 SearchAddress(25),
                 DynamicCommand::Start {
                     key: SearchKey("cache"),
-                    submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                    submission: WorkerSubmission::new(SearchWorker),
                     reply_to: EstablishedRecipient::issued(SearchEndpoint(SearchAddress(26))),
                 },
             )
@@ -5026,7 +4917,7 @@ fn admission_queries_match_one_customer_catalogue(bytes: Vec<u8>) {
                         sender,
                         DynamicCommand::Start {
                             key: service.key(),
-                            submission: WorkerSubmission::with_startup(SearchWorker, SearchStartup),
+                            submission: WorkerSubmission::new(SearchWorker),
                             reply_to: EstablishedRecipient::issued(SearchEndpoint(sender)),
                         },
                     )
@@ -5065,10 +4956,7 @@ fn admission_queries_match_one_customer_catalogue(bytes: Vec<u8>) {
                     (Err(reason), Err(rejection)) => {
                         assert_eq!(rejection.key.0, service.key().0);
                         assert_eq!(rejection.reason, reason);
-                        assert_eq!(
-                            rejection.submission,
-                            WorkerSubmission::with_startup(SearchWorker, SearchStartup),
-                        );
+                        assert_eq!(rejection.submission, WorkerSubmission::new(SearchWorker),);
                         assert!(acted.creates.is_empty());
                         assert!(acted.sends.proxy_observations.is_empty());
                     }
@@ -5177,7 +5065,7 @@ fn short_admission_query_sequences_are_exhaustive() {
 #[test]
 fn cancelling_a_held_startup_retires_the_original_operation() {
     cancel_held_search_startup(
-        Ok(73),
+        WorkerInitializationOutcome::Ready,
         HeldStartupReturn::AfterCancellation,
         StartupArrival::Receipt,
     );
@@ -5186,7 +5074,7 @@ fn cancelling_a_held_startup_retires_the_original_operation() {
 #[test]
 fn cancelling_a_held_startup_retains_its_rejection() {
     cancel_held_search_startup(
-        Err(47),
+        WorkerInitializationOutcome::EffectsRejected(WorkerInitializationFailure::EffectsRejected),
         HeldStartupReturn::AfterCancellation,
         StartupArrival::Receipt,
     );
@@ -5194,7 +5082,10 @@ fn cancelling_a_held_startup_retains_its_rejection() {
 
 #[test]
 fn cancelled_startup_report_can_precede_its_original_receipt() {
-    for outcome in [Ok(73), Err(47)] {
+    for outcome in [
+        WorkerInitializationOutcome::Ready,
+        WorkerInitializationOutcome::EffectsRejected(WorkerInitializationFailure::EffectsRejected),
+    ] {
         cancel_held_search_startup(
             outcome,
             HeldStartupReturn::AfterCancellation,
@@ -5211,7 +5102,9 @@ fn cancelling_a_rejected_held_startup_retires_the_original_operation() {
     ] {
         for (before_cancel, after_cancel) in [departure.split_at(0), departure.split_at(1)] {
             cancel_held_search_startup(
-                Err(47),
+                WorkerInitializationOutcome::EffectsRejected(
+                    WorkerInitializationFailure::EffectsRejected,
+                ),
                 HeldStartupReturn::BeforeCancellation {
                     before_cancel,
                     after_cancel,
@@ -5240,12 +5133,17 @@ enum WorkerDeparture {
     Stopped,
 }
 
+enum InitializationTiming {
+    ReturnedBeforeCancel,
+    ReturnAfterCancel,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "keep the complete cancellation trace in order"
 )]
 fn cancel_held_search_startup(
-    startup_outcome: Result<u8, u8>,
+    startup_outcome: WorkerInitializationOutcome<SearchWorker>,
     order: HeldStartupReturn<'_>,
     first: StartupArrival,
 ) {
@@ -5255,29 +5153,22 @@ fn cancel_held_search_startup(
         exit: UnexpectedExit::KeepEmpty,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         lifecycle: Recipient::<
-            MessageProtocol<
-                SearchAddress,
-                DynamicLifecycle<SearchKey, SearchWorker, HeldSearchStartup>,
-            >,
+            MessageProtocol<SearchAddress, DynamicLifecycle<SearchKey, SearchWorker>>,
         >::global(SearchAddress(21)),
         diagnostics: DiagnosticDisposition::deliver_to(Recipient::<
-            MessageProtocol<
-                SearchAddress,
-                DynamicDiagnostic<SearchKey, SearchWorker, HeldSearchStartup>,
-            >,
+            MessageProtocol<SearchAddress, DynamicDiagnostic<SearchKey, SearchWorker>>,
         >::global(SearchAddress(22))),
     })
     .initialize()
     .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"))
     .behavior;
     let customer = SearchAddress(23);
-    let (release, held) = oneshot::channel();
     let starting = supervisor
         .receive(
             customer,
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, HeldSearchStartup(held)),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )
@@ -5336,73 +5227,66 @@ fn cancel_held_search_startup(
         }
         StartupArrival::Report => Some(receipt),
     };
-    let startup = prepare_search_worker(&mut proxy, control);
-    let attempt = startup.worker();
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("the exact startup is admitted"));
-    assert!(started.sends.owner_outcomes.is_empty());
-    let mut work = pin!(startup.start(Instant::now));
-    let mut context = Context::from_waker(Waker::noop());
-    let held = work.as_mut().poll(&mut context);
-    assert!(held.is_pending());
+    let initialization = prepare_search_worker(&mut proxy, control);
+    let attempt = initialization.worker();
+    let mut held_report = Some(initialization.resolve(startup_outcome));
 
-    let return_startup = |proxy: &mut Active<StableProxy<SearchWorker, HeldSearchStartup>>| {
-        let released = release.send(startup_outcome);
-        assert_eq!(released, Ok(()));
-        let Poll::Ready(result) = work.as_mut().poll(&mut context) else {
-            panic!("startup completes once released");
-        };
+    let mut return_startup = |proxy: &mut Active<StableProxy<SearchWorker>>| {
+        let report = held_report
+            .take()
+            .expect("the held initialization resolves once");
         let completed = proxy
-            .on(result)
-            .unwrap_or_else(|_| panic!("the real startup result returns"));
+            .on(report)
+            .unwrap_or_else(|_| panic!("the real initialization result returns"));
         assert!(matches!(completed.become_, Step::Continue));
         assert!(completed.sends.owner_outcomes.is_empty());
         assert!(completed.sends.diagnostics.is_empty());
         completed.sends.worker_shutdowns.into_requests()
     };
     let worker_exit_at = Instant::now();
-    let depart = |proxy: &mut Active<StableProxy<SearchWorker, HeldSearchStartup>>,
-                  departure: &WorkerDeparture,
-                  shutdown| {
-        match departure {
-            WorkerDeparture::ShutdownSettled => {
-                proxy.on(EstablishedShutdownResolved::accepted(shutdown))
+    let depart =
+        |proxy: &mut Active<StableProxy<SearchWorker>>, departure: &WorkerDeparture, shutdown| {
+            match departure {
+                WorkerDeparture::ShutdownSettled => {
+                    proxy.on(EstablishedShutdownResolved::accepted(shutdown))
+                }
+                WorkerDeparture::Stopped => proxy.on(ChildStopped::new(
+                    attempt.creation(),
+                    Ok(Exit::Normal),
+                    worker_exit_at,
+                )),
             }
-            WorkerDeparture::Stopped => proxy.on(ChildStopped::new(
-                attempt.creation(),
-                Ok(Exit::Normal),
-                worker_exit_at,
-            )),
-        }
-        .unwrap_or_else(|_| panic!("the exact worker departure is accepted"))
-    };
-    let observe_departure = |proxy: &mut Active<StableProxy<SearchWorker, HeldSearchStartup>>,
-                             departure: &WorkerDeparture,
-                             shutdown| {
-        let departing = depart(proxy, departure, shutdown);
-        assert!(matches!(departing.become_, Step::Continue));
-        assert!(departing.sends.owner_outcomes.is_empty());
-        assert!(departing.sends.worker_shutdowns.is_empty());
-        assert!(departing.sends.diagnostics.is_empty());
-    };
-    let (rejection_shutdown, pending_startup, after_cancel) = match order {
+            .unwrap_or_else(|_| panic!("the exact worker departure is accepted"))
+        };
+    let observe_departure =
+        |proxy: &mut Active<StableProxy<SearchWorker>>, departure: &WorkerDeparture, shutdown| {
+            let departing = depart(proxy, departure, shutdown);
+            assert!(matches!(departing.become_, Step::Continue));
+            assert!(departing.sends.owner_outcomes.is_empty());
+            assert!(departing.sends.worker_shutdowns.is_empty());
+            assert!(departing.sends.diagnostics.is_empty());
+        };
+    let (rejection_shutdown, timing, after_cancel) = match order {
         HeldStartupReturn::AfterCancellation => (
             None,
-            Some(return_startup),
+            InitializationTiming::ReturnAfterCancel,
             &[WorkerDeparture::ShutdownSettled, WorkerDeparture::Stopped][..],
         ),
         HeldStartupReturn::BeforeCancellation {
             before_cancel,
             after_cancel,
         } => {
-            let [shutdown]: [_; 1] = return_startup(&mut proxy)
-                .try_into()
-                .unwrap_or_else(|_| panic!("startup rejection requests one worker shutdown"));
+            let [shutdown]: [_; 1] = return_startup(&mut proxy).try_into().unwrap_or_else(|_| {
+                panic!("initialization rejection requests one worker shutdown")
+            });
             for departure in before_cancel {
                 observe_departure(&mut proxy, departure, shutdown.id);
             }
-            (Some(shutdown), None, after_cancel)
+            (
+                Some(shutdown),
+                InitializationTiming::ReturnedBeforeCancel,
+                after_cancel,
+            )
         }
     };
 
@@ -5477,7 +5361,7 @@ fn cancel_held_search_startup(
     let CancellationReceipt::Cancelled { authority } = reply.message else {
         panic!("a repeated cancellation returns the same authority");
     };
-    if let Some(return_startup) = pending_startup {
+    if let InitializationTiming::ReturnAfterCancel = timing {
         let shutdowns = return_startup(&mut proxy);
         assert!(shutdowns.is_empty());
     }
@@ -5534,54 +5418,15 @@ fn cancel_held_search_startup(
             CancellationOutcome::ProxyReported {
                 outcome:
                     ProxyOutcome::Initial {
-                        outcome:
-                            InitialWorkerOutcome::Resolved {
-                                result:
-                                    WorkerStartResult::Unavailable {
-                                        attempt: reported_attempt,
-                                        drain,
-                                    },
-                            },
+                        outcome: InitialWorkerOutcome::RetainedByProxy { .. },
                     },
             },
     } = &cancelled.message
     else {
-        panic!("cancellation owns the real drained startup result");
+        panic!("cancellation owns the proxy-retained startup result");
     };
     assert_eq!(key.0, "search");
     assert_eq!((*generation, *operation), (1, 1));
-    assert_eq!(reported_attempt, &attempt);
-    let (shutdown, stopped) = match (startup_outcome, drain) {
-        (
-            Ok(expected),
-            ProxyDrain::StartupCompleted {
-                readiness,
-                shutdown,
-                stopped,
-            },
-        ) => {
-            assert_eq!(*readiness, expected);
-            (shutdown, stopped)
-        }
-        (
-            Err(expected),
-            ProxyDrain::StartupRejected {
-                rejection,
-                shutdown,
-                stopped,
-            },
-        ) => {
-            assert_eq!(*rejection, expected);
-            (shutdown, stopped)
-        }
-        _ => panic!("the report must preserve the released startup outcome"),
-    };
-    assert!(
-        matches!(shutdown, Some(EstablishedShutdownResolved::Accepted { id, .. }) if *id == worker_shutdown.id)
-    );
-    assert_eq!(stopped.child, attempt.creation());
-    assert!(matches!(stopped.outcome, Ok(Exit::Normal)));
-    assert_eq!(stopped.at, worker_exit_at);
     assert!(matches!(
         &retired.message,
         DynamicLifecycle::EntryRetired {
@@ -5609,13 +5454,12 @@ fn cancel_held_search_startup(
             key: SearchKey("search")
         }
     ));
-    let (_release, next) = oneshot::channel();
     let reused = supervisor
         .receive(
             customer,
             DynamicCommand::Start {
                 key: SearchKey("search"),
-                submission: WorkerSubmission::with_startup(SearchWorker, HeldSearchStartup(next)),
+                submission: WorkerSubmission::new(SearchWorker),
                 reply_to: EstablishedRecipient::issued(SearchEndpoint(customer)),
             },
         )

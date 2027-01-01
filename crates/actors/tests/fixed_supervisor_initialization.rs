@@ -36,9 +36,8 @@ use behavior_actors::supervisor::roster::{
     Recovery, RecoveryDenialReason, RecoveryPolicy, Strategy, WorkerPreparationFailureReason,
 };
 use behavior_actors::worker::{
-    OrderedRoles, RestartLimit, RestartRelease, StartWorker, StartingWorkerPreparation,
-    StartupLimit, StartupPlan, WorkerCreationRejection, WorkerInitializationOutcome,
-    WorkerSubmission,
+    InitializeWorker, OrderedRoles, RestartLimit, RestartRelease, StartingWorkerPreparation,
+    StartupLimit, WorkerCreationRejection, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::worker::{
     PendingWorkerPreparation, PrepareWorkers, WorkerPreparation, WorkerSource,
@@ -58,7 +57,7 @@ const THREE_WORKERS: NonZeroUsize = NonZeroUsize::new(3).expect("three is positi
 
 type LiveSearchProxies = EstablishedRoster<SearchRole, <SearchWorker as Behavior>::Protocol>;
 type RosterPreparation<Source> =
-    PrepareWorkers<Source, SearchRole, SearchWorker, SearchStartup, LiveSearchProxies>;
+    PrepareWorkers<Source, SearchRole, SearchWorker, LiveSearchProxies>;
 
 macro_rules! start_fixed_preparation {
     ($supervisor:expr, $request:expr) => {{
@@ -75,8 +74,7 @@ macro_rules! start_fixed_preparation {
 
 #[test]
 fn fixed_supervisor_projects_no_logical_hosts_for_exact_management_replies() {
-    type Supervisor =
-        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>;
+    type Supervisor = FixedSupervisor<SearchRole, SearchWorker, Never, Infallible, Infallible>;
 
     trait Same<T> {}
     impl<T> Same<T> for T {}
@@ -87,21 +85,18 @@ fn fixed_supervisor_projects_no_logical_hosts_for_exact_management_replies() {
 
 fn fixed_runtime_sources_are_distinct<Event>()
 where
-    Event: EventIngress<Here, ProxyInputResult<Here, SearchWorker, SearchStartup>>,
+    Event: EventIngress<Here, ProxyInputResult<Here, SearchWorker>>,
     Event: EventIngress<
             RosterPreparation<SearchWorkshop>,
             ActionItemResult<RosterPreparation<SearchWorkshop>>,
         >,
-    Event: InjectEvent<
-            WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
-            Here,
-        >,
+    Event: InjectEvent<WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker>, Here>,
 {
 }
 
 struct SearchWorkshop;
 
-impl WorkerSource<SearchRole, SearchWorker, SearchStartup> for SearchWorkshop {
+impl WorkerSource<SearchRole, SearchWorker> for SearchWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -116,12 +111,12 @@ impl Drop for TrackedWorkshop {
     }
 }
 
-impl WorkerSource<SearchRole, SearchWorker, SearchStartup> for TrackedWorkshop {
+impl WorkerSource<SearchRole, SearchWorker> for TrackedWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
 
-impl WorkerSource<TrackedRole, TrackedWorker, TrackedActivation> for TrackedWorkshop {
+impl WorkerSource<TrackedRole, TrackedWorker> for TrackedWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -134,7 +129,7 @@ enum WorkshopRejection {
     SourceUnavailable,
 }
 
-impl WorkerSource<SearchRole, SearchWorker, SearchStartup> for FallibleWorkshop {
+impl WorkerSource<SearchRole, SearchWorker> for FallibleWorkshop {
     type WorkerRejection = WorkshopRejection;
     type SourceRejection = WorkshopRejection;
 }
@@ -187,20 +182,16 @@ where
 
 fn terminal_unexpected<Source>(
     mut diagnostics: Vec<
-        DiagnosticAction<
-            Infallible,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
-        >,
+        DiagnosticAction<Infallible, FixedDiagnostic<SearchRole, SearchWorker, Source>>,
     >,
 ) -> FixedSupervisorEvent<
     SearchRole,
     SearchWorker,
-    SearchStartup,
     ActionItemResult<RosterPreparation<Source>>,
-    WorkerPreparation<Source, SearchRole, SearchWorker, SearchStartup>,
+    WorkerPreparation<Source, SearchRole, SearchWorker>,
 >
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
 {
     assert_eq!(diagnostics.len(), 1);
     match diagnostics.remove(0) {
@@ -298,9 +289,6 @@ impl Behavior for SearchWorker {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct SearchStartup;
-
 struct SearchLifecycleProtocol;
 
 struct ReadyMember {
@@ -310,40 +298,28 @@ struct ReadyMember {
 
 impl Protocol for SearchLifecycleProtocol {
     type Addr = RuntimeAddr;
-    type Msg = FixedLifecycle<SearchRole, SearchWorker, SearchStartup>;
+    type Msg = FixedLifecycle<SearchRole, SearchWorker>;
 }
 
 struct SearchDiagnosticProtocol;
 
 impl Protocol for SearchDiagnosticProtocol {
     type Addr = RuntimeAddr;
-    type Msg = FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Never>;
+    type Msg = FixedDiagnostic<SearchRole, SearchWorker, Never>;
 }
 
 struct SearchRecoveryDiagnosticProtocol;
 
 impl Protocol for SearchRecoveryDiagnosticProtocol {
     type Addr = RuntimeAddr;
-    type Msg = FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>;
-}
-
-impl StartupPlan for SearchStartup {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(()))
-    }
+    type Msg = FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>;
 }
 
 type SearchSupervisorEvent = FixedSupervisorEvent<
     SearchRole,
     SearchWorker,
-    SearchStartup,
     ActionItemResult<RosterPreparation<SearchWorkshop>>,
-    WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+    WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker>,
 >;
 
 fn shutdown_supervisor_event(from: RuntimeAddr) -> SearchSupervisorEvent {
@@ -364,6 +340,85 @@ enum TrackedRole {
     Replica,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TrackedAddr(u64);
+
+impl Address for TrackedAddr {
+    type Nonce = u64;
+}
+
+struct TrackedCustody {
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for TrackedCustody {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct TrackedEndpoint {
+    id: u64,
+    #[expect(
+        dead_code,
+        reason = "drop counter proves retirement custody of the retained roster member"
+    )]
+    retained: Option<Arc<TrackedCustody>>,
+}
+
+impl TrackedEndpoint {
+    const fn plain(id: u64) -> Self {
+        Self { id, retained: None }
+    }
+}
+
+impl core::fmt::Debug for TrackedEndpoint {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("TrackedEndpoint")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for TrackedEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for TrackedEndpoint {}
+
+impl EndpointAddress for TrackedAddr {
+    type Established<P>
+        = TrackedEndpoint
+    where
+        P: Protocol<Addr = Self>;
+
+    type Installed<B>
+        =
+        installed_control::InstalledControl<B, <Self as EndpointAddress>::Established<B::Protocol>>
+    where
+        B: behavior::Behavior<Protocol: Protocol<Addr = Self>>;
+
+    fn recipient<B>(
+        installed: &Self::Installed<B>,
+    ) -> <Self as EndpointAddress>::Established<B::Protocol>
+    where
+        B: behavior::Behavior<Protocol: Protocol<Addr = Self>>,
+    {
+        installed.endpoint().clone()
+    }
+
+    fn address<P>(endpoint: &TrackedEndpoint) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        TrackedAddr(endpoint.id)
+    }
+}
+
 struct TrackedWorker {
     drops: Arc<AtomicUsize>,
 }
@@ -375,8 +430,8 @@ impl Drop for TrackedWorker {
 }
 
 impl Behavior for TrackedWorker {
-    type Protocol = MessageProtocol<RuntimeAddr, Never>;
-    type Event = User<RuntimeAddr, Never>;
+    type Protocol = MessageProtocol<TrackedAddr, Never>;
+    type Event = User<TrackedAddr, Never>;
     type Sends = NoSends;
     type Ph = Never;
     type Error = Never;
@@ -384,33 +439,6 @@ impl Behavior for TrackedWorker {
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         match event.message {}
-    }
-}
-
-struct TrackedActivation {
-    readiness_drops: Option<Arc<AtomicUsize>>,
-}
-
-struct TrackedReadiness {
-    drops: Arc<AtomicUsize>,
-}
-
-impl Drop for TrackedReadiness {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl StartupPlan for TrackedActivation {
-    type Ready = Option<TrackedReadiness>;
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(self
-            .readiness_drops
-            .map(|drops| TrackedReadiness { drops })))
     }
 }
 
@@ -430,14 +458,14 @@ fn roles() -> OrderedRoles<SearchRole> {
     .expect("search roles are unique")
 }
 
-fn initial_worker(role: &SearchRole) -> WorkerSubmission<SearchWorker, SearchStartup> {
-    WorkerSubmission::with_startup(worker(role), SearchStartup)
+fn initial_worker(role: &SearchRole) -> WorkerSubmission<SearchWorker> {
+    WorkerSubmission::new(worker(role))
 }
 
 fn commit_proxy_births(
-    creations: Creations<CreateChild<RuntimeAddr, StableProxy<SearchWorker, SearchStartup>>>,
+    creations: Creations<CreateChild<RuntimeAddr, StableProxy<SearchWorker>>>,
     endpoint: u64,
-) -> CreationsSettled<RuntimeAddr, StableProxy<SearchWorker, SearchStartup>> {
+) -> CreationsSettled<RuntimeAddr, StableProxy<SearchWorker>> {
     let settlements = creations
         .into_iter()
         .enumerate()
@@ -461,8 +489,8 @@ fn commit_proxy_births(
 fn first_proxy_dispatched(
     endpoint: u64,
 ) -> (
-    Active<FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>>,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Never, Infallible, Infallible>>,
+    ProxyOperation<Here, SearchWorker>,
 ) {
     let initialized = roster::new(
         initial_worker,
@@ -512,13 +540,12 @@ fn routed_start(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Never,
             EstablishedRecipient<SearchDiagnosticProtocol>,
             Infallible,
         >,
     >,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    ProxyOperation<Here, SearchWorker>,
 ) {
     let initialized = roster::new(
         initial_worker,
@@ -557,22 +584,20 @@ fn routed_start(
     (fixed, operation)
 }
 
-async fn ready_proxy_outcome(
-    control: ProxyControl<SearchWorker, SearchStartup>,
-) -> ProxyOutcome<SearchWorker, SearchStartup> {
+async fn ready_proxy_outcome(control: ProxyControl<SearchWorker>) -> ProxyOutcome<SearchWorker> {
     ready_search_proxy(control).await.1
 }
 
 async fn ready_search_proxy(
-    control: ProxyControl<SearchWorker, SearchStartup>,
+    control: ProxyControl<SearchWorker>,
 ) -> (
-    Active<StableProxy<SearchWorker, SearchStartup>>,
-    ProxyOutcome<SearchWorker, SearchStartup>,
+    Active<StableProxy<SearchWorker>>,
+    ProxyOutcome<SearchWorker>,
 ) {
-    let (mut proxy, startup) = starting_search_proxy(control);
+    let (mut proxy, initialization) = initializing_search_proxy(control);
     let outcome = proxy
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|_| panic!("startup readiness completes startup"))
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|_| panic!("worker initialization completes startup"))
         .sends
         .owner_outcomes
         .into_requests()
@@ -582,11 +607,11 @@ async fn ready_search_proxy(
     (proxy, outcome)
 }
 
-fn starting_search_proxy(
-    control: ProxyControl<SearchWorker, SearchStartup>,
+fn initializing_search_proxy(
+    control: ProxyControl<SearchWorker>,
 ) -> (
-    Active<StableProxy<SearchWorker, SearchStartup>>,
-    StartWorker<SearchWorker, SearchStartup>,
+    Active<StableProxy<SearchWorker>>,
+    InitializeWorker<SearchWorker>,
 ) {
     let initialized = StableProxy::new()
         .initialize()
@@ -624,25 +649,12 @@ fn starting_search_proxy(
         .into_requests()
         .pop()
         .expect("one worker initialization is awaited");
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("initialization requests startup"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("one worker startup is requested");
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("startup begins once"));
-    assert_eq!(started.sends.owner_outcomes.len(), 0);
-    (proxy, startup)
+    (proxy, initialization)
 }
 
 async fn ready_tracked_proxy_outcome(
-    control: ProxyControl<TrackedWorker, TrackedActivation>,
-) -> ProxyOutcome<TrackedWorker, TrackedActivation> {
+    control: ProxyControl<TrackedWorker>,
+) -> ProxyOutcome<TrackedWorker> {
     let initialized = StableProxy::new()
         .initialize()
         .unwrap_or_else(|_| panic!("tracked proxy initialization is pure"));
@@ -663,7 +675,7 @@ async fn ready_tracked_proxy_outcome(
                 worker,
                 kind,
                 behavior::EstablishedActor::issued(installed_control::InstalledControl::new(
-                    Endpoint(1_812),
+                    TrackedEndpoint::plain(1_812),
                 )),
             )),
         ))]
@@ -679,21 +691,8 @@ async fn ready_tracked_proxy_outcome(
         .into_requests()
         .pop()
         .expect("one tracked worker initialization is awaited");
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("tracked initialization requests startup"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("one tracked worker startup is requested");
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("tracked startup begins once"));
-    assert!(started.sends.owner_outcomes.is_empty());
     proxy
-        .on(startup.start(Instant::now).await)
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .unwrap_or_else(|_| panic!("tracked readiness completes startup"))
         .sends
         .owner_outcomes
@@ -709,9 +708,8 @@ fn fixed_runtime_inputs_use_their_declared_sources() {
         FixedSupervisorEvent<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             ActionItemResult<RosterPreparation<SearchWorkshop>>,
-            WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup>,
+            WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker>,
         >,
     >();
 }
@@ -744,11 +742,11 @@ fn fixed_event_adapters_recover_exact_values_and_return_foreign_events() {
         Instant::now(),
     );
     let event = <SearchSupervisorEvent as InjectEvent<
-        ChildReport<ProxyOutcome<SearchWorker, SearchStartup>>,
+        ChildReport<ProxyOutcome<SearchWorker>>,
         Here,
     >>::inject_at(report);
     let Ok(recovered) = <SearchSupervisorEvent as RecoverEvent<
-        ChildReport<ProxyOutcome<SearchWorker, SearchStartup>>,
+        ChildReport<ProxyOutcome<SearchWorker>>,
         Here,
     >>::recover(event) else {
         panic!("the proxy report recovers its exact payload")
@@ -771,21 +769,21 @@ fn fixed_event_adapters_recover_exact_values_and_return_foreign_events() {
         }
     }
     let Err(foreign) = <SearchSupervisorEvent as RecoverEvent<
-        ChildReport<ProxyOutcome<SearchWorker, SearchStartup>>,
+        ChildReport<ProxyOutcome<SearchWorker>>,
         Here,
     >>::recover(shutdown_supervisor_event(RuntimeAddr(49))) else {
         panic!("a command cannot recover as a proxy report")
     };
     assert_shutdown_supervisor_event(foreign, RuntimeAddr(49));
 
-    let settlement: CreationsSettled<RuntimeAddr, StableProxy<SearchWorker, SearchStartup>> =
+    let settlement: CreationsSettled<RuntimeAddr, StableProxy<SearchWorker>> =
         CreationsSettled::new(CreationSettlement::Settled(Creations::empty()));
     let event = <SearchSupervisorEvent as InjectEvent<
-        CreationsSettled<RuntimeAddr, StableProxy<SearchWorker, SearchStartup>>,
+        CreationsSettled<RuntimeAddr, StableProxy<SearchWorker>>,
         Here,
     >>::inject_at(settlement);
     let Ok(recovered) = <SearchSupervisorEvent as RecoverEvent<
-        CreationsSettled<RuntimeAddr, StableProxy<SearchWorker, SearchStartup>>,
+        CreationsSettled<RuntimeAddr, StableProxy<SearchWorker>>,
         Here,
     >>::recover(event) else {
         panic!("the creation settlement recovers its exact payload")
@@ -795,7 +793,7 @@ fn fixed_event_adapters_recover_exact_values_and_return_foreign_events() {
     };
     assert!(settlements.is_empty());
     let Err(foreign) = <SearchSupervisorEvent as RecoverEvent<
-        CreationsSettled<RuntimeAddr, StableProxy<SearchWorker, SearchStartup>>,
+        CreationsSettled<RuntimeAddr, StableProxy<SearchWorker>>,
         Here,
     >>::recover(shutdown_supervisor_event(RuntimeAddr(51))) else {
         panic!("a command cannot recover as a creation settlement")
@@ -1176,7 +1174,7 @@ fn failed_proxy_birth_batches_require_exact_pending_creations() {
 #[test]
 fn accepted_proxy_input_keeps_its_authorization_occupied() {
     let (mut fixed, operation) = first_proxy_dispatched(301);
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(401)),
     );
     let (_creation, _control, receipt) = admit_proxy_operation(operation, proxy);
@@ -1215,9 +1213,113 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
     let parked = refused
         .on(returned)
         .unwrap_or_else(|_| panic!("the real owner settles its refusal"));
-    assert!(matches!(parked.become_, Step::Continue));
+    assert!(matches!(parked.become_, Step::Stop(_)));
     assert!(parked.sends.proxy_operations.is_empty());
-    assert!(parked.sends.diagnostics.is_empty());
+    let [diagnostic]: [_; 1] = parked
+        .sends
+        .diagnostics
+        .into_requests()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one terminal input-rejection diagnostic is emitted"));
+    match diagnostic {
+        DiagnosticAction::Terminal {
+            diagnostic: FixedDiagnostic::ProxyInputRejected(failure),
+        } => {
+            assert_eq!(failure.role(), &SearchRole::Search);
+            assert_eq!(failure.reason(), ChildInputReason::ClosedControlLane);
+            assert_eq!(failure.operation().creation(), creation);
+        }
+        DiagnosticAction::Deliver { .. } | DiagnosticAction::Terminal { .. } => {
+            panic!("expected terminal ProxyInputRejected")
+        }
+    }
+
+    let diagnostics_route = behavior::EstablishedRecipient::<
+        behavior::MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, Never>>,
+    >::issued(Endpoint(594));
+    let initialized = roster::new(
+        initial_worker,
+        roles(),
+        roster::Config {
+            startup: StartupLimit::new(1).expect("startup capacity is positive"),
+            recovery: Recovery::temporary(),
+            failure: FailureReaction::RetireMember,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::deliver_to(diagnostics_route),
+        },
+    )
+    .build()
+    .unwrap_or_else(|_| panic!("every initial worker prepares"))
+    .initialize()
+    .unwrap_or_else(|_| panic!("fixed initialization emits three proxy births"));
+    let mut retiring = initialized.behavior;
+    let proxy_ids: Vec<_> = initialized
+        .actions
+        .creates
+        .iter()
+        .map(behavior::CreateChild::id)
+        .collect();
+    let births = retiring
+        .on(commit_proxy_births(initialized.actions.creates, 600))
+        .unwrap_or_else(|_| panic!("proxy births commit"));
+    let first_op = births
+        .sends
+        .proxy_operations
+        .into_items()
+        .pop()
+        .expect("first role authorized");
+    assert_eq!(first_op.creation(), proxy_ids[0]);
+    let after_refusal = retiring
+        .on(refuse_proxy_operation(first_op))
+        .unwrap_or_else(|_| panic!("initial refusal settles"));
+    assert!(matches!(after_refusal.become_, Step::Continue));
+    let next_ops = after_refusal.sends.proxy_operations.into_items();
+    assert_eq!(next_ops.len(), 1);
+    assert_eq!(next_ops[0].creation(), proxy_ids[1]);
+    assert_eq!(after_refusal.sends.diagnostics.len(), 1);
+    assert!(matches!(
+        &after_refusal.sends.diagnostics.as_slice()[0],
+        DiagnosticAction::Deliver {
+            diagnostic: FixedDiagnostic::ProxyInputRejected(failure),
+            ..
+        } if failure.role() == &SearchRole::Search && failure.operation().creation() == proxy_ids[0]
+    ));
+
+    // A foreign proxy stop is still diagnosed as UnexpectedInput, while the refused proxy's
+    // own subsequent ProxyStopped retires the member cleanly with zero UnexpectedInput.
+    let mut foreign_seq = behavior::CreationSequence::new();
+    for _ in 0..10 {
+        let _ = foreign_seq.issue();
+    }
+    let foreign_child = foreign_seq.issue().expect("foreign creation id");
+    let foreign_exit = retiring
+        .on(ChildStopped::new(
+            foreign_child,
+            Ok(Exit::Normal),
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("foreign proxy exit handled"));
+    assert_eq!(foreign_exit.sends.diagnostics.len(), 1);
+    assert!(matches!(
+        &foreign_exit.sends.diagnostics.as_slice()[0],
+        DiagnosticAction::Deliver {
+            diagnostic: FixedDiagnostic::UnexpectedInput {
+                input: FixedSupervisorEvent::ProxyStopped(_),
+            },
+            ..
+        }
+    ));
+
+    let follow_up_stop = retiring
+        .on(ChildStopped::new(
+            proxy_ids[0],
+            Ok(Exit::Normal),
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("retired proxy follow-up exit settles cleanly"));
+    assert!(follow_up_stop.sends.diagnostics.is_empty());
+    assert!(follow_up_stop.sends.proxy_operations.is_empty());
+    assert!(matches!(follow_up_stop.become_, Step::Continue));
 
     let (mut failed, operation) = first_proxy_dispatched(493);
     let (creation, control, receipt) = admit_proxy_operation(
@@ -1259,7 +1361,7 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
         ProxyOutcome::Initial { outcome: InitialWorkerOutcome::Resolved { result:
             WorkerStartResult::CreationRejected {
                 rejection: WorkerCreationRejection::NamespaceExhausted { worker: SearchWorker(SearchRole::Search) },
-                startup: SearchStartup, stopped: None,
+                stopped: None,
             }
         }}
     )));
@@ -1562,7 +1664,7 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
 async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
     for order in [StartupArrival::Receipt, StartupArrival::Report] {
         let (mut fixed, operation) = first_proxy_dispatched(401);
-        let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(501)),
         );
         let (creation, control, receipt) = admit_proxy_operation(operation, proxy);
@@ -1626,7 +1728,7 @@ async fn initial_startup_joins_original_receipt_and_report_in_either_order() {
 #[tokio::test]
 async fn exact_ready_proxy_report_releases_capacity_for_the_next_role() {
     let (mut fixed, operation) = first_proxy_dispatched(401);
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(501)),
     );
     let (creation, control, receipt) = admit_proxy_operation(operation, proxy);
@@ -1660,7 +1762,7 @@ async fn exact_ready_proxy_report_releases_capacity_for_the_next_role() {
 #[test]
 fn exact_non_ready_proxy_report_transfers_one_terminal_diagnostic_and_stops() {
     let (mut fixed, operation) = first_proxy_dispatched(451);
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(551)),
     );
     let (creation, _control, receipt) = admit_proxy_operation(operation, proxy);
@@ -1678,7 +1780,6 @@ fn exact_non_ready_proxy_report_transfers_one_terminal_diagnostic_and_stops() {
             ProxyOutcome::Initial {
                 outcome: InitialWorkerOutcome::Overlap {
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                     phase: ProxyPhase::Creating,
                 },
             },
@@ -1748,12 +1849,7 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
                 TrackedRole::Primary => Arc::clone(&primary_tracker),
                 TrackedRole::Replica => Arc::clone(&replica_tracker),
             };
-            WorkerSubmission::with_startup(
-                TrackedWorker { drops },
-                TrackedActivation {
-                    readiness_drops: None,
-                },
-            )
+            WorkerSubmission::new(TrackedWorker { drops })
         },
         roles,
         roster::Config {
@@ -1782,7 +1878,7 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
                     id,
                     kind,
                     behavior::EstablishedActor::issued(installed_control::InstalledControl::new(
-                        Endpoint(1_700 + position as u64),
+                        TrackedEndpoint::plain(1_700 + position as u64),
                     )),
                 ),
             )))
@@ -1808,8 +1904,8 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
     };
     let (creation, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::<StableProxy<TrackedWorker, TrackedActivation>>::issued(
-            installed_control::InstalledControl::new(Endpoint(1_800)),
+        EstablishedActor::<StableProxy<TrackedWorker>>::issued(
+            installed_control::InstalledControl::new(TrackedEndpoint::plain(1_800)),
         ),
     );
     drop(control);
@@ -1826,9 +1922,6 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
                 outcome: InitialWorkerOutcome::Overlap {
                     worker: TrackedWorker {
                         drops: Arc::clone(&failed_worker_drops),
-                    },
-                    startup: TrackedActivation {
-                        readiness_drops: None,
                     },
                     phase: ProxyPhase::Creating,
                 },
@@ -1850,22 +1943,16 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
 #[tokio::test]
 async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retirement() {
     let initial_worker_drops = Arc::new(AtomicUsize::new(0));
-    let readiness_drops = Arc::new(AtomicUsize::new(0));
+    let member_drops = Arc::new(AtomicUsize::new(0));
     let replacement_drops = Arc::new(AtomicUsize::new(0));
     let source_drops = Arc::new(AtomicUsize::new(0));
     let initialized = roster::new(
         {
             let initial_worker_drops = Arc::clone(&initial_worker_drops);
-            let readiness_drops = Arc::clone(&readiness_drops);
             move |_: &TrackedRole| {
-                WorkerSubmission::with_startup(
-                    TrackedWorker {
-                        drops: Arc::clone(&initial_worker_drops),
-                    },
-                    TrackedActivation {
-                        readiness_drops: Some(Arc::clone(&readiness_drops)),
-                    },
-                )
+                WorkerSubmission::new(TrackedWorker {
+                    drops: Arc::clone(&initial_worker_drops),
+                })
             }
         },
         OrderedRoles::new(TrackedRole::Primary, []).expect("one tracked role is unique"),
@@ -1899,6 +1986,9 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
         .expect("one tracked proxy creation is emitted");
     let (route, proxy, kind) = creation.into_parts();
     drop(proxy);
+    let tracked_member = Arc::new(TrackedCustody {
+        drops: Arc::clone(&member_drops),
+    });
     let dispatched = fixed
         .on(CreationsSettled::new(CreationSettlement::Settled(
             [SettledItem::Attempted(ItemSettlement::Accepted(
@@ -1906,7 +1996,10 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
                     route,
                     kind,
                     behavior::EstablishedActor::issued(installed_control::InstalledControl::new(
-                        Endpoint(1_810),
+                        TrackedEndpoint {
+                            id: 1_810,
+                            retained: Some(Arc::clone(&tracked_member)),
+                        },
                     )),
                 )),
             ))]
@@ -1929,8 +2022,11 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
     };
     let (route, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::<StableProxy<TrackedWorker, TrackedActivation>>::issued(
-            installed_control::InstalledControl::new(Endpoint(1_811)),
+        EstablishedActor::<StableProxy<TrackedWorker>>::issued(
+            installed_control::InstalledControl::new(TrackedEndpoint {
+                id: 1_811,
+                retained: Some(tracked_member),
+            }),
         ),
     );
     let ready = ready_tracked_proxy_outcome(control).await;
@@ -1938,7 +2034,7 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
         ProxyOutcome::Initial {
             outcome:
                 InitialWorkerOutcome::Resolved {
-                    result: WorkerStartResult::Ready { attempt, .. },
+                    result: WorkerStartResult::Ready { attempt },
                 },
         } => attempt.clone(),
         ProxyOutcome::Initial { .. }
@@ -1979,14 +2075,9 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
         SettledItem::Attempted(_) => panic!("the test intercepts tracked preparation"),
     };
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        TrackedWorker {
-            drops: Arc::clone(&replacement_drops),
-        },
-        TrackedActivation {
-            readiness_drops: None,
-        },
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(TrackedWorker {
+        drops: Arc::clone(&replacement_drops),
+    })) {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => panic!("one tracked role completes preparation"),
     };
@@ -1994,12 +2085,12 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
         .transition(FixedSupervisorEvent::WorkerPreparationReturned(preparation))
         .unwrap_or_else(|_| panic!("the tracked recovery reaches restart denial"));
     assert!(matches!(denied.become_, Step::Stop(_)));
-    assert_eq!(readiness_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(member_drops.load(Ordering::SeqCst), 0);
     assert_eq!(replacement_drops.load(Ordering::SeqCst), 0);
     assert_eq!(source_drops.load(Ordering::SeqCst), 0);
 
     drop(fixed);
-    assert_eq!(readiness_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(member_drops.load(Ordering::SeqCst), 1);
     assert_eq!(replacement_drops.load(Ordering::SeqCst), 1);
     assert_eq!(source_drops.load(Ordering::SeqCst), 1);
 }
@@ -2013,7 +2104,7 @@ async fn routed_non_ready_report_delivers_diagnostic_and_retires_after_proxy_exi
         diagnostic_route.clone(),
         FailureReaction::RetireMember,
     );
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(654)),
     );
     let (creation, control, receipt) = admit_proxy_operation(operation, proxy);
@@ -2028,7 +2119,6 @@ async fn routed_non_ready_report_delivers_diagnostic_and_retires_after_proxy_exi
             ProxyOutcome::Initial {
                 outcome: InitialWorkerOutcome::Overlap {
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                     phase: ProxyPhase::Creating,
                 },
             },
@@ -2098,7 +2188,7 @@ async fn routed_non_ready_report_delivers_diagnostic_and_retires_after_proxy_exi
     assert_eq!(fleet_shutdown.sends.proxy_operations.len(), 0);
     let (_shutdown_creation, _shutdown_control, shutdown_receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(654)),
         ),
     );
@@ -2157,7 +2247,7 @@ fn routed_initial_failure_stops_the_complete_supervisor() {
     );
     let (route, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(762)),
         ),
     );
@@ -2172,7 +2262,6 @@ fn routed_initial_failure_stops_the_complete_supervisor() {
             ProxyOutcome::Initial {
                 outcome: InitialWorkerOutcome::Overlap {
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                     phase: ProxyPhase::Creating,
                 },
             },
@@ -2208,7 +2297,7 @@ fn routed_initial_failure_stops_the_complete_supervisor() {
 #[tokio::test]
 async fn replacement_outcome_cannot_satisfy_initial_startup() {
     let (mut fixed, operation) = first_proxy_dispatched(1001);
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(1101)),
     );
     let (creation, control, receipt) = admit_proxy_operation(operation, proxy);
@@ -2222,7 +2311,6 @@ async fn replacement_outcome_cannot_satisfy_initial_startup() {
         ProxyOutcome::Replacement {
             outcome: ReplacementOutcome::NotReplaceable {
                 worker: SearchWorker(SearchRole::Search),
-                startup: SearchStartup,
                 phase: ProxyPhase::Ready,
             },
         },
@@ -2256,7 +2344,7 @@ async fn replacement_outcome_cannot_satisfy_initial_startup() {
 fn another_supervisors_proxy_input_settlement_returns_to_its_owner() {
     let (mut owner, owner_operation) = first_proxy_dispatched(501);
     let (mut source, source_operation) = first_proxy_dispatched(601);
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(701)),
     );
     let (_source_creation, _source_control, source_receipt) =
@@ -2276,7 +2364,7 @@ fn another_supervisors_proxy_input_settlement_returns_to_its_owner() {
     assert_eq!(accepted.sends.proxy_operations.len(), 0);
     let (_owner_creation, _owner_control, owner_receipt) = admit_proxy_operation(
         owner_operation,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(702)),
         ),
     );
@@ -2291,8 +2379,8 @@ fn another_supervisors_proxy_input_settlement_returns_to_its_owner() {
 fn single_proxy_dispatched(
     endpoint_base: u64,
 ) -> (
-    Active<FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>>,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Never, Infallible, Infallible>>,
+    ProxyOperation<Here, SearchWorker>,
 ) {
     single_proxy_dispatched_with_recovery(endpoint_base, Recovery::temporary())
 }
@@ -2301,13 +2389,11 @@ fn single_proxy_dispatched_with_recovery<Source>(
     endpoint_base: u64,
     recovery: Recovery<Source>,
 ) -> (
-    Active<
-        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Source, Infallible, Infallible>,
-    >,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Source, Infallible, Infallible>>,
+    ProxyOperation<Here, SearchWorker>,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
 {
     single_proxy_dispatched_with_policies(
         endpoint_base,
@@ -2325,22 +2411,13 @@ fn single_proxy_dispatched_with_policies<Source, DiagnosticRoute>(
     actor_drain: ActorDrainPolicy,
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
 ) -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Source,
-            DiagnosticRoute,
-            Infallible,
-        >,
-    >,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Source, DiagnosticRoute, Infallible>>,
+    ProxyOperation<Here, SearchWorker>,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let initialized = roster::new(
@@ -2385,7 +2462,7 @@ where
 }
 
 async fn ready_single_proxy_with_worker() -> (
-    Active<FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Never, Infallible, Infallible>>,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Never, Infallible, Infallible>>,
     ReadyMember,
 ) {
     ready_single_proxy_with_recovery(Recovery::temporary()).await
@@ -2394,13 +2471,11 @@ async fn ready_single_proxy_with_worker() -> (
 async fn ready_single_proxy_with_recovery<Source>(
     recovery: Recovery<Source>,
 ) -> (
-    Active<
-        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Source, Infallible, Infallible>,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Source, Infallible, Infallible>>,
     ReadyMember,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
 {
     ready_single_proxy_with_policies(
         recovery,
@@ -2417,22 +2492,13 @@ async fn ready_single_proxy_with_policies<Source, DiagnosticRoute>(
     actor_drain: ActorDrainPolicy,
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
 ) -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Source,
-            DiagnosticRoute,
-            Infallible,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Source, DiagnosticRoute, Infallible>>,
     ReadyMember,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let (mut fixed, initial) = single_proxy_dispatched_with_policies(
@@ -2444,7 +2510,7 @@ where
     );
     let (route, control, receipt) = admit_proxy_operation(
         initial,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -2483,7 +2549,6 @@ async fn ready_single_proxy_with_lifecycle() -> (
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Never,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -2508,7 +2573,6 @@ async fn ready_single_proxy_with_lifecycle_policies<Source, DiagnosticRoute>(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -2517,9 +2581,9 @@ async fn ready_single_proxy_with_lifecycle_policies<Source, DiagnosticRoute>(
     ReadyMember,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let initialized = roster::new(
@@ -2561,7 +2625,7 @@ where
     };
     let (route, control, receipt) = admit_proxy_operation(
         initial,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -2637,7 +2701,7 @@ async fn logical_lifecycle_route_publishes_exact_started_event() {
             panic!("the test intercepts an uninterpreted operation")
         }
     };
-    let proxy = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+    let proxy = EstablishedActor::<StableProxy<SearchWorker>>::issued(
         installed_control::InstalledControl::new(Endpoint(802)),
     );
     let expected_proxy = proxy.clone();
@@ -2678,13 +2742,12 @@ fn three_role_initial_operations(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
         >,
     >,
-    Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
+    Vec<ProxyOperation<Here, SearchWorker>>,
 ) {
     three_role_initial_operations_with_policies(
         Recovery::permanent(
@@ -2711,18 +2774,17 @@ fn three_role_initial_operations_with_policies<Source, DiagnosticRoute>(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
         >,
     >,
-    Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
+    Vec<ProxyOperation<Here, SearchWorker>>,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let initialized = roster::new(
@@ -2770,27 +2832,23 @@ async fn accept_initial_operation<Source, DiagnosticRoute>(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
         >,
     >,
-    operation: ProxyOperation<Here, SearchWorker, SearchStartup>,
-) -> (
-    ReadyMember,
-    Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
-)
+    operation: ProxyOperation<Here, SearchWorker>,
+) -> (ReadyMember, Vec<ProxyOperation<Here, SearchWorker>>)
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let endpoint = Endpoint(operation.creation().get() + 100);
     let (creation, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(endpoint),
         ),
     );
@@ -2870,7 +2928,6 @@ async fn ready_three_role_roster(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -2904,7 +2961,6 @@ async fn ready_three_role_roster_with_policies<Source, DiagnosticRoute>(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -2913,9 +2969,9 @@ async fn ready_three_role_roster_with_policies<Source, DiagnosticRoute>(
     Vec<ReadyMember>,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let (mut fixed, operations) = three_role_initial_operations_with_policies(
@@ -2943,7 +2999,6 @@ async fn coordinated_preparation(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -2985,34 +3040,19 @@ async fn coordinated_preparation(
 }
 
 fn complete_coordinated_preparation(
-    request: StartingWorkerPreparation<
-        SearchWorkshop,
-        SearchRole,
-        SearchWorker,
-        SearchStartup,
-        LiveSearchProxies,
-    >,
-) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
+    request: StartingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, LiveSearchProxies>,
+) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker> {
     prepare_selected_workers(request, &SEARCH_ROLES)
 }
 
 fn prepare_selected_workers(
-    request: StartingWorkerPreparation<
-        SearchWorkshop,
-        SearchRole,
-        SearchWorker,
-        SearchStartup,
-        LiveSearchProxies,
-    >,
+    request: StartingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, LiveSearchProxies>,
     selected_roles: &[SearchRole],
-) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
+) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker> {
     let (role, remaining_roles) = selected_roles
         .split_first()
         .expect("every admitted recovery selects at least one role");
-    let preparation = request.accept(WorkerSubmission::with_startup(
-        SearchWorker(*role),
-        SearchStartup,
-    ));
+    let preparation = request.accept(WorkerSubmission::new(SearchWorker(*role)));
     match (remaining_roles, preparation) {
         ([], ControlFlow::Break(preparation)) => preparation,
         ([_, ..], ControlFlow::Continue(request)) => {
@@ -3028,22 +3068,13 @@ fn prepare_selected_workers(
 }
 
 fn prepare_remaining_workers(
-    request: PendingWorkerPreparation<
-        SearchWorkshop,
-        SearchRole,
-        SearchWorker,
-        SearchStartup,
-        LiveSearchProxies,
-    >,
+    request: PendingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, LiveSearchProxies>,
     selected_roles: &[SearchRole],
-) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
+) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker> {
     let (role, remaining_roles) = selected_roles
         .split_first()
         .expect("a pending preparation has another selected role");
-    let preparation = request.accept(WorkerSubmission::with_startup(
-        SearchWorker(*role),
-        SearchStartup,
-    ));
+    let preparation = request.accept(WorkerSubmission::new(SearchWorker(*role)));
     match (remaining_roles, preparation) {
         ([], ControlFlow::Break(preparation)) => preparation,
         ([_, ..], ControlFlow::Continue(request)) => {
@@ -3167,7 +3198,7 @@ async fn coordinated_preparation_shutdown_accepts_every_arrival_order() {
                             .get_mut(&role)
                             .and_then(Option::take)
                             .expect("each role's proxy shutdown returns exactly once"),
-                        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+                        EstablishedActor::<StableProxy<SearchWorker>>::issued(
                             installed_control::InstalledControl::new(Endpoint(992)),
                         ),
                     );
@@ -3435,7 +3466,7 @@ async fn three_disjoint_recoveries_keep_exact_correlation_in_every_lawful_order(
                                 .get_mut(role)
                                 .and_then(Option::take)
                                 .expect("each proxy receipt returns exactly once"),
-                            EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+                            EstablishedActor::<StableProxy<SearchWorker>>::issued(
                                 installed_control::InstalledControl::new(Endpoint(996)),
                             ),
                         );
@@ -3461,10 +3492,7 @@ async fn three_disjoint_recoveries_keep_exact_correlation_in_every_lawful_order(
                             ProxyOutcome::Replacement {
                                 outcome: ReplacementOutcome::Resolved {
                                     replaces: predecessor,
-                                    result: WorkerStartResult::Ready {
-                                        attempt: successor,
-                                        readiness: (),
-                                    },
+                                    result: WorkerStartResult::Ready { attempt: successor },
                                 },
                             },
                             Instant::now(),
@@ -3554,14 +3582,13 @@ async fn admitted_one_for_all(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
         >,
     >,
     Vec<ReadyMember>,
-    Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
+    Vec<ProxyOperation<Here, SearchWorker>>,
 ) {
     let (mut fixed, request, members) =
         coordinated_preparation(Strategy::OneForAll, maximum, 1).await;
@@ -3592,7 +3619,6 @@ async fn one_for_all_with_dispatched_initial_peers() -> (
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -3600,7 +3626,7 @@ async fn one_for_all_with_dispatched_initial_peers() -> (
     >,
     RosterPreparation<SearchWorkshop>,
     ReadyMember,
-    Vec<ProxyOperation<Here, SearchWorker, SearchStartup>>,
+    Vec<ProxyOperation<Here, SearchWorker>>,
 ) {
     let (mut fixed, mut operations) =
         three_role_initial_operations(Strategy::OneForAll, THREE_WORKERS);
@@ -3643,7 +3669,6 @@ fn begin_recovery<Source, DiagnosticRoute>(
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             Source,
             DiagnosticRoute,
             EstablishedRecipient<SearchLifecycleProtocol>,
@@ -3652,9 +3677,9 @@ fn begin_recovery<Source, DiagnosticRoute>(
     member: &ReadyMember,
 ) -> RosterPreparation<Source>
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let worker_stop = ChildStopped::new(member.worker.creation(), Ok(Exit::Normal), Instant::now());
@@ -3722,12 +3747,11 @@ fn reject_selected_worker(
         FallibleWorkshop,
         SearchRole,
         SearchWorker,
-        SearchStartup,
         LiveSearchProxies,
     >,
     selected_roles: &[SearchRole],
     rejected_role: SearchRole,
-) -> WorkerPreparation<FallibleWorkshop, SearchRole, SearchWorker, SearchStartup> {
+) -> WorkerPreparation<FallibleWorkshop, SearchRole, SearchWorker> {
     let rejected_position = selected_roles
         .iter()
         .position(|role| *role == rejected_role)
@@ -3737,40 +3761,30 @@ fn reject_selected_worker(
         return preparation.reject(WorkshopRejection::WorkerUnavailable);
     }
 
-    let mut preparation = match preparation.accept(WorkerSubmission::with_startup(
-        worker(&selected_roles[0]),
-        SearchStartup,
-    )) {
-        ControlFlow::Continue(preparation) => preparation,
-        ControlFlow::Break(_) => panic!("the selected recovery has another role"),
-    };
+    let mut preparation =
+        match preparation.accept(WorkerSubmission::new(worker(&selected_roles[0]))) {
+            ControlFlow::Continue(preparation) => preparation,
+            ControlFlow::Break(_) => panic!("the selected recovery has another role"),
+        };
     assert_eq!(preparation.source_and_role().1, &selected_roles[1]);
     if rejected_position == 1 {
         return preparation.reject(WorkshopRejection::WorkerUnavailable);
     }
 
-    let mut preparation = match preparation.accept(WorkerSubmission::with_startup(
-        worker(&selected_roles[1]),
-        SearchStartup,
-    )) {
-        ControlFlow::Continue(preparation) => preparation,
-        ControlFlow::Break(_) => panic!("the selected recovery has a third role"),
-    };
+    let mut preparation =
+        match preparation.accept(WorkerSubmission::new(worker(&selected_roles[1]))) {
+            ControlFlow::Continue(preparation) => preparation,
+            ControlFlow::Break(_) => panic!("the selected recovery has a third role"),
+        };
     assert_eq!(preparation.source_and_role().1, &selected_roles[2]);
     assert_eq!(rejected_position, 2);
     preparation.reject(WorkshopRejection::WorkerUnavailable)
 }
 
 fn complete_one_for_one_preparation(
-    request: StartingWorkerPreparation<
-        SearchWorkshop,
-        SearchRole,
-        SearchWorker,
-        SearchStartup,
-        LiveSearchProxies,
-    >,
+    request: StartingWorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, LiveSearchProxies>,
     role: SearchRole,
-) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker, SearchStartup> {
+) -> WorkerPreparation<SearchWorkshop, SearchRole, SearchWorker> {
     prepare_selected_workers(request, core::slice::from_ref(&role))
 }
 
@@ -3780,30 +3794,22 @@ async fn one_for_all_prepares_every_role_in_declaration_order() {
         coordinated_preparation(Strategy::OneForAll, THREE_WORKERS, 1).await;
     assert_eq!(request.source_and_role().1, &SearchRole::Search);
     let request = start_fixed_preparation!(fixed, request);
-    let mut request = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let mut request = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Continue(request) => request,
         ControlFlow::Break(_) => {
             panic!("two selected roles remain")
         }
     };
     assert_eq!(request.source_and_role().1, &SearchRole::Index);
-    let mut request = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Index),
-        SearchStartup,
-    )) {
+    let mut request = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Index))) {
         ControlFlow::Continue(request) => request,
         ControlFlow::Break(_) => {
             panic!("one selected role remains")
         }
     };
     assert_eq!(request.source_and_role().1, &SearchRole::Spellcheck);
-    match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Spellcheck),
-        SearchStartup,
-    )) {
+    match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Spellcheck))) {
         ControlFlow::Break(_) => {}
         ControlFlow::Continue(_) => {
             panic!("the final selected role completes preparation")
@@ -3834,7 +3840,7 @@ async fn every_strategy_selects_each_declared_trigger_range() {
             let first = expected.first().expect("every strategy selects a trigger");
             assert_eq!(request.source_and_role().1, first);
             let request = start_fixed_preparation!(fixed, request);
-            match request.accept(WorkerSubmission::with_startup(worker(first), SearchStartup)) {
+            match request.accept(WorkerSubmission::new(worker(first))) {
                 ControlFlow::Break(_) => assert_eq!(expected.len(), 1),
                 ControlFlow::Continue(request) => {
                     assert_ne!(expected.len(), 1);
@@ -3844,10 +3850,7 @@ async fn every_strategy_selects_each_declared_trigger_range() {
                             .take()
                             .expect("every remaining role has one pending preparation");
                         assert_eq!(request.source_and_role().1, expected_role);
-                        match request.accept(WorkerSubmission::with_startup(
-                            worker(expected_role),
-                            SearchStartup,
-                        )) {
+                        match request.accept(WorkerSubmission::new(worker(expected_role))) {
                             ControlFlow::Continue(request) => {
                                 assert_ne!(selected + 2, expected.len());
                                 pending = Some(request);
@@ -3874,20 +3877,15 @@ async fn one_for_all_includes_dispatched_initial_peers_without_marking_them_read
     let mut request = request;
     assert_eq!(request.source_and_role().1, &SearchRole::Search);
     let request = start_fixed_preparation!(fixed, request);
-    let mut request = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let mut request = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Continue(request) => request,
         ControlFlow::Break(_) => {
             panic!("two initial peers remain selected")
         }
     };
     assert_eq!(request.source_and_role().1, &SearchRole::Index);
-    let mut request = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Index),
-        SearchStartup,
-    )) {
+    let mut request = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Index))) {
         ControlFlow::Continue(request) => request,
         ControlFlow::Break(_) => {
             panic!("one initial peer remains selected")
@@ -3895,15 +3893,13 @@ async fn one_for_all_includes_dispatched_initial_peers_without_marking_them_read
     };
     assert_eq!(request.source_and_role().1, &SearchRole::Spellcheck);
     assert_eq!(pending_proxy_ids, [2, 3]);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Spellcheck),
-        SearchStartup,
-    )) {
-        ControlFlow::Break(preparation) => preparation,
-        ControlFlow::Continue(_) => {
-            panic!("the final initial peer completes preparation")
-        }
-    };
+    let preparation =
+        match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Spellcheck))) {
+            ControlFlow::Break(preparation) => preparation,
+            ControlFlow::Continue(_) => {
+                panic!("the final initial peer completes preparation")
+            }
+        };
     let accepted = fixed
         .transition(FixedSupervisorEvent::WorkerPreparationReturned(preparation))
         .unwrap_or_else(|_| panic!("prepared initial peers retain their exact startup state"));
@@ -3944,7 +3940,7 @@ async fn preparing_recovery_maps_a_dispatched_peer_only_from_its_proxy() {
             pending_proxy,
             ProxyOutcome::Unavailable {
                 sender: RuntimeAddr(901),
-                phase: ProxyPhase::Starting,
+                phase: ProxyPhase::Initializing,
                 command: SearchCommand::Find("pending initial worker".to_owned()),
             },
             Instant::now(),
@@ -3962,7 +3958,7 @@ async fn preparing_recovery_maps_a_dispatched_peer_only_from_its_proxy() {
         } => {
             assert_eq!(role, &SearchRole::Index);
             assert_eq!(sender, &RuntimeAddr(901));
-            assert_eq!(phase, ProxyPhase::Starting);
+            assert_eq!(phase, ProxyPhase::Initializing);
             assert_eq!(
                 command,
                 &SearchCommand::Find("pending initial worker".to_owned())
@@ -3998,7 +3994,7 @@ async fn preparing_recovery_maps_a_dispatched_peer_only_from_its_proxy() {
             foreign,
             ProxyOutcome::Unavailable {
                 sender: RuntimeAddr(902),
-                phase: ProxyPhase::Starting,
+                phase: ProxyPhase::Initializing,
                 command: SearchCommand::Find("outside roster".to_owned()),
             },
             Instant::now(),
@@ -4017,7 +4013,7 @@ async fn preparing_recovery_maps_a_dispatched_peer_only_from_its_proxy() {
             command,
         } => {
             assert_eq!(sender, RuntimeAddr(902));
-            assert_eq!(phase, ProxyPhase::Starting);
+            assert_eq!(phase, ProxyPhase::Initializing);
             assert_eq!(command, SearchCommand::Find("outside roster".to_owned()));
         }
         ProxyOutcome::Initial { .. }
@@ -4126,20 +4122,14 @@ async fn rest_for_one_prepares_the_trigger_and_declared_suffix() {
         coordinated_preparation(Strategy::RestForOne, THREE_WORKERS, 1).await;
     assert_eq!(request.source_and_role().1, &SearchRole::Index);
     let request = start_fixed_preparation!(fixed, request);
-    let mut request = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Index),
-        SearchStartup,
-    )) {
+    let mut request = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Index))) {
         ControlFlow::Continue(request) => request,
         ControlFlow::Break(_) => {
             panic!("one selected suffix role remains")
         }
     };
     assert_eq!(request.source_and_role().1, &SearchRole::Spellcheck);
-    match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Spellcheck),
-        SearchStartup,
-    )) {
+    match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Spellcheck))) {
         ControlFlow::Break(_) => {}
         ControlFlow::Continue(_) => {
             panic!("the selected suffix completes preparation")
@@ -4346,7 +4336,7 @@ async fn coordinated_peer_restarts_when_replacement_outcome_precedes_worker_stop
     let predecessor = members[0].worker.clone();
     let (creation, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(811)),
         ),
     );
@@ -4362,10 +4352,7 @@ async fn coordinated_peer_restarts_when_replacement_outcome_precedes_worker_stop
             ProxyOutcome::Replacement {
                 outcome: ReplacementOutcome::Resolved {
                     replaces: predecessor.clone(),
-                    result: WorkerStartResult::Ready {
-                        attempt: successor,
-                        readiness: (),
-                    },
+                    result: WorkerStartResult::Ready { attempt: successor },
                 },
             },
             Instant::now(),
@@ -4460,7 +4447,7 @@ async fn replacement_outcome_releases_capacity_while_predecessor_stop_is_pending
     let predecessor = members[0].worker.clone();
     let (creation, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(811)),
         ),
     );
@@ -4476,10 +4463,7 @@ async fn replacement_outcome_releases_capacity_while_predecessor_stop_is_pending
             ProxyOutcome::Replacement {
                 outcome: ReplacementOutcome::Resolved {
                     replaces: predecessor.clone(),
-                    result: WorkerStartResult::Ready {
-                        attempt: successor,
-                        readiness: (),
-                    },
+                    result: WorkerStartResult::Ready { attempt: successor },
                 },
             },
             Instant::now(),
@@ -4546,7 +4530,7 @@ async fn coordinated_peer_restarts_when_worker_stop_precedes_replacement_outcome
     let predecessor = members[0].worker.clone();
     let (creation, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(811)),
         ),
     );
@@ -4578,10 +4562,7 @@ async fn coordinated_peer_restarts_when_worker_stop_precedes_replacement_outcome
             ProxyOutcome::Replacement {
                 outcome: ReplacementOutcome::Resolved {
                     replaces: predecessor,
-                    result: WorkerStartResult::Ready {
-                        attempt: successor,
-                        readiness: (),
-                    },
+                    result: WorkerStartResult::Ready { attempt: successor },
                 },
             },
             Instant::now(),
@@ -4603,24 +4584,19 @@ async fn rest_for_one_rejects_returned_trigger_while_its_suffix_is_still_recover
     let (mut fixed, request, members) =
         coordinated_preparation(Strategy::RestForOne, THREE_WORKERS, 1).await;
     let request = start_fixed_preparation!(fixed, request);
-    let request = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Index),
-        SearchStartup,
-    )) {
+    let request = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Index))) {
         ControlFlow::Continue(request) => request,
         ControlFlow::Break(_) => {
             panic!("the suffix still needs one prepared worker")
         }
     };
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Spellcheck),
-        SearchStartup,
-    )) {
-        ControlFlow::Break(preparation) => preparation,
-        ControlFlow::Continue(_) => {
-            panic!("the second suffix worker completes preparation")
-        }
-    };
+    let preparation =
+        match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Spellcheck))) {
+            ControlFlow::Break(preparation) => preparation,
+            ControlFlow::Continue(_) => {
+                panic!("the second suffix worker completes preparation")
+            }
+        };
     let issued = fixed
         .transition(FixedSupervisorEvent::WorkerPreparationReturned(preparation))
         .unwrap_or_else(|_| panic!("the suffix recovery is admitted"));
@@ -4643,7 +4619,7 @@ async fn rest_for_one_rejects_returned_trigger_while_its_suffix_is_still_recover
     let previous = members[1].worker.clone();
     let (creation, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(812)),
         ),
     );
@@ -4660,7 +4636,6 @@ async fn rest_for_one_rejects_returned_trigger_while_its_suffix_is_still_recover
                     replaces: previous,
                     result: WorkerStartResult::Ready {
                         attempt: successor.clone(),
-                        readiness: (),
                     },
                 },
             },
@@ -4726,7 +4701,7 @@ async fn returned_rest_for_one_suffix_can_begin_disjoint_recovery() {
     let predecessor = members[2].worker.clone();
     let (creation, control, receipt) = admit_proxy_operation(
         spellcheck_replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(813)),
         ),
     );
@@ -4758,7 +4733,6 @@ async fn returned_rest_for_one_suffix_can_begin_disjoint_recovery() {
                     replaces: predecessor,
                     result: WorkerStartResult::Ready {
                         attempt: successor.clone(),
-                        readiness: (),
                     },
                 },
             },
@@ -4774,10 +4748,7 @@ async fn returned_rest_for_one_suffix_can_begin_disjoint_recovery() {
     let mut second = begin_recovery(&mut fixed, &successor);
     assert_eq!(second.source_and_role().1, &SearchRole::Spellcheck);
     let second = start_fixed_preparation!(fixed, second);
-    match second.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Spellcheck),
-        SearchStartup,
-    )) {
+    match second.accept(WorkerSubmission::new(SearchWorker(SearchRole::Spellcheck))) {
         ControlFlow::Break(_) => {}
         ControlFlow::Continue(_) => {
             panic!("the disjoint suffix contains only Spellcheck")
@@ -4863,7 +4834,7 @@ async fn released_capacity_authorizes_waiting_recoveries_in_roster_order() {
     let previous = members[0].worker.clone();
     let (creation, control, receipt) = admit_proxy_operation(
         search_operation,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(811)),
         ),
     );
@@ -4879,10 +4850,7 @@ async fn released_capacity_authorizes_waiting_recoveries_in_roster_order() {
             ProxyOutcome::Replacement {
                 outcome: ReplacementOutcome::Resolved {
                     replaces: previous,
-                    result: WorkerStartResult::Ready {
-                        attempt: successor,
-                        readiness: (),
-                    },
+                    result: WorkerStartResult::Ready { attempt: successor },
                 },
             },
             Instant::now(),
@@ -5026,7 +4994,7 @@ fn shutdown_cancels_unemitted_initial_inputs_and_stops_proxies_in_roster_order()
         };
         let (creation, control, receipt) = admit_proxy_operation(
             operation,
-            EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+            EstablishedActor::<StableProxy<SearchWorker>>::issued(
                 installed_control::InstalledControl::new(Endpoint(841 + position as u64)),
             ),
         );
@@ -5078,7 +5046,7 @@ fn shutdown_rejects_another_supervisors_initial_input_without_consuming_its_own(
 
     let (_route, control, receipt) = admit_proxy_operation(
         owner_initial,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(851)),
         ),
     );
@@ -5195,7 +5163,7 @@ fn shutdown_retains_pending_proxy_creation_and_stops_an_exact_committed_proxy() 
     };
     let (creation, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(861)),
         ),
     );
@@ -5246,7 +5214,7 @@ fn shutdown_completes_when_the_proxy_startup_task_fails() {
         let endpoint =
             EstablishedActor::issued(installed_control::InstalledControl::new(Endpoint(836)));
         let (creation, control, initial_receipt) = admit_proxy_operation(initial, endpoint.clone());
-        let (mut proxy, startup) = starting_search_proxy(control);
+        let (mut proxy, initialization) = initializing_search_proxy(control);
         let initial_receipt = FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
             ItemSettlement::Accepted(initial_receipt),
         ));
@@ -5282,8 +5250,8 @@ fn shutdown_completes_when_the_proxy_startup_task_fails() {
         assert!(matches!(waiting.become_, Step::Continue));
         assert!(waiting.sends.owner_outcomes.is_empty());
 
-        // A failed capability task returns no WorkerStartup to the proxy.
-        drop(startup);
+        // A failed capability task returns no WorkerInitializationReport to the proxy.
+        drop(initialization);
         let exit = FixedSupervisorEvent::ProxyStopped(ChildStopped::new(
             creation,
             Err(Crash::CapabilityFailed),
@@ -5333,7 +5301,7 @@ async fn shutdown_joins_an_early_startup_report_after_proxy_exit() {
         ShutdownArrival::ReceiptBeforeReport,
     ] {
         let (mut fixed, initial) = single_proxy_dispatched(731);
-        let endpoint = EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        let endpoint = EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(831)),
         );
         let (creation, control, initial_receipt) = admit_proxy_operation(initial, endpoint.clone());
@@ -5499,7 +5467,7 @@ async fn shutdown_retains_emitted_initial_input_and_its_late_outcome() {
     let (mut fixed, initial) = single_proxy_dispatched(731);
     let (initial_route, initial_control, initial_receipt) = admit_proxy_operation(
         initial,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(831)),
         ),
     );
@@ -5540,7 +5508,6 @@ async fn shutdown_retains_emitted_initial_input_and_its_late_outcome() {
         ProxyOutcome::Replacement {
             outcome: ReplacementOutcome::NotReplaceable {
                 worker: SearchWorker(SearchRole::Search),
-                startup: SearchStartup,
                 phase: ProxyPhase::Ready,
             },
         },
@@ -5574,7 +5541,7 @@ async fn shutdown_retains_emitted_initial_input_and_its_late_outcome() {
 
     let (shutdown_route, shutdown_control, shutdown_receipt) = admit_proxy_operation(
         proxy_shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(831)),
         ),
     );
@@ -5633,7 +5600,7 @@ async fn ready_roster_shutdown_waits_for_operation_and_proxy_exit() {
 
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -5716,7 +5683,7 @@ async fn temporary_worker_stop_leaves_one_empty_member_with_a_live_proxy() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -5981,7 +5948,7 @@ async fn exact_unavailable_command_uses_diagnostics_when_lifecycle_is_omitted() 
             member.proxy,
             ProxyOutcome::Unavailable {
                 sender: RuntimeAddr(983),
-                phase: ProxyPhase::Starting,
+                phase: ProxyPhase::Initializing,
                 command: SearchCommand::Find("typed actors".to_owned()),
             },
             Instant::now(),
@@ -6001,7 +5968,7 @@ async fn exact_unavailable_command_uses_diagnostics_when_lifecycle_is_omitted() 
             assert_eq!(route, diagnostics);
             assert_eq!(unavailable.role(), &SearchRole::Search);
             assert_eq!(unavailable.sender(), &RuntimeAddr(983));
-            assert_eq!(unavailable.phase(), ProxyPhase::Starting);
+            assert_eq!(unavailable.phase(), ProxyPhase::Initializing);
             assert_eq!(
                 unavailable.command(),
                 &SearchCommand::Find("typed actors".to_owned())
@@ -6156,7 +6123,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
             foreign,
             ProxyOutcome::Unavailable {
                 sender: RuntimeAddr(995),
-                phase: ProxyPhase::Starting,
+                phase: ProxyPhase::Initializing,
                 command: SearchCommand::Find("unowned proxy".to_owned()),
             },
             Instant::now(),
@@ -6181,7 +6148,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
                     command,
                 } => {
                     assert_eq!(sender, RuntimeAddr(995));
-                    assert_eq!(phase, ProxyPhase::Starting);
+                    assert_eq!(phase, ProxyPhase::Initializing);
                     assert_eq!(command, SearchCommand::Find("unowned proxy".to_owned()));
                 }
                 ProxyOutcome::Initial { .. }
@@ -6199,7 +6166,7 @@ fn starting_roles_accept_unavailable_only_from_their_proxy() {
 
     let (_route, control, receipt) = admit_proxy_operation(
         initial,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(996)),
         ),
     );
@@ -6299,10 +6266,8 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
     )
     .await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -6318,7 +6283,7 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
             proxy,
             ProxyOutcome::Unavailable {
                 sender: RuntimeAddr(998),
-                phase: ProxyPhase::Starting,
+                phase: ProxyPhase::Initializing,
                 command: SearchCommand::Find("during replacement".to_owned()),
             },
             Instant::now(),
@@ -6335,7 +6300,7 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
             assert_eq!(route, diagnostics);
             assert_eq!(unavailable.role(), &SearchRole::Search);
             assert_eq!(unavailable.sender(), &RuntimeAddr(998));
-            assert_eq!(unavailable.phase(), ProxyPhase::Starting);
+            assert_eq!(unavailable.phase(), ProxyPhase::Initializing);
             assert_eq!(
                 unavailable.command(),
                 &SearchCommand::Find("during replacement".to_owned())
@@ -6363,7 +6328,7 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
             foreign,
             ProxyOutcome::Unavailable {
                 sender: RuntimeAddr(999),
-                phase: ProxyPhase::Starting,
+                phase: ProxyPhase::Initializing,
                 command: SearchCommand::Find("unowned proxy".to_owned()),
             },
             Instant::now(),
@@ -6389,7 +6354,7 @@ async fn admitted_replacement_accepts_unavailable_from_its_live_proxy() {
                     command,
                 } => {
                     assert_eq!(sender, RuntimeAddr(999));
-                    assert_eq!(phase, ProxyPhase::Starting);
+                    assert_eq!(phase, ProxyPhase::Initializing);
                     assert_eq!(command, SearchCommand::Find("unowned proxy".to_owned()));
                 }
                 ProxyOutcome::Initial { .. }
@@ -6688,7 +6653,7 @@ async fn shutdown_accepts_unavailable_until_the_exact_proxy_exit() {
 
     let (_route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(991)),
         ),
     );
@@ -6776,7 +6741,7 @@ async fn eligible_worker_stop_emits_one_exact_preparation_request() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -6802,13 +6767,12 @@ async fn one_replacement_operation() -> (
         FixedSupervisor<
             SearchRole,
             SearchWorker,
-            SearchStartup,
             SearchWorkshop,
             Infallible,
             EstablishedRecipient<SearchLifecycleProtocol>,
         >,
     >,
-    ProxyOperation<Here, SearchWorker, SearchStartup>,
+    ProxyOperation<Here, SearchWorker>,
     behavior_actors::worker::WorkerAttempt,
 ) {
     let recovery = Recovery::permanent(
@@ -6859,7 +6823,7 @@ async fn one_replacement_operation() -> (
     };
     let (proxy, control, receipt) = admit_proxy_operation(
         initial,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -6906,8 +6870,7 @@ async fn one_replacement_operation() -> (
         SettledItem::Unattempted(request) => request,
         SettledItem::Attempted(_) => panic!("the test intercepts an uninterpreted request"),
     };
-    let submission =
-        WorkerSubmission::with_startup(SearchWorker(SearchRole::Search), SearchStartup);
+    let submission = WorkerSubmission::new(SearchWorker(SearchRole::Search));
     let request = start_fixed_preparation!(fixed, request);
     let preparation = match request.accept(submission) {
         ControlFlow::Break(preparation) => preparation,
@@ -6947,7 +6910,7 @@ async fn a_replacement_outcome_may_precede_its_input_receipt() {
     let (mut fixed, replacement, previous) = one_replacement_operation().await;
     let (route, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -6959,10 +6922,7 @@ async fn a_replacement_outcome_may_precede_its_input_receipt() {
             ProxyOutcome::Replacement {
                 outcome: ReplacementOutcome::Resolved {
                     replaces: previous,
-                    result: WorkerStartResult::Ready {
-                        attempt: successor,
-                        readiness: (),
-                    },
+                    result: WorkerStartResult::Ready { attempt: successor },
                 },
             },
             Instant::now(),
@@ -6998,7 +6958,7 @@ async fn replacement_rejects_an_outcome_for_another_predecessor() {
     assert_ne!(foreign, previous);
     let (route, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -7015,7 +6975,6 @@ async fn replacement_rejects_an_outcome_for_another_predecessor() {
                 outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                     replaces: foreign.clone(),
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                 },
             },
             Instant::now(),
@@ -7047,7 +7006,7 @@ async fn replacement_rejects_its_outcome_from_another_proxy() {
     let previous = members[0].worker.clone();
     let (route, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(803)),
         ),
     );
@@ -7066,7 +7025,6 @@ async fn replacement_rejects_its_outcome_from_another_proxy() {
                 outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                     replaces: previous.clone(),
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                 },
             },
             Instant::now(),
@@ -7153,7 +7111,7 @@ async fn accepted_replacement_receipt_keeps_shutdown_live_until_outcome_returns(
     let (mut fixed, replacement, previous) = one_replacement_operation().await;
     let (replacement_route, replacement_control, replacement_receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -7188,7 +7146,7 @@ async fn accepted_replacement_receipt_keeps_shutdown_live_until_outcome_returns(
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -7211,7 +7169,6 @@ async fn accepted_replacement_receipt_keeps_shutdown_live_until_outcome_returns(
                 outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                     replaces: previous,
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                 },
             },
             Instant::now(),
@@ -7226,7 +7183,7 @@ async fn retired_proxy_rejects_a_later_outcome_from_a_foreign_child() {
     let (mut fixed, replacement, previous) = one_replacement_operation().await;
     let (_replacement_route, replacement_control, replacement_receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -7261,7 +7218,7 @@ async fn retired_proxy_rejects_a_later_outcome_from_a_foreign_child() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -7293,7 +7250,6 @@ async fn retired_proxy_rejects_a_later_outcome_from_a_foreign_child() {
                 outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                     replaces: previous.clone(),
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                 },
             },
             Instant::now(),
@@ -7307,16 +7263,10 @@ async fn retired_proxy_rejects_a_later_outcome_from_a_foreign_child() {
     assert_eq!(returned.child, foreign);
     match returned.report {
         ProxyOutcome::Replacement {
-            outcome:
-                ReplacementOutcome::WorkerAttemptsExhausted {
-                    replaces,
-                    worker,
-                    startup,
-                },
+            outcome: ReplacementOutcome::WorkerAttemptsExhausted { replaces, worker },
         } => {
             assert_eq!(replaces, previous);
             assert_eq!(worker, SearchWorker(SearchRole::Search));
-            assert_eq!(startup, SearchStartup);
         }
         ProxyOutcome::Initial { .. }
         | ProxyOutcome::Replacement { .. }
@@ -7333,7 +7283,7 @@ async fn ready_replacement_restores_the_role_before_the_next_worker_stop() {
     let successor = ready_single_proxy_with_worker().await.1.worker;
     let (route, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -7351,7 +7301,6 @@ async fn ready_replacement_restores_the_role_before_the_next_worker_stop() {
                     replaces: previous,
                     result: WorkerStartResult::Ready {
                         attempt: successor.clone(),
-                        readiness: (),
                     },
                 },
             },
@@ -7415,7 +7364,7 @@ async fn failed_replacement_outcome_enters_terminal_custody_complete() {
     let expected = previous.clone();
     let (route, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -7432,7 +7381,6 @@ async fn failed_replacement_outcome_enters_terminal_custody_complete() {
                 outcome: ReplacementOutcome::WorkerAttemptsExhausted {
                     replaces: previous,
                     worker: SearchWorker(SearchRole::Search),
-                    startup: SearchStartup,
                 },
             },
             Instant::now(),
@@ -7533,10 +7481,8 @@ async fn zero_restart_limit_denies_prepared_recovery_without_replacement() {
     )
     .await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -7622,10 +7568,7 @@ async fn coordinated_recovery_charges_every_selected_worker_to_the_restart_limit
 #[tokio::test]
 async fn routed_replacement_rejection_retires_only_the_failed_member() {
     let diagnostic_route = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>>,
     >::issued(Endpoint(709));
     let recovery = Recovery::permanent(
         SearchWorkshop,
@@ -7642,10 +7585,8 @@ async fn routed_replacement_rejection_retires_only_the_failed_member() {
     )
     .await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -7715,7 +7656,7 @@ async fn routed_replacement_rejection_retires_only_the_failed_member() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -7744,10 +7685,7 @@ async fn routed_replacement_rejection_retires_only_the_failed_member() {
 #[tokio::test]
 async fn routed_restart_denial_retires_the_exact_trigger() {
     let diagnostic_route = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>>,
     >::issued(Endpoint(710));
     let recovery = Recovery::permanent(
         SearchWorkshop,
@@ -7764,10 +7702,8 @@ async fn routed_restart_denial_retires_the_exact_trigger() {
     )
     .await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -7817,10 +7753,7 @@ async fn routed_restart_denial_retires_the_exact_trigger() {
 #[tokio::test]
 async fn routed_restart_denial_stops_the_complete_supervisor() {
     let diagnostic_route = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>>,
     >::issued(Endpoint(711));
     let recovery = Recovery::permanent(
         SearchWorkshop,
@@ -7837,10 +7770,8 @@ async fn routed_restart_denial_stops_the_complete_supervisor() {
     )
     .await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -7878,7 +7809,7 @@ async fn routed_restart_denial_stops_the_complete_supervisor() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -7906,10 +7837,8 @@ async fn delayed_prepared_recovery_emits_exact_schedule_before_replacement() {
     );
     let (mut fixed, request, proxy) = preparing_one_for_one_with_recovery(recovery).await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -8014,10 +7943,8 @@ async fn exact_restart_schedule_rejection_enters_terminal_custody() {
     );
     let (mut fixed, request, _) = preparing_one_for_one_with_recovery(recovery).await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -8086,10 +8013,7 @@ async fn exact_restart_schedule_rejection_enters_terminal_custody() {
 #[tokio::test]
 async fn routed_restart_schedule_rejection_retires_only_the_trigger() {
     let diagnostic_route = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>>,
     >::issued(Endpoint(712));
     let (mut fixed, schedule) = delayed_schedule_with_policies(
         FailureReaction::RetireMember,
@@ -8123,7 +8047,7 @@ async fn routed_restart_schedule_rejection_retires_only_the_trigger() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8142,10 +8066,7 @@ async fn routed_restart_schedule_rejection_retires_only_the_trigger() {
 #[tokio::test]
 async fn routed_restart_schedule_rejection_stops_the_supervisor() {
     let diagnostic_route = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>>,
     >::issued(Endpoint(713));
     let (mut fixed, schedule) = delayed_schedule_with_policies(
         FailureReaction::StopSupervisor,
@@ -8179,7 +8100,7 @@ async fn routed_restart_schedule_rejection_stops_the_supervisor() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8306,10 +8227,8 @@ async fn shutdown_waits_for_an_emitted_restart_schedule_settlement() {
     );
     let (mut fixed, request, _) = preparing_one_for_one_with_recovery(recovery).await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -8355,7 +8274,7 @@ async fn shutdown_waits_for_an_emitted_restart_schedule_settlement() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8413,8 +8332,7 @@ async fn late_preparation_and_proxy_exit_close_shutdown_in_either_order() {
         }
     };
 
-    let submission =
-        WorkerSubmission::with_startup(SearchWorker(SearchRole::Search), SearchStartup);
+    let submission = WorkerSubmission::new(SearchWorker(SearchRole::Search));
     let preparation = match starting.accept(submission) {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
@@ -8430,7 +8348,7 @@ async fn late_preparation_and_proxy_exit_close_shutdown_in_either_order() {
 
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8493,7 +8411,7 @@ async fn late_corrupt_preparation_remains_owned_until_proxy_exit() {
 
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8545,7 +8463,7 @@ async fn late_source_and_worker_rejections_remain_owned_through_shutdown() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8604,7 +8522,7 @@ async fn late_source_and_worker_rejections_remain_owned_through_shutdown() {
     assert!(matches!(retained.become_, Step::Continue));
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8658,7 +8576,7 @@ async fn foreign_late_preparation_cannot_close_another_shutdown() {
 
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -8779,10 +8697,7 @@ async fn terminal_worker_rejection_keeps_the_exact_failed_role() {
 #[tokio::test]
 async fn coordinated_worker_rejection_restores_peers_before_supervisor_shutdown() {
     let diagnostics = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, FallibleWorkshop>>,
     >::issued(Endpoint(985));
     let (mut fixed, members) = ready_three_role_roster_with_policies(
         Recovery::permanent(
@@ -8802,13 +8717,11 @@ async fn coordinated_worker_rejection_restores_peers_before_supervisor_shutdown(
     let mut preparation = begin_recovery(&mut fixed, &members[1]);
     assert_eq!(preparation.source_and_role().1, &SearchRole::Search);
     let preparation = start_fixed_preparation!(fixed, preparation);
-    let mut preparation = match preparation.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
-        ControlFlow::Continue(preparation) => preparation,
-        ControlFlow::Break(_) => panic!("Index and Spellcheck remain selected"),
-    };
+    let mut preparation =
+        match preparation.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search))) {
+            ControlFlow::Continue(preparation) => preparation,
+            ControlFlow::Break(_) => panic!("Index and Spellcheck remain selected"),
+        };
     assert_eq!(preparation.source_and_role().1, &SearchRole::Index);
     let rejected = preparation.reject(WorkshopRejection::WorkerUnavailable);
 
@@ -8909,7 +8822,7 @@ async fn every_coordinated_preparation_return_preserves_selection_and_reaction()
                 let diagnostics = EstablishedRecipient::<
                     MessageProtocol<
                         RuntimeAddr,
-                        FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
+                        FixedDiagnostic<SearchRole, SearchWorker, FallibleWorkshop>,
                     >,
                 >::issued(Endpoint(986));
                 let (mut fixed, members) = ready_three_role_roster_with_policies(
@@ -9083,7 +8996,7 @@ async fn every_coordinated_worker_rejection_preserves_strategy_and_topology_reac
                 let diagnostics = EstablishedRecipient::<
                     MessageProtocol<
                         RuntimeAddr,
-                        FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
+                        FixedDiagnostic<SearchRole, SearchWorker, FallibleWorkshop>,
                     >,
                 >::issued(Endpoint(987));
                 let (mut fixed, members) = ready_three_role_roster_with_policies(
@@ -9147,13 +9060,7 @@ async fn every_coordinated_worker_rejection_preserves_strategy_and_topology_reac
                             prepared.into_iter().zip(&selected_roles)
                         {
                             assert_eq!(prepared_role, expected_role);
-                            assert_eq!(
-                                submission,
-                                &WorkerSubmission::with_startup(
-                                    worker(expected_role),
-                                    SearchStartup,
-                                )
-                            );
+                            assert_eq!(submission, &WorkerSubmission::new(worker(expected_role)));
                         }
                         assert!(matches!(
                             failure.reason(),
@@ -9278,10 +9185,7 @@ async fn terminal_unattempted_preparation_keeps_selected_role() {
 #[tokio::test]
 async fn routed_preparation_failure_retires_only_the_failed_member() {
     let diagnostics = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, FallibleWorkshop>>,
     >::issued(Endpoint(911));
     let recovery = Recovery::permanent(
         FallibleWorkshop,
@@ -9448,7 +9352,7 @@ async fn routed_preparation_failure_retires_only_the_failed_member() {
     assert!(matches!(exit_first.become_, Step::Continue));
     let (_route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -9544,7 +9448,7 @@ async fn later_retiring_member_accepts_its_own_proxy_exit() {
 
     let (_route, control, receipt) = admit_proxy_operation(
         index_shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(802)),
         ),
     );
@@ -9570,10 +9474,7 @@ async fn later_retiring_member_accepts_its_own_proxy_exit() {
 #[tokio::test]
 async fn exact_proxy_retirement_publishes_the_topology_change_once() {
     let diagnostics = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, FallibleWorkshop>>,
     >::issued(Endpoint(913));
     let recovery = Recovery::permanent(
         FallibleWorkshop,
@@ -9645,7 +9546,7 @@ async fn exact_proxy_retirement_publishes_the_topology_change_once() {
 
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -9695,10 +9596,7 @@ async fn exact_proxy_retirement_publishes_the_topology_change_once() {
 #[tokio::test]
 async fn routed_preparation_failure_stops_the_complete_supervisor() {
     let diagnostics = EstablishedRecipient::<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, FallibleWorkshop>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, FallibleWorkshop>>,
     >::issued(Endpoint(921));
     let recovery = Recovery::permanent(
         FallibleWorkshop,
@@ -9780,7 +9678,7 @@ async fn routed_preparation_failure_stops_the_complete_supervisor() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -9796,16 +9694,7 @@ async fn routed_preparation_failure_stops_the_complete_supervisor() {
 }
 
 async fn preparing_one_for_one() -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            SearchWorkshop,
-            Infallible,
-            Infallible,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, SearchWorkshop, Infallible, Infallible>>,
     RosterPreparation<SearchWorkshop>,
     CreationId,
 ) {
@@ -9823,14 +9712,12 @@ async fn preparing_one_for_one() -> (
 async fn preparing_one_for_one_with_recovery<Source>(
     recovery: Recovery<Source>,
 ) -> (
-    Active<
-        FixedSupervisor<SearchRole, SearchWorker, SearchStartup, Source, Infallible, Infallible>,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Source, Infallible, Infallible>>,
     RosterPreparation<Source>,
     CreationId,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
 {
     let (fixed, request, proxy, _) = preparing_one_for_one_with_policies(
         recovery,
@@ -9846,24 +9733,15 @@ async fn preparing_one_for_one_with_policies<Source, DiagnosticRoute>(
     failure_reaction: FailureReaction,
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
 ) -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            Source,
-            DiagnosticRoute,
-            Infallible,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, Source, DiagnosticRoute, Infallible>>,
     RosterPreparation<Source>,
     CreationId,
     ChildStopped<RuntimeAddr>,
 )
 where
-    Source: WorkerSource<SearchRole, SearchWorker, SearchStartup>,
+    Source: WorkerSource<SearchRole, SearchWorker>,
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, Source>,
+            FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
     let (mut fixed, member) = ready_single_proxy_with_policies(
@@ -9905,21 +9783,12 @@ async fn delayed_schedule_with_policies<DiagnosticRoute>(
     failure_reaction: FailureReaction,
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
 ) -> (
-    Active<
-        FixedSupervisor<
-            SearchRole,
-            SearchWorker,
-            SearchStartup,
-            SearchWorkshop,
-            DiagnosticRoute,
-            Infallible,
-        >,
-    >,
+    Active<FixedSupervisor<SearchRole, SearchWorker, SearchWorkshop, DiagnosticRoute, Infallible>>,
     ScheduleAfter,
 )
 where
     DiagnosticRoute: behavior_actors::diagnostic::DiagnosticRoute<
-            FixedDiagnostic<SearchRole, SearchWorker, SearchStartup, SearchWorkshop>,
+            FixedDiagnostic<SearchRole, SearchWorker, SearchWorkshop>,
         > + Clone,
 {
     let recovery = Recovery::permanent(
@@ -9933,10 +9802,8 @@ where
     let (mut fixed, request, _, _) =
         preparing_one_for_one_with_policies(recovery, failure_reaction, diagnostics).await;
     let request = start_fixed_preparation!(fixed, request);
-    let preparation = match request.accept(WorkerSubmission::with_startup(
-        SearchWorker(SearchRole::Search),
-        SearchStartup,
-    )) {
+    let preparation = match request.accept(WorkerSubmission::new(SearchWorker(SearchRole::Search)))
+    {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => {
             panic!("one selected role completes preparation")
@@ -9965,8 +9832,7 @@ where
 async fn another_recoverys_preparation_returns_unchanged_to_its_owner() {
     let (mut owner, owner_request, _) = preparing_one_for_one().await;
     let (mut source, source_request, _) = preparing_one_for_one().await;
-    let source_submission =
-        WorkerSubmission::with_startup(SearchWorker(SearchRole::Search), SearchStartup);
+    let source_submission = WorkerSubmission::new(SearchWorker(SearchRole::Search));
     let source_request = start_fixed_preparation!(source, source_request);
     let source_preparation = match source_request.accept(source_submission) {
         ControlFlow::Break(preparation) => preparation,
@@ -10073,7 +9939,7 @@ async fn ready_roster_shutdown_accepts_proxy_exit_before_operation_settlement() 
 
     let (_route, control, receipt) = admit_proxy_operation(
         shutdown,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );
@@ -10401,7 +10267,7 @@ async fn draining_management_queries_distinguish_retired_and_stopping_roles() {
     };
     let (route, control, receipt) = admit_proxy_operation(
         first,
-        EstablishedActor::<StableProxy<SearchWorker, SearchStartup>>::issued(
+        EstablishedActor::<StableProxy<SearchWorker>>::issued(
             installed_control::InstalledControl::new(Endpoint(801)),
         ),
     );

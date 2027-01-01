@@ -9,9 +9,7 @@ use crate::pool::{
 };
 use crate::templates::pool::assignment::AdmissionOrdinal;
 use crate::templates::pool::worker::{MemberState, RetirementStatus};
-use crate::worker::{
-    OrderedRoles, StartupLimit, StartupPlan, WorkerCreationRejection, WorkerSubmission,
-};
+use crate::worker::{OrderedRoles, StartupLimit, WorkerCreationRejection, WorkerSubmission};
 use crate::{
     Activate, ChildStopped, Crash, DiagnosticAction, DiagnosticDisposition, ShutdownRequested,
     StopOnShutdown,
@@ -97,34 +95,14 @@ impl behavior::InterpretEstablished<<SearchWorker as Behavior>::Protocol>
         endpoint
     }
 }
-struct SearchStartup {
-    authorization: Box<[u16]>,
-}
-impl StartupPlan for SearchStartup {
-    type Ready = ();
-    type Rejection = Never;
-    fn start(self) -> impl core::future::Future<Output = Result<(), Never>> + Send {
-        async move {
-            drop(self);
-            Ok(())
-        }
-    }
-}
-fn prepare_search(
-    role: &SearchRole,
-) -> Result<WorkerSubmission<SearchWorker, SearchStartup>, Never> {
-    let (definition, authorization): (&[u8], &[u16]) = match role {
-        SearchRole::Primary => (&[31, 37], &[47, 53]),
-        SearchRole::Replica => (&[41, 43], &[59, 61]),
+fn prepare_search(role: &SearchRole) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    let definition: &[u8] = match role {
+        SearchRole::Primary => &[31, 37],
+        SearchRole::Replica => &[41, 43],
     };
-    Ok(WorkerSubmission::with_startup(
-        SearchWorker {
-            definition: definition.into(),
-        },
-        SearchStartup {
-            authorization: authorization.into(),
-        },
-    ))
+    Ok(WorkerSubmission::new(SearchWorker {
+        definition: definition.into(),
+    }))
 }
 fn role_for_key(key: &u64) -> SearchRole {
     match key % 2 {
@@ -135,7 +113,6 @@ fn role_for_key(key: &u64) -> SearchRole {
 type SearchPool = KeyedPool<
     SearchRole,
     SearchWorker,
-    SearchStartup,
     Never,
     fn(&u64) -> SearchRole,
     Infallible,
@@ -162,7 +139,7 @@ fn search_pool_with_roles(
         role_for_key as fn(&u64) -> SearchRole,
         router::Config {
             startup: StartupLimit::new(2).expect("two genuine startup slots"),
-            recovery: PoolRecovery::temporary(policy),
+            recovery: PoolRecovery::<Never>::temporary(policy),
             backlog: BacklogCapacity::new(2),
             bindings: BindingCapacity::new(2).expect("both accepted keys have binding capacity"),
             dwell: None,
@@ -283,21 +260,19 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     let definition = child.into_inner();
     let definition_allocation = definition.definition.as_ptr();
     let primary = CreateChild::birth(id, StopOnShutdown::new(definition));
-    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
+    match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
-            let MemberState::Creating(primary) = &operating.roles[0].member.state else {
-                panic!("primary Creating");
-            };
-            let MemberState::Creating(replica) = &operating.roles[1].member.state else {
-                panic!("replica Creating");
-            };
-            (
-                primary.startup.authorization.as_ptr(),
-                replica.startup.authorization.as_ptr(),
-            )
+            assert!(matches!(
+                operating.roles[0].member.state,
+                MemberState::Creating(_)
+            ));
+            assert!(matches!(
+                operating.roles[1].member.state,
+                MemberState::Creating(_)
+            ));
         }
         _ => panic!("ordinary public initialization enters Operating"),
-    };
+    }
     let primary_payload: Box<[u8]> = [67, 71].into();
     let primary_allocation = primary_payload.as_ptr();
     let replica_payload: Box<[u8]> = [73, 79].into();
@@ -369,7 +344,6 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     assert!(matches!(acted.become_, Step::Continue));
     assert!(acted.sends.worker_observations.is_empty());
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_assignments.is_empty());
     assert!(acted.sends.worker_preparations.is_empty());
     assert!(acted.sends.restart_schedules.is_empty());
@@ -381,11 +355,10 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     let KeyedDiagnosticCause::WorkerCreationRejected {
         role,
         rejection,
-        startup,
         stopped,
     } = diagnostic.cause
     else {
-        panic!("the expected role owns its complete failure and startup");
+        panic!("the expected role owns its complete failure");
     };
     assert_eq!(role.role(), &SearchRole::Primary);
     let WorkerCreationRejection::WorkerPanicked { worker } = rejection else {
@@ -393,8 +366,6 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     };
     assert_eq!(worker.definition.as_ptr(), definition_allocation);
     assert_eq!(&*worker.definition, &[31, 37]);
-    assert_eq!(startup.authorization.as_ptr(), activation_allocation);
-    assert_eq!(&*startup.authorization, &[47, 53]);
     assert!(stopped.is_none());
     let DiagnosticAction::Terminal { diagnostic } = diagnostics.remove(0);
     let KeyedDiagnosticCause::BindingRemoved { key, binding } = diagnostic.cause else {
@@ -435,13 +406,9 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     assert_eq!(replica_queued.id, replica_job);
     assert_eq!(replica_queued.payload.0.as_ptr(), replica_allocation);
     let MemberState::Creating(replica_pending) = &operating.roles[1].member.state else {
-        panic!("original replica startup remains");
+        panic!("original replica creation remains");
     };
     assert_eq!(replica_pending.attempt.creation(), replica_id);
-    assert_eq!(
-        replica_pending.startup.authorization.as_ptr(),
-        replica_activation_allocation
-    );
     let replica_created = pool
         .on(established_creation(replica))
         .expect("replica independently establishes");
@@ -468,21 +435,19 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
     let worker = child.into_inner();
     let definition_allocation = worker.definition.as_ptr();
     let primary = CreateChild::birth(id, StopOnShutdown::new(worker));
-    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
+    match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
-            let MemberState::Creating(primary) = &operating.roles[0].member.state else {
-                panic!("primary Creating");
-            };
-            let MemberState::Creating(replica) = &operating.roles[1].member.state else {
-                panic!("replica Creating");
-            };
-            (
-                primary.startup.authorization.as_ptr(),
-                replica.startup.authorization.as_ptr(),
-            )
+            assert!(matches!(
+                operating.roles[0].member.state,
+                MemberState::Creating(_)
+            ));
+            assert!(matches!(
+                operating.roles[1].member.state,
+                MemberState::Creating(_)
+            ));
         }
         _ => panic!("ordinary public initialization enters Operating"),
-    };
+    }
     let primary_payload: Box<[u8]> = [67, 71].into();
     let primary_allocation = primary_payload.as_ptr();
     let replica_payload: Box<[u8]> = [73, 79].into();
@@ -569,7 +534,6 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
     assert!(acted.creates.is_empty());
     assert!(matches!(acted.become_, Step::Continue));
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_assignments.is_empty());
     assert!(acted.sends.worker_preparations.is_empty());
     assert!(acted.sends.restart_schedules.is_empty());
@@ -580,7 +544,6 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
     let KeyedDiagnosticCause::WorkerCreationRejected {
         role,
         rejection,
-        startup,
         stopped,
     } = diagnostic.cause
     else {
@@ -591,7 +554,6 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
         panic!("original worker definition");
     };
     assert_eq!(worker.definition.as_ptr(), definition_allocation);
-    assert_eq!(startup.authorization.as_ptr(), activation_allocation);
     assert!(stopped.is_none());
     for (diagnostic, (key, expected)) in diagnostics
         .into_iter()
@@ -625,10 +587,6 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
         panic!("no synthetic established sibling");
     };
     assert_eq!(pending.attempt.creation(), replica_id);
-    assert_eq!(
-        pending.startup.authorization.as_ptr(),
-        replica_activation_allocation
-    );
     assert!(pending.stopped.is_none());
     drop(replica);
 }
@@ -644,7 +602,6 @@ fn unchanged_panic(
     assert!(matches!(actions.become_, Step::Continue));
     assert!(actions.sends.worker_observations.is_empty());
     assert!(actions.sends.worker_initializations.is_empty());
-    assert!(actions.sends.worker_startups.is_empty());
     assert!(actions.sends.customer_outcomes.is_empty());
     assert!(actions.sends.binding_replies.as_slice().is_empty());
     assert!(actions.sends.worker_assignments.is_empty());
@@ -675,21 +632,19 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
     let replica = requests.next().expect("replica request");
     let primary_id = primary.id();
     let replica_id = replica.id();
-    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
+    match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
-            let MemberState::Creating(primary) = &operating.roles[0].member.state else {
-                panic!("primary Creating");
-            };
-            let MemberState::Creating(replica) = &operating.roles[1].member.state else {
-                panic!("replica Creating");
-            };
-            (
-                primary.startup.authorization.as_ptr(),
-                replica.startup.authorization.as_ptr(),
-            )
+            assert!(matches!(
+                operating.roles[0].member.state,
+                MemberState::Creating(_)
+            ));
+            assert!(matches!(
+                operating.roles[1].member.state,
+                MemberState::Creating(_)
+            ));
         }
         _ => panic!("public initialization"),
-    };
+    }
     let payload: Box<[u8]> = [67, 71].into();
     let payload_allocation = payload.as_ptr();
     let (job, binding) = admitted(
@@ -784,21 +739,13 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
     assert_eq!(queued.payload.0.as_ptr(), payload_allocation);
     assert_eq!(&*queued.payload.0, &[67, 71]);
     let MemberState::Creating(primary) = &operating.roles[0].member.state else {
-        panic!("original primary startup");
+        panic!("original primary creation");
     };
     let MemberState::Creating(replica_pending) = &operating.roles[1].member.state else {
-        panic!("original replica startup");
+        panic!("original replica creation");
     };
     assert_eq!(primary.attempt.creation(), primary_id);
-    assert_eq!(
-        primary.startup.authorization.as_ptr(),
-        activation_allocation
-    );
     assert_eq!(replica_pending.attempt.creation(), replica_id);
-    assert_eq!(
-        replica_pending.startup.authorization.as_ptr(),
-        replica_activation_allocation
-    );
     drop(replica);
 }
 
@@ -865,21 +812,19 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
         .expect("public shutdown reaches AwaitingCreation");
     assert!(retired.sends.worker_shutdowns.is_empty());
     assert!(matches!(retired.become_, Step::Continue));
-    let (activation_allocation, replica_activation_allocation) = match &pool.definition().state {
+    match &pool.definition().state {
         KeyedPoolState::Retiring { workers, .. } => {
-            let RetirementStatus::AwaitingCreation(primary) = &workers[0].state else {
-                panic!("unestablished primary");
-            };
-            let RetirementStatus::AwaitingCreation(replica) = &workers[1].state else {
-                panic!("unestablished replica");
-            };
-            (
-                primary.startup.authorization.as_ptr(),
-                replica.startup.authorization.as_ptr(),
-            )
+            assert!(matches!(
+                workers[0].state,
+                RetirementStatus::AwaitingCreation(_)
+            ));
+            assert!(matches!(
+                workers[1].state,
+                RetirementStatus::AwaitingCreation(_)
+            ));
         }
         _ => panic!("genuine retirement journey"),
-    };
+    }
     let stopped = ChildStopped::new(id, Err(Crash::Panicked), Instant::now());
     let waiting = pool
         .on(stopped)
@@ -890,7 +835,6 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
         .expect("complete prior stop joins failed creation");
     assert!(failed.creates.is_empty());
     assert!(failed.sends.worker_initializations.is_empty());
-    assert!(failed.sends.worker_startups.is_empty());
     assert!(failed.sends.worker_shutdowns.is_empty());
     assert!(failed.sends.customer_outcomes.is_empty());
     let mut diagnostics = failed.sends.diagnostics.into_requests();
@@ -900,7 +844,6 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
     let KeyedDiagnosticCause::WorkerCreationRejected {
         role,
         rejection,
-        startup,
         stopped: original,
     } = diagnostic.cause
     else {
@@ -912,8 +855,6 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
     };
     assert_eq!(worker.definition.as_ptr(), allocation);
     assert_eq!(&*worker.definition, &[31, 37]);
-    assert_eq!(startup.authorization.as_ptr(), activation_allocation);
-    assert_eq!(&*startup.authorization, &[47, 53]);
     assert_eq!(original, Some(stopped));
     let KeyedPoolState::Retiring { workers, .. } = &pool.definition().state else {
         panic!("pending replica remains owned");
@@ -923,10 +864,6 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
         panic!("original replica custody");
     };
     assert_eq!(pending.attempt.creation(), replica_id);
-    assert_eq!(
-        pending.startup.authorization.as_ptr(),
-        replica_activation_allocation
-    );
     assert!(pending.stopped.is_none());
     drop(replica);
 }
@@ -971,23 +908,6 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
             .expect("real primary role"),
         _ => panic!("public operating state"),
     };
-    let activation_allocation = match &pool.definition().state {
-        KeyedPoolState::Operating(operating) => operating
-            .roles
-            .iter()
-            .find_map(|cell| {
-                if cell.member.role.role() == &SearchRole::Primary {
-                    let MemberState::Creating(starting) = &cell.member.state else {
-                        panic!("public primary startup");
-                    };
-                    Some(starting.startup.authorization.as_ptr())
-                } else {
-                    None
-                }
-            })
-            .expect("real primary startup"),
-        _ => panic!("public operating state"),
-    };
     let failed = panic_creation(
         CreateChild::birth(primary_id, StopOnShutdown::new(worker)),
         97,
@@ -1021,7 +941,6 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
     let KeyedDiagnosticCause::WorkerCreationRejected {
         role,
         rejection,
-        startup,
         stopped,
     } = diagnostic.cause
     else {
@@ -1033,11 +952,8 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
     };
     assert_eq!(worker.definition.as_ptr(), allocation);
     assert_eq!(&*worker.definition, &[31, 37]);
-    assert_eq!(startup.authorization.as_ptr(), activation_allocation);
-    assert_eq!(&*startup.authorization, &[47, 53]);
     assert!(stopped.is_none());
     assert!(acted.creates.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
     assert_eq!(kind, CreationKind::Birth);
     match policy {
@@ -1130,19 +1046,6 @@ fn matching_namespace_batch_failure_preserves_both_creating_workers() {
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.definition().state {
-        KeyedPoolState::Operating(operating) => operating
-            .roles
-            .iter()
-            .map(|cell| {
-                let MemberState::Creating(starting) = &cell.member.state else {
-                    panic!("actual Creating member");
-                };
-                starting.startup.authorization.as_ptr()
-            })
-            .collect(),
-        _ => panic!("genuine initial state"),
-    };
     let mut allocations = Vec::new();
     let requests: Creations<_> = initialized
         .actions
@@ -1166,31 +1069,16 @@ fn matching_namespace_batch_failure_preserves_both_creating_workers() {
     assert_eq!(
         diagnostics.len(),
         2,
-        "matching batch failure must return both actual workers and original plans"
+        "matching batch failure must return both actual workers"
     );
-    for (diagnostic, (role_name, allocation, authorization, bytes, plan)) in
-        diagnostics.into_iter().zip([
-            (
-                SearchRole::Primary,
-                allocations[0],
-                activation_allocations[0],
-                &[31, 37][..],
-                &[47, 53][..],
-            ),
-            (
-                SearchRole::Replica,
-                allocations[1],
-                activation_allocations[1],
-                &[41, 43][..],
-                &[59, 61][..],
-            ),
-        ])
-    {
+    for (diagnostic, (role_name, allocation, bytes)) in diagnostics.into_iter().zip([
+        (SearchRole::Primary, allocations[0], &[31, 37][..]),
+        (SearchRole::Replica, allocations[1], &[41, 43][..]),
+    ]) {
         let DiagnosticAction::Terminal { diagnostic } = diagnostic;
         let KeyedDiagnosticCause::WorkerCreationRejected {
             role,
             rejection,
-            startup,
             stopped,
         } = diagnostic.cause
         else {
@@ -1202,13 +1090,10 @@ fn matching_namespace_batch_failure_preserves_both_creating_workers() {
         };
         assert_eq!(worker.definition.as_ptr(), allocation);
         assert_eq!(&*worker.definition, bytes);
-        assert_eq!(startup.authorization.as_ptr(), authorization);
-        assert_eq!(&*startup.authorization, plan);
         assert!(stopped.is_none());
     }
     assert!(acted.creates.is_empty());
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
     let KeyedPoolState::Operating(operating) = &pool.definition().state else {
@@ -1228,19 +1113,6 @@ fn matching_corrupt_batch_failure_preserves_both_creating_workers() {
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.definition().state {
-        KeyedPoolState::Operating(operating) => operating
-            .roles
-            .iter()
-            .map(|cell| {
-                let MemberState::Creating(starting) = &cell.member.state else {
-                    panic!("actual Creating member");
-                };
-                starting.startup.authorization.as_ptr()
-            })
-            .collect(),
-        _ => panic!("genuine initial state"),
-    };
     let mut allocations = Vec::new();
     let requests: Creations<_> = initialized
         .actions
@@ -1264,31 +1136,16 @@ fn matching_corrupt_batch_failure_preserves_both_creating_workers() {
     assert_eq!(
         diagnostics.len(),
         2,
-        "matching batch failure must return both actual workers and original plans"
+        "matching batch failure must return both actual workers"
     );
-    for (diagnostic, (role_name, allocation, authorization, bytes, plan)) in
-        diagnostics.into_iter().zip([
-            (
-                SearchRole::Primary,
-                allocations[0],
-                activation_allocations[0],
-                &[31, 37][..],
-                &[47, 53][..],
-            ),
-            (
-                SearchRole::Replica,
-                allocations[1],
-                activation_allocations[1],
-                &[41, 43][..],
-                &[59, 61][..],
-            ),
-        ])
-    {
+    for (diagnostic, (role_name, allocation, bytes)) in diagnostics.into_iter().zip([
+        (SearchRole::Primary, allocations[0], &[31, 37][..]),
+        (SearchRole::Replica, allocations[1], &[41, 43][..]),
+    ]) {
         let DiagnosticAction::Terminal { diagnostic } = diagnostic;
         let KeyedDiagnosticCause::WorkerCreationRejected {
             role,
             rejection,
-            startup,
             stopped,
         } = diagnostic.cause
         else {
@@ -1301,13 +1158,10 @@ fn matching_corrupt_batch_failure_preserves_both_creating_workers() {
         assert_eq!(fault, behavior::InterpreterFault::CorruptTraversal);
         assert_eq!(worker.definition.as_ptr(), allocation);
         assert_eq!(&*worker.definition, bytes);
-        assert_eq!(startup.authorization.as_ptr(), authorization);
-        assert_eq!(&*startup.authorization, plan);
         assert!(stopped.is_none());
     }
     assert!(acted.creates.is_empty());
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
     let KeyedPoolState::Operating(operating) = &pool.definition().state else {
@@ -1327,19 +1181,6 @@ fn matching_namespace_batch_failure_stops_pool_with_complete_original_workers() 
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.definition().state {
-        KeyedPoolState::Operating(operating) => operating
-            .roles
-            .iter()
-            .map(|cell| {
-                let MemberState::Creating(starting) = &cell.member.state else {
-                    panic!("actual Creating member");
-                };
-                starting.startup.authorization.as_ptr()
-            })
-            .collect(),
-        _ => panic!("genuine initial state"),
-    };
     let mut allocations = Vec::new();
     let requests: Creations<_> = initialized
         .actions
@@ -1363,31 +1204,16 @@ fn matching_namespace_batch_failure_stops_pool_with_complete_original_workers() 
     assert_eq!(
         diagnostics.len(),
         2,
-        "matching batch failure must return both actual workers and original plans"
+        "matching batch failure must return both actual workers"
     );
-    for (diagnostic, (role_name, allocation, authorization, bytes, plan)) in
-        diagnostics.into_iter().zip([
-            (
-                SearchRole::Primary,
-                allocations[0],
-                activation_allocations[0],
-                &[31, 37][..],
-                &[47, 53][..],
-            ),
-            (
-                SearchRole::Replica,
-                allocations[1],
-                activation_allocations[1],
-                &[41, 43][..],
-                &[59, 61][..],
-            ),
-        ])
-    {
+    for (diagnostic, (role_name, allocation, bytes)) in diagnostics.into_iter().zip([
+        (SearchRole::Primary, allocations[0], &[31, 37][..]),
+        (SearchRole::Replica, allocations[1], &[41, 43][..]),
+    ]) {
         let DiagnosticAction::Terminal { diagnostic } = diagnostic;
         let KeyedDiagnosticCause::WorkerCreationRejected {
             role,
             rejection,
-            startup,
             stopped,
         } = diagnostic.cause
         else {
@@ -1399,13 +1225,10 @@ fn matching_namespace_batch_failure_stops_pool_with_complete_original_workers() 
         };
         assert_eq!(worker.definition.as_ptr(), allocation);
         assert_eq!(&*worker.definition, bytes);
-        assert_eq!(startup.authorization.as_ptr(), authorization);
-        assert_eq!(&*startup.authorization, plan);
         assert!(stopped.is_none());
     }
     assert!(acted.creates.is_empty());
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
     assert!(matches!(pool.definition().state, KeyedPoolState::Stopped));
@@ -1418,19 +1241,6 @@ fn matching_corrupt_batch_failure_stops_pool_with_complete_original_workers() {
         .initialize()
         .expect("public two-role initialization");
     let mut pool = initialized.behavior;
-    let activation_allocations: Vec<_> = match &pool.definition().state {
-        KeyedPoolState::Operating(operating) => operating
-            .roles
-            .iter()
-            .map(|cell| {
-                let MemberState::Creating(starting) = &cell.member.state else {
-                    panic!("actual Creating member");
-                };
-                starting.startup.authorization.as_ptr()
-            })
-            .collect(),
-        _ => panic!("genuine initial state"),
-    };
     let mut allocations = Vec::new();
     let requests: Creations<_> = initialized
         .actions
@@ -1454,31 +1264,16 @@ fn matching_corrupt_batch_failure_stops_pool_with_complete_original_workers() {
     assert_eq!(
         diagnostics.len(),
         2,
-        "matching batch failure must return both actual workers and original plans"
+        "matching batch failure must return both actual workers"
     );
-    for (diagnostic, (role_name, allocation, authorization, bytes, plan)) in
-        diagnostics.into_iter().zip([
-            (
-                SearchRole::Primary,
-                allocations[0],
-                activation_allocations[0],
-                &[31, 37][..],
-                &[47, 53][..],
-            ),
-            (
-                SearchRole::Replica,
-                allocations[1],
-                activation_allocations[1],
-                &[41, 43][..],
-                &[59, 61][..],
-            ),
-        ])
-    {
+    for (diagnostic, (role_name, allocation, bytes)) in diagnostics.into_iter().zip([
+        (SearchRole::Primary, allocations[0], &[31, 37][..]),
+        (SearchRole::Replica, allocations[1], &[41, 43][..]),
+    ]) {
         let DiagnosticAction::Terminal { diagnostic } = diagnostic;
         let KeyedDiagnosticCause::WorkerCreationRejected {
             role,
             rejection,
-            startup,
             stopped,
         } = diagnostic.cause
         else {
@@ -1491,13 +1286,10 @@ fn matching_corrupt_batch_failure_stops_pool_with_complete_original_workers() {
         assert_eq!(fault, behavior::InterpreterFault::CorruptTraversal);
         assert_eq!(worker.definition.as_ptr(), allocation);
         assert_eq!(&*worker.definition, bytes);
-        assert_eq!(startup.authorization.as_ptr(), authorization);
-        assert_eq!(&*startup.authorization, plan);
         assert!(stopped.is_none());
     }
     assert!(acted.creates.is_empty());
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(acted.sends.customer_outcomes.is_empty());
     assert!(matches!(pool.definition().state, KeyedPoolState::Stopped));
@@ -1605,15 +1397,15 @@ fn unrelated_batch(
             StopOnShutdown::new(replica_worker),
         ),
     };
-    let activation_allocations: Vec<_> = match &pool.definition().state {
+    let expected_attempts: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
             .roles
             .iter()
             .map(|cell| {
                 let MemberState::Creating(starting) = &cell.member.state else {
-                    panic!("original startup owner");
+                    panic!("original creating owner");
                 };
-                starting.startup.authorization.as_ptr()
+                starting.attempt.creation()
             })
             .collect(),
         _ => panic!("neither input is yet interpreted"),
@@ -1687,11 +1479,11 @@ fn unrelated_batch(
     assert_eq!(queued.id, job);
     assert_eq!(queued.payload.0.as_ptr(), payload_allocation);
     assert_eq!(&*queued.payload.0, &[67, 71]);
-    for (cell, allocation) in operating.roles.iter().zip(activation_allocations) {
+    for (cell, expected_attempt) in operating.roles.iter().zip(expected_attempts) {
         let MemberState::Creating(starting) = &cell.member.state else {
             panic!("every current member unchanged");
         };
-        assert_eq!(starting.startup.authorization.as_ptr(), allocation);
+        assert_eq!(starting.attempt.creation(), expected_attempt);
     }
 }
 #[test]
@@ -1751,19 +1543,6 @@ fn replay_batch(
         .iter()
         .map(|request| (request.id(), request.kind()))
         .collect();
-    let activation_allocations: Vec<_> = match &pool.definition().state {
-        KeyedPoolState::Operating(operating) => operating
-            .roles
-            .iter()
-            .map(|cell| {
-                let MemberState::Creating(starting) = &cell.member.state else {
-                    panic!("real original creating plan");
-                };
-                starting.startup.authorization.as_ptr()
-            })
-            .collect(),
-        _ => panic!("public initialized state"),
-    };
     let acted = pool
         .on(settle(initialized.actions.creates))
         .expect("genuine prior matched complete batch rejection");
@@ -1772,29 +1551,25 @@ fn replay_batch(
     let mut allocations = Vec::new();
     let requests: Creations<_> = diagnostics
         .into_iter()
-        .zip(identities.iter().zip(activation_allocations))
+        .zip(identities.iter())
         .zip([SearchRole::Primary, SearchRole::Replica])
-        .map(
-            |((diagnostic, (&(id, kind), authorization)), expected_role)| {
-                let DiagnosticAction::Terminal { diagnostic } = diagnostic;
-                let KeyedDiagnosticCause::WorkerCreationRejected {
-                    role,
-                    rejection,
-                    startup,
-                    stopped,
-                } = diagnostic.cause
-                else {
-                    panic!("actual complete creation failure precedes replay");
-                };
-                assert_eq!(role.role(), &expected_role);
-                assert_eq!(startup.authorization.as_ptr(), authorization);
-                assert!(stopped.is_none());
-                let worker = returned_worker(rejection);
-                allocations.push(worker.definition.as_ptr());
-                assert_eq!(kind, CreationKind::Birth);
-                CreateChild::birth(id, StopOnShutdown::new(worker))
-            },
-        )
+        .map(|((diagnostic, &(id, kind)), expected_role)| {
+            let DiagnosticAction::Terminal { diagnostic } = diagnostic;
+            let KeyedDiagnosticCause::WorkerCreationRejected {
+                role,
+                rejection,
+                stopped,
+            } = diagnostic.cause
+            else {
+                panic!("actual complete creation failure precedes replay");
+            };
+            assert_eq!(role.role(), &expected_role);
+            assert!(stopped.is_none());
+            let worker = returned_worker(rejection);
+            allocations.push(worker.definition.as_ptr());
+            assert_eq!(kind, CreationKind::Birth);
+            CreateChild::birth(id, StopOnShutdown::new(worker))
+        })
         .collect();
     let mut input = settle(requests);
     for _ in 0..2 {
@@ -1804,7 +1579,6 @@ fn replay_batch(
         assert!(acted.creates.is_empty());
         assert!(acted.sends.customer_outcomes.is_empty());
         assert!(acted.sends.worker_initializations.is_empty());
-        assert!(acted.sends.worker_startups.is_empty());
         assert!(acted.sends.worker_shutdowns.is_empty());
         assert!(matches!(acted.become_, Step::Continue));
         let mut diagnostics = acted.sends.diagnostics.into_requests();
@@ -1875,21 +1649,19 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     let id = primary.id();
     let kind = primary.kind();
     let replica_id = replica.id();
-    let (authorization, replica_authorization) = match &pool.definition().state {
+    match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
-            let MemberState::Creating(primary) = &operating.roles[0].member.state else {
-                panic!("actual primary Creating");
-            };
-            let MemberState::Creating(replica) = &operating.roles[1].member.state else {
-                panic!("actual replica Creating");
-            };
-            (
-                primary.startup.authorization.as_ptr(),
-                replica.startup.authorization.as_ptr(),
-            )
+            assert!(matches!(
+                operating.roles[0].member.state,
+                MemberState::Creating(_)
+            ));
+            assert!(matches!(
+                operating.roles[1].member.state,
+                MemberState::Creating(_)
+            ));
         }
         _ => panic!("actual initialized state"),
-    };
+    }
     let primary_payload: Box<[u8]> = [67, 71].into();
     let primary_allocation = primary_payload.as_ptr();
     let replica_payload: Box<[u8]> = [73, 79].into();
@@ -1989,7 +1761,6 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     }
     assert!(acted.creates.is_empty());
     assert!(acted.sends.worker_initializations.is_empty());
-    assert!(acted.sends.worker_startups.is_empty());
     assert!(acted.sends.worker_shutdowns.is_empty());
     assert!(matches!(acted.become_, Step::Continue));
     let mut diagnostics = acted.sends.diagnostics.into_requests();
@@ -1998,11 +1769,10 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     let KeyedDiagnosticCause::WorkerCreationRejected {
         role,
         rejection,
-        startup,
         stopped,
     } = diagnostic.cause
     else {
-        panic!("one complete actual failure plus original plan");
+        panic!("one complete actual failure");
     };
     assert_eq!(role.role(), &SearchRole::Primary);
     let WorkerCreationRejection::Unavailable {
@@ -2014,8 +1784,6 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     };
     assert_eq!(original, id);
     assert_eq!(provenance, kind);
-    assert_eq!(startup.authorization.as_ptr(), authorization);
-    assert_eq!(&*startup.authorization, &[47, 53]);
     assert!(stopped.is_none());
     for (diagnostic, (key, evidence)) in diagnostics
         .into_iter()
@@ -2091,13 +1859,9 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
             assert_eq!(queued.id, replica_job);
             assert_eq!(queued.payload.0.as_ptr(), replica_allocation);
             let MemberState::Creating(sibling) = &operating.roles[1].member.state else {
-                panic!("unaffected sibling startup");
+                panic!("unaffected sibling creation");
             };
             assert_eq!(sibling.attempt.creation(), replica_id);
-            assert_eq!(
-                sibling.startup.authorization.as_ptr(),
-                replica_authorization
-            );
             let settled = pool
                 .on(established_creation(replica))
                 .expect("sibling can independently commit");
@@ -2115,10 +1879,6 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
                 panic!("no fictitious committed worker");
             };
             assert_eq!(starting.attempt.creation(), replica_id);
-            assert_eq!(
-                starting.startup.authorization.as_ptr(),
-                replica_authorization
-            );
             assert!(starting.stopped.is_none());
             drop(replica);
         }

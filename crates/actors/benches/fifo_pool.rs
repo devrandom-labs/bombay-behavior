@@ -16,7 +16,7 @@ use behavior_actors::pool::{
     Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
     PoolRecovery, SubmissionId,
 };
-use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, StopOnShutdown};
 
 use assignment_delivery::accepted_assignment;
@@ -119,10 +119,8 @@ impl Behavior for SearchWorker {
     }
 }
 
-fn prepare_worker(
-    _: &SearchRole,
-) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+fn prepare_worker(_: &SearchRole) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 fn iterations() -> usize {
@@ -171,7 +169,7 @@ async fn measure() -> f64 {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -218,32 +216,9 @@ async fn measure() -> f64 {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("created worker requires initialization"));
-    let initialized = pool
-        .on(initialization
-            .resolve(behavior_actors::worker::WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("initialized worker requires startup"));
-    let started = startup.started();
-    let ready = startup.start(Instant::now).await;
-    let admitted = pool
-        .on(started)
-        .unwrap_or_else(|error| panic!("startup admission failed: {error}"));
-    if !admitted.sends.worker_assignments.is_empty()
-        || !admitted.sends.customer_outcomes.as_slice().is_empty()
-        || !admitted.creates.is_empty()
-        || !matches!(admitted.become_, Step::Continue)
-    {
-        panic!("startup admission must not emit application work");
-    }
     let ready = pool
-        .on(ready)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(behavior_actors::worker::WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     if !ready.sends.worker_assignments.is_empty()
         || !ready.sends.customer_outcomes.as_slice().is_empty()
         || !ready.creates.is_empty()
@@ -309,7 +284,6 @@ async fn measure() -> f64 {
             completed.sends.worker_assignments.len(),
             completed.sends.worker_observations.len(),
             completed.sends.worker_initializations.len(),
-            completed.sends.worker_startups.len(),
             completed.sends.worker_preparations.len(),
             completed.sends.restart_schedules.len(),
             completed.sends.worker_shutdowns.len(),

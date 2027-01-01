@@ -28,9 +28,9 @@ use crate::lifecycle::ActorDrainPolicy;
 use crate::templates::pool::worker::CreationBatchRejection;
 use crate::templates::roster::RoleName;
 use crate::worker::{
-    InitializeWorker, PreparedWorker, StartWorker, StartupLimit, StartupPlan, WorkerSubmission,
+    InitializeWorker, PrepareWorkers, PreparedWorker, StartupLimit, WorkerPreparation,
+    WorkerSource, WorkerSubmission,
 };
-use crate::worker::{PrepareWorkers, WorkerPreparation, WorkerSource};
 
 mod config;
 mod event;
@@ -56,10 +56,9 @@ use crate::templates::pool::fair_queue::QueueFull;
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
     Member, MemberState, PreparedReplacement, RetiringWorker, RetiringWorkerInitialization,
-    RetiringWorkerStartup, ShutdownJoin, StoppingWorker, Worker, WorkerCreationAdmission,
-    WorkerCustody, WorkerDeparture, WorkerPhase, WorkerPreparationError,
-    WorkerPreparationStartFault, WorkerRecoveryPreparation, WorkerReplacementError,
-    WorkerReplacementRelease, WorkerStartupAdmission, creation_identity,
+    ShutdownJoin, StoppingWorker, Worker, WorkerCreationAdmission, WorkerCustody, WorkerDeparture,
+    WorkerPhase, WorkerPreparationError, WorkerPreparationStartFault, WorkerRecoveryPreparation,
+    WorkerReplacementError, WorkerReplacementRelease, creation_identity,
 };
 use crate::templates::pool::{
     Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion,
@@ -69,17 +68,16 @@ use crate::templates::pool::{
 };
 use crate::templates::restart::{RecoveryRelease, RestartAdmission, RestartBudget, admit_restart};
 use crate::templates::schedule::ScheduleKey;
-use crate::templates::worker::{WorkerPreparationExpectation, WorkerStartupOutcome, stop_kind};
+use crate::templates::worker::{WorkerPreparationExpectation, stop_kind};
 use job::QueuedJob;
 use protocol::FifoDiagnosticCause;
 
-type FifoActions<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Lifecycle> = Actions<
+type FifoActions<Role, W, Source, DiagnosticRoute, Job, WorkerResult, Lifecycle> = Actions<
     BehaviorAddr<W>,
     Never,
     FifoRequests<
         InterpreterRequests<ObserveChild<<W as Behavior>::Protocol, ChildHead>>,
-        InterpreterRequests<InitializeWorker<W, P>>,
-        InterpreterRequests<StartWorker<W, P>>,
+        InterpreterRequests<InitializeWorker<W>>,
         Vec<
             EstablishedDelivery<
                 MessageProtocol<BehaviorAddr<W>, FifoOutcome<Role, Job, WorkerResult>>,
@@ -87,15 +85,12 @@ type FifoActions<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Lifecyc
         >,
         Vec<EstablishedDelivery<MessageProtocol<BehaviorAddr<W>, FifoCancelReply>>>,
         SourceActions<AssignWorker<<W as Behavior>::Protocol, Job>>,
-        SourceActions<PrepareWorkers<Source, Role, W, P>>,
+        SourceActions<PrepareWorkers<Source, Role, W>>,
         SourceActions<ScheduleAfter>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
         <Lifecycle as LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>>>::Sends,
         InterpreterRequests<
-            DiagnosticAction<
-                DiagnosticRoute,
-                FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>,
-            >,
+            DiagnosticAction<DiagnosticRoute, FifoDiagnostic<Role, W, Source, Job, WorkerResult>>,
         >,
     >,
     Births<StopOnShutdown<W>>,
@@ -106,7 +101,7 @@ type CustomerRoute<A, Role, Job, WorkerResult> =
 
 type CancelRoute<A> = EstablishedRecipient<MessageProtocol<A, FifoCancelReply>>;
 
-struct FifoOperating<Role, W, P, Job, WorkerResult, Policy>
+struct FifoOperating<Role, W, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
@@ -116,7 +111,6 @@ where
         Member<
             Role,
             W,
-            P,
             Policy::Retained,
             WorkerResult,
             CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult>,
@@ -143,11 +137,10 @@ where
     ),
 }
 
-impl<Role, W, P, Job, WorkerResult, Policy> FifoOperating<Role, W, P, Job, WorkerResult, Policy>
+impl<Role, W, Job, WorkerResult, Policy> FifoOperating<Role, W, Job, WorkerResult, Policy>
 where
     W: Behavior + BehaviorBase,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
@@ -296,13 +289,12 @@ where
 
     fn preparation_start_position<Source>(
         &self,
-        input: &behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        input: &behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> Option<usize>
     where
         Role: Send + Sync,
         W: Send,
-        P: StartupPlan,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         self.members.iter().position(|member| match &member.state {
             MemberState::Recovering(direct_worker::RecoveringWorker::Preparing {
@@ -318,13 +310,12 @@ where
 
     fn preparation_return_position<Source>(
         &self,
-        input: &WorkerPreparation<Source, Role, W, P>,
+        input: &WorkerPreparation<Source, Role, W>,
     ) -> Option<usize>
     where
         Role: Send + Sync,
         W: Send,
-        P: StartupPlan,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         self.members.iter().position(|member| match &member.state {
             MemberState::Recovering(direct_worker::RecoveringWorker::Preparing {
@@ -365,15 +356,14 @@ where
     }
 }
 
-impl<Role, W, P, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle>
-    FifoPool<Role, W, P, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle>
+impl<Role, W, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle>
+    FifoPool<Role, W, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
-    Diagnostics: DiagnosticRoute<FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>> + Clone,
+    Source: WorkerSource<Role, W>,
+    Diagnostics: DiagnosticRoute<FifoDiagnostic<Role, W, Source, Job, WorkerResult>> + Clone,
     Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
@@ -384,7 +374,7 @@ where
     Policy: InterruptionPolicy<Job>,
     WorkerResult: Send,
 {
-    fn no_effects() -> FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle> {
+    fn no_effects() -> FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle> {
         Actions::cont()
     }
 
@@ -392,7 +382,7 @@ where
         &self,
         role: &RoleName<Role>,
         change: RoleChange,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         publish(
             self.lifecycle.as_ref(),
@@ -408,14 +398,14 @@ where
 
     fn accept_submission(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         submission: SubmissionId,
         payload: Job,
         customer: CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult>,
         admission: Admission,
     ) -> (
-        FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     )
     where
         CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult>: Clone,
@@ -504,12 +494,12 @@ where
 
     fn accept_cancellation(
         &self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         job: JobId,
         reply_to: CancelRoute<BehaviorAddr<W>>,
     ) -> (
-        FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
         match self.jobs.compare(&job) {
@@ -564,7 +554,7 @@ where
             CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult>,
         >,
         reason: QueuedReturnReason,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let CustomerJob {
             id,
@@ -584,8 +574,8 @@ where
     /// Return every waiting job whose deadline the pool has seen pass.
     fn return_expired(
         &self,
-        operating: &mut FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        operating: &mut FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         if let Some(now) = self.clock.latest() {
             Self::return_due(operating, now, actions);
@@ -594,9 +584,9 @@ where
 
     /// Return every waiting job whose deadline is at or before `deadline`.
     fn return_due(
-        operating: &mut FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        operating: &mut FifoOperating<Role, W, Job, WorkerResult, Policy>,
         deadline: Instant,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         for queued in operating.backlog.expire(deadline) {
             Self::return_queued(queued, QueuedReturnReason::DwellExceeded, actions);
@@ -605,8 +595,8 @@ where
 
     fn fill_fifo(
         &mut self,
-        operating: &mut FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        operating: &mut FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         loop {
             match operating.available_position() {
@@ -656,8 +646,8 @@ where
 
     fn return_unrecoverable_jobs(
         &self,
-        operating: &mut FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        operating: &mut FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         if operating.recoverable_position(&self.recovery).is_some() {
             return;
@@ -673,17 +663,16 @@ where
         previous: crate::worker::WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         source: Source,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
         Member<
             Role,
             W,
-            P,
             Policy::Retained,
             WorkerResult,
             CustomerRoute<BehaviorAddr<W>, Role, Job, WorkerResult>,
         >,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let (ticket, request) = PrepareWorkers::new(source, role.clone(), Vec::new());
         actions.sends.worker_preparations.send(request);
@@ -703,11 +692,11 @@ where
 
     fn prepare_next_waiting(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let Some(position) = operating.waiting_recovery_position() else {
             return (operating, actions);
@@ -747,19 +736,19 @@ where
 
     fn reject_replacement(
         &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
         previous: crate::worker::WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         returned_source: Option<Source>,
         error: WorkerReplacementError,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         actions
             .sends
@@ -779,7 +768,7 @@ where
 
     fn reject_preparation(
         &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
@@ -788,8 +777,8 @@ where
         source: Source,
         error: WorkerPreparationError<Source::WorkerRejection, Source::SourceRejection>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let (returned_source, error) = match self.recovery.restore_source(source) {
             Ok(()) => (None, error),
@@ -813,14 +802,14 @@ where
 
     fn retire_role_after_error(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         self.publish(&role, RoleChange::Retired, &mut actions);
         operating.members.insert(
@@ -844,18 +833,18 @@ where
 
     fn return_source_after_failed_replacement(
         &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
         previous: crate::worker::WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         source: Source,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         error: WorkerReplacementError,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let (returned_source, error) = match self.recovery.restore_source(source) {
             Ok(()) => (None, error),
@@ -877,16 +866,16 @@ where
 
     fn recover_worker(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
         previous: crate::worker::WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let stop = stop_kind(&stopped.outcome);
         match self.recovery.decide(stop) {
@@ -943,16 +932,16 @@ where
 
     fn continue_after_pre_ready_stop(
         &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
         previous: crate::worker::WorkerAttempt,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let (state, mut actions) = self.recover_worker(
             operating, position, role, recoveries, previous, stopped, actions,
@@ -966,50 +955,18 @@ where
         }
     }
 
-    fn continue_after_returned_startup(
-        &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        position: usize,
-        role: RoleName<Role>,
-        recoveries: crate::templates::restart::RecoveryCount,
-        previous: crate::worker::WorkerAttempt,
-        stopped: crate::ChildStopped<BehaviorAddr<W>>,
-        returned_worker: crate::worker::WorkerAttempt,
-        returned_attempt: crate::templates::worker::WorkerStartupGrant<W, P>,
-        outcome: WorkerStartupOutcome<W, P>,
-    ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
-    ) {
-        let mut actions = Self::no_effects();
-        actions
-            .sends
-            .diagnostics
-            .append(InterpreterRequests::one(self.diagnostics.action(
-                FifoDiagnostic::new(FifoDiagnosticCause::WorkerStartupReturned {
-                    role: role.clone(),
-                    worker: returned_worker,
-                    startup: returned_attempt,
-                    outcome,
-                }),
-            )));
-        self.continue_after_pre_ready_stop(
-            operating, position, role, recoveries, previous, stopped, actions,
-        )
-    }
-
     fn accept_worker_preparation_start(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
         ),
     >
     where
@@ -1053,16 +1010,16 @@ where
 
     fn accept_worker_preparation_return(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        input: WorkerPreparation<Source, Role, W, P>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        input: WorkerPreparation<Source, Role, W>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-            WorkerPreparation<Source, Role, W, P>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
+            WorkerPreparation<Source, Role, W>,
         ),
     >
     where
@@ -1215,15 +1172,15 @@ where
 
     fn accept_restart_schedule(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         input: behavior::ActionItemResult<ScheduleAfter>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             behavior::ActionItemResult<ScheduleAfter>,
         ),
     > {
@@ -1294,15 +1251,15 @@ where
 
     fn accept_restart_timer(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         elapsed: crate::TimerElapsed,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             crate::TimerElapsed,
         ),
     > {
@@ -1374,15 +1331,15 @@ where
 
     fn accept_assignment_receipt(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         receipt: AssignmentReceipt,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             AssignmentReceipt,
         ),
     > {
@@ -1467,15 +1424,15 @@ where
 
     fn accept_completion(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         completion: ChildReport<Completion<WorkerResult>>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             ChildReport<Completion<WorkerResult>>,
         ),
     > {
@@ -1546,17 +1503,17 @@ where
 
     fn request_worker_shutdown(
         &self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
         current: direct_worker::CurrentWorker<W>,
         worker: StoppingWorker,
         shutdown: crate::ShutdownId,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         actions
             .sends
@@ -1592,12 +1549,12 @@ where
     /// stops, and its role recovers by the pool's policy.
     fn reject_assignment_delivery(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         item: AssignWorker<W::Protocol, Job>,
         refusal: AssignmentRefusal,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let receipt = item.receipt();
         let Some(position) = operating.assignment_receipt_position(&receipt) else {
@@ -1743,15 +1700,15 @@ where
     /// shutdown identity for it the whole pool shuts down.
     fn stop_refusing_worker(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
         current: direct_worker::CurrentWorker<W>,
-        actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match self.issue_shutdown() {
             Some(shutdown) => {
@@ -1786,15 +1743,15 @@ where
 
     fn accept_worker_stop(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             crate::ChildStopped<BehaviorAddr<W>>,
         ),
     > {
@@ -1806,7 +1763,9 @@ where
                 Some(_) => Err((operating, stopped)),
                 None => {
                     *early = Some(stopped);
-                    Ok((PoolState::Operating(operating), Actions::cont()))
+                    let mut actions = Self::no_effects();
+                    self.authorize_waiting(&mut operating, &mut actions);
+                    Ok((PoolState::Operating(operating), actions))
                 }
             };
         }
@@ -1832,27 +1791,15 @@ where
             }
         };
         match phase {
-            WorkerPhase::WaitingForStartup { permit, startup } => {
-                let mut actions = Self::no_effects();
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(FifoDiagnostic::new(
-                        FifoDiagnosticCause::UnusedStartup {
-                            role: role.clone(),
-                            permit: Some(permit),
-                            startup,
-                        },
-                    )),
-                ));
-                Ok(self.continue_after_pre_ready_stop(
-                    operating,
-                    position,
-                    role,
-                    recoveries,
-                    current.attempt,
-                    stopped,
-                    actions,
-                ))
-            }
+            WorkerPhase::WaitingForInitialization { .. } => Ok(self.continue_after_pre_ready_stop(
+                operating,
+                position,
+                role,
+                recoveries,
+                current.attempt,
+                stopped,
+                Actions::cont(),
+            )),
             WorkerPhase::Idle => Ok(self.recover_worker(
                 operating,
                 position,
@@ -1946,9 +1893,7 @@ where
                     Err((operating, stopped))
                 }
             },
-            phase @ (WorkerPhase::Initializing { .. }
-            | WorkerPhase::StartupRequested { .. }
-            | WorkerPhase::Starting { .. }) => {
+            phase @ WorkerPhase::Initializing { .. } => {
                 operating.members.insert(
                     position,
                     Member {
@@ -1964,7 +1909,7 @@ where
 
     fn finish_worker_shutdown(
         &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
@@ -1972,8 +1917,8 @@ where
         shutdown: EstablishedShutdownResolved<W::Protocol>,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
         match shutdown {
@@ -2002,15 +1947,15 @@ where
 
     fn accept_worker_shutdown(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             EstablishedShutdownResolved<W::Protocol>,
         ),
     > {
@@ -2075,7 +2020,7 @@ where
 
     fn complete_assignment(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
@@ -2087,8 +2032,8 @@ where
         result: WorkerResult,
         stopped: Option<crate::ChildStopped<BehaviorAddr<W>>>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
         actions.sends.customer_outcomes =
@@ -2125,7 +2070,7 @@ where
 
     fn interrupt_assignment(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         position: usize,
         role: RoleName<Role>,
         recoveries: crate::templates::restart::RecoveryCount,
@@ -2137,8 +2082,8 @@ where
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
         late_completion: Option<ChildReport<Completion<WorkerResult>>>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
         if let Some(completion) = late_completion {
@@ -2184,24 +2129,25 @@ where
 
     fn authorize_waiting(
         &mut self,
-        operating: &mut FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        operating: &mut FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let occupied = operating
             .members
             .iter()
-            .filter_map(|member| match &member.state {
-                MemberState::Worker(Worker {
-                    phase: WorkerPhase::StartupRequested { .. } | WorkerPhase::Starting { .. },
-                    ..
-                }) => Some(()),
-                MemberState::Creating(_)
-                | MemberState::Worker(_)
-                | MemberState::Recovering(_)
-                | MemberState::Retired => None,
+            .filter(|member| {
+                matches!(
+                    &member.state,
+                    MemberState::Worker(Worker {
+                        phase: WorkerPhase::Initializing { stopped: None, .. },
+                        ..
+                    })
+                )
             })
             .count();
-        let available = self.startup.maximum().saturating_sub(occupied);
+        let Some(available) = self.startup.maximum().checked_sub(occupied) else {
+            return;
+        };
         for _ in 0..available {
             let position = operating
                 .members
@@ -2209,7 +2155,7 @@ where
                 .enumerate()
                 .find_map(|(position, member)| match &member.state {
                     MemberState::Worker(Worker {
-                        phase: WorkerPhase::WaitingForStartup { .. },
+                        phase: WorkerPhase::WaitingForInitialization { .. },
                         ..
                     }) => Some(position),
                     MemberState::Creating(_)
@@ -2221,12 +2167,12 @@ where
                 return;
             };
             let member = operating.members.remove(position);
-            match member.authorize_startup() {
+            match member.authorize_initialization() {
                 Ok((member, request)) => {
                     operating.members.insert(position, member);
                     actions
                         .sends
-                        .worker_startups
+                        .worker_initializations
                         .append(InterpreterRequests::one(request));
                 }
                 Err(member) => {
@@ -2239,16 +2185,16 @@ where
 
     fn accept_initialization(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        mut input: crate::worker::WorkerInitializationReport<W, P>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        mut input: crate::worker::WorkerInitializationReport<W>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-            crate::worker::WorkerInitializationReport<W, P>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
+            crate::worker::WorkerInitializationReport<W>,
         ),
     > {
         if let Some(position) = operating
@@ -2258,9 +2204,17 @@ where
         {
             let member = operating.members.remove(position);
             match member.admit_initialization(input) {
-                Ok(member) => {
-                    operating.members.insert(position, member);
+                Ok(direct_worker::ReadyMember { member, recovery }) => {
                     let mut actions = Actions::cont();
+                    if let Some(recovery) = recovery {
+                        self.publish(
+                            &member.role,
+                            RoleChange::Restarted { recovery },
+                            &mut actions,
+                        );
+                    }
+                    operating.members.insert(position, member);
+                    self.fill_fifo(&mut operating, &mut actions);
                     self.authorize_waiting(&mut operating, &mut actions);
                     return Ok((PoolState::Operating(operating), actions));
                 }
@@ -2295,7 +2249,7 @@ where
                 );
                 continue;
             };
-            if &initialization != input.initialization() {
+            if &current.attempt != input.worker() || &initialization != input.initialization() {
                 operating.members.insert(
                     position,
                     Member {
@@ -2313,22 +2267,9 @@ where
                 continue;
             }
             match (stopped, input) {
-                (
-                    None,
-                    crate::worker::WorkerInitializationReport::Stopped {
-                        startup, stopped, ..
-                    },
-                ) if stopped.child == current.attempt.creation() => {
-                    let mut actions = Self::no_effects();
-                    actions.sends.diagnostics.append(InterpreterRequests::one(
-                        self.diagnostics.action(FifoDiagnostic::new(
-                            FifoDiagnosticCause::UnusedStartup {
-                                role: role.clone(),
-                                permit: None,
-                                startup,
-                            },
-                        )),
-                    ));
+                (None, crate::worker::WorkerInitializationReport::Stopped { stopped, .. })
+                    if stopped.child == current.attempt.creation() =>
+                {
                     return Ok(self.continue_after_pre_ready_stop(
                         operating,
                         position,
@@ -2336,7 +2277,7 @@ where
                         recoveries,
                         current.attempt,
                         stopped,
-                        actions,
+                        Self::no_effects(),
                     ));
                 }
                 (Some(stopped), returned) => {
@@ -2360,7 +2301,10 @@ where
                 }
                 (
                     None,
-                    returned @ crate::worker::WorkerInitializationReport::EffectsRejected { .. },
+                    returned @ (crate::worker::WorkerInitializationReport::EffectsRejected {
+                        ..
+                    }
+                    | crate::worker::WorkerInitializationReport::Stopped { .. }),
                 ) => {
                     let mut actions = Self::no_effects();
                     actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -2391,154 +2335,6 @@ where
                         );
                         return Ok(self.begin_shutdown(operating, actions));
                     };
-                    let (operating, actions) = self.request_worker_shutdown(
-                        operating,
-                        position,
-                        role,
-                        recoveries,
-                        current,
-                        StoppingWorker::Unready,
-                        shutdown,
-                        actions,
-                    );
-                    return Ok((PoolState::Operating(operating), actions));
-                }
-                (None, returned) => {
-                    input = returned;
-                    operating.members.insert(
-                        position,
-                        Member {
-                            role,
-                            recoveries,
-                            state: MemberState::Worker(Worker {
-                                current,
-                                phase: WorkerPhase::Initializing {
-                                    initialization,
-                                    stopped: None,
-                                },
-                            }),
-                        },
-                    );
-                }
-            }
-        }
-        Err((operating, input))
-    }
-
-    fn accept_startup(
-        &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        mut input: crate::worker::WorkerStartup<W, P>,
-    ) -> Result<
-        (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
-        ),
-        (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-            crate::worker::WorkerStartup<W, P>,
-        ),
-    > {
-        if let Some(position) = operating
-            .members
-            .iter()
-            .position(|member| member.worker_attempt() == Some(&input.worker()))
-        {
-            let member = operating.members.remove(position);
-            match member.admit_startup(input) {
-                Ok(admission) => {
-                    let mut actions = Actions::cont();
-                    match admission {
-                        WorkerStartupAdmission::Starting(member) => {
-                            operating.members.insert(position, member);
-                        }
-                        WorkerStartupAdmission::Ready { member, recovery } => {
-                            if let Some(recovery) = recovery {
-                                self.publish(
-                                    &member.role,
-                                    RoleChange::Restarted { recovery },
-                                    &mut actions,
-                                );
-                            }
-                            operating.members.insert(position, member);
-                            self.fill_fifo(&mut operating, &mut actions);
-                        }
-                    }
-                    self.authorize_waiting(&mut operating, &mut actions);
-                    return Ok((PoolState::Operating(operating), actions));
-                }
-                Err((member, returned)) => {
-                    operating.members.insert(position, member);
-                    input = returned;
-                }
-            }
-        }
-        for position in 0..operating.members.len() {
-            let Member {
-                role,
-                recoveries,
-                state,
-            } = operating.members.remove(position);
-            let MemberState::Worker(Worker { current, phase }) = state else {
-                operating.members.insert(
-                    position,
-                    Member {
-                        role,
-                        recoveries,
-                        state,
-                    },
-                );
-                continue;
-            };
-            if current.attempt != input.worker() {
-                operating.members.insert(
-                    position,
-                    Member {
-                        role,
-                        recoveries,
-                        state: MemberState::Worker(Worker { current, phase }),
-                    },
-                );
-                continue;
-            }
-            match phase {
-                WorkerPhase::StartupRequested {
-                    attempt,
-                    stopped: None,
-                } if &attempt == input.attempt() => {
-                    let (returned_worker, returned_attempt, outcome) = input.into_parts();
-                    let mut actions = Self::no_effects();
-                    actions.sends.diagnostics.append(InterpreterRequests::one(
-                        self.diagnostics.action(FifoDiagnostic::new(
-                            FifoDiagnosticCause::WorkerStartupReturned {
-                                role: role.clone(),
-                                worker: returned_worker,
-                                startup: returned_attempt,
-                                outcome,
-                            },
-                        )),
-                    ));
-                    let shutdown = self
-                        .shutdowns
-                        .reserve(1)
-                        .and_then(|reserved| reserved.into_iter().next());
-                    let Some(shutdown) = shutdown else {
-                        operating.members.insert(
-                            position,
-                            Member {
-                                role,
-                                recoveries,
-                                state: MemberState::Worker(Worker {
-                                    current,
-                                    phase: WorkerPhase::StartupRequested {
-                                        attempt,
-                                        stopped: None,
-                                    },
-                                }),
-                            },
-                        );
-                        return Ok(self.begin_shutdown(operating, actions));
-                    };
                     let (mut operating, mut actions) = self.request_worker_shutdown(
                         operating,
                         position,
@@ -2552,174 +2348,10 @@ where
                     self.authorize_waiting(&mut operating, &mut actions);
                     return Ok((PoolState::Operating(operating), actions));
                 }
-                WorkerPhase::Starting {
-                    attempt,
-                    stopped: None,
-                } if &attempt == input.attempt() => {
-                    let (returned_worker, returned_attempt, outcome) = input.into_parts();
-                    match outcome {
-                        WorkerStartupOutcome::Started => {
-                            let mut actions = Self::no_effects();
-                            actions.sends.diagnostics.append(InterpreterRequests::one(
-                                self.diagnostics.action(FifoDiagnostic::new(
-                                    FifoDiagnosticCause::WorkerStartupReturned {
-                                        role: role.clone(),
-                                        worker: returned_worker,
-                                        startup: returned_attempt,
-                                        outcome: WorkerStartupOutcome::Started,
-                                    },
-                                )),
-                            ));
-                            operating.members.insert(
-                                position,
-                                Member {
-                                    role,
-                                    recoveries,
-                                    state: MemberState::Worker(Worker {
-                                        current,
-                                        phase: WorkerPhase::Starting {
-                                            attempt,
-                                            stopped: None,
-                                        },
-                                    }),
-                                },
-                            );
-                            return Ok((PoolState::Operating(operating), actions));
-                        }
-                        outcome @ (WorkerStartupOutcome::StartRejected { .. }
-                        | WorkerStartupOutcome::Ready { .. }
-                        | WorkerStartupOutcome::Rejected(_)) => {
-                            let mut actions = Self::no_effects();
-                            actions.sends.diagnostics.append(InterpreterRequests::one(
-                                self.diagnostics.action(FifoDiagnostic::new(
-                                    FifoDiagnosticCause::WorkerStartupReturned {
-                                        role: role.clone(),
-                                        worker: returned_worker,
-                                        startup: returned_attempt,
-                                        outcome,
-                                    },
-                                )),
-                            ));
-                            let shutdown = self
-                                .shutdowns
-                                .reserve(1)
-                                .and_then(|reserved| reserved.into_iter().next());
-                            let Some(shutdown) = shutdown else {
-                                operating.members.insert(
-                                    position,
-                                    Member {
-                                        role,
-                                        recoveries,
-                                        state: MemberState::Worker(Worker {
-                                            current,
-                                            phase: WorkerPhase::Starting {
-                                                attempt,
-                                                stopped: None,
-                                            },
-                                        }),
-                                    },
-                                );
-                                return Ok(self.begin_shutdown(operating, actions));
-                            };
-                            let (mut operating, mut actions) = self.request_worker_shutdown(
-                                operating,
-                                position,
-                                role,
-                                recoveries,
-                                current,
-                                StoppingWorker::Unready,
-                                shutdown,
-                                actions,
-                            );
-                            self.authorize_waiting(&mut operating, &mut actions);
-                            return Ok((PoolState::Operating(operating), actions));
-                        }
-                    }
-                }
-                WorkerPhase::StartupRequested {
-                    attempt,
-                    stopped: Some(stopped),
-                } if &attempt == input.attempt() => {
-                    let (returned_worker, returned_attempt, outcome) = input.into_parts();
-                    match outcome {
-                        outcome @ (WorkerStartupOutcome::Started
-                        | WorkerStartupOutcome::StartRejected { .. }
-                        | WorkerStartupOutcome::Ready { .. }
-                        | WorkerStartupOutcome::Rejected(_)) => {
-                            return Ok(self.continue_after_returned_startup(
-                                operating,
-                                position,
-                                role,
-                                recoveries,
-                                current.attempt,
-                                stopped,
-                                returned_worker,
-                                returned_attempt,
-                                outcome,
-                            ));
-                        }
-                    }
-                }
-                WorkerPhase::Starting {
-                    attempt,
-                    stopped: Some(stopped),
-                } if &attempt == input.attempt() => {
-                    let (returned_worker, returned_attempt, outcome) = input.into_parts();
-                    match outcome {
-                        WorkerStartupOutcome::Started => {
-                            let mut actions = Self::no_effects();
-                            actions.sends.diagnostics.append(InterpreterRequests::one(
-                                self.diagnostics.action(FifoDiagnostic::new(
-                                    FifoDiagnosticCause::WorkerStartupReturned {
-                                        role: role.clone(),
-                                        worker: returned_worker,
-                                        startup: returned_attempt,
-                                        outcome: WorkerStartupOutcome::Started,
-                                    },
-                                )),
-                            ));
-                            operating.members.insert(
-                                position,
-                                Member {
-                                    role,
-                                    recoveries,
-                                    state: MemberState::Worker(Worker {
-                                        current,
-                                        phase: WorkerPhase::Starting {
-                                            attempt,
-                                            stopped: Some(stopped),
-                                        },
-                                    }),
-                                },
-                            );
-                            return Ok((PoolState::Operating(operating), actions));
-                        }
-                        outcome @ (WorkerStartupOutcome::StartRejected { .. }
-                        | WorkerStartupOutcome::Ready { .. }
-                        | WorkerStartupOutcome::Rejected(_)) => {
-                            return Ok(self.continue_after_returned_startup(
-                                operating,
-                                position,
-                                role,
-                                recoveries,
-                                current.attempt,
-                                stopped,
-                                returned_worker,
-                                returned_attempt,
-                                outcome,
-                            ));
-                        }
-                    }
-                }
-                phase => {
-                    operating.members.insert(
-                        position,
-                        Member {
-                            role,
-                            recoveries,
-                            state: MemberState::Worker(Worker { current, phase }),
-                        },
-                    );
+                (None, crate::worker::WorkerInitializationReport::Ready { .. }) => {
+                    unreachable!(
+                        "exact readiness was admitted before failed-initialization handling"
+                    )
                 }
             }
         }
@@ -2728,16 +2360,16 @@ where
 
     fn reject_creation_batch(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         creations: Creations<CreateChild<BehaviorAddr<W>, StopOnShutdown<W>>>,
         rejection: CreationBatchRejection,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         ),
     > {
@@ -2764,7 +2396,6 @@ where
                             FifoDiagnosticCause::WorkerCreationRejected {
                                 role: role.clone(),
                                 rejection: rejection.worker(returned_worker.into_inner()),
-                                startup: worker.startup,
                                 stopped: worker.stopped,
                             },
                         )),
@@ -2810,12 +2441,12 @@ where
     /// its failure began, so none of them starts.
     fn settle_remaining_creations(
         &mut self,
-        state: PoolState<Role, W, P, Job, WorkerResult, Policy>,
+        state: PoolState<Role, W, Job, WorkerResult, Policy>,
         remaining: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match state {
             PoolState::Draining { members, deadline } => {
@@ -2836,15 +2467,15 @@ where
 
     fn accept_creations(
         &mut self,
-        mut operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+        mut operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> Result<
         (
-            PoolState<Role, W, P, Job, WorkerResult, Policy>,
-            FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+            PoolState<Role, W, Job, WorkerResult, Policy>,
+            FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
         ),
         (
-            FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
+            FifoOperating<Role, W, Job, WorkerResult, Policy>,
             CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         ),
     > {
@@ -2885,18 +2516,37 @@ where
         while let Some((position, settlement)) = returned.pop_first() {
             let member = operating.members.remove(position);
             match member.admit_creation(ChildCreationSettled::new(settlement)) {
-                WorkerCreationAdmission::Initializing { member, request } => {
+                WorkerCreationAdmission::WaitingForInitialization { member } => {
                     operating.members.insert(position, member);
-                    actions
-                        .sends
-                        .worker_initializations
-                        .append(InterpreterRequests::one(request));
+                    self.authorize_waiting(&mut operating, &mut actions);
+                }
+                WorkerCreationAdmission::StoppedBeforeInitialization {
+                    role,
+                    recoveries,
+                    previous,
+                    stopped,
+                } => {
+                    let (state, recovered) = self.recover_worker(
+                        operating, position, role, recoveries, previous, stopped, actions,
+                    );
+                    match state {
+                        PoolState::Operating(resumed) => {
+                            operating = resumed;
+                            actions = recovered;
+                        }
+                        state if returned.is_empty() => return Ok((state, recovered)),
+                        state => {
+                            let remaining = CreationsSettled::new(CreationSettlement::Settled(
+                                returned.into_values().collect(),
+                            ));
+                            return Ok(self.settle_remaining_creations(state, remaining, recovered));
+                        }
+                    }
                 }
                 WorkerCreationAdmission::Rejected {
                     member: Member { recoveries, .. },
                     role,
                     rejection,
-                    startup,
                     stopped,
                 } => {
                     actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -2904,7 +2554,6 @@ where
                             FifoDiagnosticCause::WorkerCreationRejected {
                                 role: role.clone(),
                                 rejection,
-                                startup,
                                 stopped,
                             },
                         )),
@@ -2947,11 +2596,11 @@ where
 
     fn begin_shutdown(
         &mut self,
-        operating: FifoOperating<Role, W, P, Job, WorkerResult, Policy>,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        operating: FifoOperating<Role, W, Job, WorkerResult, Policy>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let FifoOperating {
             members,
@@ -3067,44 +2716,10 @@ where
 
     fn retain_drained_worker(
         &self,
-        worker: WorkerDeparture<Role, W, P>,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        worker: WorkerDeparture<Role, W>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
-        let WorkerDeparture {
-            role,
-            startup,
-            shutdown,
-        } = worker;
-        match startup {
-            Some(direct_worker::WorkerStartupCustody::StartupPlan(startup)) => {
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(FifoDiagnostic::new(
-                        FifoDiagnosticCause::UnusedStartup {
-                            role: role.clone(),
-                            permit: None,
-                            startup,
-                        },
-                    )),
-                ));
-            }
-            Some(direct_worker::WorkerStartupCustody::StartupPermit { permit, startup }) => {
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(FifoDiagnostic::new(
-                        FifoDiagnosticCause::UnusedStartup {
-                            role: role.clone(),
-                            permit: Some(permit),
-                            startup,
-                        },
-                    )),
-                ));
-            }
-            Some(
-                direct_worker::WorkerStartupCustody::Initializing(_)
-                | direct_worker::WorkerStartupCustody::StartupRequested(_)
-                | direct_worker::WorkerStartupCustody::Starting(_),
-            )
-            | None => {}
-        }
+        let WorkerDeparture { role, shutdown } = worker;
         match shutdown {
             EstablishedShutdownResolved::Accepted { .. } => {}
             shutdown @ EstablishedShutdownResolved::Rejected { .. } => {
@@ -3119,28 +2734,19 @@ where
 
     fn retain_worker(
         &mut self,
-        custody: WorkerCustody<Role, W, P>,
-        workers: &mut Vec<RetiringWorker<Role, W, P>>,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        custody: WorkerCustody<Role, W>,
+        workers: &mut Vec<RetiringWorker<Role, W>>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> Option<ForcedRetirementCause> {
         match custody {
-            WorkerCustody::Running {
-                role,
-                worker,
-                startup,
-            } => {
+            WorkerCustody::Running { role, worker } => {
                 let reserved = self.shutdowns.reserve(1);
                 let shutdown = reserved.and_then(|mut shutdowns| shutdowns.pop());
                 let exhausted = match shutdown {
                     Some(_) => None,
                     None => Some(ForcedRetirementCause::WorkerShutdownIdsExhausted),
                 };
-                let (worker, request) = direct_worker::retire_worker(
-                    role,
-                    worker,
-                    Some(direct_worker::WorkerStartupCustody::StartupPlan(startup)),
-                    shutdown,
-                );
+                let (worker, request) = direct_worker::retire_worker(role, worker, None, shutdown);
                 workers.push(worker);
                 if let Some(request) = request {
                     actions
@@ -3153,7 +2759,6 @@ where
             WorkerCustody::Rejected {
                 role,
                 rejection,
-                startup,
                 stopped,
             } => {
                 actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -3161,7 +2766,6 @@ where
                         FifoDiagnosticCause::WorkerCreationRejected {
                             role,
                             rejection,
-                            startup,
                             stopped,
                         },
                     )),
@@ -3171,7 +2775,6 @@ where
             WorkerCustody::Stopped {
                 role,
                 worker,
-                startup,
                 stopped,
             } => {
                 actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -3179,7 +2782,6 @@ where
                         FifoDiagnosticCause::StoppedWorkerEstablished {
                             role,
                             worker,
-                            startup,
                             stopped,
                         },
                     )),
@@ -3192,9 +2794,9 @@ where
     fn retain_cancelled_replacement(
         &self,
         role: RoleName<Role>,
-        replacement: direct_worker::PendingWorkerReplacement<W, P>,
+        replacement: direct_worker::PendingWorkerReplacement<W>,
         error: WorkerReplacementError,
-        actions: &mut FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        actions: &mut FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let direct_worker::PendingWorkerReplacement {
             previous,
@@ -3218,13 +2820,13 @@ where
 
     fn reject_drain_creations(
         &mut self,
-        mut members: Vec<RetiringWorker<Role, W, P>>,
+        mut members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         creations: Creations<CreateChild<BehaviorAddr<W>, StopOnShutdown<W>>>,
         rejection: CreationBatchRejection,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let positions = direct_worker::ordered_creation_positions(
             members.iter().map(RetiringWorker::expected_creation),
@@ -3285,12 +2887,12 @@ where
 
     fn accept_drain_creations(
         &mut self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let settlements = match workers.into_settlement() {
             CreationSettlement::Rejected {
@@ -3377,12 +2979,12 @@ where
 
     fn accept_drain_initialization(
         &self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        input: crate::worker::WorkerInitializationReport<W, P>,
+        input: crate::worker::WorkerInitializationReport<W>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_initialization(members, input) {
             RetiringWorkerInitialization::Returned { workers, report } => self.diagnose(
@@ -3392,22 +2994,8 @@ where
                 },
                 FifoEvent::WorkerInitialization(report),
             ),
-            RetiringWorkerInitialization::WorkerStopped {
-                workers,
-                departure,
-                role,
-                startup,
-            } => {
+            RetiringWorkerInitialization::WorkerStopped { workers, departure } => {
                 let mut actions = Self::no_effects();
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(FifoDiagnostic::new(
-                        FifoDiagnosticCause::UnusedStartup {
-                            role,
-                            permit: None,
-                            startup,
-                        },
-                    )),
-                ));
                 if let Some(departure) = departure {
                     self.retain_drained_worker(departure, &mut actions);
                 }
@@ -3416,57 +3004,14 @@ where
         }
     }
 
-    fn accept_drain_startup(
-        &self,
-        members: Vec<RetiringWorker<Role, W, P>>,
-        deadline: ShutdownDeadline,
-        input: crate::worker::WorkerStartup<W, P>,
-    ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
-    ) {
-        match direct_worker::accept_worker_startup(members, input) {
-            RetiringWorkerStartup::Started { workers } => {
-                self.continue_draining(workers, deadline, Actions::cont())
-            }
-            RetiringWorkerStartup::Returned {
-                workers,
-                role,
-                worker,
-                startup,
-                outcome,
-            } => {
-                let mut actions = Self::no_effects();
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(FifoDiagnostic::new(
-                        FifoDiagnosticCause::WorkerStartupReturned {
-                            role,
-                            worker,
-                            startup,
-                            outcome,
-                        },
-                    )),
-                ));
-                self.continue_draining(workers, deadline, actions)
-            }
-            RetiringWorkerStartup::Unrelated { workers, startup } => self.diagnose(
-                PoolState::Draining {
-                    members: workers,
-                    deadline,
-                },
-                FifoEvent::WorkerStartupReported(startup),
-            ),
-        }
-    }
-
     fn accept_drain_preparation_start(
         &mut self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     )
     where
         Role: Eq,
@@ -3515,12 +3060,12 @@ where
 
     fn accept_drain_preparation_return(
         &mut self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        input: WorkerPreparation<Source, Role, W, P>,
+        input: WorkerPreparation<Source, Role, W>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     )
     where
         Role: Eq,
@@ -3590,12 +3135,12 @@ where
 
     fn continue_draining(
         &self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        mut actions: FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        mut actions: FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match deadline {
             ShutdownDeadline::NotScheduled(settlement) => {
@@ -3634,12 +3179,12 @@ where
 
     fn accept_drain_stop(
         &self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_exit(members, stopped) {
             Ok(ControlFlow::Continue(members)) => {
@@ -3659,12 +3204,12 @@ where
 
     fn accept_drain_shutdown(
         &self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         settled: EstablishedShutdownResolved<W::Protocol>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_shutdown(members, settled) {
             Ok(ControlFlow::Continue(members)) => {
@@ -3684,12 +3229,12 @@ where
 
     fn accept_drain_schedule(
         &self,
-        mut members: Vec<RetiringWorker<Role, W, P>>,
+        mut members: Vec<RetiringWorker<Role, W>>,
         mut deadline: ShutdownDeadline,
         settled: behavior::ActionItemResult<ScheduleAfter>,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let replacement = members.iter().position(|member| match &member.state {
             direct_worker::RetirementStatus::AwaitingRestartSchedule { timer, .. } => {
@@ -3740,12 +3285,12 @@ where
 
     fn accept_drain_deadline(
         &self,
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         mut deadline: ShutdownDeadline,
         elapsed: crate::TimerElapsed,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         match deadline.accept_elapsed(elapsed) {
             Ok(()) => self.continue_draining(members, deadline, Actions::cont()),
@@ -3758,19 +3303,18 @@ where
 
     fn diagnose(
         &self,
-        state: PoolState<Role, W, P, Job, WorkerResult, Policy>,
+        state: PoolState<Role, W, Job, WorkerResult, Policy>,
         input: FifoEvent<
             Role,
             W,
-            P,
             Job,
             WorkerResult,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-            WorkerPreparation<Source, Role, W, P>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+            WorkerPreparation<Source, Role, W>,
         >,
     ) -> (
-        PoolState<Role, W, P, Job, WorkerResult, Policy>,
-        FifoActions<Role, W, P, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
+        PoolState<Role, W, Job, WorkerResult, Policy>,
+        FifoActions<Role, W, Source, Diagnostics, Job, WorkerResult, Lifecycle>,
     ) {
         let mut actions = Self::no_effects();
         actions.sends.diagnostics = InterpreterRequests::one(
@@ -3781,14 +3325,13 @@ where
     }
 }
 
-impl<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle> BehaviorBase
-    for FifoPool<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle>
+impl<Role, W, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle> BehaviorBase
+    for FifoPool<Role, W, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Send + Sync,
     W: Behavior + Send,
     W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     Job: Send,
     Policy: InterruptionPolicy<Job>,
@@ -3800,16 +3343,16 @@ where
     }
 }
 
-enum PoolState<Role, W, P, Job, WorkerResult, Policy>
+enum PoolState<Role, W, Job, WorkerResult, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
-    Constructed(Vec<PreparedWorker<Role, W, P>>),
-    Operating(FifoOperating<Role, W, P, Job, WorkerResult, Policy>),
+    Constructed(Vec<PreparedWorker<Role, W>>),
+    Operating(FifoOperating<Role, W, Job, WorkerResult, Policy>),
     Draining {
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
     },
     Stopped,
@@ -3818,7 +3361,7 @@ where
             dead_code,
             reason = "Bombay's retirement custodian receives every unresolved member"
         )]
-        members: Vec<RetiringWorker<Role, W, P>>,
+        members: Vec<RetiringWorker<Role, W>>,
         #[expect(
             dead_code,
             reason = "Bombay's retirement custodian receives the exact forced-retirement cause"
@@ -3838,10 +3381,9 @@ pub enum FifoError {
     WorkerCreationsExhausted,
 }
 
-impl<Role, W, P, Job, WorkerResult, Policy> PoolState<Role, W, P, Job, WorkerResult, Policy>
+impl<Role, W, Job, WorkerResult, Policy> PoolState<Role, W, Job, WorkerResult, Policy>
 where
     W: Behavior + BehaviorBase,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
@@ -3903,7 +3445,6 @@ where
 pub struct FifoPool<
     Role,
     W,
-    P,
     Source,
     DiagnosticRoute,
     Job,
@@ -3915,7 +3456,7 @@ pub struct FifoPool<
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
-    state: PoolState<Role, W, P, Job, WorkerResult, Policy>,
+    state: PoolState<Role, W, Job, WorkerResult, Policy>,
     startup: StartupLimit,
     recovery: PoolRecoveryState<Source>,
     restarts: crate::templates::restart::RestartBudget,
@@ -3932,15 +3473,14 @@ pub struct FifoPool<
     next_restart_timer: u64,
 }
 
-impl<Role, W, P, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle> Behavior
-    for FifoPool<Role, W, P, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle>
+impl<Role, W, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle> Behavior
+    for FifoPool<Role, W, Source, Diagnostics, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
-    Diagnostics: DiagnosticRoute<FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>> + Clone,
+    Source: WorkerSource<Role, W>,
+    Diagnostics: DiagnosticRoute<FifoDiagnostic<Role, W, Source, Job, WorkerResult>> + Clone,
     Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
@@ -3955,11 +3495,10 @@ where
             FifoEvent<
                 Role,
                 W,
-                P,
                 Job,
                 WorkerResult,
-                behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-                WorkerPreparation<Source, Role, W, P>,
+                behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+                WorkerPreparation<Source, Role, W>,
             >,
         >,
 {
@@ -3968,16 +3507,14 @@ where
     type Event = FifoEvent<
         Role,
         W,
-        P,
         Job,
         WorkerResult,
-        behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-        WorkerPreparation<Source, Role, W, P>,
+        behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
+        WorkerPreparation<Source, Role, W>,
     >;
     type Sends = FifoRequests<
         InterpreterRequests<ObserveChild<W::Protocol, ChildHead>>,
-        InterpreterRequests<InitializeWorker<W, P>>,
-        InterpreterRequests<StartWorker<W, P>>,
+        InterpreterRequests<InitializeWorker<W>>,
         Vec<
             EstablishedDelivery<
                 MessageProtocol<BehaviorAddr<W>, FifoOutcome<Role, Job, WorkerResult>>,
@@ -3985,12 +3522,12 @@ where
         >,
         Vec<EstablishedDelivery<MessageProtocol<BehaviorAddr<W>, FifoCancelReply>>>,
         SourceActions<AssignWorker<W::Protocol, Job>>,
-        SourceActions<PrepareWorkers<Source, Role, W, P>>,
+        SourceActions<PrepareWorkers<Source, Role, W>>,
         SourceActions<ScheduleAfter>,
         InterpreterRequests<ShutdownEstablished<StopOnShutdown<W>, Here>>,
         <Lifecycle as LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>>>::Sends,
         InterpreterRequests<
-            DiagnosticAction<Diagnostics, FifoDiagnostic<Role, W, P, Source, Job, WorkerResult>>,
+            DiagnosticAction<Diagnostics, FifoDiagnostic<Role, W, Source, Job, WorkerResult>>,
         >,
     >;
     type Ph = Never;
@@ -4078,15 +3615,6 @@ where
                     Err((operating, input)) => self.diagnose(
                         PoolState::Operating(operating),
                         FifoEvent::WorkerInitialization(input),
-                    ),
-                }
-            }
-            (PoolState::Operating(operating), FifoEvent::WorkerStartupReported(input)) => {
-                match self.accept_startup(operating, input) {
-                    Ok(result) => result,
-                    Err((operating, input)) => self.diagnose(
-                        PoolState::Operating(operating),
-                        FifoEvent::WorkerStartupReported(input),
                     ),
                 }
             }
@@ -4245,10 +3773,6 @@ where
                 PoolState::Draining { members, deadline },
                 FifoEvent::WorkerInitialization(initialization),
             ) => self.accept_drain_initialization(members, deadline, initialization),
-            (
-                PoolState::Draining { members, deadline },
-                FifoEvent::WorkerStartupReported(startup),
-            ) => self.accept_drain_startup(members, deadline, startup),
             (
                 PoolState::Draining { members, deadline },
                 FifoEvent::WorkerShutdownSettled(settled),

@@ -12,48 +12,43 @@ use crate::{ChildStopped, ProxyOutcome, StableProxy, WorkerAttempt};
 use super::super::member::{OnlineMember, RosterOwner};
 use super::super::proxy::{FixedRoster, ProxyStartingMember};
 use super::super::role::{MemberRole, RosterPosition};
-use super::super::{EstablishedRoster, RosterPreparation, StartupPlan, Strategy};
+use super::super::{EstablishedRoster, RosterPreparation, Strategy};
 use super::{
     PreparingRecovery, RecoveryParticipant, RecoveryPreparation, RecoveryRosterOwner,
     SupervisorRecovery,
 };
 
-pub(in super::super) struct StoppedMember<Role, Worker, Plan>
+pub(in super::super) struct StoppedMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) role: MemberRole<Role>,
     pub(in super::super) creation: CreationId,
-    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker>>,
     pub(in super::super) worker: WorkerAttempt,
-    pub(in super::super) readiness: Plan::Ready,
     pub(in super::super) stopped: ChildStopped<BehaviorAddr<Worker>>,
 }
 
-pub(in super::super) struct EmptyMember<Role, Worker, Plan>
+pub(in super::super) struct EmptyMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) role: MemberRole<Role>,
     pub(in super::super) creation: CreationId,
-    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+    pub(in super::super) proxy: EstablishedActor<StableProxy<Worker>>,
     pub(in super::super) worker: WorkerAttempt,
-    pub(in super::super) readiness: Plan::Ready,
     pub(in super::super) stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
 }
 
-impl<Role, Worker, Plan> StoppedMember<Role, Worker, Plan>
+impl<Role, Worker> StoppedMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
         (self.creation == child).then(|| self.role.name())
@@ -62,7 +57,7 @@ where
     fn into_empty(
         self,
     ) -> (
-        EmptyMember<Role, Worker, Plan>,
+        EmptyMember<Role, Worker>,
         ChildStopped<BehaviorAddr<Worker>>,
     ) {
         let Self {
@@ -70,7 +65,6 @@ where
             creation,
             proxy,
             worker,
-            readiness,
             stopped,
         } = self;
         (
@@ -79,26 +73,24 @@ where
                 creation,
                 proxy,
                 worker,
-                readiness,
                 stopped: None,
             },
             stopped,
         )
     }
 
-    pub(in super::super) fn retain_stop(self) -> EmptyMember<Role, Worker, Plan> {
+    pub(in super::super) fn retain_stop(self) -> EmptyMember<Role, Worker> {
         let (mut member, stopped) = self.into_empty();
         member.stopped = Some(stopped);
         member
     }
 }
 
-impl<Role, Worker, Plan> EmptyMember<Role, Worker, Plan>
+impl<Role, Worker> EmptyMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn position(&self) -> super::super::role::RosterPosition {
         self.role.position()
@@ -113,15 +105,14 @@ where
     }
 }
 
-pub(in super::super) struct AcceptedWorkerStop<Role, Worker, Plan>
+pub(in super::super) struct AcceptedWorkerStop<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
-    member: StoppedMember<Role, Worker, Plan>,
+    owners: Vec<RosterOwner<Role, Worker>>,
+    member: StoppedMember<Role, Worker>,
 }
 
 pub(in super::super) enum ReadinessPublication {
@@ -129,17 +120,16 @@ pub(in super::super) enum ReadinessPublication {
     Pending,
 }
 
-pub(in super::super) enum WorkerStopDecision<Role, Worker, Plan>
+pub(in super::super) enum WorkerStopDecision<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Accepted(AcceptedWorkerStop<Role, Worker, Plan>),
+    Accepted(AcceptedWorkerStop<Role, Worker>),
     Rejected {
-        roster: FixedRoster<Role, Worker, Plan>,
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+        roster: FixedRoster<Role, Worker>,
+        report: ChildReport<ProxyOutcome<Worker>>,
     },
 }
 
@@ -152,12 +142,11 @@ pub(in super::super) enum PeerConflict {
     Unrecoverable,
 }
 
-impl<Role, Worker, Plan> RosterOwner<Role, Worker, Plan>
+impl<Role, Worker> RosterOwner<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn owns_online_proxy(&self, child: CreationId) -> bool {
         matches!(self, Self::Online(member) if member.creation == child)
@@ -185,17 +174,16 @@ where
     }
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn accept_worker_stop(
         self,
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
-    ) -> WorkerStopDecision<Role, Worker, Plan> {
+        report: ChildReport<ProxyOutcome<Worker>>,
+    ) -> WorkerStopDecision<Role, Worker> {
         let Self::Operating(mut owners) = self else {
             return WorkerStopDecision::Rejected {
                 roster: self,
@@ -220,7 +208,6 @@ where
             creation,
             proxy,
             worker,
-            readiness,
         }) = owner
         else {
             owners.insert(declaration, owner);
@@ -241,7 +228,6 @@ where
                     creation,
                     proxy,
                     worker,
-                    readiness,
                 }),
             );
             return WorkerStopDecision::Rejected {
@@ -257,7 +243,6 @@ where
                     creation,
                     proxy,
                     worker,
-                    readiness,
                 }),
             );
             return WorkerStopDecision::Rejected {
@@ -279,7 +264,6 @@ where
                 creation,
                 proxy,
                 worker,
-                readiness,
             },
             stopped,
         ))
@@ -287,16 +271,15 @@ where
 }
 
 /// The strongest conflict among the peers that a stop at `trigger` selects.
-fn peer_conflict<Role, Worker, Plan>(
-    owners: &[RosterOwner<Role, Worker, Plan>],
+fn peer_conflict<Role, Worker>(
+    owners: &[RosterOwner<Role, Worker>],
     strategy: Strategy,
     trigger: RosterPosition,
 ) -> Option<PeerConflict>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     owners
         .iter()
@@ -304,12 +287,11 @@ where
         .max()
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// Take the next waiting stop whose selected peers can all recover with it.
     ///
@@ -318,7 +300,7 @@ where
     pub(in super::super) fn take_waiting_stop(
         self,
         strategy: Strategy,
-    ) -> Result<AcceptedWorkerStop<Role, Worker, Plan>, Self> {
+    ) -> Result<AcceptedWorkerStop<Role, Worker>, Self> {
         let Self::Operating(mut owners) = self else {
             return Err(self);
         };
@@ -354,22 +336,20 @@ where
     }
 }
 
-impl<Role, Worker, Plan> AcceptedWorkerStop<Role, Worker, Plan>
+impl<Role, Worker> AcceptedWorkerStop<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn new(
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
         OnlineMember {
             role,
             creation,
             proxy,
             worker,
-            readiness,
-        }: OnlineMember<Role, Worker, Plan>,
+        }: OnlineMember<Role, Worker>,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Self {
         Self {
@@ -379,7 +359,6 @@ where
                 creation,
                 proxy,
                 worker,
-                readiness,
                 stopped,
             },
         }
@@ -389,7 +368,7 @@ where
         stop_kind(&self.member.stopped.outcome)
     }
 
-    pub(in super::super) fn discharge_stop(self) -> FixedRoster<Role, Worker, Plan> {
+    pub(in super::super) fn discharge_stop(self) -> FixedRoster<Role, Worker> {
         let mut owners = self.owners;
         let (member, _) = self.member.into_empty();
         owners.push(RosterOwner::Empty(member));
@@ -399,7 +378,7 @@ where
     pub(in super::super) fn release_stop(
         self,
     ) -> (
-        FixedRoster<Role, Worker, Plan>,
+        FixedRoster<Role, Worker>,
         RoleName<Role>,
         ChildStopped<BehaviorAddr<Worker>>,
     ) {
@@ -411,7 +390,7 @@ where
     }
 
     /// Keep the complete stop until its recovery can start.
-    pub(in super::super) fn await_recovery(self) -> FixedRoster<Role, Worker, Plan> {
+    pub(in super::super) fn await_recovery(self) -> FixedRoster<Role, Worker> {
         let Self { mut owners, member } = self;
         owners.push(RosterOwner::AwaitingRecovery(member));
         FixedRoster::Operating(owners)
@@ -420,10 +399,7 @@ where
     /// Return the exact stop; its role stays empty behind the live proxy.
     pub(in super::super) fn reject(
         self,
-    ) -> (
-        FixedRoster<Role, Worker, Plan>,
-        ChildReport<ProxyOutcome<Worker, Plan>>,
-    ) {
+    ) -> (FixedRoster<Role, Worker>, ChildReport<ProxyOutcome<Worker>>) {
         let Self { mut owners, member } = self;
         let (member, stopped) = member.into_empty();
         let report = stop_report(member.creation, member.worker.clone(), stopped);
@@ -434,10 +410,7 @@ where
     /// Return the exact stop and the unchanged roster it was reported to.
     pub(in super::super) fn decline(
         self,
-    ) -> (
-        FixedRoster<Role, Worker, Plan>,
-        ChildReport<ProxyOutcome<Worker, Plan>>,
-    ) {
+    ) -> (FixedRoster<Role, Worker>, ChildReport<ProxyOutcome<Worker>>) {
         let Self {
             mut owners,
             member:
@@ -446,7 +419,6 @@ where
                     creation,
                     proxy,
                     worker,
-                    readiness,
                     stopped,
                 },
         } = self;
@@ -456,7 +428,6 @@ where
             creation,
             proxy,
             worker,
-            readiness,
         }));
         (FixedRoster::Operating(owners), report)
     }
@@ -473,15 +444,15 @@ where
     ) -> Result<
         (
             SupervisorRecovery<Source, PreparationReturn>,
-            FixedRoster<Role, Worker, Plan>,
-            RosterPreparation<Source, Role, Worker, Plan>,
+            FixedRoster<Role, Worker>,
+            RosterPreparation<Source, Role, Worker>,
         ),
         (Self, RecoveryPreparation<Source>, PeerConflict),
     >
     where
         Role: Send + Sync,
         Worker: Send,
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
     {
         let strategy = preparation.strategy();
         let trigger = self.member.role.position();
@@ -539,14 +510,13 @@ where
     }
 }
 
-fn stop_report<Worker, Plan>(
+fn stop_report<Worker>(
     proxy: CreationId,
     worker: WorkerAttempt,
     stopped: ChildStopped<BehaviorAddr<Worker>>,
-) -> ChildReport<ProxyOutcome<Worker, Plan>>
+) -> ChildReport<ProxyOutcome<Worker>>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
 {
     let at = stopped.at;
@@ -559,13 +529,12 @@ mod compile_contract {
         dead_code,
         reason = "compile-only proof that the exact stop owns its classification"
     )]
-    fn accepted_stop_owns_one_terminal_cause<Role, Worker, Plan>(
-        accepted: super::AcceptedWorkerStop<Role, Worker, Plan>,
+    fn accepted_stop_owns_one_terminal_cause<Role, Worker>(
+        accepted: super::AcceptedWorkerStop<Role, Worker>,
     ) where
         Worker: behavior::Behavior,
-        Plan: crate::StartupPlan,
         behavior::BehaviorAddr<Worker>: behavior::EndpointAddress,
-        crate::StableProxy<Worker, Plan>:
+        crate::StableProxy<Worker>:
             behavior::Behavior<Protocol = <Worker as behavior::Behavior>::Protocol>,
     {
         let super::AcceptedWorkerStop {

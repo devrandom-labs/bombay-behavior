@@ -25,7 +25,7 @@ pub struct BreakerAttempt(pub u64);
 /// Time one admitted operation may take before it counts as failed.
 ///
 /// This is an engineering default without an external source.
-const STANDARD_ATTEMPT_LEASE: Duration = Duration::from_secs(30);
+pub const STANDARD_ATTEMPT_LEASE: Duration = Duration::from_secs(30);
 
 /// First generation reserved for attempt leases. Resets stay below it.
 const FIRST_LEASE_GENERATION: u64 = 1 << 63;
@@ -155,12 +155,12 @@ pub enum BreakerOutcome {
 
 /// Complete terminal report submitted for one admitted operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BreakerCompletion {
+pub enum BreakerReport {
     Succeeded { attempt: BreakerAttempt },
     Failed { attempt: BreakerAttempt },
 }
 
-impl BreakerCompletion {
+impl BreakerReport {
     const fn attempt(self) -> BreakerAttempt {
         match self {
             Self::Succeeded { attempt } | Self::Failed { attempt } => attempt,
@@ -173,7 +173,7 @@ impl BreakerCompletion {
 pub enum BreakerError {
     /// The completion names an attempt this breaker never admitted.
     #[error("completion does not belong to any admitted operation")]
-    UnexpectedCompletion(BreakerCompletion),
+    UnexpectedCompletion(BreakerReport),
 }
 
 /// Closed user-command protocol.
@@ -219,16 +219,24 @@ enum ScheduledTimer {
 }
 
 /// Validated circuit-breaker thresholds, durations, and concurrency limit.
-#[derive(Clone, Copy)]
-struct CircuitPolicy {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BreakerPolicy {
     threshold: NonZeroU32,
     reset_after: Duration,
     attempt_lease: Duration,
     max_in_flight: NonZeroUsize,
 }
 
-impl CircuitPolicy {
-    fn new(threshold: NonZeroU32, reset_after: Duration) -> Result<Self, BreakerConfigError> {
+impl BreakerPolicy {
+    /// Construct a single-flight breaker policy with [`STANDARD_ATTEMPT_LEASE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BreakerConfigError::ZeroResetDelay`] when `reset_after` is zero.
+    pub const fn new(
+        threshold: NonZeroU32,
+        reset_after: Duration,
+    ) -> Result<Self, BreakerConfigError> {
         if reset_after.is_zero() {
             return Err(BreakerConfigError::ZeroResetDelay);
         }
@@ -240,7 +248,12 @@ impl CircuitPolicy {
         })
     }
 
-    fn with_attempt_lease(self, lease: Duration) -> Result<Self, BreakerConfigError> {
+    /// Select how long one admitted operation may take before it counts as failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BreakerConfigError::ZeroAttemptLease`] when `lease` is zero.
+    pub const fn with_attempt_lease(self, lease: Duration) -> Result<Self, BreakerConfigError> {
         if lease.is_zero() {
             return Err(BreakerConfigError::ZeroAttemptLease);
         }
@@ -250,11 +263,37 @@ impl CircuitPolicy {
         })
     }
 
-    const fn with_max_in_flight(self, max_in_flight: NonZeroUsize) -> Self {
+    /// Allow up to `max_in_flight` concurrent operations while [`BreakerPhase::Closed`].
+    #[must_use]
+    pub const fn with_max_in_flight(self, max_in_flight: NonZeroUsize) -> Self {
         Self {
             max_in_flight,
             ..self
         }
+    }
+
+    /// Consecutive closed-epoch failures required to open the circuit.
+    #[must_use]
+    pub const fn threshold(&self) -> NonZeroU32 {
+        self.threshold
+    }
+
+    /// Cooldown duration while [`BreakerPhase::Open`] before entering [`BreakerPhase::Probing`].
+    #[must_use]
+    pub const fn reset_after(&self) -> Duration {
+        self.reset_after
+    }
+
+    /// Maximum duration one admitted operation may remain unsettled before failing.
+    #[must_use]
+    pub const fn attempt_lease(&self) -> Duration {
+        self.attempt_lease
+    }
+
+    /// Maximum concurrent operations admitted while [`BreakerPhase::Closed`].
+    #[must_use]
+    pub const fn max_in_flight(&self) -> NonZeroUsize {
+        self.max_in_flight
     }
 
     fn actions<A, Route>(
@@ -306,27 +345,27 @@ impl CircuitPolicy {
 /// returning each slot to an ordered set on settlement or reset expiry always
 /// reclaims the smallest released slot first.
 struct BreakerTimers {
-    released: BTreeSet<u64>,
-    /// Next unissued raw [`TimerId`] when `released` is empty; `None` once
+    released: BTreeSet<TimerId>,
+    /// Next unissued [`TimerId`] when `released` is empty; `None` once
     /// `TimerId(u64::MAX)` has been issued.
-    next_fresh: Option<u64>,
+    next_fresh: Option<TimerId>,
 }
 
 impl BreakerTimers {
     const fn new(base: TimerId) -> Self {
         Self {
             released: BTreeSet::new(),
-            next_fresh: Some(base.0),
+            next_fresh: Some(base),
         }
     }
 
     fn claim(&mut self) -> Option<TimerId> {
         if let Some(reused) = self.released.pop_first() {
-            return Some(TimerId(reused));
+            return Some(reused);
         }
         let fresh = self.next_fresh?;
-        self.next_fresh = fresh.checked_add(1);
-        Some(TimerId(fresh))
+        self.next_fresh = fresh.get().checked_add(1).map(TimerId);
+        Some(fresh)
     }
 
     fn has_slot_available(&self) -> bool {
@@ -334,16 +373,16 @@ impl BreakerTimers {
     }
 
     fn release(&mut self, timer: TimerId) {
-        self.released.insert(timer.0);
+        self.released.insert(timer);
     }
 
     /// Return `vacated` to the pool and immediately pop the lowest available
     /// [`TimerId`] slot, retaining the higher slot in `released` when an earlier
     /// released slot is smaller.
     fn exchange(&mut self, vacated: TimerId) -> TimerId {
-        self.released.insert(vacated.0);
+        self.released.insert(vacated);
         match self.released.pop_first() {
-            Some(lowest) => TimerId(lowest),
+            Some(lowest) => lowest,
             None => vacated,
         }
     }
@@ -517,7 +556,7 @@ impl<Route> CircuitState<Route> {
 
     fn admit(
         &mut self,
-        policy: &CircuitPolicy,
+        policy: &BreakerPolicy,
         sequence: &mut BreakerSequence,
         timers: &mut BreakerTimers,
         reply_to: &Route,
@@ -675,10 +714,10 @@ impl<Route> CircuitState<Route> {
 
     fn settle_owned(
         &mut self,
-        policy: &CircuitPolicy,
+        policy: &BreakerPolicy,
         sequence: &mut BreakerSequence,
         timers: &mut BreakerTimers,
-        completion: BreakerCompletion,
+        completion: BreakerReport,
     ) -> Option<(Route, BreakerOutcome, ScheduledTimer)> {
         let attempt = completion.attempt();
         if let BreakerPhase::Closed(ClosedPhase::Awaiting {
@@ -691,7 +730,7 @@ impl<Route> CircuitState<Route> {
             let prior_failures = *consecutive_failures;
             let mut remaining = core::mem::take(in_flight);
             return match completion {
-                BreakerCompletion::Succeeded { attempt } => {
+                BreakerReport::Succeeded { attempt } => {
                     timers.release(vacated_timer);
                     self.phase = BreakerPhase::Closed(ClosedPhase::from_in_flight(0, remaining));
                     Some((
@@ -700,7 +739,7 @@ impl<Route> CircuitState<Route> {
                         ScheduledTimer::None,
                     ))
                 }
-                BreakerCompletion::Failed { attempt } => {
+                BreakerReport::Failed { attempt } => {
                     let failures = prior_failures + 1;
                     if failures < policy.threshold.get() {
                         timers.release(vacated_timer);
@@ -735,7 +774,7 @@ impl<Route> CircuitState<Route> {
             && let Some(vacated_timer) = self.lease_timers.remove(&attempt)
         {
             return match completion {
-                BreakerCompletion::Succeeded { attempt } => {
+                BreakerReport::Succeeded { attempt } => {
                     timers.release(vacated_timer);
                     self.phase = BreakerPhase::Closed(ClosedPhase::Idle {
                         consecutive_failures: 0,
@@ -746,7 +785,7 @@ impl<Route> CircuitState<Route> {
                         ScheduledTimer::None,
                     ))
                 }
-                BreakerCompletion::Failed { attempt } => {
+                BreakerReport::Failed { attempt } => {
                     let (outcome, scheduled) =
                         self.enter_open(sequence, timers, attempt, vacated_timer);
                     Some((reply_to, outcome, scheduled))
@@ -759,10 +798,8 @@ impl<Route> CircuitState<Route> {
             timers.release(vacated_timer);
         }
         let outcome = match completion {
-            BreakerCompletion::Succeeded { attempt } => {
-                BreakerOutcome::DrainedSucceeded { attempt }
-            }
-            BreakerCompletion::Failed { attempt } => BreakerOutcome::DrainedFailed { attempt },
+            BreakerReport::Succeeded { attempt } => BreakerOutcome::DrainedSucceeded { attempt },
+            BreakerReport::Failed { attempt } => BreakerOutcome::DrainedFailed { attempt },
         };
         Some((reply_to, outcome, ScheduledTimer::None))
     }
@@ -832,7 +869,7 @@ where
     A: Address,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
 {
-    policy: CircuitPolicy,
+    policy: BreakerPolicy,
     timers: BreakerTimers,
     sequence: BreakerSequence,
     circuit: CircuitState<Route>,
@@ -844,6 +881,18 @@ where
     A: Address,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>> + Clone,
 {
+    /// Construct a closed circuit breaker directly from a validated [`BreakerPolicy`].
+    #[must_use]
+    pub const fn from_policy(policy: BreakerPolicy, timer_id: TimerId) -> Self {
+        Self {
+            policy,
+            timers: BreakerTimers::new(timer_id),
+            sequence: BreakerSequence::new(),
+            circuit: CircuitState::new(),
+            marker: core::marker::PhantomData,
+        }
+    }
+
     /// Construct a closed single-flight breaker whose operations are leased for
     /// 30 seconds.
     ///
@@ -862,13 +911,10 @@ where
         reset_after: Duration,
         timer_id: TimerId,
     ) -> Result<Self, BreakerConfigError> {
-        Ok(Self {
-            policy: CircuitPolicy::new(threshold, reset_after)?,
-            timers: BreakerTimers::new(timer_id),
-            sequence: BreakerSequence::new(),
-            circuit: CircuitState::new(),
-            marker: core::marker::PhantomData,
-        })
+        Ok(Self::from_policy(
+            BreakerPolicy::new(threshold, reset_after)?,
+            timer_id,
+        ))
     }
 
     /// Select how long one admitted operation may take before it has failed.
@@ -890,6 +936,30 @@ where
     pub const fn with_max_in_flight(mut self, max_in_flight: NonZeroUsize) -> Self {
         self.policy = self.policy.with_max_in_flight(max_in_flight);
         self
+    }
+
+    /// Configured [`BreakerPolicy`] of this breaker.
+    #[must_use]
+    pub const fn policy(&self) -> BreakerPolicy {
+        self.policy
+    }
+
+    /// Consecutive closed-epoch failures required to open the circuit.
+    #[must_use]
+    pub const fn threshold(&self) -> NonZeroU32 {
+        self.policy.threshold
+    }
+
+    /// Cooldown duration while [`BreakerPhase::Open`] before entering [`BreakerPhase::Probing`].
+    #[must_use]
+    pub const fn reset_after(&self) -> Duration {
+        self.policy.reset_after
+    }
+
+    /// Maximum duration one admitted operation may remain unsettled before failing.
+    #[must_use]
+    pub const fn attempt_lease(&self) -> Duration {
+        self.policy.attempt_lease
     }
 
     /// Maximum concurrent operations admitted while [`BreakerPhase::Closed`].
@@ -928,7 +998,7 @@ where
 
     fn complete(
         &mut self,
-        completion: BreakerCompletion,
+        completion: BreakerReport,
     ) -> Result<BreakerActions<A, Route::Sends>, BreakerError> {
         if let Some((reply_to, outcome, scheduled)) = self.circuit.settle_owned(
             &self.policy,
@@ -953,7 +1023,7 @@ where
                 &self.policy,
                 &mut self.sequence,
                 &mut self.timers,
-                BreakerCompletion::Failed { attempt },
+                BreakerReport::Failed { attempt },
             ) {
                 return self.policy.actions(reply_to, outcome, scheduled);
             }
@@ -1002,10 +1072,10 @@ where
             EventLayer::Inner(event) => match event.message {
                 BreakerMessage::Admit { reply_to } => Ok(self.admit(reply_to)),
                 BreakerMessage::Succeeded { attempt } => {
-                    self.complete(BreakerCompletion::Succeeded { attempt })
+                    self.complete(BreakerReport::Succeeded { attempt })
                 }
                 BreakerMessage::Failed { attempt } => {
-                    self.complete(BreakerCompletion::Failed { attempt })
+                    self.complete(BreakerReport::Failed { attempt })
                 }
             },
             EventLayer::Owned(elapsed) => Ok(self.elapse(elapsed)),
@@ -1201,7 +1271,7 @@ mod tests {
     fn stale_completion_is_returned_while_stale_timer_evidence_is_consumed() {
         let mut subject = subject();
         let attempt = admit(&mut subject);
-        let stale = BreakerCompletion::Succeeded {
+        let stale = BreakerReport::Succeeded {
             attempt: BreakerAttempt(99),
         };
         let rejection = subject.receive(
@@ -1983,7 +2053,7 @@ mod tests {
         assert_eq!(
             unissued.err(),
             Some(BreakerError::UnexpectedCompletion(
-                BreakerCompletion::Succeeded {
+                BreakerReport::Succeeded {
                     attempt: BreakerAttempt(1),
                 }
             ))
@@ -2316,5 +2386,45 @@ mod tests {
             sibling_settled.sends.replies[0].message,
             BreakerOutcome::DrainedSucceeded { attempt: sibling }
         );
+    }
+
+    #[test]
+    fn breaker_policy_and_from_policy_expose_exact_thresholds_durations_and_concurrency() {
+        assert_eq!(STANDARD_ATTEMPT_LEASE, Duration::from_secs(30));
+
+        let thresh = NonZeroU32::new(4).expect("4 > 0");
+        assert_eq!(
+            BreakerPolicy::new(thresh, Duration::ZERO),
+            Err(BreakerConfigError::ZeroResetDelay)
+        );
+
+        let base = BreakerPolicy::new(thresh, Duration::from_secs(7)).expect("valid policy");
+        assert_eq!(base.threshold(), thresh);
+        assert_eq!(base.reset_after(), Duration::from_secs(7));
+        assert_eq!(base.attempt_lease(), STANDARD_ATTEMPT_LEASE);
+        assert_eq!(base.max_in_flight(), NonZeroUsize::MIN);
+
+        assert_eq!(
+            base.with_attempt_lease(Duration::ZERO),
+            Err(BreakerConfigError::ZeroAttemptLease)
+        );
+
+        let flights = NonZeroUsize::new(3).expect("3 > 0");
+        let custom = base
+            .with_attempt_lease(Duration::from_secs(12))
+            .expect("valid lease")
+            .with_max_in_flight(flights);
+        assert_eq!(custom.threshold(), thresh);
+        assert_eq!(custom.reset_after(), Duration::from_secs(7));
+        assert_eq!(custom.attempt_lease(), Duration::from_secs(12));
+        assert_eq!(custom.max_in_flight(), flights);
+
+        let constructed =
+            CircuitBreaker::<MailAddr, Recipient<Reply>>::from_policy(custom, TimerId(11));
+        assert_eq!(constructed.policy(), custom);
+        assert_eq!(constructed.threshold(), thresh);
+        assert_eq!(constructed.reset_after(), Duration::from_secs(7));
+        assert_eq!(constructed.attempt_lease(), Duration::from_secs(12));
+        assert_eq!(constructed.max_in_flight(), flights);
     }
 }

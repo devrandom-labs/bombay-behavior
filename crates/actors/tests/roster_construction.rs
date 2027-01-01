@@ -22,7 +22,7 @@ use behavior_actors::supervisor::roster;
 use behavior_actors::supervisor::roster::{FailureReaction, Recovery, RecoveryPolicy, Strategy};
 use behavior_actors::worker::{
     InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease, StartupLimit,
-    StartupPlan, WorkerSource, WorkerSubmission, role_factory,
+    WorkerSource, WorkerSubmission, role_factory,
 };
 use behavior_actors::{Activate, Active};
 
@@ -93,20 +93,6 @@ impl Behavior for SearchWorker {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct SearchStartup(SearchWorker);
-
-impl StartupPlan for SearchStartup {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(()))
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
 enum PreparationRejection {
     IndexUnavailable,
 }
@@ -122,7 +108,7 @@ struct SearchWorkerSource {
     authority: u8,
 }
 
-impl WorkerSource<SearchRole, SearchWorker, SearchStartup> for SearchWorkerSource {
+impl WorkerSource<SearchRole, SearchWorker> for SearchWorkerSource {
     type WorkerRejection = PreparationRejection;
     type SourceRejection = Never;
 }
@@ -135,9 +121,8 @@ fn worker_for(role: &SearchRole) -> SearchWorker {
     }
 }
 
-fn submission_for(role: &SearchRole) -> WorkerSubmission<SearchWorker, SearchStartup> {
-    let worker = worker_for(role);
-    WorkerSubmission::with_startup(worker, SearchStartup(worker_for(role)))
+fn submission_for(role: &SearchRole) -> WorkerSubmission<SearchWorker> {
+    WorkerSubmission::new(worker_for(role))
 }
 
 fn restart_limit() -> RestartLimit {
@@ -195,7 +180,7 @@ fn route_free_diagnostic_termination_needs_no_annotation() {
     let roles = OrderedRoles::new(SearchRole::Search, []).expect("one role is non-empty");
 
     let _supervisor = roster::new(
-        |_| WorkerSubmission::immediate(SearchWorker::Search),
+        |_| WorkerSubmission::new(SearchWorker::Search),
         roles,
         roster::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
@@ -239,18 +224,18 @@ fn transient_recovery_infers_its_worker_source() {
 
 struct SearchProxyHost {
     creation: CreationId,
-    proxy: Active<StableProxy<SearchWorker, SearchStartup>>,
+    proxy: Active<StableProxy<SearchWorker>>,
     worker_creations: usize,
 }
 
-impl ProxyControlAdmission<SearchWorker, SearchStartup> for SearchProxyHost {
+impl ProxyControlAdmission<SearchWorker> for SearchProxyHost {
     fn admit_proxy_control(
         &mut self,
         creation: CreationId,
-        control: ProxyControl<SearchWorker, SearchStartup>,
+        control: ProxyControl<SearchWorker>,
     ) -> ItemSettlement<
-        ProxyControl<SearchWorker, SearchStartup>,
-        EstablishedActor<StableProxy<SearchWorker, SearchStartup>>,
+        ProxyControl<SearchWorker>,
+        EstablishedActor<StableProxy<SearchWorker>>,
         ChildInputReason,
         Never,
     > {
@@ -413,7 +398,7 @@ fn preparation_rejection_returns_every_owned_input() {
     assert_eq!(rejection.workers.prepared[0].role, SearchRole::Search);
     assert_eq!(
         rejection.workers.prepared[0].submission,
-        WorkerSubmission::with_startup(SearchWorker::Search, SearchStartup(SearchWorker::Search))
+        WorkerSubmission::new(SearchWorker::Search)
     );
     assert_eq!(rejection.workers.role, SearchRole::Index);
     assert_eq!(
@@ -437,10 +422,7 @@ fn preparation_rejection_returns_every_owned_input() {
     let returned = (rejection.workers.factory)(&SearchRole::Spellcheck);
     assert_eq!(
         returned,
-        Ok(WorkerSubmission::with_startup(
-            SearchWorker::Spellcheck,
-            SearchStartup(SearchWorker::Spellcheck)
-        ))
+        Ok(WorkerSubmission::new(SearchWorker::Spellcheck))
     );
 }
 
@@ -464,11 +446,11 @@ impl<Role, Factory, Preparation> ClonedFixedSource<Role, Factory, Preparation> {
     }
 }
 
-impl<Role, Factory, Preparation> WorkerSource<Role, SearchWorker, SearchStartup>
+impl<Role, Factory, Preparation> WorkerSource<Role, SearchWorker>
     for ClonedFixedSource<Role, Factory, Preparation>
 where
     Factory: FnMut(&Role) -> Preparation + Send,
-    Preparation: InitialWorkerPreparation<Worker = SearchWorker, Plan = SearchStartup>,
+    Preparation: InitialWorkerPreparation<Worker = SearchWorker>,
     Preparation::Rejection: Send,
 {
     type WorkerRejection = Preparation::Rejection;
@@ -480,7 +462,7 @@ fn single_role_and_cloned_role_factory_construct_fixed_roster_without_eq_or_dupl
     let shared = Arc::new(42_u8);
     let factory = role_factory(move |role: &NonEqSingleRole| {
         let _ = (role, *shared);
-        WorkerSubmission::with_startup(SearchWorker::Search, SearchStartup(SearchWorker::Search))
+        WorkerSubmission::new(SearchWorker::Search)
     });
     let second_shared = Arc::new(99_u8);
     let unannotated = role_factory(move |role| {

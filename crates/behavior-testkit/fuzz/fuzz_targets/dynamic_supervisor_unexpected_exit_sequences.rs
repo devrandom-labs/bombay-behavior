@@ -12,7 +12,7 @@ use behavior_actors::supervisor::directory::{
     CancellationReceipt, DynamicCommand, DynamicDiagnostic, DynamicLifecycle, DynamicStatus,
     EntryRetirement, StartRejection, UnexpectedExit, WorkerChangeRejection,
 };
-use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate as _, ChildStopped, Exit};
 use behavior_core::{
     ChildCreationOutcome, ChildReport, CreationSettlement, CreationsSettled, EstablishedActor,
@@ -54,20 +54,17 @@ fuzz_target!(|input: &[u8]| {
     for byte in input.iter().copied().take(64) {
         let policy = exit_policy(byte);
         let lifecycle = Recipient::<
-            MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker, ImmediateStartup>>,
+            MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
         let diagnostics = Recipient::<
-            MessageProtocol<
-                RuntimeAddress,
-                DynamicDiagnostic<ServiceKey, Worker, ImmediateStartup>,
-            >,
+            MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
         let initialized = directory::new(directory::Config {
             entries: EntryCapacity::new(1).expect("one entry is valid"),
             startup: StartupLimit::new(1).expect("one startup is valid"),
             exit: policy,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle,
+            lifecycle,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         })
         .initialize()
@@ -79,7 +76,7 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Start {
                     key: ServiceKey::Primary,
-                    submission: WorkerSubmission::immediate(Worker::new(byte)),
+                    submission: WorkerSubmission::new(Worker::new(byte)),
                     reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
@@ -203,7 +200,7 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Start {
                     key: ServiceKey::CapacityProbe,
-                    submission: WorkerSubmission::immediate(Worker::new(byte.wrapping_add(1))),
+                    submission: WorkerSubmission::new(Worker::new(byte.wrapping_add(1))),
                     reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
@@ -225,7 +222,7 @@ fuzz_target!(|input: &[u8]| {
         };
         assert_eq!(
             returned,
-            WorkerSubmission::immediate(Worker::new(byte.wrapping_add(1)))
+            WorkerSubmission::new(Worker::new(byte.wrapping_add(1)))
         );
         assert!(capacity_probe.creates.is_empty());
 
@@ -330,9 +327,7 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Start {
                             key: ServiceKey::Primary,
-                            submission: WorkerSubmission::immediate(Worker::new(
-                                byte.wrapping_add(2),
-                            )),
+                            submission: WorkerSubmission::new(Worker::new(byte.wrapping_add(2))),
                             reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )

@@ -1,7 +1,8 @@
 //! Exact owner input and settlement for one stable proxy.
 
 use core::marker::PhantomData;
-use std::sync::Arc;
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use behavior::{
@@ -12,73 +13,117 @@ use behavior::{
 
 use crate::{ChildStopped, ProxyOutcome, WorkerAttempt, WorkerStartResult, WorkerSubmission};
 
-use super::{InitialWorkerOutcome, ProxyControl, StableProxy, StartupPlan};
+use super::{InitialWorkerOutcome, ProxyControl, StableProxy};
+
+static NEXT_PROXY_OPERATION_PROVENANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Private unforgeable capability provenance pairing one [`ProxyOperationWitness`]
+/// with its [`ProxyOperationId`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ProxyOperationProvenance(NonZeroU64);
+
+impl ProxyOperationProvenance {
+    fn issue_from(counter: &AtomicU64) -> Self {
+        // Memory ordering: `Relaxed` RMW is sufficient because `ProxyOperationProvenance`
+        // publishes no shared memory state; it requires only global uniqueness of each
+        // issued `NonZeroU64` capability token across threads.
+        let issued = counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("proxy operation provenance counter exhausted"));
+        let Some(provenance) = NonZeroU64::new(issued) else {
+            panic!("proxy operation provenance counter wrapped to zero");
+        };
+        Self(provenance)
+    }
+
+    fn issue() -> Self {
+        Self::issue_from(&NEXT_PROXY_OPERATION_PROVENANCE)
+    }
+}
 
 /// Affine correlation returned after one stable-proxy input is accepted.
 #[must_use = "a proxy operation ID must return through settlement or retire outward"]
 pub(crate) struct ProxyOperationId {
-    token: Arc<()>,
+    provenance: ProxyOperationProvenance,
 }
 
 pub(crate) struct ProxyOperationWitness {
-    token: Arc<()>,
+    provenance: ProxyOperationProvenance,
 }
 
-pub(in crate::templates) struct PendingProxyInput<Worker, Plan>
+pub(in crate::templates) struct PendingProxyInput<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    admission: InitialProxyAdmission<Worker, Plan>,
-    initial: InitialProxyOutcome<Worker, Plan>,
+    admission: InitialProxyAdmission<Worker>,
+    initial: InitialProxyOutcome<Worker>,
 }
 
-enum InitialProxyAdmission<Worker, Plan>
+enum InitialProxyAdmission<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Dispatched(ProxyOperationWitness),
     #[expect(dead_code, reason = "retained with the accepted initial startup")]
     Accepted(ProxyOperationId),
-    Rejected(ProxyInputResult<behavior::Here, Worker, Plan>),
+    Rejected {
+        operation: ProxyOperation<behavior::Here, Worker>,
+        reason: ChildInputReason,
+    },
+    Unsettled(ProxyInputResult<behavior::Here, Worker>),
 }
 
-enum InitialProxyOutcome<Worker, Plan>
+pub(in crate::templates) enum SettledInitialProxy<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+{
+    Reported {
+        report: InitialProxyReport<Worker>,
+        retained: PendingProxyInput<Worker>,
+    },
+    InputRejected {
+        operation: ProxyOperation<behavior::Here, Worker>,
+        reason: ChildInputReason,
+        early_report: Option<InitialProxyReport<Worker>>,
+    },
+}
+
+enum InitialProxyOutcome<Worker>
+where
+    Worker: Behavior,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Awaiting,
-    Received(InitialProxyReport<Worker, Plan>),
+    Received(InitialProxyReport<Worker>),
     Transferred,
 }
 
-pub(in crate::templates) struct InitialProxyReport<Worker, Plan>
+pub(in crate::templates) struct InitialProxyReport<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(in crate::templates) outcome: InitialWorkerOutcome<Worker, Plan>,
+    pub(in crate::templates) outcome: InitialWorkerOutcome<Worker>,
     /// When the report of `outcome` was stamped.
     pub(in crate::templates) at: Instant,
     pub(in crate::templates) stopped: Option<(WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
 }
 
-impl<Worker, Plan> PendingProxyInput<Worker, Plan>
+impl<Worker> PendingProxyInput<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in crate::templates) const fn new(witness: ProxyOperationWitness) -> Self {
         Self {
@@ -89,9 +134,9 @@ where
 
     pub(in crate::templates) fn retain_report(
         &mut self,
-        report: ProxyOutcome<Worker, Plan>,
+        report: ProxyOutcome<Worker>,
         at: Instant,
-    ) -> Result<(), ProxyOutcome<Worker, Plan>> {
+    ) -> Result<(), ProxyOutcome<Worker>> {
         if self.rejected() {
             return Err(report);
         }
@@ -108,7 +153,7 @@ where
                 InitialProxyOutcome::Received(InitialProxyReport {
                     outcome:
                         InitialWorkerOutcome::Resolved {
-                            result: WorkerStartResult::Ready { attempt, .. },
+                            result: WorkerStartResult::Ready { attempt },
                         },
                     stopped: departure @ None,
                     ..
@@ -124,13 +169,13 @@ where
 
     pub(in crate::templates) fn settle(
         self,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
         (
-            ProxyInputResult<behavior::Here, Worker, Plan>,
-            Option<InitialProxyReport<Worker, Plan>>,
+            ProxyInputResult<behavior::Here, Worker>,
+            Option<InitialProxyReport<Worker>>,
         ),
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
+        (Self, ProxyInputResult<behavior::Here, Worker>),
     > {
         let Self {
             admission: InitialProxyAdmission::Dispatched(witness),
@@ -159,10 +204,10 @@ where
 
     pub(in crate::templates) fn admit(
         &mut self,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
-        Option<EstablishedActor<StableProxy<Worker, Plan>>>,
-        ProxyInputResult<behavior::Here, Worker, Plan>,
+        Option<EstablishedActor<StableProxy<Worker>>>,
+        ProxyInputResult<behavior::Here, Worker>,
     > {
         if !matches!(&self.admission, InitialProxyAdmission::Dispatched(witness) if witness.accepts(&input))
         {
@@ -174,27 +219,37 @@ where
                 self.admission = InitialProxyAdmission::Accepted(operation);
                 Ok(Some(proxy))
             }
+            SettledItem::Attempted(ItemSettlement::Rejected {
+                item: operation,
+                reason,
+            }) => {
+                self.admission = InitialProxyAdmission::Rejected { operation, reason };
+                Ok(None)
+            }
             input => {
-                self.admission = InitialProxyAdmission::Rejected(input);
+                self.admission = InitialProxyAdmission::Unsettled(input);
                 Ok(None)
             }
         }
     }
 
-    pub(in crate::templates) fn rejected(&self) -> bool {
-        matches!(self.admission, InitialProxyAdmission::Rejected(_))
+    pub(in crate::templates) const fn rejected(&self) -> bool {
+        matches!(
+            self.admission,
+            InitialProxyAdmission::Rejected { .. } | InitialProxyAdmission::Unsettled(_)
+        )
     }
 
-    pub(in crate::templates) fn awaits_settlement(&self) -> bool {
+    pub(in crate::templates) const fn awaits_settlement(&self) -> bool {
         matches!(self.admission, InitialProxyAdmission::Dispatched(_))
     }
 
-    pub(in crate::templates) fn awaits_return(&self) -> bool {
+    pub(in crate::templates) const fn awaits_return(&self) -> bool {
         self.awaits_settlement()
             || (!self.rejected() && matches!(self.initial, InitialProxyOutcome::Awaiting))
     }
 
-    fn ready_report(&self) -> bool {
+    const fn ready_report(&self) -> bool {
         matches!(
             &self.initial,
             InitialProxyOutcome::Received(InitialProxyReport {
@@ -206,7 +261,7 @@ where
         )
     }
 
-    pub(in crate::templates) fn failed(&self) -> bool {
+    pub(in crate::templates) const fn failed(&self) -> bool {
         self.rejected()
             || (matches!(self.admission, InitialProxyAdmission::Accepted(_))
                 && matches!(self.initial, InitialProxyOutcome::Received(_))
@@ -215,11 +270,7 @@ where
 
     pub(in crate::templates) fn take_readiness(
         &mut self,
-    ) -> Option<(
-        WorkerAttempt,
-        Plan::Ready,
-        Option<ChildStopped<BehaviorAddr<Worker>>>,
-    )> {
+    ) -> Option<(WorkerAttempt, Option<ChildStopped<BehaviorAddr<Worker>>>)> {
         if !self.ready_report() {
             return None;
         }
@@ -227,16 +278,16 @@ where
             InitialProxyReport {
                 outcome:
                     InitialWorkerOutcome::Resolved {
-                        result: WorkerStartResult::Ready { attempt, readiness },
+                        result: WorkerStartResult::Ready { attempt },
                     },
                 stopped,
                 ..
-            } => (attempt, readiness, stopped.map(|(_, stopped)| stopped)),
+            } => (attempt, stopped.map(|(_, stopped)| stopped)),
             _ => unreachable!("the exact retained report supplies readiness"),
         })
     }
 
-    pub(in crate::templates) fn take_report(&mut self) -> Option<InitialProxyReport<Worker, Plan>> {
+    pub(in crate::templates) fn take_report(&mut self) -> Option<InitialProxyReport<Worker>> {
         if matches!(self.admission, InitialProxyAdmission::Accepted(_))
             && matches!(self.initial, InitialProxyOutcome::Received(_))
             && let InitialProxyOutcome::Received(report) =
@@ -246,31 +297,49 @@ where
         }
         None
     }
+
+    pub(in crate::templates) fn take_settled(self) -> Result<SettledInitialProxy<Worker>, Self> {
+        match (self.admission, self.initial) {
+            (
+                admission @ InitialProxyAdmission::Accepted(_),
+                InitialProxyOutcome::Received(report),
+            ) => Ok(SettledInitialProxy::Reported {
+                report,
+                retained: Self {
+                    admission,
+                    initial: InitialProxyOutcome::Transferred,
+                },
+            }),
+            (InitialProxyAdmission::Rejected { operation, reason }, initial) => {
+                let early_report = match initial {
+                    InitialProxyOutcome::Received(report) => Some(report),
+                    InitialProxyOutcome::Awaiting | InitialProxyOutcome::Transferred => None,
+                };
+                Ok(SettledInitialProxy::InputRejected {
+                    operation,
+                    reason,
+                    early_report,
+                })
+            }
+            (admission, initial) => Err(Self { admission, initial }),
+        }
+    }
 }
 
 impl ProxyOperationWitness {
     fn reserve() -> (Self, ProxyOperationId) {
-        let token = Arc::new(());
-        (
-            Self {
-                token: Arc::clone(&token),
-            },
-            ProxyOperationId { token },
-        )
+        let provenance = ProxyOperationProvenance::issue();
+        (Self { provenance }, ProxyOperationId { provenance })
     }
 
-    pub(crate) fn admit<Source, Worker, Plan>(
+    pub(crate) fn admit<Source, Worker>(
         self,
-        settlement: ProxyInputResult<Source, Worker, Plan>,
-    ) -> Result<
-        ProxyInputResult<Source, Worker, Plan>,
-        (Self, ProxyInputResult<Source, Worker, Plan>),
-    >
+        settlement: ProxyInputResult<Source, Worker>,
+    ) -> Result<ProxyInputResult<Source, Worker>, (Self, ProxyInputResult<Source, Worker>)>
     where
         Worker: Behavior,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     {
         if self.accepts(&settlement) {
             Ok(settlement)
@@ -279,15 +348,11 @@ impl ProxyOperationWitness {
         }
     }
 
-    fn accepts<Source, Worker, Plan>(
-        &self,
-        settlement: &ProxyInputResult<Source, Worker, Plan>,
-    ) -> bool
+    fn accepts<Source, Worker>(&self, settlement: &ProxyInputResult<Source, Worker>) -> bool
     where
         Worker: Behavior,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     {
         let operation = match settlement {
             SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => &receipt.operation,
@@ -304,41 +369,39 @@ impl ProxyOperationWitness {
                 match *prerequisite {}
             }
         };
-        Arc::ptr_eq(&self.token, &operation.token)
+        self.provenance == operation.provenance
     }
 
-    pub(crate) fn admit_receipt<Worker, Plan>(
+    pub(crate) fn admit_receipt<Worker>(
         self,
-        receipt: ProxyInputReceipt<Worker, Plan>,
-    ) -> Result<ProxyInputReceipt<Worker, Plan>, (Self, ProxyInputReceipt<Worker, Plan>)>
+        receipt: ProxyInputReceipt<Worker>,
+    ) -> Result<ProxyInputReceipt<Worker>, (Self, ProxyInputReceipt<Worker>)>
     where
         Worker: Behavior,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     {
-        if Arc::ptr_eq(&self.token, &receipt.operation.token) {
+        if self.provenance == receipt.operation.provenance {
             Ok(receipt)
         } else {
             Err((self, receipt))
         }
     }
 
-    pub(crate) fn admit_rejection<Source, Worker, Plan>(
+    pub(crate) fn admit_rejection<Source, Worker>(
         self,
-        operation: ProxyOperation<Source, Worker, Plan>,
+        operation: ProxyOperation<Source, Worker>,
         reason: ChildInputReason,
     ) -> Result<
-        (ProxyOperation<Source, Worker, Plan>, ChildInputReason),
-        (Self, ProxyOperation<Source, Worker, Plan>, ChildInputReason),
+        (ProxyOperation<Source, Worker>, ChildInputReason),
+        (Self, ProxyOperation<Source, Worker>, ChildInputReason),
     >
     where
         Worker: Behavior,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     {
-        if Arc::ptr_eq(&self.token, &operation.operation.token) {
+        if self.provenance == operation.operation.provenance {
             Ok((operation, reason))
         } else {
             Err((self, operation, reason))
@@ -350,24 +413,20 @@ impl ProxyOperationWitness {
 mod direct_operation_admission_contract {
     use behavior::{Behavior, BehaviorAddr, EndpointAddress};
 
-    use super::{ProxyInputResult, ProxyOperationWitness, StableProxy, StartupPlan};
+    use super::{ProxyInputResult, ProxyOperationWitness, StableProxy};
 
     #[expect(dead_code, reason = "compile contract for affine operation admission")]
-    fn admit<Source, Worker, Plan>(
+    fn admit<Source, Worker>(
         witness: ProxyOperationWitness,
-        settlement: ProxyInputResult<Source, Worker, Plan>,
+        settlement: ProxyInputResult<Source, Worker>,
     ) -> Result<
-        ProxyInputResult<Source, Worker, Plan>,
-        (
-            ProxyOperationWitness,
-            ProxyInputResult<Source, Worker, Plan>,
-        ),
+        ProxyInputResult<Source, Worker>,
+        (ProxyOperationWitness, ProxyInputResult<Source, Worker>),
     >
     where
         Worker: Behavior,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     {
         witness.admit(settlement)
     }
@@ -375,15 +434,14 @@ mod direct_operation_admission_contract {
 
 /// One exact private input to a stable-proxy child.
 #[must_use = "a proxy operation must be interpreted or retained"]
-pub struct ProxyOperation<Source, Worker, Plan>
+pub struct ProxyOperation<Source, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     creation: CreationId,
-    control: ProxyControl<Worker, Plan>,
+    control: ProxyControl<Worker>,
     operation: ProxyOperationId,
     source: PhantomData<fn() -> Source>,
 }
@@ -394,20 +452,19 @@ where
 /// while only the actual control is loaned to an interpreter. Construction is
 /// restricted to interpreting the original ProxyOperation; this owner provides
 /// no authority constructor, field access, getter, Clone, or event policy.
-pub struct ProxyOperationCustody<Source, Worker, Plan>
+pub struct ProxyOperationCustody<Source, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     creation: CreationId,
     operation: ProxyOperationId,
-    control: Option<ProxyControl<Worker, Plan>>,
+    control: Option<ProxyControl<Worker>>,
     reply: Option<
         ItemSettlement<
-            ProxyControl<Worker, Plan>,
-            EstablishedActor<StableProxy<Worker, Plan>>,
+            ProxyControl<Worker>,
+            EstablishedActor<StableProxy<Worker>>,
             ChildInputReason,
             Never,
         >,
@@ -416,9 +473,9 @@ where
 }
 
 /// Exact immediate result of submitting one private proxy input.
-pub type ProxyInputResult<Source, Worker, Plan> = ActionItemResult<
-    ProxyOperation<Source, Worker, Plan>,
-    ProxyInputReceipt<Worker, Plan>,
+pub type ProxyInputResult<Source, Worker> = ActionItemResult<
+    ProxyOperation<Source, Worker>,
+    ProxyInputReceipt<Worker>,
     ChildInputReason,
     Never,
 >;
@@ -430,36 +487,34 @@ pub type ProxyInputResult<Source, Worker, Plan> = ActionItemResult<
 /// control is admitted. A rejected or corrupt admission returns the actual
 /// owned control. This port cannot see or construct the operation ID retained
 /// by [`ProxyOperation`].
-pub trait ProxyControlAdmission<Worker, Plan>
+pub trait ProxyControlAdmission<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// Admit one control or return its complete owned rejection.
     fn admit_proxy_control(
         &mut self,
         creation: CreationId,
-        control: ProxyControl<Worker, Plan>,
+        control: ProxyControl<Worker>,
     ) -> ItemSettlement<
-        ProxyControl<Worker, Plan>,
-        EstablishedActor<StableProxy<Worker, Plan>>,
+        ProxyControl<Worker>,
+        EstablishedActor<StableProxy<Worker>>,
         ChildInputReason,
         Never,
     >;
 }
 
-impl<Source, Worker, Plan> ProxyOperation<Source, Worker, Plan>
+impl<Source, Worker> ProxyOperation<Source, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(crate) fn initial(
         creation: CreationId,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
     ) -> (ProxyOperationWitness, Self) {
         let (witness, operation) = ProxyOperationWitness::reserve();
         (
@@ -475,14 +530,14 @@ where
 
     pub(crate) fn replacement(
         creation: CreationId,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
     ) -> (ProxyOperationWitness, Self) {
         let (witness, operation) = ProxyOperationWitness::reserve();
         (
             witness,
             Self {
                 creation,
-                control: ProxyControl::replace_with(submission.worker, submission.startup),
+                control: ProxyControl::supervised_replace(submission),
                 operation,
                 source: PhantomData,
             },
@@ -519,7 +574,7 @@ where
     #[must_use]
     pub(in crate::templates) fn into_parts(
         self,
-    ) -> (CreationId, ProxyControl<Worker, Plan>, ProxyOperationId) {
+    ) -> (CreationId, ProxyControl<Worker>, ProxyOperationId) {
         (self.creation, self.control, self.operation)
     }
 
@@ -529,21 +584,20 @@ where
         progress: &mut Option<
             InterpretationProgress<
                 Self,
-                ProxyOperationCustody<Source, Worker, Plan>,
-                ItemSettlement<Self, ProxyInputReceipt<Worker, Plan>, ChildInputReason, Never>,
+                ProxyOperationCustody<Source, Worker>,
+                ItemSettlement<Self, ProxyInputReceipt<Worker>, ChildInputReason, Never>,
             >,
         >,
         host: &mut Host,
     ) where
-        Host: ProxyControlAdmission<Worker, Plan>,
+        Host: ProxyControlAdmission<Worker>,
     {
         Self::prepare_interpretation(progress);
-        if let Some(InterpretationProgress::Interpreting(custody)) = progress {
-            if let Some(((creation, input), received)) = Self::interpretation_input(custody) {
-                if let Some(control) = input.take() {
-                    *received = Some(host.admit_proxy_control(creation, control));
-                }
-            }
+        if let Some(InterpretationProgress::Interpreting(custody)) = progress
+            && let Some(((creation, input), received)) = Self::interpretation_input(custody)
+            && let Some(control) = input.take()
+        {
+            *received = Some(host.admit_proxy_control(creation, control));
         }
         Self::finish_interpretation(progress);
     }
@@ -552,8 +606,8 @@ where
         progress: &mut Option<
             InterpretationProgress<
                 Self,
-                ProxyOperationCustody<Source, Worker, Plan>,
-                ItemSettlement<Self, ProxyInputReceipt<Worker, Plan>, ChildInputReason, Never>,
+                ProxyOperationCustody<Source, Worker>,
+                ItemSettlement<Self, ProxyInputReceipt<Worker>, ChildInputReason, Never>,
             >,
         >,
     ) {
@@ -582,13 +636,13 @@ where
     }
 
     fn interpretation_input<'a>(
-        custody: &'a mut ProxyOperationCustody<Source, Worker, Plan>,
+        custody: &'a mut ProxyOperationCustody<Source, Worker>,
     ) -> Option<(
-        (CreationId, &'a mut Option<ProxyControl<Worker, Plan>>),
+        (CreationId, &'a mut Option<ProxyControl<Worker>>),
         &'a mut Option<
             ItemSettlement<
-                ProxyControl<Worker, Plan>,
-                EstablishedActor<StableProxy<Worker, Plan>>,
+                ProxyControl<Worker>,
+                EstablishedActor<StableProxy<Worker>>,
                 ChildInputReason,
                 Never,
             >,
@@ -614,8 +668,8 @@ where
         progress: &mut Option<
             InterpretationProgress<
                 Self,
-                ProxyOperationCustody<Source, Worker, Plan>,
-                ItemSettlement<Self, ProxyInputReceipt<Worker, Plan>, ChildInputReason, Never>,
+                ProxyOperationCustody<Source, Worker>,
+                ItemSettlement<Self, ProxyInputReceipt<Worker>, ChildInputReason, Never>,
             >,
         >,
     ) {
@@ -686,24 +740,22 @@ where
 
 /// Exact receipt for one accepted stable-proxy input.
 #[must_use = "accepted proxy input must return to its owning aggregate"]
-pub struct ProxyInputReceipt<Worker, Plan>
+pub struct ProxyInputReceipt<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     creation: CreationId,
-    proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+    proxy: EstablishedActor<StableProxy<Worker>>,
     operation: ProxyOperationId,
 }
 
-impl<Worker, Plan> ProxyInputReceipt<Worker, Plan>
+impl<Worker> ProxyInputReceipt<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(crate) const fn creation(&self) -> CreationId {
         self.creation
@@ -714,7 +766,7 @@ where
     #[must_use]
     pub(in crate::templates) const fn new(
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         operation: ProxyOperationId,
     ) -> Self {
         Self {
@@ -728,30 +780,29 @@ where
         self,
     ) -> (
         CreationId,
-        EstablishedActor<StableProxy<Worker, Plan>>,
+        EstablishedActor<StableProxy<Worker>>,
         ProxyOperationId,
     ) {
         (self.creation, self.proxy, self.operation)
     }
 }
 
-impl<Source, Worker, Plan> ActionItem for ProxyOperation<Source, Worker, Plan>
+impl<Source, Worker> ActionItem for ProxyOperation<Source, Worker>
 where
     Worker: Behavior + Send,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    EstablishedActor<StableProxy<Worker, Plan>>: Send,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedActor<StableProxy<Worker>>: Send,
 {
-    type Custody = ProxyOperationCustody<Source, Worker, Plan>;
+    type Custody = ProxyOperationCustody<Source, Worker>;
     type Input<'a>
-        = (CreationId, &'a mut Option<ProxyControl<Worker, Plan>>)
+        = (CreationId, &'a mut Option<ProxyControl<Worker>>)
     where
         Self: 'a;
     type Reply = ItemSettlement<
-        ProxyControl<Worker, Plan>,
-        EstablishedActor<StableProxy<Worker, Plan>>,
+        ProxyControl<Worker>,
+        EstablishedActor<StableProxy<Worker>>,
         ChildInputReason,
         Never,
     >;
@@ -787,19 +838,18 @@ where
         Self::finish_interpretation(progress)
     }
 
-    type Accepted = ProxyInputReceipt<Worker, Plan>;
+    type Accepted = ProxyInputReceipt<Worker>;
     type Rejection = ChildInputReason;
     type Prerequisite = Never;
 }
 
-impl<Source, Worker, Plan> SourceAction for ProxyOperation<Source, Worker, Plan>
+impl<Source, Worker> SourceAction for ProxyOperation<Source, Worker>
 where
     Worker: Behavior + Send,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    EstablishedActor<StableProxy<Worker, Plan>>: Send,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedActor<StableProxy<Worker>>: Send,
 {
     type Source = Source;
     type LogicalProtocols = behavior::NoBirthProtocols;
@@ -809,6 +859,7 @@ where
 mod tests {
     use core::future::Future;
     use core::pin::pin;
+    use core::sync::atomic::AtomicU64;
     use core::task::{Context, Poll, Waker};
     use std::collections::VecDeque;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -816,21 +867,21 @@ mod tests {
     use std::sync::{Arc, Mutex, mpsc};
 
     use behavior::{
-        Actions, ActiveTurn, Address, BehaviorActed, ChildInputIngress, ClassifySettlement,
-        CreationSequence, EstablishedDelivery, EstablishedRecipient, EventLayer,
-        ExactDeliveryReason, Here, InterpretItem, InterpretSends, Interpretation, InterpreterFault,
-        InterpreterRequests, MessageProtocol, NoBirths, NoSends, Protocol, SendLayer, SettledItem,
-        SettlementStatus, User,
+        Actions, ActiveTurn, Address, BehaviorActed, BehaviorBase, ChildInputIngress,
+        ClassifySettlement, CreationSequence, EstablishedDelivery, EstablishedRecipient,
+        EventLayer, ExactDeliveryReason, Here, InterpretItem, InterpretSends, Interpretation,
+        InterpreterFault, InterpreterRequests, MessageProtocol, NoBirths, NoSends, Protocol,
+        SendLayer, SettledItem, SettlementStatus, User,
     };
 
-    use super::super::{ProxyCommand, ProxyEvent};
+    use super::super::{ProxyCommand, ProxyEvent, ProxyPhase};
     use super::*;
     use crate::templates::pool::FlowId;
     use crate::templates::pool::assignment::{
-        AcceptedJobSequence, AssignWorker, AssignedJob, Assignment, AssignmentReceipt,
-        AssignmentSequence, CorrelationMatch, CustomerJob,
+        AcceptedJobSequence, AssignWorker, AssignedJob, Assignment, AssignmentSequence,
+        CorrelationMatch, CustomerJob,
     };
-    use crate::worker::{ImmediateStartup, WorkerAttempt};
+    use crate::worker::WorkerAttempt;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct RuntimeAddr(u64);
@@ -903,6 +954,14 @@ mod tests {
         type Msg = Never;
     }
 
+    impl BehaviorBase for Worker {
+        type Base = Self;
+
+        fn base(&self) -> &Self::Base {
+            self
+        }
+    }
+
     impl Behavior for Worker {
         type Protocol = Self;
         type Event = User<RuntimeAddr, Never>;
@@ -916,14 +975,24 @@ mod tests {
         }
     }
 
-    struct OwnedStartup(Box<str>);
+    #[derive(Debug, Eq, PartialEq)]
+    struct HeapWorker(Box<str>);
 
-    impl StartupPlan for OwnedStartup {
-        type Ready = Box<str>;
-        type Rejection = Never;
+    impl Protocol for HeapWorker {
+        type Addr = RuntimeAddr;
+        type Msg = Never;
+    }
 
-        fn start(self) -> impl Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-            core::future::ready(Ok(self.0))
+    impl Behavior for HeapWorker {
+        type Protocol = Self;
+        type Event = User<RuntimeAddr, Never>;
+        type Sends = NoSends;
+        type Ph = Never;
+        type Error = Never;
+        type Birth = NoBirths;
+
+        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+            match event.message {}
         }
     }
 
@@ -939,17 +1008,14 @@ mod tests {
     }
 
     enum ControlAdmission {
-        Accept(EstablishedActor<StableProxy<Worker, ImmediateStartup>>),
+        Accept(EstablishedActor<StableProxy<Worker>>),
         Reject,
-        Corrupt,
         Interrupt,
     }
 
     enum AssignmentAdmission {
         Accept,
         Reject,
-        Corrupt,
-        Interrupt,
     }
 
     #[derive(Debug, Eq, PartialEq)]
@@ -969,10 +1035,10 @@ mod tests {
         fn admit(
             &mut self,
             creation: CreationId,
-            control: ProxyControl<Worker, ImmediateStartup>,
+            control: ProxyControl<Worker>,
         ) -> ItemSettlement<
-            ProxyControl<Worker, ImmediateStartup>,
-            EstablishedActor<StableProxy<Worker, ImmediateStartup>>,
+            ProxyControl<Worker>,
+            EstablishedActor<StableProxy<Worker>>,
             ChildInputReason,
             Never,
         > {
@@ -991,10 +1057,6 @@ mod tests {
                 .expect("one lower admission per proxy control")
             {
                 ControlAdmission::Accept(proxy) => ItemSettlement::Accepted(proxy),
-                ControlAdmission::Corrupt => ItemSettlement::Corrupt {
-                    item: control,
-                    fault: InterpreterFault::CorruptTraversal,
-                },
                 ControlAdmission::Interrupt => {
                     panic!("application proxy control conversion interrupted")
                 }
@@ -1006,14 +1068,14 @@ mod tests {
         }
     }
 
-    impl ProxyControlAdmission<Worker, ImmediateStartup> for ProxyControlHost {
+    impl ProxyControlAdmission<Worker> for ProxyControlHost {
         fn admit_proxy_control(
             &mut self,
             creation: CreationId,
-            control: ProxyControl<Worker, ImmediateStartup>,
+            control: ProxyControl<Worker>,
         ) -> ItemSettlement<
-            ProxyControl<Worker, ImmediateStartup>,
-            EstablishedActor<StableProxy<Worker, ImmediateStartup>>,
+            ProxyControl<Worker>,
+            EstablishedActor<StableProxy<Worker>>,
             ChildInputReason,
             Never,
         > {
@@ -1032,23 +1094,23 @@ mod tests {
         observed: Vec<(CreationId, ObservedControl)>,
     }
 
-    impl ProxyControlAdmission<Worker, OwnedStartup> for RejectingProxyControlHost {
+    impl ProxyControlAdmission<HeapWorker> for RejectingProxyControlHost {
         fn admit_proxy_control(
             &mut self,
             creation: CreationId,
-            control: ProxyControl<Worker, OwnedStartup>,
+            control: ProxyControl<HeapWorker>,
         ) -> ItemSettlement<
-            ProxyControl<Worker, OwnedStartup>,
-            EstablishedActor<StableProxy<Worker, OwnedStartup>>,
+            ProxyControl<HeapWorker>,
+            EstablishedActor<StableProxy<HeapWorker>>,
             ChildInputReason,
             Never,
         > {
             let observed = match &control.command {
                 ProxyCommand::Start(submission, _) => {
-                    ObservedControl::Start(submission.startup.0.as_ptr() as usize)
+                    ObservedControl::Start(submission.worker.0.as_ptr() as usize)
                 }
                 ProxyCommand::Replace(submission) => {
-                    ObservedControl::Replace(submission.startup.0.as_ptr() as usize)
+                    ObservedControl::Replace(submission.worker.0.as_ptr() as usize)
                 }
                 ProxyCommand::Shutdown => ObservedControl::Shutdown,
             };
@@ -1061,20 +1123,163 @@ mod tests {
     }
 
     #[test]
+    fn proxy_operation_provenance_refuses_zero_and_exhaustion() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        let issued = ProxyOperationProvenance::issue_from(&counter);
+        assert_eq!(issued.0.get(), u64::MAX - 1);
+
+        let exhausted = catch_unwind(|| ProxyOperationProvenance::issue_from(&counter));
+        assert!(exhausted.is_err());
+
+        let zero_counter = AtomicU64::new(0);
+        let zero = catch_unwind(|| ProxyOperationProvenance::issue_from(&zero_counter));
+        assert!(zero.is_err());
+    }
+
+    #[test]
+    fn pending_proxy_input_predicates_and_interpretation_input_guard_settled_custody() {
+        let now = Instant::now();
+
+        // 1. Dispatched -> Rejected: `rejected()` is true, `failed()` is true.
+        let c1 = creation(51);
+        let (w1, op1) = ProxyOperation::<Here, _>::initial(c1, WorkerSubmission::new(Worker(1)));
+        let mut pending_rejected = PendingProxyInput::<Worker>::new(w1);
+        assert!(!pending_rejected.rejected());
+        assert!(pending_rejected.awaits_settlement());
+        assert!(pending_rejected.awaits_return());
+        assert!(!pending_rejected.failed());
+        assert!(pending_rejected.take_readiness().is_none());
+
+        let rejected_settlement = SettledItem::Attempted(ItemSettlement::Rejected {
+            item: op1,
+            reason: ChildInputReason::ClosedControlLane,
+        });
+        let admitted_rej = pending_rejected
+            .admit(rejected_settlement)
+            .unwrap_or_else(|_| panic!("exact rejection admitted"));
+        assert!(admitted_rej.is_none());
+        assert!(pending_rejected.rejected());
+        assert!(!pending_rejected.awaits_settlement());
+        assert!(!pending_rejected.awaits_return());
+        assert!(pending_rejected.failed());
+        let late_report = pending_rejected.retain_report(
+            ProxyOutcome::Initial {
+                outcome: InitialWorkerOutcome::Overlap {
+                    worker: Worker(9),
+                    phase: ProxyPhase::Ready,
+                },
+            },
+            now,
+        );
+        assert!(late_report.is_err());
+
+        // 2. Dispatched -> Accepted -> Non-Ready Initial Report: `failed()` is true, `ready_report()` is false.
+        let c2 = creation(52);
+        let (w2, op2) = ProxyOperation::<Here, _>::initial(c2, WorkerSubmission::new(Worker(2)));
+        let mut pending_failed = PendingProxyInput::<Worker>::new(w2);
+        let proxy2 = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(62)));
+        let mut host2 = ProxyControlHost {
+            admissions: VecDeque::from([ControlAdmission::Accept(proxy2)]),
+            observed: Vec::new(),
+            assignment_admissions: VecDeque::new(),
+            attempts: Vec::new(),
+        };
+        let mut prog2 = Some(InterpretationProgress::Original(op2));
+        ProxyOperation::settle(&mut prog2, &mut host2);
+        let Some(InterpretationProgress::Completed(comp2)) = prog2 else {
+            panic!("op2 completes");
+        };
+        let admitted_acc2 = pending_failed
+            .admit(SettledItem::Attempted(comp2.into_settlement()))
+            .unwrap_or_else(|_| panic!("op2 accepted"));
+        assert!(admitted_acc2.is_some());
+        assert!(!pending_failed.rejected());
+        assert!(!pending_failed.failed());
+        assert!(pending_failed.awaits_return());
+
+        let retained_fail = pending_failed.retain_report(
+            ProxyOutcome::Initial {
+                outcome: InitialWorkerOutcome::Overlap {
+                    worker: Worker(2),
+                    phase: ProxyPhase::Ready,
+                },
+            },
+            now,
+        );
+        assert!(retained_fail.is_ok());
+        assert!(pending_failed.failed());
+        assert!(!pending_failed.awaits_return());
+        assert!(pending_failed.take_readiness().is_none());
+
+        // 3. Dispatched -> Accepted -> Ready Initial Report: `failed()` is false, `take_readiness()` returns attempt.
+        let c3 = creation(53);
+        let (w3, op3) = ProxyOperation::<Here, _>::initial(c3, WorkerSubmission::new(Worker(3)));
+        let mut pending_ready = PendingProxyInput::<Worker>::new(w3);
+        let proxy3 = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(63)));
+        let mut host3 = ProxyControlHost {
+            admissions: VecDeque::from([ControlAdmission::Accept(proxy3)]),
+            observed: Vec::new(),
+            assignment_admissions: VecDeque::new(),
+            attempts: Vec::new(),
+        };
+        let mut prog3 = Some(InterpretationProgress::Original(op3));
+        ProxyOperation::settle(&mut prog3, &mut host3);
+        let Some(InterpretationProgress::Completed(comp3)) = prog3 else {
+            panic!("op3 completes");
+        };
+        let _acc3 = pending_ready
+            .admit(SettledItem::Attempted(comp3.into_settlement()))
+            .unwrap_or_else(|_| panic!("op3 accepted"));
+        let attempt3 = WorkerAttempt::issued(creation(54));
+        let retained_ready = pending_ready.retain_report(
+            ProxyOutcome::Initial {
+                outcome: InitialWorkerOutcome::Resolved {
+                    result: WorkerStartResult::Ready {
+                        attempt: attempt3.clone(),
+                    },
+                },
+            },
+            now,
+        );
+        assert!(retained_ready.is_ok());
+        assert!(!pending_ready.failed());
+        let readiness = pending_ready.take_readiness();
+        assert_eq!(readiness, Some((attempt3, None)));
+
+        // 4. `ProxyOperation::interpretation_input` requires BOTH `control.is_some()` AND `reply.is_none()`.
+        let c4 = creation(55);
+        let (_w4, op4) = ProxyOperation::<Owner, _>::initial(c4, WorkerSubmission::new(Worker(4)));
+        let mut prog4 = Some(InterpretationProgress::Original(op4));
+        <ProxyOperation<Owner, Worker> as ActionItem>::prepare_interpretation(&mut prog4);
+        let Some(InterpretationProgress::Interpreting(custody4)) = prog4.as_mut() else {
+            panic!("op4 interpreting");
+        };
+        let proxy4 = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(64)));
+        {
+            let Some(((_cid, control_slot), reply_slot)) =
+                <ProxyOperation<Owner, Worker> as ActionItem>::interpretation_input(custody4)
+            else {
+                panic!("initial interpretation_input returns Some");
+            };
+            assert!(control_slot.is_some());
+            *reply_slot = Some(ItemSettlement::Accepted(proxy4));
+        }
+        let second_offer =
+            <ProxyOperation<Owner, Worker> as ActionItem>::interpretation_input(custody4);
+        assert!(second_offer.is_none());
+    }
+
+    #[test]
     fn exact_proxy_control_settlement_keeps_operation_evidence_private() {
         let first_creation = creation(21);
         let second_creation = creation(22);
-        let (first_witness, first) = ProxyOperation::<Owner, _, _>::initial(
-            first_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let (second_witness, second) = ProxyOperation::<Owner, _, _>::replacement(
+        let (first_witness, first) =
+            ProxyOperation::<Owner, _>::initial(first_creation, WorkerSubmission::new(Worker(7)));
+        let (second_witness, second) = ProxyOperation::<Owner, _>::replacement(
             second_creation,
-            WorkerSubmission::immediate(Worker(8)),
+            WorkerSubmission::new(Worker(8)),
         );
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
+        let proxy = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(31)));
         let expected_proxy = proxy.recipient();
         let mut host = ProxyControlHost {
             admissions: VecDeque::from([ControlAdmission::Accept(proxy), ControlAdmission::Reject]),
@@ -1133,23 +1338,23 @@ mod tests {
     }
 
     #[test]
-    fn rejected_proxy_control_returns_move_only_plan_and_shutdown_authority() {
-        let startup = OwnedStartup(Box::from("startup custody"));
-        let expected_plan = startup.0.as_ptr();
+    fn rejected_proxy_control_returns_move_only_worker_and_shutdown_authority() {
+        let initial_worker = HeapWorker(Box::from("startup custody"));
+        let expected_initial = initial_worker.0.as_ptr();
         let first_creation = creation(23);
-        let (first_witness, first) = ProxyOperation::<Owner, _, _>::initial(
+        let (first_witness, first) = ProxyOperation::<Owner, _>::initial(
             first_creation,
-            WorkerSubmission::with_startup(Worker(9), startup),
+            WorkerSubmission::new(initial_worker),
         );
         let second_creation = creation(24);
         let (second_witness, second) =
-            ProxyOperation::<Owner, Worker, OwnedStartup>::shutdown(second_creation);
-        let replacement_activation = OwnedStartup(Box::from("replacement custody"));
-        let expected_replacement_plan = replacement_activation.0.as_ptr();
+            ProxyOperation::<Owner, HeapWorker>::shutdown(second_creation);
+        let replacement_worker = HeapWorker(Box::from("replacement custody"));
+        let expected_replacement = replacement_worker.0.as_ptr();
         let third_creation = creation(25);
-        let (third_witness, third) = ProxyOperation::<Owner, _, _>::replacement(
+        let (third_witness, third) = ProxyOperation::<Owner, _>::replacement(
             third_creation,
-            WorkerSubmission::with_startup(Worker(10), replacement_activation),
+            WorkerSubmission::new(replacement_worker),
         );
         let mut host = RejectingProxyControlHost {
             reason: ChildInputReason::ClosedControlLane,
@@ -1178,9 +1383,8 @@ mod tests {
         assert_eq!(creation, first_creation);
         match control.command {
             ProxyCommand::Start(submission, _) => {
-                assert_eq!(submission.worker, Worker(9));
-                assert_eq!(submission.startup.0.as_ptr(), expected_plan);
-                assert_eq!(&*submission.startup.0, "startup custody");
+                assert_eq!(submission.worker.0.as_ptr(), expected_initial);
+                assert_eq!(&*submission.worker.0, "startup custody");
             }
             ProxyCommand::Replace(_) | ProxyCommand::Shutdown => {
                 panic!("the rejected start remains a start")
@@ -1235,9 +1439,8 @@ mod tests {
         assert_eq!(creation, third_creation);
         match control.command {
             ProxyCommand::Replace(submission) => {
-                assert_eq!(submission.worker, Worker(10));
-                assert_eq!(submission.startup.0.as_ptr(), expected_replacement_plan);
-                assert_eq!(&*submission.startup.0, "replacement custody");
+                assert_eq!(submission.worker.0.as_ptr(), expected_replacement);
+                assert_eq!(&*submission.worker.0, "replacement custody");
             }
             ProxyCommand::Start(..) | ProxyCommand::Shutdown => {
                 panic!("the rejected replacement remains a replacement")
@@ -1249,23 +1452,21 @@ mod tests {
         assert_eq!(host.observed[0].0, first_creation);
         assert!(matches!(
             host.observed[0].1,
-            ObservedControl::Start(pointer) if pointer == expected_plan as usize
+            ObservedControl::Start(pointer) if pointer == expected_initial as usize
         ));
         assert_eq!(host.observed[1].0, second_creation);
         assert!(matches!(host.observed[1].1, ObservedControl::Shutdown));
         assert_eq!(host.observed[2].0, third_creation);
         assert!(matches!(
             host.observed[2].1,
-            ObservedControl::Replace(pointer) if pointer == expected_replacement_plan as usize
+            ObservedControl::Replace(pointer) if pointer == expected_replacement as usize
         ));
     }
 
     #[test]
     fn accepted_input_returns_the_exact_proxy_and_operation_id() {
-        let (witness, operation) = ProxyOperation::<Owner, _, _>::initial(
-            creation(3),
-            WorkerSubmission::immediate(Worker(7)),
-        );
+        let (witness, operation) =
+            ProxyOperation::<Owner, _>::initial(creation(3), WorkerSubmission::new(Worker(7)));
         let (creation, control, operation) = operation.into_parts();
         match control.command {
             ProxyCommand::Start(submission, _) => assert_eq!(submission.worker, Worker(7)),
@@ -1273,12 +1474,10 @@ mod tests {
                 panic!("initial operation retains initial control")
             }
         }
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(11)),
-        );
+        let proxy = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(11)));
         let expected_proxy = proxy.recipient();
         let accepted = ProxyInputReceipt::new(creation, proxy, operation);
-        let result: ProxyInputResult<Owner, Worker, ImmediateStartup> =
+        let result: ProxyInputResult<Owner, Worker> =
             SettledItem::Attempted(ItemSettlement::Accepted(accepted));
         let result = witness
             .admit(result)
@@ -1303,14 +1502,10 @@ mod tests {
 
     #[test]
     fn another_reservation_cannot_satisfy_the_operation_witness() {
-        let (search_witness, search) = ProxyOperation::<Owner, _, _>::initial(
-            creation(4),
-            WorkerSubmission::immediate(Worker(8)),
-        );
-        let (index_witness, index) = ProxyOperation::<Owner, _, _>::initial(
-            creation(5),
-            WorkerSubmission::immediate(Worker(9)),
-        );
+        let (search_witness, search) =
+            ProxyOperation::<Owner, _>::initial(creation(4), WorkerSubmission::new(Worker(8)));
+        let (index_witness, index) =
+            ProxyOperation::<Owner, _>::initial(creation(5), WorkerSubmission::new(Worker(9)));
         let index = SettledItem::Unattempted(index);
         let (search_witness, index) = match search_witness.admit(index) {
             Ok(_) => panic!("a foreign operation cannot satisfy this witness"),
@@ -1333,8 +1528,7 @@ mod tests {
 
     #[test]
     fn shutdown_operation_carries_only_the_owner_shutdown_command() {
-        let (witness, operation) =
-            ProxyOperation::<Owner, Worker, ImmediateStartup>::shutdown(creation(6));
+        let (witness, operation) = ProxyOperation::<Owner, Worker>::shutdown(creation(6));
         let operation = witness
             .admit(SettledItem::Unattempted(operation))
             .unwrap_or_else(|_| panic!("the shutdown witness admits its exact operation"));
@@ -1356,11 +1550,9 @@ mod tests {
 
     #[test]
     fn rejection_corruption_and_no_attempt_retain_the_complete_operation() {
-        let (rejected_witness, rejected) = ProxyOperation::<Owner, _, _>::replacement(
-            creation(6),
-            WorkerSubmission::immediate(Worker(10)),
-        );
-        let rejected: ProxyInputResult<Owner, Worker, ImmediateStartup> =
+        let (rejected_witness, rejected) =
+            ProxyOperation::<Owner, _>::replacement(creation(6), WorkerSubmission::new(Worker(10)));
+        let rejected: ProxyInputResult<Owner, Worker> =
             SettledItem::Attempted(ItemSettlement::Rejected {
                 item: rejected,
                 reason: ChildInputReason::ClosedControlLane,
@@ -1392,11 +1584,9 @@ mod tests {
             | SettledItem::Unattempted(_) => panic!("rejection stays rejected"),
         }
 
-        let (corrupt_witness, corrupt) = ProxyOperation::<Owner, _, _>::initial(
-            creation(7),
-            WorkerSubmission::immediate(Worker(11)),
-        );
-        let corrupt: ProxyInputResult<Owner, Worker, ImmediateStartup> =
+        let (corrupt_witness, corrupt) =
+            ProxyOperation::<Owner, _>::initial(creation(7), WorkerSubmission::new(Worker(11)));
+        let corrupt: ProxyInputResult<Owner, Worker> =
             SettledItem::Attempted(ItemSettlement::Corrupt {
                 item: corrupt,
                 fault: InterpreterFault::CorruptTraversal,
@@ -1421,12 +1611,9 @@ mod tests {
             | SettledItem::Unattempted(_) => panic!("corruption stays corrupt"),
         }
 
-        let (untouched_witness, untouched) = ProxyOperation::<Owner, _, _>::initial(
-            creation(8),
-            WorkerSubmission::immediate(Worker(12)),
-        );
-        let untouched: ProxyInputResult<Owner, Worker, ImmediateStartup> =
-            SettledItem::Unattempted(untouched);
+        let (untouched_witness, untouched) =
+            ProxyOperation::<Owner, _>::initial(creation(8), WorkerSubmission::new(Worker(12)));
+        let untouched: ProxyInputResult<Owner, Worker> = SettledItem::Unattempted(untouched);
         let untouched = untouched_witness
             .admit(untouched)
             .unwrap_or_else(|_| panic!("the unattempted input returns to its exact witness"));
@@ -1477,13 +1664,6 @@ mod tests {
                             item: delivery,
                             reason: ExactDeliveryReason::ClosedRecipient,
                         },
-                        AssignmentAdmission::Corrupt => ItemSettlement::Corrupt {
-                            item: delivery,
-                            fault: InterpreterFault::CorruptTraversal,
-                        },
-                        AssignmentAdmission::Interrupt => {
-                            panic!("application assignment conversion interrupted")
-                        }
                     }
                 });
             }
@@ -1515,26 +1695,21 @@ mod tests {
         }
     }
 
-    impl<Path> InterpretItem<ProxyOperation<Owner, Worker, ImmediateStartup>, (), Path>
-        for ProxyControlHost
-    {
+    impl<Path> InterpretItem<ProxyOperation<Owner, Worker>, (), Path> for ProxyControlHost {
         fn interpret_item<'a>(
             &'a mut self,
-            input: (
-                CreationId,
-                &'a mut Option<ProxyControl<Worker, ImmediateStartup>>,
-            ),
+            input: (CreationId, &'a mut Option<ProxyControl<Worker>>),
             received: &'a mut Option<
                 ItemSettlement<
-                    ProxyControl<Worker, ImmediateStartup>,
-                    EstablishedActor<StableProxy<Worker, ImmediateStartup>>,
+                    ProxyControl<Worker>,
+                    EstablishedActor<StableProxy<Worker>>,
                     ChildInputReason,
                     Never,
                 >,
             >,
         ) -> impl Future<Output = ()> + Send + 'a
         where
-            ProxyOperation<Owner, Worker, ImmediateStartup>: 'a,
+            ProxyOperation<Owner, Worker>: 'a,
         {
             async move {
                 if received.is_some() {
@@ -1578,14 +1753,10 @@ mod tests {
             },
             correlation,
         );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
+        let (proxy_witness, proxy_request) =
+            ProxyOperation::<Owner, _>::initial(proxy_creation, WorkerSubmission::new(Worker(7)));
+        let expected_provenance = proxy_witness.provenance;
+        let proxy = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(31)));
         let original_proxy_recipient = proxy.recipient();
 
         let mut host = ProxyControlHost {
@@ -1639,6 +1810,7 @@ mod tests {
         assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
         assert_eq!(returned_creation, proxy_creation);
         assert_eq!(returned_proxy.recipient(), original_proxy_recipient);
+        assert_eq!(operation.provenance, expected_provenance);
         assert!(assignment_rows.is_empty());
         assert!(proxy_rows.is_empty());
         assert_eq!(
@@ -1651,416 +1823,6 @@ mod tests {
         assert_eq!(host.observed, [(proxy_creation.get(), 7)]);
         assert!(host.admissions.is_empty());
         assert!(host.assignment_admissions.is_empty());
-        drop(operation);
-        assert_eq!(proxy_allocation.strong_count(), 0);
-    }
-
-    #[test]
-    fn unrelated_templates_proxy_then_assignment_borrowed_progress_retains_original_proxy_allocation()
-     {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Interrupt]),
-            attempts: Vec::new(),
-        };
-
-        let product = SendLayer::new(
-            InterpreterRequests::one(assignment_request),
-            InterpreterRequests::one(proxy_request),
-        );
-        let mut progress = Some(InterpretationProgress::Original(product));
-        let (interruption, retained_owners) = {
-            let mut interpretation = pin!(InterpretSends::<_, (), Here>::interpret(
-                &mut progress,
-                &mut host
-            ));
-            let mut context = Context::from_waker(Waker::noop());
-            let interruption = catch_unwind(AssertUnwindSafe(|| {
-                interpretation.as_mut().poll(&mut context)
-            }));
-            (interruption, proxy_allocation.strong_count())
-        };
-        drop(progress);
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(assigned);
-        drop(worker_attempt);
-        drop(proxy_witness);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert_eq!(
-            attempts,
-            [
-                CapabilityAttempt::Proxy(proxy_creation, 7),
-                CapabilityAttempt::Assignment(original_payload)
-            ]
-        );
-        assert_eq!(observed, [(proxy_creation.get(), 7)]);
-        assert!(admissions.is_empty());
-        assert!(assignment_admissions.is_empty());
-        assert_eq!(discharged_owners, 0);
-        // Acquired prefix remains in caller-owned progress until explicit discharge.
-        assert_eq!(
-            retained_owners, 2,
-            "original proxy correlation must coexist with its external witness"
-        );
-    }
-
-    #[test]
-    fn unrelated_templates_proxy_then_assignment_lexical_receipt_custody_survives_lower_panic() {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-        let original_proxy_recipient = proxy.recipient();
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Interrupt]),
-            attempts: Vec::new(),
-        };
-
-        let ItemSettlement::Accepted(proxy_receipt) = ({
-            let mut progress = Some(InterpretationProgress::Original(proxy_request));
-            ProxyOperation::settle(&mut progress, &mut host);
-            let Some(InterpretationProgress::Completed(settlement)) = progress else {
-                panic!("the exact host returns its complete original settlement");
-            };
-            settlement.into_settlement()
-        }) else {
-            panic!("normal first proxy admission");
-        };
-        let (target, assignment, receipt) = assignment_request.into_parts();
-        let mut delivery = Some(EstablishedDelivery::new(target, assignment));
-        let mut received = None;
-        let (interruption, retained_owners) = {
-            let mut lower = pin!(<ProxyControlHost as InterpretItem<
-                EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
-                (),
-                Here,
-            >>::interpret_item(
-                &mut host, &mut delivery, &mut received
-            ));
-            let mut context = Context::from_waker(Waker::noop());
-            let interruption = catch_unwind(AssertUnwindSafe(|| lower.as_mut().poll(&mut context)));
-            (interruption, proxy_allocation.strong_count())
-        };
-        drop(delivery);
-        drop(received);
-        let receipt_match = assigned.compare_receipt(&receipt);
-        let proxy_receipt = proxy_witness
-            .admit_receipt(proxy_receipt)
-            .unwrap_or_else(|_| panic!("whole prior proxy receipt"));
-        let (returned_creation, returned_proxy, operation) = proxy_receipt.into_parts();
-        let returned_recipient = returned_proxy.recipient();
-        drop(returned_proxy);
-        drop(operation);
-
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(receipt);
-        drop(assigned);
-        drop(worker_attempt);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert!(matches!(receipt_match, CorrelationMatch::Exact));
-        assert_eq!(returned_creation, proxy_creation);
-        assert_eq!(returned_recipient, original_proxy_recipient);
-
-        assert_eq!(
-            attempts,
-            [
-                CapabilityAttempt::Proxy(proxy_creation, 7),
-                CapabilityAttempt::Assignment(original_payload)
-            ]
-        );
-        assert_eq!(observed, [(proxy_creation.get(), 7)]);
-        assert!(admissions.is_empty());
-        assert!(assignment_admissions.is_empty());
-        assert_eq!(retained_owners, 2);
-        assert_eq!(discharged_owners, 0);
-    }
-
-    #[tokio::test]
-    async fn unrelated_templates_assignment_then_proxy_complete_original_products() {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-        let original_proxy_recipient = proxy.recipient();
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Reject]),
-            attempts: Vec::new(),
-        };
-        let product = SendLayer::new(
-            InterpreterRequests::one(proxy_request),
-            InterpreterRequests::one(assignment_request),
-        );
-        let interpretation = {
-            let mut progress = Some(InterpretationProgress::Original(product));
-            InterpretSends::<_, (), Here>::interpret(&mut progress, &mut host).await;
-            let Some(InterpretationProgress::Completed(interpretation)) = progress else {
-                panic!("both real templates must complete their exact product");
-            };
-            interpretation
-        };
-        let Interpretation::Complete(product) = interpretation else {
-            panic!("both real templates complete");
-        };
-        let SendLayer { owned, inner } = product;
-        let (mut proxy_rows, mut assignment_rows) = (owned, inner);
-
-        let assignment_row = assignment_rows
-            .pop()
-            .expect("whole original assignment row");
-        let proxy_row = proxy_rows.pop().expect("whole original proxy row");
-        let SettledItem::Attempted(ItemSettlement::Rejected {
-            item: returned,
-            reason,
-        }) = assignment_row
-        else {
-            panic!("actual original rejection");
-        };
-        let (target, assignment, receipt) = returned.into_parts();
-        let receipt_match = assigned.compare_receipt(&receipt);
-        let SettledItem::Attempted(ItemSettlement::Accepted(proxy_receipt)) = proxy_row else {
-            panic!("actual proxy admission");
-        };
-        let proxy_receipt = proxy_witness
-            .admit_receipt(proxy_receipt)
-            .unwrap_or_else(|_| panic!("original proxy operation correlation"));
-        let (returned_creation, returned_proxy, operation) = proxy_receipt.into_parts();
-        assert_eq!(target, assignment_target);
-        assert_eq!(assignment.payload().as_ptr() as usize, original_payload);
-        assert_eq!(&**assignment.payload(), "original assignment");
-        assert!(matches!(receipt_match, CorrelationMatch::Exact));
-        assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
-        assert_eq!(returned_creation, proxy_creation);
-        assert_eq!(returned_proxy.recipient(), original_proxy_recipient);
-        assert!(assignment_rows.is_empty());
-        assert!(proxy_rows.is_empty());
-        assert_eq!(
-            host.attempts,
-            [
-                CapabilityAttempt::Assignment(original_payload),
-                CapabilityAttempt::Proxy(proxy_creation, 7)
-            ]
-        );
-        assert_eq!(host.observed, [(proxy_creation.get(), 7)]);
-        assert!(host.admissions.is_empty());
-        assert!(host.assignment_admissions.is_empty());
-        drop(operation);
-        assert_eq!(proxy_allocation.strong_count(), 0);
-    }
-
-    #[test]
-    fn unrelated_templates_assignment_then_proxy_borrowed_progress_retains_original_proxy_allocation()
-     {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Interrupt]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Accept]),
-            attempts: Vec::new(),
-        };
-        drop(proxy);
-
-        let product = SendLayer::new(
-            InterpreterRequests::one(proxy_request),
-            InterpreterRequests::one(assignment_request),
-        );
-        let mut progress = Some(InterpretationProgress::Original(product));
-        let (interruption, retained_owners) = {
-            let mut interpretation = pin!(InterpretSends::<_, (), Here>::interpret(
-                &mut progress,
-                &mut host
-            ));
-            let mut context = Context::from_waker(Waker::noop());
-            let interruption = catch_unwind(AssertUnwindSafe(|| {
-                interpretation.as_mut().poll(&mut context)
-            }));
-            (interruption, proxy_allocation.strong_count())
-        };
-        drop(progress);
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(assigned);
-        drop(worker_attempt);
-        drop(proxy_witness);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert_eq!(
-            attempts,
-            [
-                CapabilityAttempt::Assignment(original_payload),
-                CapabilityAttempt::Proxy(proxy_creation, 7)
-            ]
-        );
-        assert_eq!(observed, [(proxy_creation.get(), 7)]);
-        assert!(admissions.is_empty());
-        assert!(assignment_admissions.is_empty());
-        assert_eq!(discharged_owners, 0);
-        // Acquired prefix remains in caller-owned progress until explicit discharge.
-        assert_eq!(
-            retained_owners, 2,
-            "original proxy correlation must coexist with its external witness"
-        );
     }
 
     #[test]
@@ -2092,14 +1854,9 @@ mod tests {
             },
             correlation,
         );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
+        let (proxy_witness, proxy_request) =
+            ProxyOperation::<Owner, _>::initial(proxy_creation, WorkerSubmission::new(Worker(7)));
+        let proxy = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(31)));
 
         let mut host = ProxyControlHost {
             admissions: VecDeque::from([ControlAdmission::Interrupt]),
@@ -2133,11 +1890,9 @@ mod tests {
         let interruption = catch_unwind(AssertUnwindSafe(|| {
             host.admit_proxy_control(returned_creation, control)
         }));
-        let retained_owners = proxy_allocation.strong_count();
         let receipt_match = assigned.compare_receipt(&receipt);
-        let original_operation = Arc::ptr_eq(&operation.token, &proxy_witness.token);
+        let original_operation = operation.provenance == proxy_witness.provenance;
         drop(operation);
-        drop(proxy_witness);
 
         let ProxyControlHost {
             admissions,
@@ -2145,10 +1900,7 @@ mod tests {
             assignment_admissions,
             attempts,
         } = host;
-        drop(receipt);
         drop(assigned);
-        drop(worker_attempt);
-        let discharged_owners = proxy_allocation.strong_count();
         let interruption_was_caught = interruption.is_err();
         drop(interruption);
         assert!(interruption_was_caught);
@@ -2166,877 +1918,8 @@ mod tests {
         assert_eq!(observed, [(proxy_creation.get(), 7)]);
         assert!(admissions.is_empty());
         assert!(assignment_admissions.is_empty());
-        assert_eq!(retained_owners, 2);
-        assert_eq!(discharged_owners, 0);
-    }
-    enum NativeBoundary {
-        BeforeInputTransfer,
-        ApplicationConsumption,
     }
 
-    impl ProxyControlHost {
-        async fn interpret_assignment_custody(
-            &mut self,
-            delivery: &mut Option<
-                EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
-            >,
-            boundary: NativeBoundary,
-        ) -> ItemSettlement<
-            EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
-            (),
-            ExactDeliveryReason,
-            Never,
-        > {
-            match boundary {
-                NativeBoundary::BeforeInputTransfer => {
-                    panic!("host interrupted before acquiring assignment input")
-                }
-                NativeBoundary::ApplicationConsumption => {
-                    let original = delivery
-                        .take()
-                        .expect("original assignment input retained before acquisition");
-                    let mut input = Some(original);
-                    let mut received = None;
-                    <Self as InterpretItem<
-                        EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
-                        (),
-                        Here,
-                    >>::interpret_item(self, &mut input, &mut received)
-                    .await;
-                    received.expect("normal lower assignment callback publishes its actual reply")
-                }
-            }
-        }
-
-        fn admit_proxy_custody(
-            &mut self,
-            creation: CreationId,
-            control: &mut Option<ProxyControl<Worker, ImmediateStartup>>,
-            boundary: NativeBoundary,
-        ) -> ItemSettlement<
-            ProxyControl<Worker, ImmediateStartup>,
-            EstablishedActor<StableProxy<Worker, ImmediateStartup>>,
-            ChildInputReason,
-            Never,
-        > {
-            match boundary {
-                NativeBoundary::BeforeInputTransfer => {
-                    panic!("host interrupted before acquiring proxy input")
-                }
-                NativeBoundary::ApplicationConsumption => {
-                    let original = control
-                        .take()
-                        .expect("original proxy input retained before acquisition");
-                    self.admit_proxy_control(creation, original)
-                }
-            }
-        }
-    }
-    #[test]
-    fn unrelated_templates_proxy_then_assignment_borrowed_custody_before_input_transfer() {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-        let original_proxy_recipient = proxy.recipient();
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Interrupt]),
-            attempts: Vec::new(),
-        };
-
-        let ItemSettlement::Accepted(proxy_receipt) = ({
-            let mut progress = Some(InterpretationProgress::Original(proxy_request));
-            ProxyOperation::settle(&mut progress, &mut host);
-            let Some(InterpretationProgress::Completed(settlement)) = progress else {
-                panic!("the exact host returns its complete original settlement");
-            };
-            settlement.into_settlement()
-        }) else {
-            panic!("normal first proxy admission");
-        };
-        let (target, assignment, receipt) = assignment_request.into_parts();
-        let mut delivery = Some(EstablishedDelivery::new(target, assignment));
-        let (interruption, retained_owners) = {
-            let mut lower =
-                pin!(host.interpret_assignment_custody(
-                    &mut delivery,
-                    NativeBoundary::BeforeInputTransfer
-                ));
-            let mut context = Context::from_waker(Waker::noop());
-            let interruption = catch_unwind(AssertUnwindSafe(|| lower.as_mut().poll(&mut context)));
-            (interruption, proxy_allocation.strong_count())
-        };
-        let original_delivery = delivery
-            .as_ref()
-            .expect("unacquired assignment remains caller-owned after loan disposal");
-        let returned_payload = original_delivery.message.payload().as_ptr() as usize;
-        let returned_contents = original_delivery.message.payload().to_string();
-        let returned_target = original_delivery.to.clone();
-        let receipt_match = assigned.compare_receipt(&receipt);
-        let proxy_receipt = proxy_witness
-            .admit_receipt(proxy_receipt)
-            .unwrap_or_else(|_| panic!("whole prior proxy receipt"));
-        let (returned_creation, returned_proxy, operation) = proxy_receipt.into_parts();
-        let returned_recipient = returned_proxy.recipient();
-        drop(returned_proxy);
-        drop(operation);
-
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(delivery);
-        drop(receipt);
-        drop(assigned);
-        let assignment_target_observed = assignment_target.clone();
-        drop(worker_attempt);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert!(matches!(receipt_match, CorrelationMatch::Exact));
-        assert_eq!(returned_payload, original_payload);
-        assert_eq!(returned_contents, "original assignment");
-        assert_eq!(returned_target, assignment_target_observed);
-        assert_eq!(returned_creation, proxy_creation);
-        assert_eq!(returned_recipient, original_proxy_recipient);
-
-        assert_eq!(attempts, [CapabilityAttempt::Proxy(proxy_creation, 7)]);
-        assert_eq!(observed, [(proxy_creation.get(), 7)]);
-        assert!(admissions.is_empty());
-        assert_eq!(assignment_admissions.len(), 1);
-        assert_eq!(retained_owners, 2);
-        assert_eq!(discharged_owners, 0);
-    }
-    #[test]
-    fn unrelated_templates_proxy_then_assignment_borrowed_custody_application_consumption() {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-        let original_proxy_recipient = proxy.recipient();
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Interrupt]),
-            attempts: Vec::new(),
-        };
-
-        let ItemSettlement::Accepted(proxy_receipt) = ({
-            let mut progress = Some(InterpretationProgress::Original(proxy_request));
-            ProxyOperation::settle(&mut progress, &mut host);
-            let Some(InterpretationProgress::Completed(settlement)) = progress else {
-                panic!("the exact host returns its complete original settlement");
-            };
-            settlement.into_settlement()
-        }) else {
-            panic!("normal first proxy admission");
-        };
-        let (target, assignment, receipt) = assignment_request.into_parts();
-        let mut delivery = Some(EstablishedDelivery::new(target, assignment));
-        let (interruption, retained_owners) = {
-            let mut lower = pin!(host.interpret_assignment_custody(
-                &mut delivery,
-                NativeBoundary::ApplicationConsumption
-            ));
-            let mut context = Context::from_waker(Waker::noop());
-            let interruption = catch_unwind(AssertUnwindSafe(|| lower.as_mut().poll(&mut context)));
-            (interruption, proxy_allocation.strong_count())
-        };
-        let remaining_delivery = delivery;
-        let receipt_match = assigned.compare_receipt(&receipt);
-        let proxy_receipt = proxy_witness
-            .admit_receipt(proxy_receipt)
-            .unwrap_or_else(|_| panic!("whole prior proxy receipt"));
-        let (returned_creation, returned_proxy, operation) = proxy_receipt.into_parts();
-        let returned_recipient = returned_proxy.recipient();
-        drop(returned_proxy);
-        drop(operation);
-
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(receipt);
-        drop(assigned);
-        drop(worker_attempt);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert!(remaining_delivery.is_none());
-        assert!(matches!(receipt_match, CorrelationMatch::Exact));
-        assert_eq!(returned_creation, proxy_creation);
-        assert_eq!(returned_recipient, original_proxy_recipient);
-
-        assert_eq!(
-            attempts,
-            [
-                CapabilityAttempt::Proxy(proxy_creation, 7),
-                CapabilityAttempt::Assignment(original_payload)
-            ]
-        );
-        assert_eq!(observed, [(proxy_creation.get(), 7)]);
-        assert!(admissions.is_empty());
-        assert!(assignment_admissions.is_empty());
-        assert_eq!(retained_owners, 2);
-        assert_eq!(discharged_owners, 0);
-    }
-    #[test]
-    fn unrelated_templates_assignment_then_proxy_borrowed_custody_before_input_transfer() {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Interrupt]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Accept]),
-            attempts: Vec::new(),
-        };
-
-        drop(proxy);
-        let mut context = Context::from_waker(Waker::noop());
-        let mut assignment_progress = Some(InterpretationProgress::Original(assignment_request));
-        let settlement = {
-            let mut normal = pin!(AssignWorker::<
-                MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-                Box<str>,
-            >::settle::<_, (), Here>(
-                &mut assignment_progress, &mut host
-            ));
-            normal.as_mut().poll(&mut context)
-        };
-        let Poll::Ready(()) = settlement else {
-            panic!("normal first assignment producer completes");
-        };
-        let Some(InterpretationProgress::Completed(Interpretation::Complete(
-            ItemSettlement::Accepted(receipt),
-        ))) = assignment_progress
-        else {
-            panic!("normal first assignment receipt");
-        };
-        let (returned_creation, control, operation) = proxy_request.into_parts();
-        let mut control = Some(control);
-        let interruption = catch_unwind(AssertUnwindSafe(|| {
-            host.admit_proxy_custody(
-                returned_creation,
-                &mut control,
-                NativeBoundary::BeforeInputTransfer,
-            )
-        }));
-        let original_control = control
-            .as_ref()
-            .expect("unacquired proxy input remains caller-owned after call disposal");
-        let returned_worker = match &original_control.command {
-            ProxyCommand::Start(submission, _) => submission.worker.0,
-            ProxyCommand::Replace(_) | ProxyCommand::Shutdown => {
-                panic!("original input is the issued worker start")
-            }
-        };
-        let retained_owners = proxy_allocation.strong_count();
-        let receipt_match = assigned.compare_receipt(&receipt);
-        let original_operation = Arc::ptr_eq(&operation.token, &proxy_witness.token);
-        drop(operation);
-        drop(proxy_witness);
-
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(receipt);
-        drop(assigned);
-        drop(worker_attempt);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert!(matches!(receipt_match, CorrelationMatch::Exact));
-        assert_eq!(returned_creation, proxy_creation);
-        assert!(original_operation);
-        assert_eq!(returned_worker, 7);
-
-        assert_eq!(attempts, [CapabilityAttempt::Assignment(original_payload)]);
-        assert!(observed.is_empty());
-        assert_eq!(admissions.len(), 1);
-        assert!(assignment_admissions.is_empty());
-        assert_eq!(retained_owners, 2);
-        assert_eq!(discharged_owners, 0);
-    }
-    #[test]
-    fn unrelated_templates_assignment_then_proxy_borrowed_custody_application_consumption() {
-        let mut creations = CreationSequence::new();
-        let proxy_creation = creations.issue().expect("original proxy creation");
-        let worker_creation = creations.issue().expect("original worker attempt");
-        let worker_attempt = WorkerAttempt::issued(worker_creation);
-        let mut assignments = AssignmentSequence::new();
-        let (correlation, assignment) = assignments
-            .assign(&worker_attempt, Box::<str>::from("original assignment"))
-            .expect("original assignment correlation");
-        let original_payload = assignment.payload().as_ptr() as usize;
-        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-        let assignment_request = AssignWorker::<
-            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-            _,
-        >::new(assignment_target.clone(), &correlation, assignment);
-        let mut jobs = AcceptedJobSequence::new();
-        let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-            CustomerJob {
-                id: job_id,
-                admitted,
-                flow: FlowId::SHARED,
-                expires_at: None,
-                payload: 7,
-                customer: 9,
-            },
-            correlation,
-        );
-        let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-            proxy_creation,
-            WorkerSubmission::immediate(Worker(7)),
-        );
-        let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-        let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-            Installed::new(Endpoint(31)),
-        );
-
-        let mut host = ProxyControlHost {
-            admissions: VecDeque::from([ControlAdmission::Interrupt]),
-            observed: Vec::new(),
-            assignment_admissions: VecDeque::from([AssignmentAdmission::Accept]),
-            attempts: Vec::new(),
-        };
-
-        drop(proxy);
-        let mut context = Context::from_waker(Waker::noop());
-        let mut assignment_progress = Some(InterpretationProgress::Original(assignment_request));
-        let settlement = {
-            let mut normal = pin!(AssignWorker::<
-                MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-                Box<str>,
-            >::settle::<_, (), Here>(
-                &mut assignment_progress, &mut host
-            ));
-            normal.as_mut().poll(&mut context)
-        };
-        let Poll::Ready(()) = settlement else {
-            panic!("normal first assignment producer completes");
-        };
-        let Some(InterpretationProgress::Completed(Interpretation::Complete(
-            ItemSettlement::Accepted(receipt),
-        ))) = assignment_progress
-        else {
-            panic!("normal first assignment receipt");
-        };
-        let (returned_creation, control, operation) = proxy_request.into_parts();
-        let mut control = Some(control);
-        let interruption = catch_unwind(AssertUnwindSafe(|| {
-            host.admit_proxy_custody(
-                returned_creation,
-                &mut control,
-                NativeBoundary::ApplicationConsumption,
-            )
-        }));
-        let remaining_control = control;
-        let retained_owners = proxy_allocation.strong_count();
-        let receipt_match = assigned.compare_receipt(&receipt);
-        let original_operation = Arc::ptr_eq(&operation.token, &proxy_witness.token);
-        drop(operation);
-        drop(proxy_witness);
-
-        let ProxyControlHost {
-            admissions,
-            observed,
-            assignment_admissions,
-            attempts,
-        } = host;
-        drop(receipt);
-        drop(assigned);
-        drop(worker_attempt);
-        let discharged_owners = proxy_allocation.strong_count();
-        let interruption_was_caught = interruption.is_err();
-        drop(interruption);
-        assert!(interruption_was_caught);
-        assert!(remaining_control.is_none());
-        assert!(matches!(receipt_match, CorrelationMatch::Exact));
-        assert_eq!(returned_creation, proxy_creation);
-        assert!(original_operation);
-
-        assert_eq!(
-            attempts,
-            [
-                CapabilityAttempt::Assignment(original_payload),
-                CapabilityAttempt::Proxy(proxy_creation, 7)
-            ]
-        );
-        assert_eq!(observed, [(proxy_creation.get(), 7)]);
-        assert!(admissions.is_empty());
-        assert!(assignment_admissions.is_empty());
-        assert_eq!(retained_owners, 2);
-        assert_eq!(discharged_owners, 0);
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum BorrowedNormalAdmission {
-        Accepted,
-        Rejected,
-        Corrupt,
-    }
-
-    #[tokio::test]
-    async fn unrelated_templates_proxy_then_assignment_borrowed_normal_products() {
-        for expected in [
-            BorrowedNormalAdmission::Accepted,
-            BorrowedNormalAdmission::Rejected,
-            BorrowedNormalAdmission::Corrupt,
-        ] {
-            let mut creations = CreationSequence::new();
-            let proxy_creation = creations.issue().expect("original proxy creation");
-            let worker_creation = creations.issue().expect("original worker attempt");
-            let worker_attempt = WorkerAttempt::issued(worker_creation);
-            let mut assignments = AssignmentSequence::new();
-            let (correlation, assignment) = assignments
-                .assign(&worker_attempt, Box::<str>::from("original assignment"))
-                .expect("original assignment correlation");
-            let original_payload = assignment.payload().as_ptr() as usize;
-            let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-            let assignment_request = AssignWorker::<
-                MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-                _,
-            >::new(
-                assignment_target.clone(), &correlation, assignment
-            );
-            let mut jobs = AcceptedJobSequence::new();
-            let (job_id, admitted) = jobs.issue().expect("original customer admission");
-            let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-                CustomerJob {
-                    id: job_id,
-                    admitted,
-                    flow: FlowId::SHARED,
-                    expires_at: None,
-                    payload: 7,
-                    customer: 9,
-                },
-                correlation,
-            );
-            let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-                proxy_creation,
-                WorkerSubmission::immediate(Worker(7)),
-            );
-            let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-            let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-                Installed::new(Endpoint(31)),
-            );
-            let original_proxy_recipient = proxy.recipient();
-
-            let admission = match expected {
-                BorrowedNormalAdmission::Accepted => AssignmentAdmission::Accept,
-                BorrowedNormalAdmission::Rejected => AssignmentAdmission::Reject,
-                BorrowedNormalAdmission::Corrupt => AssignmentAdmission::Corrupt,
-            };
-            let mut host = ProxyControlHost {
-                admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
-                observed: Vec::new(),
-                assignment_admissions: VecDeque::from([admission]),
-                attempts: Vec::new(),
-            };
-            let ItemSettlement::Accepted(prior) = ({
-                let mut progress = Some(InterpretationProgress::Original(proxy_request));
-                ProxyOperation::settle(&mut progress, &mut host);
-                let Some(InterpretationProgress::Completed(settlement)) = progress else {
-                    panic!("the exact host returns its complete original settlement");
-                };
-                settlement.into_settlement()
-            }) else {
-                panic!("actual previous proxy accepted receipt");
-            };
-            let (target, assignment, receipt) = assignment_request.into_parts();
-            let mut delivery = Some(EstablishedDelivery::new(target, assignment));
-            let lower = host
-                .interpret_assignment_custody(&mut delivery, NativeBoundary::ApplicationConsumption)
-                .await;
-            // The lower future is fully disposed before mandatory receipt transfer.
-            let current: ItemSettlement<
-                AssignWorker<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>, Box<str>>,
-                AssignmentReceipt,
-                ExactDeliveryReason,
-                Never,
-            > = match lower {
-                ItemSettlement::Accepted(()) => ItemSettlement::Accepted(receipt),
-                ItemSettlement::Rejected {
-                    item: EstablishedDelivery { to, message },
-                    reason,
-                } => ItemSettlement::Rejected {
-                    item: AssignWorker::returned(to, message, receipt),
-                    reason,
-                },
-                ItemSettlement::Corrupt {
-                    item: EstablishedDelivery { to, message },
-                    fault,
-                } => ItemSettlement::Corrupt {
-                    item: AssignWorker::returned(to, message, receipt),
-                    fault,
-                },
-                ItemSettlement::Blocked { prerequisite, .. } => match prerequisite {},
-            };
-            let prior = proxy_witness
-                .admit_receipt(prior)
-                .unwrap_or_else(|_| panic!("whole prior original proxy receipt"));
-            let (returned_creation, returned_proxy, operation) = prior.into_parts();
-            let returned_recipient = returned_proxy.recipient();
-            drop(returned_proxy);
-            drop(operation);
-            let ProxyControlHost {
-                admissions,
-                observed,
-                assignment_admissions,
-                attempts,
-            } = host;
-            match (expected, current) {
-                (BorrowedNormalAdmission::Accepted, ItemSettlement::Accepted(receipt)) => {
-                    let receipt_match = assigned.compare_receipt(&receipt);
-                    drop(receipt);
-                    assert!(matches!(receipt_match, CorrelationMatch::Exact));
-                }
-                (BorrowedNormalAdmission::Rejected, ItemSettlement::Rejected { item, reason }) => {
-                    let (target, assignment, receipt) = item.into_parts();
-                    let receipt_match = assigned.compare_receipt(&receipt);
-                    assert!(matches!(receipt_match, CorrelationMatch::Exact));
-                    assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
-                    assert_eq!(target, assignment_target);
-                    assert_eq!(assignment.payload().as_ptr() as usize, original_payload);
-                    assert_eq!(assignment.payload().as_ref(), "original assignment");
-                    drop((target, assignment, receipt));
-                }
-                (BorrowedNormalAdmission::Corrupt, ItemSettlement::Corrupt { item, fault }) => {
-                    let (target, assignment, receipt) = item.into_parts();
-                    let receipt_match = assigned.compare_receipt(&receipt);
-                    assert!(matches!(receipt_match, CorrelationMatch::Exact));
-                    assert_eq!(fault, InterpreterFault::CorruptTraversal);
-                    assert_eq!(target, assignment_target);
-                    assert_eq!(assignment.payload().as_ptr() as usize, original_payload);
-                    assert_eq!(assignment.payload().as_ref(), "original assignment");
-                    drop((target, assignment, receipt));
-                }
-                _ => panic!(
-                    "complete current assignment product disagrees with actual lower normal admission"
-                ),
-            }
-            assert!(delivery.is_none());
-            assert_eq!(returned_creation, proxy_creation);
-            assert_eq!(returned_recipient, original_proxy_recipient);
-            assert_eq!(
-                attempts,
-                [
-                    CapabilityAttempt::Proxy(proxy_creation, 7),
-                    CapabilityAttempt::Assignment(original_payload)
-                ]
-            );
-            assert_eq!(observed, [(proxy_creation.get(), 7)]);
-            assert!(admissions.is_empty());
-            assert!(assignment_admissions.is_empty());
-            drop(assigned);
-            drop(worker_attempt);
-            let discharged = proxy_allocation.strong_count();
-            assert_eq!(discharged, 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn unrelated_templates_assignment_then_proxy_borrowed_normal_products() {
-        for expected in [
-            BorrowedNormalAdmission::Accepted,
-            BorrowedNormalAdmission::Rejected,
-            BorrowedNormalAdmission::Corrupt,
-        ] {
-            let mut creations = CreationSequence::new();
-            let proxy_creation = creations.issue().expect("original proxy creation");
-            let worker_creation = creations.issue().expect("original worker attempt");
-            let worker_attempt = WorkerAttempt::issued(worker_creation);
-            let mut assignments = AssignmentSequence::new();
-            let (correlation, assignment) = assignments
-                .assign(&worker_attempt, Box::<str>::from("original assignment"))
-                .expect("original assignment correlation");
-            let original_payload = assignment.payload().as_ptr() as usize;
-            let assignment_target = EstablishedRecipient::issued(Endpoint(41));
-            let assignment_request = AssignWorker::<
-                MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
-                _,
-            >::new(
-                assignment_target.clone(), &correlation, assignment
-            );
-            let mut jobs = AcceptedJobSequence::new();
-            let (job_id, admitted) = jobs.issue().expect("original customer admission");
-            let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
-                CustomerJob {
-                    id: job_id,
-                    admitted,
-                    flow: FlowId::SHARED,
-                    expires_at: None,
-                    payload: 7,
-                    customer: 9,
-                },
-                correlation,
-            );
-            let (proxy_witness, proxy_request) = ProxyOperation::<Owner, _, _>::initial(
-                proxy_creation,
-                WorkerSubmission::immediate(Worker(7)),
-            );
-            let proxy_allocation = Arc::downgrade(&proxy_witness.token);
-            let proxy = EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
-                Installed::new(Endpoint(31)),
-            );
-            let original_proxy_recipient = proxy.recipient();
-
-            let admission = match expected {
-                BorrowedNormalAdmission::Accepted => ControlAdmission::Accept(proxy),
-                BorrowedNormalAdmission::Rejected => {
-                    drop(proxy);
-                    ControlAdmission::Reject
-                }
-                BorrowedNormalAdmission::Corrupt => {
-                    drop(proxy);
-                    ControlAdmission::Corrupt
-                }
-            };
-            let mut host = ProxyControlHost {
-                admissions: VecDeque::from([admission]),
-                observed: Vec::new(),
-                assignment_admissions: VecDeque::from([AssignmentAdmission::Accept]),
-                attempts: Vec::new(),
-            };
-            let mut assignment_progress =
-                Some(InterpretationProgress::Original(assignment_request));
-            AssignWorker::<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>, Box<str>>::settle::<
-                _,
-                (),
-                Here,
-            >(&mut assignment_progress, &mut host)
-            .await;
-            let Some(InterpretationProgress::Completed(Interpretation::Complete(
-                ItemSettlement::Accepted(prior),
-            ))) = assignment_progress
-            else {
-                panic!("actual previous assignment accepted receipt");
-            };
-            let (creation, control, operation) = proxy_request.into_parts();
-            let mut control = Some(control);
-            let lower = host.admit_proxy_custody(
-                creation,
-                &mut control,
-                NativeBoundary::ApplicationConsumption,
-            );
-            // The lower call is over before original private authority transfer.
-            let current: ItemSettlement<
-                ProxyOperation<Owner, Worker, ImmediateStartup>,
-                ProxyInputReceipt<Worker, ImmediateStartup>,
-                ChildInputReason,
-                Never,
-            > = match lower {
-                ItemSettlement::Accepted(proxy) => {
-                    ItemSettlement::Accepted(ProxyInputReceipt::new(creation, proxy, operation))
-                }
-                ItemSettlement::Rejected {
-                    item: control,
-                    reason,
-                } => ItemSettlement::Rejected {
-                    item: ProxyOperation {
-                        creation,
-                        control,
-                        operation,
-                        source: PhantomData,
-                    },
-                    reason,
-                },
-                ItemSettlement::Corrupt {
-                    item: control,
-                    fault,
-                } => ItemSettlement::Corrupt {
-                    item: ProxyOperation {
-                        creation,
-                        control,
-                        operation,
-                        source: PhantomData,
-                    },
-                    fault,
-                },
-                ItemSettlement::Blocked { prerequisite, .. } => match prerequisite {},
-            };
-            let prior_match = assigned.compare_receipt(&prior);
-            drop(prior);
-            let admitted = proxy_witness
-                .admit(SettledItem::Attempted(current))
-                .unwrap_or_else(|_| panic!("whole original current proxy product"));
-            let ProxyControlHost {
-                admissions,
-                observed,
-                assignment_admissions,
-                attempts,
-            } = host;
-            assert!(matches!(prior_match, CorrelationMatch::Exact));
-            match (expected, admitted) {
-                (
-                    BorrowedNormalAdmission::Accepted,
-                    SettledItem::Attempted(ItemSettlement::Accepted(receipt)),
-                ) => {
-                    let (returned_creation, actor, operation) = receipt.into_parts();
-                    let returned_recipient = actor.recipient();
-                    drop((actor, operation));
-                    assert_eq!(returned_creation, proxy_creation);
-                    assert_eq!(returned_recipient, original_proxy_recipient);
-                }
-                (
-                    BorrowedNormalAdmission::Rejected,
-                    SettledItem::Attempted(ItemSettlement::Rejected { item, reason }),
-                ) => {
-                    let (returned_creation, original_control, operation) = item.into_parts();
-                    let ProxyCommand::Start(submission, _) = original_control.command else {
-                        panic!("original proxy input is Start");
-                    };
-                    assert_eq!(returned_creation, proxy_creation);
-                    assert_eq!(submission.worker.0, 7);
-                    assert_eq!(reason, ChildInputReason::ClosedControlLane);
-                    drop((submission, operation));
-                }
-                (
-                    BorrowedNormalAdmission::Corrupt,
-                    SettledItem::Attempted(ItemSettlement::Corrupt { item, fault }),
-                ) => {
-                    let (returned_creation, original_control, operation) = item.into_parts();
-                    let ProxyCommand::Start(submission, _) = original_control.command else {
-                        panic!("original proxy input is Start");
-                    };
-                    assert_eq!(returned_creation, proxy_creation);
-                    assert_eq!(submission.worker.0, 7);
-                    assert_eq!(fault, InterpreterFault::CorruptTraversal);
-                    drop((submission, operation));
-                }
-                _ => panic!(
-                    "complete current proxy product disagrees with actual lower normal admission"
-                ),
-            }
-            assert!(control.is_none());
-            assert_eq!(
-                attempts,
-                [
-                    CapabilityAttempt::Assignment(original_payload),
-                    CapabilityAttempt::Proxy(proxy_creation, 7)
-                ]
-            );
-            assert_eq!(observed, [(proxy_creation.get(), 7)]);
-            assert!(admissions.is_empty());
-            assert!(assignment_admissions.is_empty());
-            drop(assigned);
-            drop(worker_attempt);
-            let discharged = proxy_allocation.strong_count();
-            assert_eq!(discharged, 0);
-        }
-    }
     struct ColdWorker(Rc<Vec<u64>>);
 
     impl Protocol for ColdWorker {
@@ -3056,14 +1939,14 @@ mod tests {
     }
 
     struct ColdControlRejection;
-    impl ProxyControlAdmission<ColdWorker, ImmediateStartup> for ColdControlRejection {
+    impl ProxyControlAdmission<ColdWorker> for ColdControlRejection {
         fn admit_proxy_control(
             &mut self,
             _: CreationId,
-            control: ProxyControl<ColdWorker, ImmediateStartup>,
+            control: ProxyControl<ColdWorker>,
         ) -> ItemSettlement<
-            ProxyControl<ColdWorker, ImmediateStartup>,
-            EstablishedActor<StableProxy<ColdWorker, ImmediateStartup>>,
+            ProxyControl<ColdWorker>,
+            EstablishedActor<StableProxy<ColdWorker>>,
             ChildInputReason,
             Never,
         > {
@@ -3080,10 +1963,8 @@ mod tests {
         let creation = creations.issue().expect("cold original creation is issued");
         let state = Rc::new(vec![31, 37]);
         let original = Rc::as_ptr(&state);
-        let (witness, operation) = ProxyOperation::<Owner, _, _>::initial(
-            creation,
-            WorkerSubmission::immediate(ColdWorker(state)),
-        );
+        let (witness, operation) =
+            ProxyOperation::<Owner, _>::initial(creation, WorkerSubmission::new(ColdWorker(state)));
         let mut progress = Some(InterpretationProgress::Original(operation));
         ProxyOperation::settle(&mut progress, &mut ColdControlRejection);
         let Some(InterpretationProgress::Completed(Interpretation::Complete(
@@ -3129,9 +2010,9 @@ mod tests {
         }
     }
 
-    type ActivatedMailProxy = StableProxy<MailWorker, OwnedStartup>;
-    type MailOwnerControl = ProxyControl<MailWorker, OwnedStartup>;
-    type MailProxyEvent = ProxyEvent<MailWorker, OwnedStartup>;
+    type ActivatedMailProxy = StableProxy<MailWorker>;
+    type MailOwnerControl = ProxyControl<MailWorker>;
+    type MailProxyEvent = ProxyEvent<MailWorker>;
     type MailWithOuterNotice = EventLayer<Box<str>, EventLayer<u64, MailProxyEvent>>;
     type MailWithInnerNotice = EventLayer<u64, EventLayer<Box<str>, MailProxyEvent>>;
 
@@ -3141,9 +2022,7 @@ mod tests {
     {
         let message = Box::<str>::from("original worker");
         let message_allocation = message.as_ptr();
-        let startup = Box::<str>::from("original startup");
-        let activation_allocation = startup.as_ptr();
-        let input = ProxyControl::start_with(MailWorker { message }, OwnedStartup(startup));
+        let input = ProxyControl::start(MailWorker { message });
         let event = Event::child_input(input);
         let Ok(returned) = Event::recover_child_input(event) else {
             panic!("the parent input must return through its exact port");
@@ -3153,12 +2032,10 @@ mod tests {
         };
         assert_eq!(submission.worker.message.as_ptr(), message_allocation);
         assert_eq!(&*submission.worker.message, "original worker");
-        assert_eq!(submission.startup.0.as_ptr(), activation_allocation);
-        assert_eq!(&*submission.startup.0, "original startup");
     }
 
     #[test]
-    fn private_parent_input_recovery_preserves_worker_and_startup() {
+    fn private_parent_input_recovery_preserves_worker() {
         parent_input_round_trip::<MailProxyEvent>();
         parent_input_round_trip::<MailWithOuterNotice>();
         parent_input_round_trip::<MailWithInnerNotice>();

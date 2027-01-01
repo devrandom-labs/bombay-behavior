@@ -11,7 +11,6 @@ use crate::{
     ChildStopped, ProxyInputResult, ProxyOperation, ProxyOutcome, StableProxy, WorkerAttempt,
 };
 
-use super::super::StartupPlan;
 use super::super::protocol::{MemberStatus, UnavailablePhase};
 use super::super::proxy::{
     ProxyBirthResolution, ProxyCreationSettlement, ProxyStoppingMember, RetiredProxyMember,
@@ -19,73 +18,66 @@ use super::super::proxy::{
 use super::super::recovery::{ReplacementResponse, WorkerReplacement};
 use super::super::role::{MemberRole, RosterPosition};
 
-pub(in super::super) enum FixedShutdownMember<Role, Worker, Plan>
+pub(in super::super) enum FixedShutdownMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     AwaitingProxyBirth {
         role: MemberRole<Role>,
         creation: CreationId,
-        ownership: FixedProxyOwnership<Worker, Plan>,
+        ownership: FixedProxyOwnership<Worker>,
         exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
     Proxy {
-        proxy: ControlFlow<
-            RetiredProxyMember<Role, Worker, Plan>,
-            ProxyStoppingMember<Role, Worker, Plan>,
-        >,
-        ownership: FixedProxyOwnership<Worker, Plan>,
+        proxy: ControlFlow<RetiredProxyMember<Role, Worker>, ProxyStoppingMember<Role, Worker>>,
+        ownership: FixedProxyOwnership<Worker>,
     },
     #[expect(dead_code, reason = "retained until supervisor retirement")]
     AbsentProxy {
         role: MemberRole<Role>,
-        ownership: FixedProxyOwnership<Worker, Plan>,
-        settlement: Option<ProxyCreationSettlement<Worker, Plan>>,
+        ownership: FixedProxyOwnership<Worker>,
+        settlement: Option<ProxyCreationSettlement<Worker>>,
         exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
 }
 
-pub(in super::super) enum FixedProxyOwnership<Worker, Plan>
+pub(in super::super) enum FixedProxyOwnership<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Ready {
         worker: WorkerAttempt,
-        readiness: Plan::Ready,
-        prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
     },
     #[expect(dead_code, reason = "retained until supervisor retirement")]
     WorkerStopped {
         worker: WorkerAttempt,
-        readiness: Plan::Ready,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-        prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
     },
     #[expect(dead_code, reason = "retained until supervisor retirement")]
     InitialInputCancelled {
         witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
     },
     Initial {
-        pending: PendingProxyInput<Worker, Plan>,
-        prepared: Option<crate::WorkerSubmission<Worker, Plan>>,
+        pending: PendingProxyInput<Worker>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
     },
-    Replacement(WorkerReplacement<Worker, Plan>),
+    Replacement(WorkerReplacement<Worker>),
+    Prepared(crate::WorkerSubmission<Worker>),
     Unavailable,
 }
 
-impl<Role, Worker, Plan> FixedShutdownMember<Role, Worker, Plan>
+impl<Role, Worker> FixedShutdownMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn append_status(
         &self,
@@ -212,8 +204,8 @@ where
     /// retires here and receives no shutdown request.
     pub(in super::super) fn settle_birth(
         self,
-        birth: ProxyBirthResolution<Worker, Plan>,
-    ) -> (Self, Option<ProxyOperation<behavior::Here, Worker, Plan>>) {
+        birth: ProxyBirthResolution<Worker>,
+    ) -> (Self, Option<ProxyOperation<behavior::Here, Worker>>) {
         let Self::AwaitingProxyBirth {
             role,
             creation,
@@ -273,8 +265,8 @@ where
 
     pub(in super::super) fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+        settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker>)> {
         match self {
             Self::Proxy { proxy, ownership } => {
                 let (proxy, settlement) = match proxy {
@@ -313,8 +305,8 @@ where
 
     pub(in super::super) fn accept_outcome(
         self,
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
-    ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker, Plan>>)> {
+        report: ChildReport<ProxyOutcome<Worker>>,
+    ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker>>)> {
         match self {
             Self::Proxy { proxy, ownership } => {
                 match ownership.accept_outcome(report.report, report.at) {
@@ -393,17 +385,16 @@ where
     }
 }
 
-impl<Worker, Plan> FixedProxyOwnership<Worker, Plan>
+impl<Worker> FixedProxyOwnership<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn accept_input(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+        settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker>)> {
         match self {
             Self::Initial {
                 mut pending,
@@ -426,9 +417,9 @@ where
 
     pub(in super::super) fn accept_outcome(
         self,
-        outcome: ProxyOutcome<Worker, Plan>,
+        outcome: ProxyOutcome<Worker>,
         at: Instant,
-    ) -> Result<Self, (Self, ProxyOutcome<Worker, Plan>)> {
+    ) -> Result<Self, (Self, ProxyOutcome<Worker>)> {
         match (self, outcome) {
             (
                 Self::Initial {
@@ -463,18 +454,13 @@ where
                 }
             }
             (
-                Self::Ready {
-                    worker,
-                    readiness,
-                    prepared,
-                },
+                Self::Ready { worker, prepared },
                 ProxyOutcome::WorkerStopped {
                     worker: reported,
                     stopped,
                 },
             ) if reported == worker => Ok(Self::WorkerStopped {
                 worker,
-                readiness,
                 stopped: Some(stopped),
                 prepared,
             }),

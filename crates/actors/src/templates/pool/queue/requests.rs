@@ -6,7 +6,6 @@
 pub struct FifoRequests<
     WorkerObservations,
     WorkerInitializations,
-    WorkerStartups,
     CustomerOutcomes,
     CancelReplies,
     WorkerAssignments,
@@ -18,7 +17,6 @@ pub struct FifoRequests<
 > {
     pub worker_observations: WorkerObservations,
     pub worker_initializations: WorkerInitializations,
-    pub worker_startups: WorkerStartups,
     pub customer_outcomes: CustomerOutcomes,
     pub cancel_replies: CancelReplies,
     pub worker_assignments: WorkerAssignments,

@@ -12,7 +12,7 @@ use behavior_actors::supervisor::directory::{
     self, DynamicCommand, DynamicLifecycle, EntryCapacity, QueryReply, ReplaceRejection,
     UnexpectedExit, WorkerChangeReceipt, WorkerChangeRejection,
 };
-use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, Deadline, OwnedTimerElapsed, ReceiveTimeout};
 use std::time::{Duration, Instant};
 
@@ -63,14 +63,13 @@ impl Document {
     }
 }
 
-type Lifecycle =
-    MessageProtocol<DocumentAddress, DynamicLifecycle<Box<str>, Document, ImmediateStartup>>;
+type Lifecycle = MessageProtocol<DocumentAddress, DynamicLifecycle<Box<str>, Document>>;
 type Queries = MessageProtocol<DocumentAddress, QueryReply<Box<str>, Document>>;
 type Replacements = MessageProtocol<
     DocumentAddress,
     Result<
         WorkerChangeReceipt<Box<str>>,
-        WorkerChangeRejection<Box<str>, Document, ImmediateStartup, ReplaceRejection>,
+        WorkerChangeRejection<Box<str>, Document, ReplaceRejection>,
     >,
 >;
 
@@ -147,7 +146,7 @@ fn exact_replacement_refusal_returns_the_original_submission_and_key() {
             DocumentAddress(37),
             DynamicCommand::Replace {
                 key,
-                submission: WorkerSubmission::immediate(Document { original: document }),
+                submission: WorkerSubmission::new(Document { original: document }),
                 reply_to: recipient.clone(),
             },
         )
@@ -169,7 +168,7 @@ fn exact_replacement_refusal_returns_the_original_submission_and_key() {
     assert_eq!(reason, ReplaceRejection::Unknown);
     assert_eq!(&*key, "ledger");
     assert_eq!(key.as_ptr(), original_key);
-    let expected = WorkerSubmission::immediate(Document {
+    let expected = WorkerSubmission::new(Document {
         original: Box::new([23, 29]),
     });
     assert_eq!(submission, expected);

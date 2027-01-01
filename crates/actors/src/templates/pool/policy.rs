@@ -2,8 +2,6 @@
 
 use std::mem;
 
-use behavior::Never;
-
 use super::super::worker::StopKind;
 use crate::worker::{RestartLimit, RestartRelease};
 
@@ -20,7 +18,15 @@ impl BacklogCapacity {
         Self { maximum }
     }
 
-    pub(in crate::templates) const fn maximum(self) -> usize {
+    /// Return the configured waiting-job limit.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.maximum
+    }
+
+    /// Return the configured waiting-job limit.
+    #[must_use]
+    pub const fn maximum(self) -> usize {
         self.maximum
     }
 }
@@ -196,10 +202,8 @@ impl<Source> PoolRecovery<Source> {
             failure,
         }
     }
-}
 
-impl PoolRecovery<Never> {
-    /// Retire stopped workers without a source placeholder.
+    /// Retire stopped workers without requiring a worker source.
     #[must_use]
     pub const fn temporary(failure: PoolFailureReaction) -> Self {
         Self::Temporary { failure }
@@ -345,5 +349,56 @@ impl<Source> WorkerRecoverySource<Source> {
             Self::Available(source) => Some(source),
             Self::AwaitingReturn => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BacklogCapacity, PoolFailureReaction, PoolRecovery, PoolRecoveryState, RecoveryPolicy,
+        WorkerRecoveryDecision,
+    };
+    use crate::templates::worker::StopKind;
+    use crate::worker::{RestartLimit, RestartRelease};
+
+    #[test]
+    fn backlog_capacity_and_generic_temporary_recovery_preserve_values() {
+        let zero = BacklogCapacity::new(0);
+        assert_eq!(zero.get(), 0);
+        assert_eq!(zero.maximum(), 0);
+
+        let twelve = BacklogCapacity::new(12);
+        assert_eq!(twelve.get(), 12);
+        assert_eq!(twelve.maximum(), 12);
+
+        let retire = PoolRecovery::<u32>::temporary(PoolFailureReaction::RetireRole);
+        assert_eq!(
+            retire,
+            PoolRecovery::Temporary {
+                failure: PoolFailureReaction::RetireRole,
+            }
+        );
+
+        let stop = PoolRecovery::<&str>::temporary(PoolFailureReaction::StopPool);
+        assert_eq!(
+            stop,
+            PoolRecovery::Temporary {
+                failure: PoolFailureReaction::StopPool,
+            }
+        );
+
+        let mut permanent = PoolRecoveryState::from(PoolRecovery::permanent(
+            99_u32,
+            RecoveryPolicy {
+                limit: RestartLimit::DEFAULT,
+                delay: RestartRelease::default(),
+                failure: PoolFailureReaction::RetireRole,
+            },
+        ));
+        assert_eq!(permanent.claim_waiting_source(), Some(99));
+        assert_eq!(permanent.claim_waiting_source(), None);
+        assert_eq!(permanent.restore_source(99), Ok(()));
+        let claimed = permanent.decide(StopKind::Normal);
+        assert!(matches!(claimed, WorkerRecoveryDecision::PrepareWorker(99)));
     }
 }

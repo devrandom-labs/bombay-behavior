@@ -8,7 +8,6 @@ use behavior::{
 use crate::templates::roster::RoleName;
 use crate::{StableProxy, WorkerAttempt, WorkerSubmission};
 
-use super::StartupPlan;
 use super::protocol::{MemberStatus, UnavailablePhase};
 use super::proxy::{ProxyCustody, ProxyStartingMember, ProxyStoppingMember, RetiredProxyMember};
 use super::recovery::{EmptyMember, RecoveryRosterOwner, StoppedMember, UnrecoveredMember};
@@ -45,14 +44,13 @@ where
     Service: Protocol,
     Service::Addr: EndpointAddress,
 {
-    pub(super) fn from_live_proxies<'a, Worker, Plan>(
-        proxies: impl IntoIterator<Item = LiveProxy<'a, Role, Worker, Plan>>,
+    pub(super) fn from_live_proxies<'a, Worker>(
+        proxies: impl IntoIterator<Item = LiveProxy<'a, Role, Worker>>,
     ) -> Self
     where
         Role: 'a,
         Worker: Behavior<Protocol = Service> + 'a,
-        Plan: StartupPlan + 'a,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Service>,
+        StableProxy<Worker>: Behavior<Protocol = Service>,
     {
         let mut proxies: Vec<_> = proxies.into_iter().collect();
         proxies.sort_by_key(|(role, _)| role.position());
@@ -98,78 +96,72 @@ where
     }
 }
 
-pub(super) type LiveProxy<'a, Role, Worker, Plan> = (
+pub(super) type LiveProxy<'a, Role, Worker> = (
     &'a MemberRole<Role>,
-    &'a EstablishedActor<StableProxy<Worker, Plan>>,
+    &'a EstablishedActor<StableProxy<Worker>>,
 );
 
-pub(super) struct OnlineMember<Role, Worker, Plan>
+pub(super) struct OnlineMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) role: MemberRole<Role>,
     pub(super) creation: CreationId,
-    pub(super) proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+    pub(super) proxy: EstablishedActor<StableProxy<Worker>>,
     pub(super) worker: WorkerAttempt,
-    pub(super) readiness: Plan::Ready,
 }
 
-impl<Role, Worker, Plan> OnlineMember<Role, Worker, Plan>
+impl<Role, Worker> OnlineMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn into_custody(
         self,
-        prepared: Option<WorkerSubmission<Worker, Plan>>,
-    ) -> ProxyCustody<Role, Worker, Plan> {
+        prepared: Option<WorkerSubmission<Worker>>,
+    ) -> ProxyCustody<Role, Worker> {
         ProxyCustody {
             role: self.role,
             creation: self.creation,
             proxy: self.proxy,
             ownership: FixedProxyOwnership::Ready {
                 worker: self.worker,
-                readiness: self.readiness,
                 prepared,
             },
         }
     }
 }
 
-pub(super) enum RosterOwner<Role, Worker, Plan>
+pub(super) enum RosterOwner<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    Starting(ProxyStartingMember<Role, Worker, Plan>),
-    Stopping(ProxyStoppingMember<Role, Worker, Plan>),
-    Online(OnlineMember<Role, Worker, Plan>),
-    Empty(EmptyMember<Role, Worker, Plan>),
+    Starting(ProxyStartingMember<Role, Worker>),
+    Stopping(ProxyStoppingMember<Role, Worker>),
+    Online(OnlineMember<Role, Worker>),
+    Empty(EmptyMember<Role, Worker>),
     /// The worker stopped, and its recovery waits for the worker source or for a
     /// peer that is already being replaced.
-    AwaitingRecovery(StoppedMember<Role, Worker, Plan>),
-    Recovery(RecoveryRosterOwner<Role, Worker, Plan>),
-    Unrecovered(UnrecoveredMember<Role, Worker, Plan>),
+    AwaitingRecovery(StoppedMember<Role, Worker>),
+    Recovery(RecoveryRosterOwner<Role, Worker>),
+    Unrecovered(UnrecoveredMember<Role, Worker>),
     /// The proxy is gone; `ownership` still settles the input it left behind.
     Retired {
-        proxy: RetiredProxyMember<Role, Worker, Plan>,
-        ownership: FixedProxyOwnership<Worker, Plan>,
+        proxy: RetiredProxyMember<Role, Worker>,
+        ownership: FixedProxyOwnership<Worker>,
     },
 }
 
-impl<Role, Worker, Plan> RosterOwner<Role, Worker, Plan>
+impl<Role, Worker> RosterOwner<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn append_status(
         &self,
@@ -245,7 +237,7 @@ where
         }
     }
 
-    pub(super) fn live_proxies(&self) -> Vec<LiveProxy<'_, Role, Worker, Plan>> {
+    pub(super) fn live_proxies(&self) -> Vec<LiveProxy<'_, Role, Worker>> {
         match self {
             Self::Starting(member) => member.live_proxy().into_iter().collect(),
             Self::Online(member) => vec![(&member.role, &member.proxy)],
@@ -283,7 +275,7 @@ where
     }
 
     /// Take the live proxy of an independent member, or return the owner.
-    pub(super) fn into_custody(self) -> Result<ProxyCustody<Role, Worker, Plan>, Self> {
+    pub(super) fn into_custody(self) -> Result<ProxyCustody<Role, Worker>, Self> {
         match self {
             Self::Starting(ProxyStartingMember::WaitingForAuthorization {
                 role,
@@ -301,14 +293,12 @@ where
                 creation,
                 proxy,
                 pending,
+                prepared,
             }) => Ok(ProxyCustody {
                 role,
                 creation,
                 proxy,
-                ownership: FixedProxyOwnership::Initial {
-                    pending,
-                    prepared: None,
-                },
+                ownership: FixedProxyOwnership::Initial { pending, prepared },
             }),
             Self::Starting(ProxyStartingMember::DormantProxy {
                 role,
@@ -319,6 +309,20 @@ where
                 creation,
                 proxy,
                 ownership: FixedProxyOwnership::Unavailable,
+            }),
+            Self::Starting(ProxyStartingMember::InitialInputRejected {
+                role,
+                creation,
+                proxy,
+                prepared,
+            }) => Ok(ProxyCustody {
+                role,
+                creation,
+                proxy,
+                ownership: match prepared {
+                    Some(submission) => FixedProxyOwnership::Prepared(submission),
+                    None => FixedProxyOwnership::Unavailable,
+                },
             }),
             Self::Online(member) => Ok(member.into_custody(None)),
             Self::Empty(member) => Ok(member.into_custody(None)),
@@ -335,12 +339,12 @@ where
         }
     }
 
-    pub(super) const fn starting(member: ProxyStartingMember<Role, Worker, Plan>) -> Self {
+    pub(super) const fn starting(member: ProxyStartingMember<Role, Worker>) -> Self {
         Self::Starting(member)
     }
 
     /// A member whose requested proxy shutdown left no input to settle.
-    pub(super) const fn retired(proxy: RetiredProxyMember<Role, Worker, Plan>) -> Self {
+    pub(super) const fn retired(proxy: RetiredProxyMember<Role, Worker>) -> Self {
         Self::Retired {
             proxy,
             ownership: FixedProxyOwnership::Unavailable,

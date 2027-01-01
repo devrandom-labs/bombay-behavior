@@ -46,8 +46,9 @@ use behavior_actors::pool::{
     SubmissionId, ZeroDwell,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
-    StartupPlan, WorkerInitializationOutcome, WorkerPreparation, WorkerSource, WorkerSubmission,
+    OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationFailure, WorkerInitializationOutcome, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 use behavior_actors::{
     Activate, Active, Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle,
@@ -1684,8 +1685,8 @@ impl<Job: Send + 'static, Res: Send + 'static> Behavior for SimWorker<Job, Res> 
 
 struct SimWorkerSource;
 
-impl<Role, Job: Send + 'static, Res: Send + 'static>
-    WorkerSource<Role, SimWorker<Job, Res>, ImmediateStartup> for SimWorkerSource
+impl<Role, Job: Send + 'static, Res: Send + 'static> WorkerSource<Role, SimWorker<Job, Res>>
+    for SimWorkerSource
 {
     type WorkerRejection = Never;
     type SourceRejection = Never;
@@ -1743,7 +1744,6 @@ where
         KeyedPool<
             usize,
             SimWorker<Job, Res>,
-            ImmediateStartup,
             SimWorkerSource,
             fn(&Key) -> usize,
             std::convert::Infallible,
@@ -1771,8 +1771,7 @@ where
     /// Collected worker shutdown request IDs emitted during orderly shutdown
     pending_shutdowns: Vec<ShutdownId>,
     /// Deferred worker preparations when `defer_preparations` is active
-    held_preparations:
-        VecDeque<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>>,
+    held_preparations: VecDeque<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>>>,
     /// Whether worker preparations should pause before completing
     defer_preparations: bool,
     /// When set, reject the next schedule whose TimerId != dwell timer (or any timer)
@@ -1813,7 +1812,7 @@ where
         };
         let lifecycle_dest = logical_recipient::<PoolLifecycle<usize>>(900);
         let pool_def = keyed_new(
-            |_role: &usize| WorkerSubmission::immediate(SimWorker::<Job, Res>::new()),
+            |_role: &usize| WorkerSubmission::new(SimWorker::<Job, Res>::new()),
             roles,
             selector,
             config,
@@ -1852,7 +1851,6 @@ where
             <KeyedPool<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 SimWorkerSource,
                 fn(&Key) -> usize,
                 std::convert::Infallible,
@@ -1869,14 +1867,11 @@ where
             KeyedEvent<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 Key,
                 Job,
                 Res,
-                ActionItemResult<
-                    PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
-                >,
-                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
+                ActionItemResult<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>>>,
+                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>>,
             >,
         > = VecDeque::new();
 
@@ -1896,7 +1891,6 @@ where
             <KeyedPool<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 SimWorkerSource,
                 fn(&Key) -> usize,
                 std::convert::Infallible,
@@ -1912,14 +1906,11 @@ where
             KeyedEvent<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 Key,
                 Job,
                 Res,
-                ActionItemResult<
-                    PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
-                >,
-                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
+                ActionItemResult<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>>>,
+                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>>,
             >,
         >,
     ) {
@@ -1958,17 +1949,8 @@ where
 
         // 2. Worker initializations
         for init_req in actions.sends.worker_initializations.into_requests() {
-            let report = init_req.resolve(WorkerInitializationOutcome::ReadyForStartup);
+            let report = init_req.resolve(WorkerInitializationOutcome::Ready);
             queue.push_back(KeyedEvent::WorkerInitialization(report));
-        }
-
-        // 3. Worker startups
-        for start_req in actions.sends.worker_startups.into_requests() {
-            let started = start_req.started();
-            let (_permit, _plan, grant) = start_req.into_parts();
-            let ready = grant.resolve(Ok(()), self.now);
-            queue.push_back(KeyedEvent::WorkerStartupReported(started));
-            queue.push_back(KeyedEvent::WorkerStartupReported(ready));
         }
 
         // 4. Customer outcomes
@@ -2015,11 +1997,10 @@ where
                 queue.push_back(KeyedEvent::WorkerPreparationStarted(
                     SettledItem::Attempted(ItemSettlement::Accepted(started)),
                 ));
-                let finished = match starting.accept(WorkerSubmission::immediate(SimWorker::new()))
-                {
+                let finished = match starting.accept(WorkerSubmission::new(SimWorker::new())) {
                     std::ops::ControlFlow::Break(done) => done,
                     std::ops::ControlFlow::Continue(mut pending) => loop {
-                        match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+                        match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                             std::ops::ControlFlow::Break(done) => break done,
                             std::ops::ControlFlow::Continue(next) => pending = next,
                         }
@@ -2264,16 +2245,8 @@ macro_rules! fifo_process {
                 }
 
                 for init_req in actions.sends.worker_initializations.into_requests() {
-                    let report = init_req.resolve(WorkerInitializationOutcome::ReadyForStartup);
+                    let report = init_req.resolve(WorkerInitializationOutcome::Ready);
                     queue.push_back(FifoEvent::WorkerInitialization(report));
-                }
-
-                for start_req in actions.sends.worker_startups.into_requests() {
-                    let started = start_req.started();
-                    let (_permit, _plan, grant) = start_req.into_parts();
-                    let ready = grant.resolve(Ok(()), $state.now);
-                    queue.push_back(FifoEvent::WorkerStartupReported(started));
-                    queue.push_back(FifoEvent::WorkerStartupReported(ready));
                 }
 
                 for delivery in actions.sends.customer_outcomes {
@@ -2303,12 +2276,10 @@ macro_rules! fifo_process {
                     queue.push_back(FifoEvent::WorkerPreparationStarted(SettledItem::Attempted(
                         ItemSettlement::Accepted(started),
                     )));
-                    let finished = match starting
-                        .accept(WorkerSubmission::immediate(SimWorker::new()))
-                    {
+                    let finished = match starting.accept(WorkerSubmission::new(SimWorker::new())) {
                         std::ops::ControlFlow::Break(done) => done,
                         std::ops::ControlFlow::Continue(mut pending) => loop {
-                            match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+                            match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                                 std::ops::ControlFlow::Break(done) => break done,
                                 std::ops::ControlFlow::Continue(next) => pending = next,
                             }
@@ -2369,7 +2340,7 @@ macro_rules! fifo_start {
         };
         let lifecycle_dest = logical_recipient::<PoolLifecycle<usize>>(901);
         let pool_def = fifo_new(
-            |_role: &usize| WorkerSubmission::immediate(SimWorker::<$job, $res>::new()),
+            |_role: &usize| WorkerSubmission::new(SimWorker::<$job, $res>::new()),
             roles,
             config,
         )
@@ -7604,10 +7575,10 @@ fn pool_dwell_clock_schedule_routing_lifecycle_eq_and_backward_clock() {
             ))
             .unwrap();
         assert_eq!(prep_started.become_, Step::Continue);
-        let finished = match starting.accept(WorkerSubmission::immediate(SimWorker::new())) {
+        let finished = match starting.accept(WorkerSubmission::new(SimWorker::new())) {
             std::ops::ControlFlow::Break(done) => done,
             std::ops::ControlFlow::Continue(mut pending) => loop {
-                match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+                match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                     std::ops::ControlFlow::Break(done) => break done,
                     std::ops::ControlFlow::Continue(next) => pending = next,
                 }
@@ -7696,10 +7667,10 @@ fn pool_recovery_source_restore_and_waiting_claim_multi_crash() {
         ))
         .unwrap();
     keyed.process_actions(a_start);
-    let finished0 = match starting0.accept(WorkerSubmission::immediate(SimWorker::new())) {
+    let finished0 = match starting0.accept(WorkerSubmission::new(SimWorker::new())) {
         std::ops::ControlFlow::Break(done) => done,
         std::ops::ControlFlow::Continue(mut pending) => loop {
-            match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+            match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                 std::ops::ControlFlow::Break(done) => break done,
                 std::ops::ControlFlow::Continue(next) => pending = next,
             }
@@ -8195,27 +8166,16 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
         }
     ));
 
-    // --- Part E: Operating-state worker startup failure & worker_shutdown_position (roles 0, 1, 2!) ---
+    // --- Part E: Operating-state worker initialization failure & worker_shutdown_position (roles 0, 1, 2!) ---
     // Kills ALL 4 `KeyedOperating::worker_shutdown_position` mutants (`None`, `Some(0)`, `Some(1)`, `!=`)
     // AND `KeyedOperating::worker_id_position` (`==` -> `!=`)!
-    struct SimFallibleStartup;
-    impl StartupPlan for SimFallibleStartup {
-        type Ready = ();
-        type Rejection = &'static str;
-        fn start(
-            self,
-        ) -> impl std::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send
-        {
-            std::future::ready(Ok(()))
-        }
-    }
     struct SimFallibleSource;
-    impl WorkerSource<usize, SimWorker<u64, u64>, SimFallibleStartup> for SimFallibleSource {
+    impl WorkerSource<usize, SimWorker<u64, u64>> for SimFallibleSource {
         type WorkerRejection = Never;
         type SourceRejection = Never;
     }
 
-    // Helper closure running a 3-role fallible-startup pool where `fail_roles` fail startup
+    // Scenario closure running a 3-role fallible-initialization pool where `fail_roles` fail initialization
     // while the other roles succeed, verifying exact per-role WorkerShutdownSettled & RoleRetired!
     let run_fallible_startup = |fail_roles: &[usize], reverse_settle: bool| {
         let roles = OrderedRoles::consecutive(NonZeroUsize::new(3).unwrap());
@@ -8233,9 +8193,7 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
         };
         let lc_dest = logical_recipient::<PoolLifecycle<usize>>(915);
         let init = keyed_new(
-            |_role: &usize| {
-                WorkerSubmission::with_startup(SimWorker::<u64, u64>::new(), SimFallibleStartup)
-            },
+            |_role: &usize| WorkerSubmission::new(SimWorker::<u64, u64>::new()),
             roles,
             select_mod_3 as fn(&u16) -> usize,
             cfg,
@@ -8278,31 +8236,25 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
             CreationSettlement::Settled(settled.into_iter().collect::<Creations<_>>()),
         )));
 
-        let mut start_idx = 0usize;
+        let mut init_idx = 0usize;
         while let Some(ev) = q.pop_front() {
             let act = pool.transition(ev).unwrap();
             assert_eq!(
                 act.become_,
                 Step::Continue,
-                "operating pool must not terminate on startup failure!"
+                "operating pool must not terminate on initialization failure!"
             );
             for init_req in act.sends.worker_initializations.into_requests() {
-                q.push_back(KeyedEvent::WorkerInitialization(
-                    init_req.resolve(WorkerInitializationOutcome::ReadyForStartup),
-                ));
-            }
-            for start_req in act.sends.worker_startups.into_requests() {
-                let role = start_idx;
-                start_idx += 1;
-                let started = start_req.started();
-                let (_permit, _plan, grant) = start_req.into_parts();
-                let result = if fail_roles.contains(&role) {
-                    Err("startup-rejected")
+                let role = init_idx;
+                init_idx += 1;
+                let outcome = if fail_roles.contains(&role) {
+                    WorkerInitializationOutcome::EffectsRejected(
+                        WorkerInitializationFailure::EffectsRejected,
+                    )
                 } else {
-                    Ok(())
+                    WorkerInitializationOutcome::Ready
                 };
-                q.push_back(KeyedEvent::WorkerStartupReported(started));
-                q.push_back(KeyedEvent::WorkerStartupReported(grant.resolve(result, t0)));
+                q.push_back(KeyedEvent::WorkerInitialization(init_req.resolve(outcome)));
             }
             for shut in act.sends.worker_shutdowns {
                 pending_shutdowns.push((pending_shutdowns.len(), shut.id));

@@ -4,7 +4,7 @@ error[E0277]: the trait bound `Vec<Delivery<Audits>>: SendInput<ReportToParent<C
 37 |       let _pool = router::new(
    |  _________________^
 38 | |         |_: &Role| {
-39 | |             WorkerSubmission::immediate(Clerk {
+39 | |             WorkerSubmission::new(Clerk {
 40 | |                 audits: Recipient::global(RuntimeAddr(17)),
 ...  |
 54 | |         },

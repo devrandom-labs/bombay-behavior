@@ -1,4 +1,4 @@
-use behavior::{Recipient, initialize};
+use behavior::{Never, Recipient, initialize};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::{
@@ -23,14 +23,14 @@ enum Role {
 fn fifo_accepts_named_completion_with_business_sends_without_structural_types() {
     let mut pool = queue::new(
         |_: &Role| {
-            WorkerSubmission::immediate(Clerk {
+            WorkerSubmission::new(Clerk {
                 audits: Recipient::global(RuntimeAddr(17)),
             })
         },
         OrderedRoles::new(Role::Clerk, []).expect("one clerk"),
         queue::Config {
             startup: StartupLimit::new(1).expect("one clerk startup"),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -50,7 +50,7 @@ fn fifo_accepts_named_completion_with_business_sends_without_structural_types() 
 fn keyed_accepts_the_same_worker_and_infers_its_completion_result() {
     let mut pool = router::new(
         |_: &Role| {
-            WorkerSubmission::immediate(Clerk {
+            WorkerSubmission::new(Clerk {
                 audits: Recipient::global(RuntimeAddr(17)),
             })
         },
@@ -58,7 +58,7 @@ fn keyed_accepts_the_same_worker_and_infers_its_completion_result() {
         |_: &u64| Role::Clerk,
         router::Config {
             startup: StartupLimit::new(1).expect("one clerk startup"),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
             dwell: None,
             interruption: RetryOnInterruption,

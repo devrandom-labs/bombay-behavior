@@ -6,7 +6,6 @@
 pub struct ProxyEffects<
     WorkerObservations,
     WorkerInitializations,
-    WorkerStartups,
     WorkerShutdowns,
     WorkerDeliveries,
     OwnerOutcomes,
@@ -14,7 +13,6 @@ pub struct ProxyEffects<
 > {
     pub worker_observations: WorkerObservations,
     pub worker_initializations: WorkerInitializations,
-    pub worker_startups: WorkerStartups,
     pub worker_shutdowns: WorkerShutdowns,
     pub worker_deliveries: WorkerDeliveries,
     pub owner_outcomes: OwnerOutcomes,

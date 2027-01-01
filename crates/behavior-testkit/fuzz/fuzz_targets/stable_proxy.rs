@@ -3,14 +3,10 @@
 #[path = "installed_control.rs"]
 pub(super) mod installed_control;
 
-use core::future::Future;
-use core::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use behavior_actors::proxy::{ProxyControl, ProxyOutcome, ProxyPhase, StableProxy};
-use behavior_actors::worker::{
-    ImmediateStartup, StartWorker, WorkerInitializationOutcome, WorkerStartup,
-};
+use behavior_actors::worker::WorkerInitializationOutcome;
 use behavior_actors::{Activate as _, Active, ChildStopped, StopOnShutdown};
 use behavior_core::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome, CreateChild,
@@ -46,7 +42,7 @@ impl EndpointAddress for RuntimeAddress {
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
-        installed.endpoint().clone()
+        *installed.endpoint()
     }
 
     fn address<P>(_: &WorkerEndpoint) -> Self
@@ -103,24 +99,13 @@ fn created_worker(
     ))
 }
 
-fn completed_activation(
-    startup: StartWorker<Worker, ImmediateStartup>,
-) -> WorkerStartup<Worker, ImmediateStartup> {
-    let mut future = core::pin::pin!(startup.start(Instant::now));
-    let mut context = Context::from_waker(Waker::noop());
-    match future.as_mut().poll(&mut context) {
-        Poll::Ready(result) => result,
-        Poll::Pending => panic!("immediate startup must not remain pending"),
-    }
-}
-
 pub(crate) fn drive_ready_proxy(
-    proxy: StableProxy<Worker, ImmediateStartup>,
-    control: ProxyControl<Worker, ImmediateStartup>,
+    proxy: StableProxy<Worker>,
+    control: ProxyControl<Worker>,
 ) -> (
-    Active<StableProxy<Worker, ImmediateStartup>>,
+    Active<StableProxy<Worker>>,
     CreationId,
-    ProxyOutcome<Worker, ImmediateStartup>,
+    ProxyOutcome<Worker>,
 ) {
     let initialized = proxy.initialize().expect("proxy initialization is pure");
     let mut proxy = initialized.behavior;
@@ -129,9 +114,9 @@ pub(crate) fn drive_ready_proxy(
 }
 
 pub(crate) fn start_ready_worker(
-    proxy: &mut Active<StableProxy<Worker, ImmediateStartup>>,
-    control: ProxyControl<Worker, ImmediateStartup>,
-) -> (CreationId, ProxyOutcome<Worker, ImmediateStartup>) {
+    proxy: &mut Active<StableProxy<Worker>>,
+    control: ProxyControl<Worker>,
+) -> (CreationId, ProxyOutcome<Worker>) {
     let starting = proxy.on(control).expect("worker start emits one creation");
     let creation = starting
         .creates
@@ -148,20 +133,9 @@ pub(crate) fn start_ready_worker(
         .into_requests()
         .pop()
         .expect("one worker initialization is requested");
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("worker initialization authorizes startup");
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("one worker startup is requested");
-    let started = proxy.on(startup.started()).expect("worker startup starts");
-    assert!(started.sends.owner_outcomes.is_empty());
     let outcome = proxy
-        .on(completed_activation(startup))
-        .expect("worker startup opens the proxy")
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .expect("worker initialization opens the proxy")
         .sends
         .owner_outcomes
         .into_requests()

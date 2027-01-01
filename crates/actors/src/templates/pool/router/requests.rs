@@ -6,7 +6,6 @@
 pub struct KeyedRequests<
     WorkerObservations,
     WorkerInitializations,
-    WorkerStartups,
     CustomerOutcomes,
     BindingReplies,
     WorkerAssignments,
@@ -18,7 +17,6 @@ pub struct KeyedRequests<
 > {
     pub worker_observations: WorkerObservations,
     pub worker_initializations: WorkerInitializations,
-    pub worker_startups: WorkerStartups,
     pub customer_outcomes: CustomerOutcomes,
     pub binding_replies: BindingReplies,
     pub worker_assignments: WorkerAssignments,

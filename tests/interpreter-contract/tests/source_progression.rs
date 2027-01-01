@@ -1,5 +1,4 @@
 use core::convert::Infallible;
-use core::future::Future;
 
 use behavior::{
     ActionItem, ActionItemResult, ActionSettlement, ActiveTurn, Address, Behavior, BehaviorActed,
@@ -205,26 +204,22 @@ struct ReturnHost {
 }
 
 impl SourceAdmission<ReturnEvent, ReplySource, ActionItemResult<ReplyRequest>> for ReturnHost {
-    fn admit_source(
+    async fn admit_source(
         &mut self,
         input: &mut Option<ActionItemResult<ReplyRequest>>,
         reply: &mut Option<Result<(), ActionItemResult<ReplyRequest>>>,
-    ) -> impl Future<Output = ()> + Send {
-        async move {
-            if reply.is_none() {
-                if let Some(input) = input.take() {
-                    let admission = {
-                        match self.window {
-                            AdmissionWindow::Open => {
-                                self.admitted.push(ReturnEvent::ingress(input));
-                                Ok(())
-                            }
-                            AdmissionWindow::Closed => Err(input),
-                        }
-                    };
-                    *reply = Some(admission);
+    ) {
+        if reply.is_none()
+            && let Some(input) = input.take()
+        {
+            let admission = match self.window {
+                AdmissionWindow::Open => {
+                    self.admitted.push(ReturnEvent::ingress(input));
+                    Ok(())
                 }
-            }
+                AdmissionWindow::Closed => Err(input),
+            };
+            *reply = Some(admission);
         }
     }
 }

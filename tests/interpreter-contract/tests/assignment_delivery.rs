@@ -1,5 +1,4 @@
 use core::convert::Infallible;
-use core::future::Future;
 use std::time::Instant;
 
 use behavior::{
@@ -21,7 +20,7 @@ use behavior_actors::pool::{
     PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
     Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, StopOnShutdown,
@@ -102,12 +101,11 @@ impl Behavior for Worker {
     }
 }
 
-type Pool =
-    FifoPool<Role, Worker, ImmediateStartup, Never, Infallible, Box<str>, u16, FailOnInterruption>;
+type Pool = FifoPool<Role, Worker, Never, Infallible, Box<str>, u16, FailOnInterruption>;
 type Customer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, Box<str>, u16>>;
 
-fn prepare_worker(_: &Role) -> Result<WorkerSubmission<Worker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(Worker))
+fn prepare_worker(_: &Role) -> Result<WorkerSubmission<Worker>, Never> {
+    Ok(WorkerSubmission::new(Worker))
 }
 
 fn committed_worker(
@@ -131,7 +129,7 @@ fn committed_worker(
     ))
 }
 
-async fn ready_pool() -> (Active<Pool>, CreationId) {
+fn ready_pool() -> (Active<Pool>, CreationId) {
     let roles = OrderedRoles::new(Role::Worker, []).expect("one worker role");
     let pool: Pool = queue::new(
         prepare_worker,
@@ -164,19 +162,8 @@ async fn ready_pool() -> (Active<Pool>, CreationId) {
         .pop()
         .expect("worker initialization request");
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("worker initialization settlement");
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("worker startup request");
-    let started = pool.on(startup.started()).expect("startup starts");
-    assert!(started.sends.worker_assignments.is_empty());
     let ready = pool
-        .on(startup.start(Instant::now).await)
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .expect("worker ready");
     assert!(ready.sends.worker_assignments.is_empty());
     (pool, worker)
@@ -242,47 +229,44 @@ impl DeliveryHost {
 }
 
 impl InterpretItem<EstablishedDelivery<Worker>, (), Here> for DeliveryHost {
-    fn interpret_item<'a>(
+    async fn interpret_item<'a>(
         &'a mut self,
         input: &'a mut Option<EstablishedDelivery<Worker>>,
         received: &'a mut Option<<EstablishedDelivery<Worker> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
+    ) where
         EstablishedDelivery<Worker>: 'a,
     {
-        async move {
-            if received.is_some() {
-                return;
-            }
-            let Some(delivery) = input.take() else {
-                return;
-            };
-            *received = Some({
-                self.endpoints
-                    .push(delivery.to.clone().interpret(&mut EndpointReader));
-                self.payloads
-                    .push(delivery.message.payload().as_ref().as_ptr() as usize);
-                self.payload_texts
-                    .push(delivery.message.payload().as_ref().to_owned());
-                match self.admission {
-                    DeliveryAdmission::Accept => {
-                        self.completions
-                            .push(delivery.message.complete(23).into_inner());
-                        ItemSettlement::Accepted(())
-                    }
-                    DeliveryAdmission::Reject => ItemSettlement::Rejected {
-                        item: delivery,
-                        reason: ExactDeliveryReason::ClosedRecipient,
-                    },
-                }
-            });
+        if received.is_some() {
+            return;
         }
+        let Some(delivery) = input.take() else {
+            return;
+        };
+        *received = Some({
+            self.endpoints
+                .push(delivery.to.clone().interpret(&mut EndpointReader));
+            self.payloads
+                .push(delivery.message.payload().as_ref().as_ptr() as usize);
+            self.payload_texts
+                .push(delivery.message.payload().as_ref().to_owned());
+            match self.admission {
+                DeliveryAdmission::Accept => {
+                    self.completions
+                        .push(delivery.message.complete(23).into_inner());
+                    ItemSettlement::Accepted(())
+                }
+                DeliveryAdmission::Reject => ItemSettlement::Rejected {
+                    item: delivery,
+                    reason: ExactDeliveryReason::ClosedRecipient,
+                },
+            }
+        });
     }
 }
 
 #[tokio::test]
 async fn accepted_assignment_returns_its_receipt_before_completion() {
-    let (mut pool, worker) = ready_pool().await;
+    let (mut pool, worker) = ready_pool();
     let payload: Box<str> = Box::from("accepted");
     let identity = payload.as_ptr() as usize;
     let request = submitted_assignment(&mut pool, payload);
@@ -330,8 +314,8 @@ async fn accepted_assignment_returns_its_receipt_before_completion() {
 
 #[tokio::test]
 async fn concurrent_same_typed_assignments_return_receipts_to_their_own_pools() {
-    let (mut first, first_worker) = ready_pool().await;
-    let (mut second, second_worker) = ready_pool().await;
+    let (mut first, first_worker) = ready_pool();
+    let (mut second, second_worker) = ready_pool();
     assert_eq!(first_worker, second_worker);
     let first_payload: Box<str> = Box::from("first");
     let second_payload: Box<str> = Box::from("second");
@@ -410,7 +394,7 @@ async fn concurrent_same_typed_assignments_return_receipts_to_their_own_pools() 
 
 #[tokio::test]
 async fn rejected_assignment_returns_original_customer_job_after_quarantine() {
-    let (mut pool, worker) = ready_pool().await;
+    let (mut pool, worker) = ready_pool();
     let payload: Box<str> = Box::from("rejected");
     let identity = payload.as_ptr() as usize;
     let request = submitted_assignment(&mut pool, payload);

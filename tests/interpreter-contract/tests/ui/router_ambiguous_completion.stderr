@@ -4,7 +4,7 @@ error[E0283]: type annotations needed
 41 |       let _pool = router::new(
    |  _________________^
 42 | |         |_: &Role| {
-43 | |             WorkerSubmission::immediate(Clerk {
+43 | |             WorkerSubmission::new(Clerk {
 44 | |                 audits: Recipient::global(RuntimeAddr(17)),
 ...  |
 58 | |         },

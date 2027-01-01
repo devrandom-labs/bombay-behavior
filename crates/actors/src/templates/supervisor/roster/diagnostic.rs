@@ -9,7 +9,7 @@ use behavior::{
 
 use crate::{
     ChildStopped, ProxyOperation, ProxyOutcome, ProxyPhase, ScheduleAfter, ScheduleAfterRejection,
-    StableProxy, StartupPlan, WorkerSubmission,
+    StableProxy, WorkerSubmission,
 };
 
 use behavior::ChildInputReason;
@@ -21,30 +21,23 @@ use crate::worker::PreparedWorker;
 use crate::worker::WorkerSource;
 
 /// One operational diagnostic emitted by a fixed supervisor.
-pub enum FixedDiagnostic<Role, Worker, Plan, Source>
+pub enum FixedDiagnostic<Role, Worker, Source>
 where
     Role: Send + Sync,
     Worker: Behavior + Send,
-    Plan: StartupPlan,
-    Source: WorkerSource<Role, Worker, Plan>,
+    Source: WorkerSource<Role, Worker>,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     EstablishedRecipient<Worker::Protocol>: Send,
 {
     /// The exact initial StableProxy operation could not make its worker ready.
-    ProxyOutcomeFailed(ProxyOutcomeFailure<Role, Worker, Plan>),
-    /// An exact replacement input was rejected and returned complete.
-    ProxyInputRejected(ProxyInputFailure<Role, Worker, Plan>),
+    ProxyOutcomeFailed(ProxyOutcomeFailure<Role, Worker>),
+    /// An exact initial or replacement input was rejected and returned complete.
+    ProxyInputRejected(ProxyInputFailure<Role, Worker>),
     /// Initial or recovery preparation left a selected role without its worker,
     /// or left a prepared worker without its role.
     WorkerPreparationFailed(
-        WorkerPreparationFailure<
-            Role,
-            Worker,
-            Plan,
-            Source::WorkerRejection,
-            Source::SourceRejection,
-        >,
+        WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
     ),
     /// An otherwise prepared recovery was denied by restart policy.
     RecoveryDenied(RecoveryDenied<Role, Worker>),
@@ -58,9 +51,8 @@ where
         input: FixedSupervisorEvent<
             Role,
             Worker,
-            Plan,
-            ActionItemResult<RosterPreparation<Source, Role, Worker, Plan>>,
-            WorkerPreparation<Source, Role, Worker, Plan>,
+            ActionItemResult<RosterPreparation<Source, Role, Worker>>,
+            WorkerPreparation<Source, Role, Worker>,
         >,
     },
 }
@@ -151,29 +143,27 @@ where
     }
 }
 
-/// Complete replacement input returned by a rejecting StableProxy capability.
-pub struct ProxyInputFailure<Role, Worker, Plan>
+/// Complete initial or replacement input returned by a rejecting StableProxy capability.
+pub struct ProxyInputFailure<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     role: RoleName<Role>,
-    operation: ProxyOperation<behavior::Here, Worker, Plan>,
+    operation: ProxyOperation<behavior::Here, Worker>,
     reason: ChildInputReason,
 }
 
-impl<Role, Worker, Plan> ProxyInputFailure<Role, Worker, Plan>
+impl<Role, Worker> ProxyInputFailure<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) const fn new(
         role: RoleName<Role>,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
         reason: ChildInputReason,
     ) -> Self {
         Self {
@@ -183,15 +173,15 @@ where
         }
     }
 
-    /// Inspect the semantic role whose replacement input was rejected.
+    /// Inspect the semantic role whose initial or replacement input was rejected.
     #[must_use]
     pub fn role(&self) -> &Role {
         self.role.role()
     }
 
-    /// Inspect the complete returned replacement operation.
+    /// Inspect the complete returned operation.
     #[must_use]
-    pub const fn operation(&self) -> &ProxyOperation<behavior::Here, Worker, Plan> {
+    pub const fn operation(&self) -> &ProxyOperation<behavior::Here, Worker> {
         &self.operation
     }
 
@@ -313,10 +303,10 @@ enum PreparationFailureState<Role, WorkerRejection, SourceRejection> {
 /// The worker source is not stored here. It returns separately to the
 /// supervisor's recovery policy. Semantic roles are exposed by reference so
 /// they need not implement `Clone`.
-pub struct WorkerPreparationFailure<Role, Worker, Plan, WorkerRejection, SourceRejection> {
+pub struct WorkerPreparationFailure<Role, Worker, WorkerRejection, SourceRejection> {
     trigger: RoleName<Role>,
     /// Workers that no stable proxy received, in selection order.
-    pub(super) prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+    pub(super) prepared: Vec<PreparedWorker<RoleName<Role>, Worker>>,
     state: PreparationFailureState<Role, WorkerRejection, SourceRejection>,
 }
 
@@ -336,7 +326,8 @@ pub enum WorkerPreparationFailureReason<'a, Role, WorkerRejection, SourceRejecti
     /// Product interpretation stopped before attempting the request.
     Unattempted,
     /// The source prepared every selected worker, but the stable proxy of at
-    /// least one selected role had already stopped.
+    /// least one selected role had already stopped or left the roster after a
+    /// refused initial startup.
     ///
     /// [`WorkerPreparationFailure::prepared`] keeps each worker left unused. In
     /// an initial roster those are the workers of the stopped proxies only; a
@@ -344,12 +335,12 @@ pub enum WorkerPreparationFailureReason<'a, Role, WorkerRejection, SourceRejecti
     ProxyStopped,
 }
 
-impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
-    WorkerPreparationFailure<Role, Worker, Plan, WorkerRejection, SourceRejection>
+impl<Role, Worker, WorkerRejection, SourceRejection>
+    WorkerPreparationFailure<Role, Worker, WorkerRejection, SourceRejection>
 {
     pub(super) fn worker_rejected(
         trigger: RoleName<Role>,
-        prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+        prepared: Vec<PreparedWorker<RoleName<Role>, Worker>>,
         failed_role: RoleName<Role>,
         reason: WorkerRejection,
         remaining: Vec<RoleName<Role>>,
@@ -399,7 +390,7 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
 
     pub(super) const fn proxy_stopped(
         trigger: RoleName<Role>,
-        prepared: Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+        prepared: Vec<PreparedWorker<RoleName<Role>, Worker>>,
     ) -> Self {
         Self {
             trigger,
@@ -445,9 +436,7 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
     /// A deferred roster that retires only its failed members still starts each
     /// prepared worker whose dormant proxy is live. The worker of a role whose
     /// proxy already stopped remains here.
-    pub fn prepared(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (&Role, &WorkerSubmission<Worker, Plan>)> {
+    pub fn prepared(&self) -> impl ExactSizeIterator<Item = (&Role, &WorkerSubmission<Worker>)> {
         self.prepared
             .iter()
             .map(|prepared| (prepared.role.role(), &prepared.submission))
@@ -456,7 +445,7 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
     /// Transfer every worker inspected by [`Self::prepared`] to its new owner.
     pub fn into_prepared(
         self,
-    ) -> impl ExactSizeIterator<Item = (Arc<Role>, WorkerSubmission<Worker, Plan>)> {
+    ) -> impl ExactSizeIterator<Item = (Arc<Role>, WorkerSubmission<Worker>)> {
         self.prepared
             .into_iter()
             .map(|prepared| (prepared.role.into_role(), prepared.submission))
@@ -476,25 +465,23 @@ impl<Role, Worker, Plan, WorkerRejection, SourceRejection>
 }
 
 /// Complete role and proxy outcome retained after initial startup failed.
-pub struct ProxyOutcomeFailure<Role, Worker, Plan>
+pub struct ProxyOutcomeFailure<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     role: RoleName<Role>,
-    outcome: ProxyOutcome<Worker, Plan>,
+    outcome: ProxyOutcome<Worker>,
 }
 
-impl<Role, Worker, Plan> ProxyOutcomeFailure<Role, Worker, Plan>
+impl<Role, Worker> ProxyOutcomeFailure<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(super) const fn new(role: RoleName<Role>, outcome: ProxyOutcome<Worker, Plan>) -> Self {
+    pub(super) const fn new(role: RoleName<Role>, outcome: ProxyOutcome<Worker>) -> Self {
         Self { role, outcome }
     }
 
@@ -506,7 +493,7 @@ where
 
     /// Inspect the complete non-ready proxy outcome.
     #[must_use]
-    pub const fn outcome(&self) -> &ProxyOutcome<Worker, Plan> {
+    pub const fn outcome(&self) -> &ProxyOutcome<Worker> {
         &self.outcome
     }
 }
@@ -519,14 +506,14 @@ mod tests {
     use crate::worker::PreparedWorker;
     use behavior::Never;
 
-    fn submission(worker: u8) -> WorkerSubmission<u8, u16> {
-        WorkerSubmission::with_startup(worker, u16::from(worker))
+    const fn submission(worker: u8) -> WorkerSubmission<u8> {
+        WorkerSubmission::new(worker)
     }
 
     #[test]
     fn worker_rejection_preserves_prepared_order_and_untouched_roles() {
         let trigger = RoleName::new(1_u8);
-        let failure: WorkerPreparationFailure<u8, u8, u16, u32, Never> =
+        let failure: WorkerPreparationFailure<u8, u8, u32, Never> =
             WorkerPreparationFailure::worker_rejected(
                 trigger.clone(),
                 vec![

@@ -11,7 +11,7 @@ mod sealed {
 ///
 /// Factories may return a [`WorkerSubmission`] directly when preparation cannot
 /// fail, or a [`Result`] when it has an actual refusal. The factory's return
-/// value determines its worker, startup plan and exact rejection type.
+/// value determines its worker and exact rejection type.
 /// This closed port performs no startup, allocation or actor transition.
 ///
 /// Other factory return values cannot substitute for worker preparation:
@@ -23,21 +23,17 @@ mod sealed {
 pub trait InitialWorkerPreparation: sealed::InitialWorkerPreparation {
     /// Complete worker definition prepared by the factory.
     type Worker;
-    /// Owned startup work prepared with that worker.
-    type Plan;
     /// Exact preparation refusal; [`Never`] for direct submissions.
     type Rejection;
 
     /// Transfer the complete submission or its unchanged preparation refusal.
-    fn into_submission(self)
-    -> Result<WorkerSubmission<Self::Worker, Self::Plan>, Self::Rejection>;
+    fn into_submission(self) -> Result<WorkerSubmission<Self::Worker>, Self::Rejection>;
 }
 
-impl<Worker, Plan> sealed::InitialWorkerPreparation for WorkerSubmission<Worker, Plan> {}
+impl<Worker> sealed::InitialWorkerPreparation for WorkerSubmission<Worker> {}
 
-impl<Worker, Plan> InitialWorkerPreparation for WorkerSubmission<Worker, Plan> {
+impl<Worker> InitialWorkerPreparation for WorkerSubmission<Worker> {
     type Worker = Worker;
-    type Plan = Plan;
     type Rejection = Never;
 
     fn into_submission(self) -> Result<Self, Never> {
@@ -45,16 +41,13 @@ impl<Worker, Plan> InitialWorkerPreparation for WorkerSubmission<Worker, Plan> {
     }
 }
 
-impl<Worker, Plan, Rejection> sealed::InitialWorkerPreparation
-    for Result<WorkerSubmission<Worker, Plan>, Rejection>
+impl<Worker, Rejection> sealed::InitialWorkerPreparation
+    for Result<WorkerSubmission<Worker>, Rejection>
 {
 }
 
-impl<Worker, Plan, Rejection> InitialWorkerPreparation
-    for Result<WorkerSubmission<Worker, Plan>, Rejection>
-{
+impl<Worker, Rejection> InitialWorkerPreparation for Result<WorkerSubmission<Worker>, Rejection> {
     type Worker = Worker;
-    type Plan = Plan;
     type Rejection = Rejection;
 
     fn into_submission(self) -> Self {
@@ -63,11 +56,11 @@ impl<Worker, Plan, Rejection> InitialWorkerPreparation
 }
 
 /// Complete custody when an initial worker is unavailable.
-pub struct InitialWorkerRejection<Factory, Role, Worker, Plan, Rejection> {
+pub struct InitialWorkerRejection<Factory, Role, Worker, Rejection> {
     /// Original construction-only worker function.
     pub factory: Factory,
     /// Roles and worker submissions prepared before rejection.
-    pub prepared: Vec<PreparedWorker<Role, Worker, Plan>>,
+    pub prepared: Vec<PreparedWorker<Role, Worker>>,
     /// Exact role whose worker was unavailable.
     pub role: Role,
     /// Typed reason returned by the worker function.
@@ -80,14 +73,8 @@ pub(in crate::templates) fn prepare_initial_workers<Factory, Role, Preparation>(
     mut factory: Factory,
     roles: OrderedRoles<Role>,
 ) -> Result<
-    Vec<PreparedWorker<Role, Preparation::Worker, Preparation::Plan>>,
-    InitialWorkerRejection<
-        Factory,
-        Role,
-        Preparation::Worker,
-        Preparation::Plan,
-        Preparation::Rejection,
-    >,
+    Vec<PreparedWorker<Role, Preparation::Worker>>,
+    InitialWorkerRejection<Factory, Role, Preparation::Worker, Preparation::Rejection>,
 >
 where
     Factory: FnMut(&Role) -> Preparation,
@@ -135,9 +122,7 @@ mod tests {
             .expect("the declared roles are distinct");
         let prepared = prepare_initial_workers(
             move |_: &WorkerRole| {
-                WorkerSubmission::immediate(
-                    definitions.pop_front().expect("one definition per role"),
-                )
+                WorkerSubmission::new(definitions.pop_front().expect("one definition per role"))
             },
             roles,
         )
@@ -163,9 +148,9 @@ mod tests {
         let refusal_allocation = refusal.as_ptr();
         let archive_allocation = archive.as_ptr();
         let mut definitions = VecDeque::from([
-            Ok(WorkerSubmission::immediate(primary)),
+            Ok(WorkerSubmission::new(primary)),
             Err(refusal),
-            Ok(WorkerSubmission::immediate(archive)),
+            Ok(WorkerSubmission::new(archive)),
         ]);
         let roles = OrderedRoles::new(
             WorkerRole::Primary,

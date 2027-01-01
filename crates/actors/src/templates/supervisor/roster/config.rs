@@ -13,7 +13,7 @@ use crate::proxy::StableProxy;
 use crate::templates::worker::{
     InitialWorkerPreparation, InitialWorkerRejection, WorkerSource, prepare_initial_workers,
 };
-use crate::worker::{OrderedRoles, StartupLimit, StartupPlan};
+use crate::worker::{OrderedRoles, StartupLimit};
 
 /// Named choices for one fixed, ordered supervisor roster.
 ///
@@ -90,14 +90,13 @@ pub struct FixedConstructionRejected<
     Factory,
     Role,
     Worker,
-    Plan,
     Rejection,
     Source,
     DiagnosticRoute,
     LifecycleRoute,
 > {
     /// Complete initial-worker rejection.
-    pub workers: InitialWorkerRejection<Factory, Role, Worker, Plan, Rejection>,
+    pub workers: InitialWorkerRejection<Factory, Role, Worker, Rejection>,
     /// Complete named choices, unchanged from construction.
     pub config: Config<Source, DiagnosticRoute>,
     /// Optional lifecycle route; absence means autonomous operation.
@@ -190,15 +189,14 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
     /// The factory returns `WorkerSubmission` directly when preparation cannot
     /// fail, or `Result<WorkerSubmission, Rejection>` for an actual refusal.
     /// Its return value determines the rejection type without a separate slot.
-    pub fn build<Worker, Plan, Preparation>(
+    pub fn build<Worker, Preparation>(
         self,
     ) -> Result<
-        FixedSupervisor<Role, Worker, Plan, Source, DiagnosticRoute, LifecycleRoute>,
+        FixedSupervisor<Role, Worker, Source, DiagnosticRoute, LifecycleRoute>,
         FixedConstructionRejected<
             Factory,
             Role,
             Worker,
-            Plan,
             Preparation::Rejection,
             Source,
             DiagnosticRoute,
@@ -207,13 +205,12 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
     >
     where
         Factory: FnMut(&Role) -> Preparation,
-        Preparation: InitialWorkerPreparation<Worker = Worker, Plan = Plan>,
+        Preparation: InitialWorkerPreparation<Worker = Worker>,
         Role: Send + Sync,
-        Source: WorkerSource<Role, Worker, Plan>,
+        Source: WorkerSource<Role, Worker>,
         Worker: behavior::Behavior + Send,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
         EstablishedRecipient<Worker::Protocol>: Send,
     {
         let Self {
@@ -255,17 +252,16 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
     ///
     /// Nothing is prepared here, so construction cannot be rejected.
     #[must_use]
-    pub fn build_deferred<Worker, Plan>(
+    pub fn build_deferred<Worker>(
         self,
-    ) -> FixedSupervisor<Role, Worker, Plan, Factory, DiagnosticRoute, LifecycleRoute>
+    ) -> FixedSupervisor<Role, Worker, Factory, DiagnosticRoute, LifecycleRoute>
     where
-        Factory: WorkerSource<Role, Worker, Plan>,
+        Factory: WorkerSource<Role, Worker>,
         Source: DeferredRecovery,
         Role: Send + Sync,
         Worker: behavior::Behavior + Send,
-        Plan: StartupPlan,
         BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
         EstablishedRecipient<Worker::Protocol>: Send,
     {
         FixedSupervisor {

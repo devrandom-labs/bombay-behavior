@@ -14,24 +14,21 @@ use crate::{
 
 use super::KeyedCommand;
 use crate::templates::pool::{AssignWorker, Assignment, Completion};
-use crate::worker::{PrepareWorkers, WorkerPreparation, WorkerSource};
-use crate::worker::{StartupPlan, WorkerInitializationReport, WorkerStartup};
+use crate::worker::{PrepareWorkers, WorkerInitializationReport, WorkerPreparation, WorkerSource};
 
 /// Every typed input accepted by one keyed pool.
 #[doc(hidden)]
-pub enum KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+pub enum KeyedEvent<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
 where
     W: Behavior,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
     Command(User<BehaviorAddr<W>, KeyedCommand<BehaviorAddr<W>, Key, Role, Job, WorkerResult>>),
     WorkerCreationsSettled(CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>),
-    WorkerInitialization(WorkerInitializationReport<W, P>),
-    WorkerStartupReported(WorkerStartup<W, P>),
+    WorkerInitialization(WorkerInitializationReport<W>),
     WorkerStopped(ChildStopped<BehaviorAddr<W>>),
     WorkerCompleted(ChildReport<Completion<WorkerResult>>),
     AssignmentSettled(ActionItemResult<AssignWorker<W::Protocol, Job>>),
@@ -43,12 +40,11 @@ where
     Shutdown(ShutdownRequested),
 }
 
-impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
-    KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+impl<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+    KeyedEvent<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
 where
     W: Behavior,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
@@ -59,7 +55,6 @@ where
             Self::Command(User { message, .. }) => message.submitted_at(),
             Self::WorkerInitialization(WorkerInitializationReport::Stopped { stopped, .. })
             | Self::WorkerStopped(stopped) => Some(stopped.at),
-            Self::WorkerStartupReported(startup) => startup.ready_at(),
             Self::WorkerCompleted(completion) => Some(completion.at),
             Self::WorkerCreationsSettled(_)
             | Self::WorkerInitialization(_)
@@ -74,12 +69,11 @@ where
     }
 }
 
-impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn> UserEvent
-    for KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+impl<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn> UserEvent
+    for KeyedEvent<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
 where
     W: Behavior,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
@@ -101,13 +95,12 @@ where
 
 macro_rules! injected_keyed_input {
     ($input:ty, $variant:ident) => {
-        impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+        impl<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
             InjectEvent<$input, behavior::Here>
-            for KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+            for KeyedEvent<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
         where
             W: Behavior,
             W::Protocol: Protocol<Msg = Assignment<Job>>,
-            P: StartupPlan,
             BehaviorAddr<W>: EndpointAddress,
             <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
             Job: Send,
@@ -117,13 +110,12 @@ macro_rules! injected_keyed_input {
             }
         }
 
-        impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+        impl<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
             RecoverEvent<$input, behavior::Here>
-            for KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+            for KeyedEvent<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
         where
             W: Behavior,
             W::Protocol: Protocol<Msg = Assignment<Job>>,
-            P: StartupPlan,
             BehaviorAddr<W>: EndpointAddress,
             <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
             Job: Send,
@@ -140,13 +132,12 @@ macro_rules! injected_keyed_input {
 
 macro_rules! returned_keyed_input {
     ($request:ty, $input:ty, $variant:ident) => {
-        impl<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+        impl<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
             EventIngress<$request, $input>
-            for KeyedEvent<Role, W, P, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
+            for KeyedEvent<Role, W, Key, Job, WorkerResult, PreparationStart, PreparationReturn>
         where
             W: Behavior,
             W::Protocol: Protocol<Msg = Assignment<Job>>,
-            P: StartupPlan,
             BehaviorAddr<W>: EndpointAddress,
             <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
             Job: Send,
@@ -162,8 +153,7 @@ injected_keyed_input!(
     CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     WorkerCreationsSettled
 );
-injected_keyed_input!(WorkerInitializationReport<W, P>, WorkerInitialization);
-injected_keyed_input!(WorkerStartup<W, P>, WorkerStartupReported);
+injected_keyed_input!(WorkerInitializationReport<W>, WorkerInitialization);
 injected_keyed_input!(ChildStopped<BehaviorAddr<W>>, WorkerStopped);
 injected_keyed_input!(ChildReport<Completion<WorkerResult>>, WorkerCompleted);
 injected_keyed_input!(TimerElapsed, RestartElapsed);
@@ -194,86 +184,77 @@ returned_keyed_input!(
     RestartScheduleSettled
 );
 
-impl<Role, W, P, Source, Key, Job, WorkerResult>
-    EventIngress<
-        PrepareWorkers<Source, Role, W, P>,
-        ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-    >
+impl<Role, W, Source, Key, Job, WorkerResult>
+    EventIngress<PrepareWorkers<Source, Role, W>, ActionItemResult<PrepareWorkers<Source, Role, W>>>
     for KeyedEvent<
         Role,
         W,
-        P,
         Key,
         Job,
         WorkerResult,
-        ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-        WorkerPreparation<Source, Role, W, P>,
+        ActionItemResult<PrepareWorkers<Source, Role, W>>,
+        WorkerPreparation<Source, Role, W>,
     >
 where
     Role: Send + Sync,
     W: Behavior + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    fn ingress(input: ActionItemResult<PrepareWorkers<Source, Role, W, P>>) -> Self {
+    fn ingress(input: ActionItemResult<PrepareWorkers<Source, Role, W>>) -> Self {
         Self::WorkerPreparationStarted(input)
     }
 }
 
-impl<Role, W, P, Source, Key, Job, WorkerResult>
-    InjectEvent<WorkerPreparation<Source, Role, W, P>, behavior::Here>
+impl<Role, W, Source, Key, Job, WorkerResult>
+    InjectEvent<WorkerPreparation<Source, Role, W>, behavior::Here>
     for KeyedEvent<
         Role,
         W,
-        P,
         Key,
         Job,
         WorkerResult,
-        ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-        WorkerPreparation<Source, Role, W, P>,
+        ActionItemResult<PrepareWorkers<Source, Role, W>>,
+        WorkerPreparation<Source, Role, W>,
     >
 where
     Role: Send + Sync,
     W: Behavior + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    fn inject_at(returned: WorkerPreparation<Source, Role, W, P>) -> Self {
+    fn inject_at(returned: WorkerPreparation<Source, Role, W>) -> Self {
         Self::WorkerPreparationReturned(returned)
     }
 }
 
-impl<Role, W, P, Source, Key, Job, WorkerResult>
-    RecoverEvent<WorkerPreparation<Source, Role, W, P>, behavior::Here>
+impl<Role, W, Source, Key, Job, WorkerResult>
+    RecoverEvent<WorkerPreparation<Source, Role, W>, behavior::Here>
     for KeyedEvent<
         Role,
         W,
-        P,
         Key,
         Job,
         WorkerResult,
-        ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
-        WorkerPreparation<Source, Role, W, P>,
+        ActionItemResult<PrepareWorkers<Source, Role, W>>,
+        WorkerPreparation<Source, Role, W>,
     >
 where
     Role: Send + Sync,
     W: Behavior + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    fn recover(event: Self) -> Result<WorkerPreparation<Source, Role, W, P>, Self> {
+    fn recover(event: Self) -> Result<WorkerPreparation<Source, Role, W>, Self> {
         match event {
             Self::WorkerPreparationReturned(returned) => Ok(returned),
             event => Err(event),

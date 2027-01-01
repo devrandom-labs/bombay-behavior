@@ -4,7 +4,7 @@ use behavior::{
     InterpreterRequests, Never, NoBirths, Protocol, ReportToParent, User,
 };
 use behavior_actors::pool::{Assignment, Completion};
-use behavior_actors::worker::{ImmediateStartup, WorkerSubmission};
+use behavior_actors::worker::WorkerSubmission;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RuntimeAddr(pub(super) u64);
@@ -92,8 +92,6 @@ impl Behavior for SearchWorker {
     }
 }
 
-pub(super) fn prepare_worker(
-    _: &SearchRole,
-) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+pub(super) fn prepare_worker(_: &SearchRole) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }

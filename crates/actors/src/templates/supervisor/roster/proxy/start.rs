@@ -16,42 +16,48 @@ use crate::{ChildStopped, ProxyInputResult, ProxyOperation, StableProxy};
 use super::super::member::{LiveProxy, RosterOwner};
 use super::super::protocol::{MemberStatus, UnavailablePhase};
 use super::super::role::{MemberRole, RosterPosition};
-use super::super::{FixedSupervisorError, FixedSupervisorEvent, StartupPlan};
+use super::super::{FixedSupervisorError, FixedSupervisorEvent};
 use super::{
     FixedRoster, ProxyBirthResolution, ProxyCreationSettlement, ProxyExit, ProxyStoppingMember,
     proxy_settlement_identity, resolve_proxy_creation,
 };
 
-pub(in super::super) enum ProxyStartingMember<Role, Worker, Plan>
+pub(in super::super) enum ProxyStartingMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     CreatingProxy {
         role: MemberRole<Role>,
         witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
         exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
     WaitingForAuthorization {
         role: MemberRole<Role>,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
     },
     Initial {
         role: MemberRole<Role>,
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        pending: PendingProxyInput<Worker, Plan>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
+        pending: PendingProxyInput<Worker>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
+    },
+    InitialInputRejected {
+        role: MemberRole<Role>,
+        creation: CreationId,
+        proxy: EstablishedActor<StableProxy<Worker>>,
+        prepared: Option<crate::WorkerSubmission<Worker>>,
     },
     ProxyBirthRejected {
         role: MemberRole<Role>,
         witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
-        settlement: ProxyCreationSettlement<Worker, Plan>,
+        operation: ProxyOperation<behavior::Here, Worker>,
+        settlement: ProxyCreationSettlement<Worker>,
     },
     CreatingDormantProxy {
         role: MemberRole<Role>,
@@ -61,31 +67,29 @@ where
     DormantProxy {
         role: MemberRole<Role>,
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
     },
 }
 
-enum ProxyInputAuthorization<Role, Worker, Plan>
+enum ProxyInputAuthorization<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Issued {
-        member: RosterOwner<Role, Worker, Plan>,
-        operation: ProxyOperation<behavior::Here, Worker, Plan>,
+        member: RosterOwner<Role, Worker>,
+        operation: ProxyOperation<behavior::Here, Worker>,
     },
-    Continue(RosterOwner<Role, Worker, Plan>),
-    Wait(RosterOwner<Role, Worker, Plan>),
+    Continue(RosterOwner<Role, Worker>),
+    Wait(RosterOwner<Role, Worker>),
 }
 
-fn is_established<Worker, Plan>(settlement: &ProxyCreationSettlement<Worker, Plan>) -> bool
+fn is_established<Worker>(settlement: &ProxyCreationSettlement<Worker>) -> bool
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     matches!(
         settlement,
@@ -99,18 +103,17 @@ where
 ///
 /// A dormant proxy without a prepared worker begins its exact shutdown. A worker
 /// whose role already lost its proxy stays in `prepared`.
-pub(in super::super) fn start_prepared_workers<Role, Worker, Plan>(
-    owners: Vec<RosterOwner<Role, Worker, Plan>>,
-    prepared: &mut Vec<PreparedWorker<RoleName<Role>, Worker, Plan>>,
+pub(in super::super) fn start_prepared_workers<Role, Worker>(
+    owners: Vec<RosterOwner<Role, Worker>>,
+    prepared: &mut Vec<PreparedWorker<RoleName<Role>, Worker>>,
 ) -> (
-    Vec<RosterOwner<Role, Worker, Plan>>,
-    Vec<ProxyOperation<behavior::Here, Worker, Plan>>,
+    Vec<RosterOwner<Role, Worker>>,
+    Vec<ProxyOperation<behavior::Here, Worker>>,
 )
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let mut retirements = Vec::new();
     let owners = owners
@@ -150,12 +153,11 @@ where
     (owners, retirements)
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// Every proxy exit that arrived before its birth settled.
     ///
@@ -176,15 +178,15 @@ where
 
     pub(in super::super) fn accept_births<PreparationStart, PreparationReturn>(
         self,
-        proxies: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
+        proxies: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> Result<
         Self,
         (
             Self,
-            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
         ),
     > {
-        let (members, phase): (_, fn(Vec<RosterOwner<Role, Worker, Plan>>) -> Self) = match self {
+        let (members, phase): (_, fn(Vec<RosterOwner<Role, Worker>>) -> Self) = match self {
             Self::Operating(members) => (members, Self::Operating),
             Self::CreatingInitialProxies(members) => (members, Self::CreatingInitialProxies),
             roster => {
@@ -249,10 +251,10 @@ where
         self,
         maximum: usize,
     ) -> Result<
-        (Self, Vec<ProxyOperation<behavior::Here, Worker, Plan>>),
+        (Self, Vec<ProxyOperation<behavior::Here, Worker>>),
         (
             Self,
-            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
         ),
     > {
         match self {
@@ -305,12 +307,12 @@ where
 
     pub(in super::super) fn accept_operation<PreparationStart, PreparationReturn>(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
+        settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
         (Self, Option<RoleName<Role>>),
         (
             Self,
-            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
         ),
     > {
         match self {
@@ -345,12 +347,11 @@ where
     }
 }
 
-impl<Role, Worker, Plan> ProxyStartingMember<Role, Worker, Plan>
+impl<Role, Worker> ProxyStartingMember<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn append_status(
         &self,
@@ -369,6 +370,7 @@ where
                 (role, UnavailablePhase::WaitingForStartup)
             }
             Self::Initial { role, .. } => (role, UnavailablePhase::AwaitingProxy),
+            Self::InitialInputRejected { role, .. } => (role, UnavailablePhase::Stopping),
         };
         (role, phase)
     }
@@ -378,7 +380,9 @@ where
             Self::WaitingForAuthorization {
                 role, operation, ..
             } if operation.creation() == child => Some(role.name()),
-            Self::Initial { role, creation, .. } | Self::DormantProxy { role, creation, .. }
+            Self::Initial { role, creation, .. }
+            | Self::InitialInputRejected { role, creation, .. }
+            | Self::DormantProxy { role, creation, .. }
                 if *creation == child =>
             {
                 Some(role.name())
@@ -386,6 +390,7 @@ where
             Self::CreatingProxy { .. }
             | Self::WaitingForAuthorization { .. }
             | Self::Initial { .. }
+            | Self::InitialInputRejected { .. }
             | Self::ProxyBirthRejected { .. }
             | Self::CreatingDormantProxy { .. }
             | Self::DormantProxy { .. } => None,
@@ -404,6 +409,7 @@ where
             Self::CreatingDormantProxy { creation, exit, .. } => (*creation, exit),
             Self::WaitingForAuthorization { .. }
             | Self::Initial { .. }
+            | Self::InitialInputRejected { .. }
             | Self::ProxyBirthRejected { .. }
             | Self::DormantProxy { .. } => return None,
         };
@@ -419,17 +425,19 @@ where
             Self::CreatingProxy { exit, .. } | Self::CreatingDormantProxy { exit, .. } => *exit,
             Self::WaitingForAuthorization { .. }
             | Self::Initial { .. }
+            | Self::InitialInputRejected { .. }
             | Self::ProxyBirthRejected { .. }
             | Self::DormantProxy { .. } => None,
         }
     }
 
-    pub(in super::super) fn live_proxy(&self) -> Option<LiveProxy<'_, Role, Worker, Plan>> {
+    pub(in super::super) fn live_proxy(&self) -> Option<LiveProxy<'_, Role, Worker>> {
         match self {
             Self::WaitingForAuthorization { role, proxy, .. }
             | Self::Initial { role, proxy, .. }
             | Self::DormantProxy { role, proxy, .. } => Some((role, proxy)),
             Self::CreatingProxy { .. }
+            | Self::InitialInputRejected { .. }
             | Self::ProxyBirthRejected { .. }
             | Self::CreatingDormantProxy { .. } => None,
         }
@@ -440,6 +448,7 @@ where
             Self::CreatingProxy { role, .. }
             | Self::WaitingForAuthorization { role, .. }
             | Self::Initial { role, .. }
+            | Self::InitialInputRejected { role, .. }
             | Self::ProxyBirthRejected { role, .. }
             | Self::CreatingDormantProxy { role, .. }
             | Self::DormantProxy { role, .. } => role.position(),
@@ -454,12 +463,13 @@ where
             } => *pending == creation,
             Self::WaitingForAuthorization { .. }
             | Self::Initial { .. }
+            | Self::InitialInputRejected { .. }
             | Self::ProxyBirthRejected { .. }
             | Self::DormantProxy { .. } => false,
         }
     }
 
-    fn settle_birth(self, settlement: ProxyCreationSettlement<Worker, Plan>) -> Self {
+    fn settle_birth(self, settlement: ProxyCreationSettlement<Worker>) -> Self {
         match (self, resolve_proxy_creation(settlement)) {
             (
                 Self::CreatingProxy {
@@ -510,6 +520,7 @@ where
             Self::Initial { pending, .. } => usize::from(pending.awaits_return()),
             Self::CreatingProxy { .. }
             | Self::WaitingForAuthorization { .. }
+            | Self::InitialInputRejected { .. }
             | Self::ProxyBirthRejected { .. }
             | Self::CreatingDormantProxy { .. }
             | Self::DormantProxy { .. } => 0,
@@ -518,8 +529,8 @@ where
 
     fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker, Plan>)> {
+        settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker>)> {
         let mut member = self;
         if let Self::Initial { proxy, pending, .. } = &mut member {
             match pending.admit(settlement) {
@@ -535,7 +546,7 @@ where
         Err((member, settlement))
     }
 
-    fn authorize(self) -> ProxyInputAuthorization<Role, Worker, Plan> {
+    fn authorize(self) -> ProxyInputAuthorization<Role, Worker> {
         match self {
             Self::WaitingForAuthorization {
                 role,
@@ -550,6 +561,7 @@ where
                         creation,
                         proxy,
                         pending: PendingProxyInput::new(witness),
+                        prepared: None,
                     }),
                     operation,
                 }
@@ -560,22 +572,18 @@ where
             | Self::DormantProxy { .. }) => {
                 ProxyInputAuthorization::Wait(RosterOwner::Starting(member))
             }
-            member if matches!(&member, Self::Initial { pending, .. } if pending.rejected()) => {
-                ProxyInputAuthorization::Wait(RosterOwner::Starting(member))
-            }
-            member @ Self::Initial { .. } => {
+            member @ (Self::Initial { .. } | Self::InitialInputRejected { .. }) => {
                 ProxyInputAuthorization::Continue(RosterOwner::Starting(member))
             }
         }
     }
 }
 
-impl<Role, Worker, Plan> RosterOwner<Role, Worker, Plan>
+impl<Role, Worker> RosterOwner<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn awaits_birth(&self, creation: CreationId) -> bool {
         match self {
@@ -612,11 +620,9 @@ where
 
     fn accept_operation(
         self,
-        settlement: ProxyInputResult<behavior::Here, Worker, Plan>,
-    ) -> Result<
-        (Self, Option<RoleName<Role>>),
-        (Self, ProxyInputResult<behavior::Here, Worker, Plan>),
-    > {
+        settlement: ProxyInputResult<behavior::Here, Worker>,
+    ) -> Result<(Self, Option<RoleName<Role>>), (Self, ProxyInputResult<behavior::Here, Worker>)>
+    {
         match self {
             Self::Starting(member) => match member.accept_operation(settlement) {
                 Ok(member) => Ok((Self::Starting(member), None)),
@@ -654,7 +660,7 @@ where
         }
     }
 
-    fn authorize(self) -> ProxyInputAuthorization<Role, Worker, Plan> {
+    fn authorize(self) -> ProxyInputAuthorization<Role, Worker> {
         match self {
             Self::Starting(member) => member.authorize(),
             Self::Recovery(recovery) => {

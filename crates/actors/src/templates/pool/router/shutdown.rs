@@ -20,26 +20,23 @@ use crate::templates::drain::{ForcedRetirementCause, ShutdownDeadline};
 use crate::templates::pool::assignment::AssignmentShutdown;
 use crate::templates::pool::worker as direct_worker;
 use crate::templates::pool::worker::{
-    RetirementReturns, RetiringWorker, RetiringWorkerInitialization, RetiringWorkerStartup,
-    WorkerCustody, WorkerDeparture, WorkerPreparationError, WorkerPreparationStartFault,
-    WorkerRecoveryPreparation, WorkerReplacementError, WorkerStartupCustody,
+    RetirementReturns, RetiringWorker, RetiringWorkerInitialization, WorkerCustody,
+    WorkerDeparture, WorkerPreparationError, WorkerPreparationStartFault,
+    WorkerRecoveryPreparation, WorkerReplacementError,
 };
 use crate::templates::pool::{Assignment, Interrupted, InterruptionPolicy, PoolLifecycle};
 use crate::templates::worker::WorkerCreationSettlement;
-use crate::worker::WorkerSource;
-use crate::worker::{StartupPlan, WorkerCreationRejection};
+use crate::worker::{WorkerCreationRejection, WorkerSource};
 
-impl<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
-    KeyedPool<Role, W, P, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
+    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Lifecycle>
 where
     Role: Eq + Send + Sync,
     W: Behavior + BehaviorBase + Send,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
     Selector: SelectRole<Key, Role>,
-    Diagnostics:
-        DiagnosticRoute<KeyedDiagnostic<Role, W, P, Source, Key, Job, WorkerResult>> + Clone,
+    Diagnostics: DiagnosticRoute<KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>> + Clone,
     Lifecycle: LifecycleRoute<PoolLifecycle<Role>, BehaviorAddr<W>> + Clone,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as Address>::Nonce: Send,
@@ -54,21 +51,11 @@ where
 {
     pub(super) fn begin_retirement(
         &mut self,
-        operating: KeyedOperating<Role, W, P, Key, Job, WorkerResult, Policy>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        operating: KeyedOperating<Role, W, Key, Job, WorkerResult, Policy>,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let KeyedOperating {
             roles,
@@ -187,54 +174,10 @@ where
 
     fn retain_retired_worker(
         &self,
-        worker: WorkerDeparture<Role, W, P>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        worker: WorkerDeparture<Role, W>,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
-        let WorkerDeparture {
-            role,
-            startup,
-            shutdown,
-        } = worker;
-        match startup {
-            Some(WorkerStartupCustody::StartupPlan(startup)) => {
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(KeyedDiagnostic::from(
-                        protocol::KeyedDiagnosticCause::UnusedStartup {
-                            role: role.clone(),
-                            permit: None,
-                            startup,
-                        },
-                    )),
-                ));
-            }
-            Some(WorkerStartupCustody::StartupPermit { permit, startup }) => {
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(KeyedDiagnostic::from(
-                        protocol::KeyedDiagnosticCause::UnusedStartup {
-                            role: role.clone(),
-                            permit: Some(permit),
-                            startup,
-                        },
-                    )),
-                ));
-            }
-            Some(
-                WorkerStartupCustody::Initializing(_)
-                | WorkerStartupCustody::StartupRequested(_)
-                | WorkerStartupCustody::Starting(_),
-            )
-            | None => {}
-        }
+        let WorkerDeparture { role, shutdown } = worker;
         match shutdown {
             EstablishedShutdownResolved::Accepted { .. } => {}
             shutdown @ EstablishedShutdownResolved::Rejected { .. } => {
@@ -249,38 +192,19 @@ where
 
     fn retain_worker(
         &mut self,
-        custody: WorkerCustody<Role, W, P>,
-        workers: &mut Vec<RetiringWorker<Role, W, P>>,
-        actions: &mut KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        custody: WorkerCustody<Role, W>,
+        workers: &mut Vec<RetiringWorker<Role, W>>,
+        actions: &mut KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> Option<ForcedRetirementCause> {
         match custody {
-            WorkerCustody::Running {
-                role,
-                worker,
-                startup,
-            } => {
+            WorkerCustody::Running { role, worker } => {
                 let reserved = self.shutdowns.reserve(1);
                 let shutdown = reserved.and_then(|mut shutdowns| shutdowns.pop());
                 let exhausted = match shutdown {
                     Some(_) => None,
                     None => Some(ForcedRetirementCause::WorkerShutdownIdsExhausted),
                 };
-                let (worker, request) = direct_worker::retire_worker(
-                    role,
-                    worker,
-                    Some(WorkerStartupCustody::StartupPlan(startup)),
-                    shutdown,
-                );
+                let (worker, request) = direct_worker::retire_worker(role, worker, None, shutdown);
                 workers.push(worker);
                 if let Some(request) = request {
                     actions
@@ -293,7 +217,6 @@ where
             WorkerCustody::Rejected {
                 role,
                 rejection,
-                startup,
                 stopped,
             } => {
                 actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -301,7 +224,6 @@ where
                         protocol::KeyedDiagnosticCause::WorkerCreationRejected {
                             role,
                             rejection,
-                            startup,
                             stopped,
                         },
                     )),
@@ -311,7 +233,6 @@ where
             WorkerCustody::Stopped {
                 role,
                 worker,
-                startup,
                 stopped,
             } => {
                 actions.sends.diagnostics.append(InterpreterRequests::one(
@@ -319,7 +240,6 @@ where
                         protocol::KeyedDiagnosticCause::StoppedWorkerEstablished {
                             role,
                             worker,
-                            startup,
                             stopped,
                         },
                     )),
@@ -331,12 +251,12 @@ where
 
     pub(super) fn accept_worker_creations(
         &mut self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         creations: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match creations.into_settlement() {
             CreationSettlement::Settled(settlements) => {
@@ -441,12 +361,12 @@ where
 
     fn accept_correlated_creations(
         &mut self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         mut received: BTreeMap<usize, WorkerCreationSettlement<W>>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut remaining = Vec::with_capacity(workers.len());
         let mut actions = Self::no_effects();
@@ -494,7 +414,7 @@ where
 
     fn accept_correlated_creation_rejections(
         &mut self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         mut returned: BTreeMap<
             usize,
@@ -505,8 +425,8 @@ where
             ),
         >,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let mut remaining = Vec::with_capacity(workers.len());
         let mut actions = Self::no_effects();
@@ -552,23 +472,13 @@ where
 
     fn continue_retirement(
         &self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         schedule: Option<crate::ScheduleAfter>,
-        mut actions: KeyedActions<
-            Role,
-            W,
-            P,
-            Source,
-            Diagnostics,
-            Key,
-            Job,
-            WorkerResult,
-            Lifecycle,
-        >,
+        mut actions: KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         if let Some(schedule) = schedule {
             actions.sends.restart_schedules.send(schedule);
@@ -610,12 +520,12 @@ where
 
     pub(super) fn accept_worker_exit(
         &self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         stopped: crate::ChildStopped<BehaviorAddr<W>>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_exit(workers, stopped) {
             Ok(ControlFlow::Continue(workers)) => (
@@ -636,12 +546,12 @@ where
 
     pub(super) fn accept_worker_shutdown(
         &self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
         settlement: EstablishedShutdownResolved<W::Protocol>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_shutdown(workers, settlement) {
             Ok(ControlFlow::Continue(workers)) => (
@@ -662,34 +572,20 @@ where
 
     pub(super) fn accept_worker_initialization(
         &self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        input: crate::worker::WorkerInitializationReport<W, P>,
+        input: crate::worker::WorkerInitializationReport<W>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_worker_initialization(workers, input) {
             RetiringWorkerInitialization::Returned { workers, report } => self.diagnose(
                 KeyedPoolState::Retiring { workers, deadline },
                 KeyedEvent::WorkerInitialization(report),
             ),
-            RetiringWorkerInitialization::WorkerStopped {
-                workers,
-                departure,
-                role,
-                startup,
-            } => {
+            RetiringWorkerInitialization::WorkerStopped { workers, departure } => {
                 let mut actions = Self::no_effects();
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(KeyedDiagnostic::from(
-                        protocol::KeyedDiagnosticCause::UnusedStartup {
-                            role,
-                            permit: None,
-                            startup,
-                        },
-                    )),
-                ));
                 if let Some(departure) = departure {
                     self.retain_retired_worker(departure, &mut actions);
                 }
@@ -698,54 +594,14 @@ where
         }
     }
 
-    pub(super) fn accept_worker_startup(
-        &self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
-        deadline: ShutdownDeadline,
-        input: crate::worker::WorkerStartup<W, P>,
-    ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
-    ) {
-        match direct_worker::accept_worker_startup(workers, input) {
-            RetiringWorkerStartup::Started { workers } => {
-                self.continue_retirement(workers, deadline, None, Actions::cont())
-            }
-            RetiringWorkerStartup::Returned {
-                workers,
-                role,
-                worker,
-                startup,
-                outcome,
-            } => {
-                let mut actions = Self::no_effects();
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(KeyedDiagnostic::from(
-                        protocol::KeyedDiagnosticCause::WorkerStartupReturned {
-                            role,
-                            worker,
-                            startup,
-                            outcome,
-                        },
-                    )),
-                ));
-                self.continue_retirement(workers, deadline, None, actions)
-            }
-            RetiringWorkerStartup::Unrelated { workers, startup } => self.diagnose(
-                KeyedPoolState::Retiring { workers, deadline },
-                KeyedEvent::WorkerStartupReported(startup),
-            ),
-        }
-    }
-
     pub(super) fn accept_retired_preparation_start(
         &mut self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        input: behavior::ActionItemResult<crate::worker::PrepareWorkers<Source, Role, W, P>>,
+        input: behavior::ActionItemResult<crate::worker::PrepareWorkers<Source, Role, W>>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match direct_worker::accept_retiring_worker_preparation_start(workers, input) {
             Ok(ControlFlow::Continue(workers)) => {
@@ -787,12 +643,12 @@ where
 
     pub(super) fn accept_retired_preparation_return(
         &mut self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         deadline: ShutdownDeadline,
-        input: crate::worker::WorkerPreparation<Source, Role, W, P>,
+        input: crate::worker::WorkerPreparation<Source, Role, W>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let (workers, returned) =
             match direct_worker::accept_retiring_worker_preparation_return(workers, input) {
@@ -856,12 +712,12 @@ where
 
     pub(super) fn accept_retirement_schedule(
         &self,
-        mut workers: Vec<RetiringWorker<Role, W, P>>,
+        mut workers: Vec<RetiringWorker<Role, W>>,
         mut deadline: ShutdownDeadline,
         settlement: behavior::ActionItemResult<crate::ScheduleAfter>,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         let replacement = workers.iter().position(|worker| match &worker.state {
             direct_worker::RetirementStatus::AwaitingRestartSchedule { timer, .. } => {
@@ -926,12 +782,12 @@ where
 
     pub(super) fn accept_deadline(
         &self,
-        workers: Vec<RetiringWorker<Role, W, P>>,
+        workers: Vec<RetiringWorker<Role, W>>,
         mut deadline: ShutdownDeadline,
         elapsed: crate::TimerElapsed,
     ) -> (
-        KeyedPoolState<Role, W, P, Key, Job, WorkerResult, Policy>,
-        KeyedActions<Role, W, P, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
+        KeyedPoolState<Role, W, Key, Job, WorkerResult, Policy>,
+        KeyedActions<Role, W, Source, Diagnostics, Key, Job, WorkerResult, Lifecycle>,
     ) {
         match deadline.accept_elapsed(elapsed) {
             Ok(()) => self.continue_retirement(workers, deadline, None, Actions::cont()),

@@ -1,7 +1,7 @@
 //! Worker submissions and shared start contracts used by atomic aggregates.
 
-use core::future::Future;
-use std::sync::Arc;
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use behavior::{
     Actions, Behavior, BehaviorAddr, ChildCreationOutcome, CreationId, CreationKind,
@@ -15,10 +15,9 @@ mod initialization;
 mod limit;
 mod preparation;
 mod roster;
-mod startup;
 
 pub use initialization::{
-    InitializationAttempt, InitializeWorker, StartupPermit, WorkerInitializationFailure,
+    InitializationAttempt, InitializeWorker, WorkerInitializationFailure,
     WorkerInitializationOutcome, WorkerInitializationReport,
 };
 pub use preparation::{
@@ -30,8 +29,34 @@ pub(in crate::templates) use preparation::{
 };
 pub(in crate::templates) use roster::prepare_initial_workers;
 pub use roster::{InitialWorkerPreparation, InitialWorkerRejection};
-pub(in crate::templates) use startup::WorkerStartupOutcome;
-pub use startup::{StartWorker, StartupRejection, WorkerStartup, WorkerStartupGrant};
+
+static NEXT_WORKER_PROVENANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Private unforgeable capability provenance shared across worker attempts,
+/// initialization attempts, and worker-preparation tickets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::templates) struct WorkerProvenance(NonZeroU64);
+
+impl WorkerProvenance {
+    fn issue_from(counter: &AtomicU64) -> Self {
+        // Memory ordering: `Relaxed` RMW is sufficient because `WorkerProvenance`
+        // publishes no shared memory state; it requires only global uniqueness of
+        // each issued `NonZeroU64` capability token across threads.
+        let issued = counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("worker provenance counter exhausted"));
+        let Some(provenance) = NonZeroU64::new(issued) else {
+            panic!("worker provenance counter wrapped to zero");
+        };
+        Self(provenance)
+    }
+
+    pub(in crate::templates) fn issue() -> Self {
+        Self::issue_from(&NEXT_WORKER_PROVENANCE)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::templates) enum StopKind {
@@ -195,10 +220,41 @@ where
 
 #[cfg(test)]
 mod creation_outcome_tests {
-    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
+    use core::sync::atomic::AtomicU64;
+    use std::panic::catch_unwind;
 
-    use super::WorkerCreationOutcome;
+    use behavior::{
+        Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, CreationKind,
+        CreationRejection, CreationSequence, EndpointAddress, InterpreterFault, MailAddr, Never,
+        NoBirths, NoSends, Protocol, User,
+    };
+
+    use super::{
+        InitializationAttempt, WorkerAttempt, WorkerCreationOutcome, WorkerCreationRejection,
+        WorkerProvenance, WorkerRecovery, WorkerSubmission,
+    };
     use crate::StopOnShutdown;
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct SampleWorker(u32);
+
+    impl Protocol for SampleWorker {
+        type Addr = MailAddr;
+        type Msg = Never;
+    }
+
+    impl Behavior for SampleWorker {
+        type Protocol = Self;
+        type Event = User<MailAddr, Never>;
+        type Sends = NoSends;
+        type Ph = Never;
+        type Error = &'static str;
+        type Birth = NoBirths;
+
+        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+            match event.message {}
+        }
+    }
 
     #[expect(
         dead_code,
@@ -212,6 +268,77 @@ mod creation_outcome_tests {
     {
         match outcome {
             WorkerCreationOutcome::Established(_) | WorkerCreationOutcome::Rejected(_) => {}
+        }
+    }
+
+    #[test]
+    fn worker_provenance_issues_unique_tokens_and_refuses_zero_or_exhaustion() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        let penultimate = WorkerProvenance::issue_from(&counter);
+        assert_eq!(penultimate.0.get(), u64::MAX - 1);
+
+        let exhausted = catch_unwind(|| WorkerProvenance::issue_from(&counter));
+        assert!(exhausted.is_err());
+
+        let zero_counter = AtomicU64::new(0);
+        let zero = catch_unwind(|| WorkerProvenance::issue_from(&zero_counter));
+        assert!(zero.is_err());
+
+        let mut creations = CreationSequence::new();
+        let creation = creations.issue().expect("first creation is available");
+        let first = WorkerAttempt::issued(creation);
+        let second = WorkerAttempt::issued(creation);
+        assert_eq!(first.creation(), second.creation());
+        assert_eq!(first, first.clone());
+        assert_ne!(first, second);
+        assert!(format!("{first:?}").contains("WorkerAttempt"));
+
+        let init_attempt = InitializationAttempt::issued(&first);
+        assert!(format!("{init_attempt:?}").contains("InitializationAttempt"));
+
+        let submission = WorkerSubmission::new(SampleWorker(9));
+        assert_eq!(submission.worker(), &SampleWorker(9));
+        let unpacked_worker = submission.into_worker();
+        assert_eq!(unpacked_worker, SampleWorker(9));
+
+        let recovery = WorkerRecovery::new(SampleWorker(1), Actions::cont());
+        assert!(format!("{recovery:?}").contains("WorkerRecovery"));
+        let (recovered_worker, _) = recovery.into_retirement();
+        assert_eq!(recovered_worker, SampleWorker(1));
+
+        let rejections: [WorkerCreationRejection<SampleWorker>; 8] = [
+            WorkerCreationRejection::Unavailable {
+                id: creation,
+                kind: CreationKind::Birth,
+            },
+            WorkerCreationRejection::NamespaceExhausted {
+                worker: SampleWorker(2),
+            },
+            WorkerCreationRejection::WorkerRejected {
+                worker: SampleWorker(3),
+                error: "invalid config",
+            },
+            WorkerCreationRejection::WorkerPanicked {
+                worker: SampleWorker(4),
+            },
+            WorkerCreationRejection::HostRejected {
+                recovery: WorkerRecovery::new(SampleWorker(5), Actions::cont()),
+                reason: CreationRejection::EnvironmentFailed,
+            },
+            WorkerCreationRejection::CreationRejected {
+                worker: SampleWorker(6),
+                reason: CreationRejection::EnvironmentFailed,
+            },
+            WorkerCreationRejection::InterpreterCorrupt {
+                worker: SampleWorker(7),
+                fault: InterpreterFault::CorruptTraversal,
+            },
+            WorkerCreationRejection::InterpretationSkipped {
+                worker: SampleWorker(8),
+            },
+        ];
+        for rejection in &rejections {
+            assert!(!format!("{rejection:?}").is_empty());
         }
     }
 }
@@ -286,79 +413,18 @@ where
     worker.into_inner()
 }
 
-/// Concrete work required before a newly created worker may serve commands.
-///
-/// Bombay interprets the owned plan after creation and initialization settle.
-/// Atomic aggregates never invoke application startup work in their pure
-/// transitions.
-///
-/// An owning closure returning an asynchronous `Result` implements this port.
-/// Its success and error values determine `Ready` and `Rejection`; no named
-/// plan or associated-type declarations are needed. For example, pass
-/// `move || async move { connection.prepare().await }` to `with_startup`.
-/// Starting the plan calls its closure once and returns its original future
-/// without polling it. Bombay owns polling and cancellation through the same
-/// initialization-authorized startup request as a named plan.
-/// This does not suspend work that a caller has independently spawned already.
-///
-/// A named plan may implement this trait directly when constructing its startup
-/// future needs a separate operation. A `Send` closure returning a `Send` future
-/// with `Send` success and error values uses the closure implementation and
-/// cannot also implement this trait itself.
-pub trait StartupPlan: Send {
-    /// Evidence returned when startup makes the worker ready.
-    type Ready: Send;
-    /// Exact application rejection returned by startup.
-    type Rejection: Send;
-
-    /// Perform the selected startup work outside the worker behavior.
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send;
-}
-
-impl<Plan, Work, Ready, Rejection> StartupPlan for Plan
-where
-    Plan: FnOnce() -> Work + Send,
-    Work: Future<Output = Result<Ready, Rejection>> + Send,
-    Ready: Send,
-    Rejection: Send,
-{
-    type Ready = Ready;
-    type Rejection = Rejection;
-
-    fn start(self) -> impl Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        self()
-    }
-}
-
-/// A worker that needs no application startup work after initialization.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ImmediateStartup;
-
-impl StartupPlan for ImmediateStartup {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(()))
-    }
-}
-
 /// Exact non-forgeable evidence for one worker creation attempt.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct WorkerAttempt {
     creation: CreationId,
-    token: Arc<()>,
+    provenance: WorkerProvenance,
 }
 
 impl WorkerAttempt {
     pub(in crate::templates) fn issued(creation: CreationId) -> Self {
         Self {
             creation,
-            token: Arc::new(()),
+            provenance: WorkerProvenance::issue(),
         }
     }
 
@@ -379,53 +445,44 @@ impl core::fmt::Debug for WorkerAttempt {
     }
 }
 
-impl PartialEq for WorkerAttempt {
-    fn eq(&self, other: &Self) -> bool {
-        self.creation == other.creation && Arc::ptr_eq(&self.token, &other.token)
-    }
-}
-
-impl Eq for WorkerAttempt {}
-
 /// Complete affine input for one worker start or replacement.
 #[derive(Debug, Eq, PartialEq)]
-pub struct WorkerSubmission<W, P> {
+pub struct WorkerSubmission<W> {
     pub(crate) worker: W,
-    pub(crate) startup: P,
 }
 
-impl<W> WorkerSubmission<W, ImmediateStartup> {
-    /// Prepare a worker that needs no application startup work.
+impl<W> WorkerSubmission<W> {
+    /// Prepare a worker definition for submission to a proxy, supervisor, or pool.
     #[must_use]
-    pub const fn immediate(worker: W) -> Self {
-        Self {
-            worker,
-            startup: ImmediateStartup,
-        }
+    pub const fn new(worker: W) -> Self {
+        Self { worker }
     }
-}
 
-impl<W, P> WorkerSubmission<W, P> {
-    /// Prepare a worker with one concrete owned startup plan.
-    /// A closure returning an asynchronous `Result` is a plan; constructing the
-    /// submission does not call it, poll its work or start an actor.
+    /// Borrow the prepared worker definition.
     #[must_use]
-    pub const fn with_startup(worker: W, startup: P) -> Self {
-        Self { worker, startup }
+    pub const fn worker(&self) -> &W {
+        &self.worker
+    }
+
+    /// Consume the submission and return its worker definition.
+    #[must_use]
+    pub fn into_worker(self) -> W {
+        self.worker
     }
 }
 
 /// One semantic role and its complete prepared worker submission.
 #[derive(Debug, Eq, PartialEq)]
-pub struct PreparedWorker<Role, W, P> {
+pub struct PreparedWorker<Role, W> {
     /// Application role owned by this worker relationship.
     pub role: Role,
-    /// Worker behavior and startup work prepared for the role.
-    pub submission: WorkerSubmission<W, P>,
+    /// Worker behavior prepared for the role.
+    pub submission: WorkerSubmission<W>,
 }
 
 pub use super::restart::{
-    RestartLimit, RestartRelease, RestartReleaseError, RestartReleaseFailure,
+    RestartLimit, RestartRelease, RestartReleaseError, RestartReleaseFailure, RestartWindowVerdict,
+    SlidingRestartWindow,
 };
 pub use super::roster::{DuplicateRole, OrderedRoles};
 pub use limit::StartupLimit;

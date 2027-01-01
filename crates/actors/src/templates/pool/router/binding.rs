@@ -35,17 +35,33 @@ pub struct BindingCapacity {
 }
 
 impl BindingCapacity {
+    /// Standard binding capacity (`1024`) with [`KeyRetentionPolicy::RejectWhenFull`].
+    pub const DEFAULT: Self = Self::from_non_zero(NonZeroUsize::new(1024).unwrap());
+
     /// Validate the maximum number of retained bindings (defaulting to
     /// [`KeyRetentionPolicy::RejectWhenFull`]).
     ///
     /// # Errors
     ///
     /// Returns [`ZeroCapacity`] when `maximum` is zero.
-    pub fn new(maximum: usize) -> Result<Self, ZeroCapacity> {
-        PositiveCapacity::new(maximum).map(|maximum| Self {
-            maximum,
+    pub const fn new(maximum: usize) -> Result<Self, ZeroCapacity> {
+        match PositiveCapacity::new(maximum) {
+            Ok(maximum) => Ok(Self {
+                maximum,
+                retention: KeyRetentionPolicy::RejectWhenFull,
+            }),
+            Err(zero) => Err(zero),
+        }
+    }
+
+    /// Construct a binding capacity directly from an already-validated positive count
+    /// (defaulting to [`KeyRetentionPolicy::RejectWhenFull`]).
+    #[must_use]
+    pub const fn from_non_zero(maximum: NonZeroUsize) -> Self {
+        Self {
+            maximum: PositiveCapacity::from_non_zero(maximum),
             retention: KeyRetentionPolicy::RejectWhenFull,
-        })
+        }
     }
 
     /// Select the retention/eviction policy applied when the binding table is full.
@@ -61,8 +77,22 @@ impl BindingCapacity {
         self.retention
     }
 
-    const fn maximum(self) -> usize {
+    /// Return the validated positive maximum as [`NonZeroUsize`].
+    #[must_use]
+    pub const fn get(self) -> NonZeroUsize {
+        self.maximum.non_zero()
+    }
+
+    /// Return the validated positive maximum.
+    #[must_use]
+    pub const fn maximum(self) -> usize {
         self.maximum.get()
+    }
+}
+
+impl Default for BindingCapacity {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -581,7 +611,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroU64;
+    use core::num::{NonZeroU64, NonZeroUsize};
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -589,9 +619,10 @@ mod tests {
 
     use super::{
         AdmissionBinding, BindingCapacity, BindingEntry, BindingEvidence, BindingGeneration,
-        BindingReservationRejected, BindingTable, CommittedBinding, GenerationSequence,
-        KeyRetentionPolicy, ReservedBinding,
+        BindingRequestId, BindingReservationRejected, BindingTable, CommittedBinding,
+        GenerationSequence, KeyRetentionPolicy, ReservedBinding,
     };
+    use crate::templates::capacity::ZeroCapacity;
     use crate::templates::roster::RoleName;
 
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -703,6 +734,29 @@ mod tests {
         assert_eq!(evidence.generation(), cloned.generation());
         assert_eq!(evidence.role(), "search");
         assert_eq!(cloned.role(), "search");
+        assert!(format!("{:?}", evidence.generation()).contains("BindingGeneration"));
+        assert!(format!("{evidence:?}").contains("BindingEvidence"));
+    }
+
+    #[test]
+    fn binding_capacity_defaults_and_getters_roundtrip_exact_counts_and_retention() {
+        assert_eq!(BindingCapacity::new(0), Err(ZeroCapacity));
+        assert_eq!(BindingCapacity::default(), BindingCapacity::DEFAULT);
+        assert_eq!(BindingCapacity::DEFAULT.get().get(), 1024);
+        assert_eq!(BindingCapacity::DEFAULT.maximum(), 1024);
+        assert_eq!(
+            BindingCapacity::DEFAULT.retention(),
+            KeyRetentionPolicy::RejectWhenFull
+        );
+
+        let custom = BindingCapacity::from_non_zero(NonZeroUsize::new(16).expect("16 > 0"))
+            .with_retention(KeyRetentionPolicy::EvictIdleLru);
+        assert_eq!(custom.get().get(), 16);
+        assert_eq!(custom.maximum(), 16);
+        assert_eq!(custom.retention(), KeyRetentionPolicy::EvictIdleLru);
+
+        assert_eq!(BindingRequestId::new(0).get(), 0);
+        assert_eq!(BindingRequestId::new(42).get(), 42);
     }
 
     #[test]

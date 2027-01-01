@@ -9,9 +9,10 @@ use crate::{ScheduleAfter, TimerElapsed, TimerGeneration, TimerId};
 use super::schedule::ScheduleKey;
 
 /// Actor-graph retirement policy after aggregate shutdown.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ActorDrainPolicy {
     /// Wait until every owned actor has retired.
+    #[default]
     WaitForActorGraph,
     /// Force-transfer unresolved actor ownership after this duration.
     RetireActorGraphAfter {
@@ -93,4 +94,65 @@ pub(super) enum ForcedRetirementCause {
     WorkerShutdownIdsExhausted,
     DeadlineNotScheduled(ActionItemResult<ScheduleAfter>),
     DeadlineElapsed(TimerElapsed),
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use behavior::{ItemSettlement, SettledItem};
+
+    use super::{ActorDrainPolicy, ShutdownDeadline};
+    use crate::{TimerElapsed, TimerGeneration, TimerId, TimerScheduled};
+
+    #[test]
+    fn actor_drain_policy_defaults_to_wait_for_actor_graph_and_is_root_exported() {
+        let default_policy = ActorDrainPolicy::default();
+        let root_default = crate::ActorDrainPolicy::default();
+        assert_eq!(default_policy, ActorDrainPolicy::WaitForActorGraph);
+        assert_eq!(root_default, ActorDrainPolicy::WaitForActorGraph);
+
+        let (mut unlimited, no_schedule) = ShutdownDeadline::begin(ActorDrainPolicy::default());
+        assert!(no_schedule.is_none());
+        let foreign_elapsed = TimerElapsed::new(TimerId::ZERO, TimerGeneration::ZERO);
+        let rejected_elapsed = unlimited.accept_elapsed(foreign_elapsed);
+        assert_eq!(rejected_elapsed, Err(foreign_elapsed));
+
+        let (mut timed, scheduled) =
+            ShutdownDeadline::begin(ActorDrainPolicy::RetireActorGraphAfter {
+                deadline: Duration::from_secs(2),
+            });
+        let request = scheduled.expect("bounded drain schedules one timer");
+        let early_elapsed = timed.accept_elapsed(foreign_elapsed);
+        assert_eq!(early_elapsed, Err(foreign_elapsed));
+
+        let wrong_schedule = SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
+            id: TimerId(9),
+            generation: TimerGeneration::ZERO,
+        }));
+        let wrong_result = timed.accept_schedule(wrong_schedule);
+        assert!(wrong_result.is_err());
+
+        let exact_schedule = SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
+            id: request.id,
+            generation: request.generation,
+        }));
+        let accepted_schedule = timed.accept_schedule(exact_schedule);
+        assert_eq!(accepted_schedule, Ok(()));
+
+        let duplicate_schedule = SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
+            id: request.id,
+            generation: request.generation,
+        }));
+        let duplicate_result = timed.accept_schedule(duplicate_schedule);
+        assert!(duplicate_result.is_err());
+
+        let wrong_timer = TimerElapsed::new(TimerId(9), request.generation);
+        let wrong_elapsed = timed.accept_elapsed(wrong_timer);
+        assert_eq!(wrong_elapsed, Err(wrong_timer));
+
+        let exact_timer = TimerElapsed::new(request.id, request.generation);
+        let accepted_elapsed = timed.accept_elapsed(exact_timer);
+        assert_eq!(accepted_elapsed, Ok(()));
+    }
 }

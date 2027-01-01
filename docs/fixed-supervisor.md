@@ -19,7 +19,7 @@ repeating the matrix or its research history.
 - one non-empty ordered roster of unique application roles;
 - one `StableProxy` for each role;
 - each role's current membership and worker status;
-- activation capacity across unresolved proxy operations;
+- startup capacity across unresolved proxy operations;
 - `OneForOne`, `OneForAll`, and `RestForOne` recovery selection;
 - restart eligibility, limits, release timing, and recovery correlation;
 - topology-failure disposition;
@@ -139,7 +139,7 @@ The current roster uses its existing ordered collections to answer selection,
 authorization, query, and shutdown-order questions. It does not keep parallel
 membership tables or before/after history.
 
-## Startup and activation capacity
+## Startup capacity
 
 Initialization emits one fresh `StableProxy` creation and one observation
 request for every declared role. Creation results are accepted only for the
@@ -213,7 +213,7 @@ release calculation.
 
 The transaction commits all of those values together or returns them unchanged.
 It cannot partially spend a count, history entry, recovery ID, or timer key.
-Its six denial alternatives are stored once in `RecoveryDenialReason`; recovery
+Its five denial alternatives are stored once in `RecoveryDenialReason`; recovery
 admission moves that value and the complete triggering worker stop into
 `RecoveryDenied`, which exposes both by reference without rebuilding a parallel
 diagnostic sum. Denied prepared workers remain in the topology response selected
@@ -233,8 +233,11 @@ Release policies are:
 - linear delay, `initial × ordinal`; and
 - exponential delay, `initial × 2^(ordinal - 1)`.
 
-Arithmetic is checked before applying the configured maximum. Overflow is a
-typed denial, never saturation or panic. Delayed release emits the generic
+Linear delay checks `initial × ordinal` before applying the configured maximum
+and reports arithmetic overflow as a typed denial
+(`ReleaseCalculationFailed(DurationOverflow)`), never saturation or panic;
+exponential delay doubles up to the configured maximum and caps at `maximum`
+once doubling would exceed `maximum` or overflow `Duration`. Delayed release emits the generic
 `ScheduleAfter` action. Only its exact accepted timer may later authorize the
 recovery; rejected, stale, foreign, early, or duplicate timer inputs cannot.
 
@@ -257,7 +260,7 @@ inputs return unchanged.
 Successful readiness returns the member to service and publishes lifecycle
 events in semantic order. Input rejection or proxy failure preserves the
 complete diagnostic payload and enters member retirement or supervisor shutdown
-according to policy. The next waiting member may use released activation
+according to policy. The next waiting member may use released startup
 capacity even while an earlier predecessor stop remains outstanding.
 
 ## Diagnostics and lifecycle publication
@@ -373,6 +376,6 @@ in [`atomic-actor-verification.md`](engineering/atomic-actor-verification.md).
 
 Move the former five positional settings into `roster::Config`. The optional
 `.publish_lifecycle(route).build()` sequence retains its existing behavior.
-Construction rejection now owns `config`; inspect `rejection.config.activation`,
+Construction rejection now owns `config`; inspect `rejection.config.startup`,
 `recovery`, `failure`, `shutdown` and `diagnostics` alongside `workers` and
 `lifecycle`. The running supervisor retains its existing flat storage.

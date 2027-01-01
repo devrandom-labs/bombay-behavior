@@ -17,7 +17,7 @@ use behavior_actors::pool::router::{
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
 };
-use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, Active, StopOnShutdown};
 use behavior_core::{
     Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, Creations,
@@ -54,7 +54,7 @@ impl EndpointAddress for RuntimeAddress {
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
-        installed.endpoint().clone()
+        *installed.endpoint()
     }
 
     fn address<P>(endpoint: &WorkerEndpoint) -> Self
@@ -80,7 +80,6 @@ type BindingPool = Active<
     KeyedPool<
         Role,
         SearchWorker,
-        ImmediateStartup,
         Never,
         fn(&Account) -> Role,
         Infallible,
@@ -120,8 +119,8 @@ impl Behavior for SearchWorker {
     }
 }
 
-fn prepare_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+fn prepare_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 fn selected_role(_: &Account) -> Role {

@@ -4,42 +4,35 @@ use behavior::{Behavior, BehaviorAddr, ChildReport, EndpointAddress};
 
 use crate::proxy::ProxyDiagnostic;
 use crate::templates::proxy_creation::StableProxyCreationSettlement;
-use crate::{
-    ChildStopped, ProxyInputResult, ProxyOutcome, StableProxy, StartupPlan, WorkerSubmission,
-};
+use crate::{ChildStopped, ProxyInputResult, ProxyOutcome, StableProxy};
 
 /// Diagnostic value requiring one routed attempt or terminal custody.
-pub enum DynamicDiagnostic<Key, Worker, Plan>
+pub enum DynamicDiagnostic<Key, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    RejectedInput {
-        key: Key,
-        submission: WorkerSubmission<Worker, Plan>,
-    },
     RejectedProxyOutcome {
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+        report: ChildReport<ProxyOutcome<Worker>>,
     },
     ProxyDiagnosticReported {
-        report: ChildReport<ProxyDiagnostic<Worker, Plan>>,
+        report: ChildReport<ProxyDiagnostic<Worker>>,
     },
     ProxyInputRejected {
         key: Key,
         generation: u64,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     },
     ProxyCreationRejected {
         key: Key,
         generation: u64,
-        creation: StableProxyCreationSettlement<Worker, Plan>,
+        creation: StableProxyCreationSettlement<Worker>,
     },
     ProxyShutdownRejected {
         key: Key,
         generation: u64,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     },
     RejectedProxyStop {
         stopped: ChildStopped<BehaviorAddr<Worker>>,

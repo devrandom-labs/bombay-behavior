@@ -7,33 +7,30 @@ use behavior_actors::proxy::{
     ProxyControl, ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation,
     StableProxy,
 };
-use behavior_actors::worker::StartupPlan;
 
-struct ProxyControlHost<Worker, Plan>
+struct ProxyControlHost<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    proxy: Option<EstablishedActor<StableProxy<Worker, Plan>>>,
-    admitted: Option<(CreationId, ProxyControl<Worker, Plan>)>,
+    proxy: Option<EstablishedActor<StableProxy<Worker>>>,
+    admitted: Option<(CreationId, ProxyControl<Worker>)>,
 }
 
-impl<Worker, Plan> ProxyControlAdmission<Worker, Plan> for ProxyControlHost<Worker, Plan>
+impl<Worker> ProxyControlAdmission<Worker> for ProxyControlHost<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn admit_proxy_control(
         &mut self,
         creation: CreationId,
-        control: ProxyControl<Worker, Plan>,
+        control: ProxyControl<Worker>,
     ) -> ItemSettlement<
-        ProxyControl<Worker, Plan>,
-        EstablishedActor<StableProxy<Worker, Plan>>,
+        ProxyControl<Worker>,
+        EstablishedActor<StableProxy<Worker>>,
         ChildInputReason,
         Never,
     > {
@@ -54,19 +51,14 @@ where
 
 /// Settle an actual owner request, retaining its admitted private control for
 /// the pure proxy transition exercised by the calling test.
-pub fn admit_proxy_operation<Source, Worker, Plan>(
-    operation: ProxyOperation<Source, Worker, Plan>,
-    proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-) -> (
-    CreationId,
-    ProxyControl<Worker, Plan>,
-    ProxyInputReceipt<Worker, Plan>,
-)
+pub fn admit_proxy_operation<Source, Worker>(
+    operation: ProxyOperation<Source, Worker>,
+    proxy: EstablishedActor<StableProxy<Worker>>,
+) -> (CreationId, ProxyControl<Worker>, ProxyInputReceipt<Worker>)
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let expected_creation = operation.creation();
     let mut host = ProxyControlHost {
@@ -84,14 +76,13 @@ where
     (expected_creation, control, receipt)
 }
 
-pub fn refuse_proxy_operation<Source, Worker, Plan>(
-    operation: ProxyOperation<Source, Worker, Plan>,
-) -> ProxyInputResult<Source, Worker, Plan>
+pub fn refuse_proxy_operation<Source, Worker>(
+    operation: ProxyOperation<Source, Worker>,
+) -> ProxyInputResult<Source, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let mut host = ProxyControlHost {
         proxy: None,
@@ -102,20 +93,19 @@ where
     behavior::SettledItem::Attempted(settlement)
 }
 
-fn settle_proxy_operation<Source, Worker, Plan>(
-    operation: ProxyOperation<Source, Worker, Plan>,
-    host: &mut ProxyControlHost<Worker, Plan>,
+fn settle_proxy_operation<Source, Worker>(
+    operation: ProxyOperation<Source, Worker>,
+    host: &mut ProxyControlHost<Worker>,
 ) -> ItemSettlement<
-    ProxyOperation<Source, Worker, Plan>,
-    ProxyInputReceipt<Worker, Plan>,
+    ProxyOperation<Source, Worker>,
+    ProxyInputReceipt<Worker>,
     ChildInputReason,
     Never,
 >
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let mut progress = Some(InterpretationProgress::Original(operation));
     ProxyOperation::settle(&mut progress, host);

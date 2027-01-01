@@ -17,11 +17,8 @@
 mod installed_control;
 
 use core::fmt::Debug;
-use core::future::{Future, ready};
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::ControlFlow;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -35,7 +32,7 @@ use behavior_actors::pool::{
     PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
 };
 use behavior_actors::worker::{
-    OrderedRoles, RestartLimit, RestartRelease, RestartReleaseError, StartupLimit, StartupPlan,
+    OrderedRoles, RestartLimit, RestartRelease, RestartReleaseError, StartupLimit,
     WorkerInitializationOutcome, WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{
@@ -3311,20 +3308,9 @@ impl Behavior for Smith {
     }
 }
 
-struct LitForge;
-
-impl StartupPlan for LitForge {
-    type Ready = ();
-    type Rejection = Infallible;
-
-    fn start(self) -> impl Future<Output = Result<(), Infallible>> + Send {
-        ready(Ok(()))
-    }
-}
-
 struct Apprentices;
 
-impl WorkerSource<Bench, Smith, LitForge> for Apprentices {
+impl WorkerSource<Bench, Smith> for Apprentices {
     type WorkerRejection = Infallible;
     type SourceRejection = Infallible;
 }
@@ -3333,7 +3319,6 @@ type ShopJournal = MessageProtocol<ShopAddr, PoolLifecycle<Bench>>;
 type Shop = FifoPool<
     Bench,
     Smith,
-    LitForge,
     Apprentices,
     Infallible,
     u8,
@@ -3363,19 +3348,8 @@ struct Workshop {
     worker: CreationId,
 }
 
-fn completed<T>(future: impl Future<Output = T>) -> T {
-    let mut future = pin!(future);
-    let Poll::Ready(value) = future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    else {
-        panic!("the test startup never waits");
-    };
-    value
-}
-
-fn smith(_: &Bench) -> WorkerSubmission<Smith, LitForge> {
-    WorkerSubmission::with_startup(Smith, LitForge)
+fn smith(_: &Bench) -> WorkerSubmission<Smith> {
+    WorkerSubmission::new(Smith)
 }
 
 macro_rules! shop_turn {
@@ -3446,19 +3420,12 @@ impl Workshop {
             )))
         );
         let initialization = only(created.sends.worker_initializations.into_requests());
-        let initialized = shop_turn!(
+        let ready = shop_turn!(
             self.pool,
             FifoEvent::WorkerInitialization(
-                initialization.resolve(WorkerInitializationOutcome::ReadyForStartup)
+                initialization.resolve(WorkerInitializationOutcome::Ready)
             )
         );
-        let startup = only(initialized.sends.worker_startups.into_requests());
-        drop(shop_turn!(
-            self.pool,
-            FifoEvent::WorkerStartupReported(startup.started())
-        ));
-        let started = completed(startup.start(Instant::now));
-        let ready = shop_turn!(self.pool, FifoEvent::WorkerStartupReported(started));
         shop_notices(ready.sends.lifecycle)
     }
 

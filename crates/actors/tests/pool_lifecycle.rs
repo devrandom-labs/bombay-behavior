@@ -8,7 +8,6 @@ mod installed_control;
 #[path = "pool_lifecycle/sequences.rs"]
 mod sequences;
 
-use core::future::ready;
 use core::ops::ControlFlow;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
@@ -31,10 +30,10 @@ use behavior_actors::pool::{
     SubmissionId,
 };
 use behavior_actors::worker::{
-    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartWorker,
-    StartingWorkerPreparation, StartupLimit, StartupPlan, StartupRejection,
-    WorkerInitializationFailure, WorkerInitializationOutcome, WorkerInitializationReport,
-    WorkerPreparation, WorkerSource, WorkerStartup, WorkerStartupGrant, WorkerSubmission,
+    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease,
+    StartingWorkerPreparation, StartupLimit, WorkerInitializationFailure,
+    WorkerInitializationOutcome, WorkerInitializationReport, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 use behavior_actors::{
     Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, Exit, ScheduleAfter,
@@ -142,33 +141,16 @@ enum SourceRefusal {
     Closed,
 }
 
-#[derive(Debug)]
-enum StartupRefusal {
-    IndexMissing,
-}
-
-struct SearchStartup;
-
-impl StartupPlan for SearchStartup {
-    type Ready = ();
-    type Rejection = StartupRefusal;
-
-    fn start(self) -> impl Future<Output = Result<(), StartupRefusal>> + Send {
-        ready(Ok(()))
-    }
-}
-
 struct SearchSource;
 
-impl WorkerSource<Role, SearchWorker, SearchStartup> for SearchSource {
+impl WorkerSource<Role, SearchWorker> for SearchSource {
     type WorkerRejection = WorkerRefusal;
     type SourceRejection = SourceRefusal;
 }
 
-type Preparation = PrepareWorkers<SearchSource, Role, SearchWorker, SearchStartup>;
-type StartingPreparation =
-    StartingWorkerPreparation<SearchSource, Role, SearchWorker, SearchStartup, ()>;
-type ReturnedPreparation = WorkerPreparation<SearchSource, Role, SearchWorker, SearchStartup>;
+type Preparation = PrepareWorkers<SearchSource, Role, SearchWorker>;
+type StartingPreparation = StartingWorkerPreparation<SearchSource, Role, SearchWorker, ()>;
+type ReturnedPreparation = WorkerPreparation<SearchSource, Role, SearchWorker>;
 type WorkerCreation = CreateChild<RuntimeAddr, StopOnShutdown<SearchWorker>>;
 
 struct LifecycleInbox;
@@ -253,8 +235,7 @@ enum Input {
     Submit(u64, Role),
     Shutdown,
     Created(CreatedWorkers),
-    Initialized(WorkerInitializationReport<SearchWorker, SearchStartup>),
-    Startup(WorkerStartup<SearchWorker, SearchStartup>),
+    Initialized(WorkerInitializationReport<SearchWorker>),
     Stopped(ChildStopped<RuntimeAddr>),
     Completed(ChildReport<Completion<u16>>),
     Assigned(ActionItemResult<AssignWorker<WorkerProtocol, u8>>),
@@ -277,7 +258,6 @@ struct LaneLengths {
     creations: usize,
     observations: usize,
     initializations: usize,
-    startups: usize,
     outcomes: usize,
     management_replies: usize,
     assignments: usize,
@@ -294,7 +274,6 @@ impl LaneLengths {
         creations: 0,
         observations: 0,
         initializations: 0,
-        startups: 0,
         outcomes: 0,
         management_replies: 0,
         assignments: 0,
@@ -311,8 +290,7 @@ struct Turn {
     lengths: LaneLengths,
     deliveries: Vec<(Target, Published)>,
     creations: Vec<WorkerCreation>,
-    initializations: Vec<InitializeWorker<SearchWorker, SearchStartup>>,
-    startups: Vec<StartWorker<SearchWorker, SearchStartup>>,
+    initializations: Vec<InitializeWorker<SearchWorker>>,
     assignments: Vec<AssignWorker<WorkerProtocol, u8>>,
     preparations: Vec<Preparation>,
     schedules: Vec<ScheduleAfter>,
@@ -348,7 +326,6 @@ macro_rules! read_turn {
         let sends = actions.sends;
         let creations: Vec<_> = actions.creates.into_iter().collect();
         let initializations = sends.worker_initializations.into_requests();
-        let startups = sends.worker_startups.into_requests();
         let assignments = sends.worker_assignments.into_items();
         let preparations = sends.worker_preparations.into_items();
         let schedules = sends.restart_schedules.into_items();
@@ -363,7 +340,6 @@ macro_rules! read_turn {
                 creations: creations.len(),
                 observations: sends.worker_observations.len(),
                 initializations: initializations.len(),
-                startups: startups.len(),
                 outcomes: sends.customer_outcomes.as_slice().len(),
                 management_replies: sends.$management_replies.as_slice().len(),
                 assignments: assignments.len(),
@@ -379,7 +355,6 @@ macro_rules! read_turn {
             deliveries: sends.lifecycle.deliveries(),
             creations,
             initializations,
-            startups,
             assignments,
             preparations,
             schedules,
@@ -395,7 +370,6 @@ macro_rules! apply_input {
             Input::Shutdown => $pool.receive(CLIENT, $shutdown),
             Input::Created(input) => $pool.transition($event::WorkerCreationsSettled(input)),
             Input::Initialized(input) => $pool.transition($event::WorkerInitialization(input)),
-            Input::Startup(input) => $pool.transition($event::WorkerStartupReported(input)),
             Input::Stopped(input) => $pool.transition($event::WorkerStopped(input)),
             Input::Completed(input) => $pool.transition($event::WorkerCompleted(input)),
             Input::Assigned(input) => $pool.transition($event::AssignmentSettled(input)),
@@ -420,22 +394,12 @@ trait RunningPool {
     fn apply(&mut self, input: Input) -> Turn;
 }
 
-type Fifo<Route> = FifoPool<
-    Role,
-    SearchWorker,
-    SearchStartup,
-    SearchSource,
-    Infallible,
-    u8,
-    u16,
-    FailOnInterruption,
-    Route,
->;
+type Fifo<Route> =
+    FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, FailOnInterruption, Route>;
 
 type Keyed<Route> = KeyedPool<
     Role,
     SearchWorker,
-    SearchStartup,
     SearchSource,
     fn(&Role) -> Role,
     Infallible,
@@ -541,8 +505,8 @@ fn delayed() -> PoolRecovery<SearchSource> {
     )
 }
 
-fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker, SearchStartup> {
-    WorkerSubmission::with_startup(SearchWorker, SearchStartup)
+fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker> {
+    WorkerSubmission::new(SearchWorker)
 }
 
 fn fifo_config(
@@ -732,31 +696,12 @@ fn crash() -> TerminalOutcome<RuntimeAddr> {
     Err(Crash::Failed)
 }
 
-type Startup = StartWorker<SearchWorker, SearchStartup>;
-type StartupGrant = WorkerStartupGrant<SearchWorker, SearchStartup>;
-
 /// Report of a worker's start that the pool still waits for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outstanding {
     Creation,
     Initialization,
-    StartupReceipt,
-    Readiness,
 }
-
-/// Report that refuses a worker's start.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StartFailure {
-    Initialization,
-    StartupReceipt,
-    Startup,
-}
-
-const START_FAILURES: [StartFailure; 3] = [
-    StartFailure::Initialization,
-    StartFailure::StartupReceipt,
-    StartFailure::Startup,
-];
 
 /// Order in which the runtime reports a requested worker shutdown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -826,26 +771,20 @@ impl<P: RunningPool> Session<P> {
     fn begin_startup(
         &mut self,
         creation: WorkerCreation,
-    ) -> (CreationId, StartWorker<SearchWorker, SearchStartup>) {
+    ) -> (CreationId, InitializeWorker<SearchWorker>) {
         let worker = creation.id();
         let created = self
             .apply(Input::Created(worker_created(creation)))
             .silent();
         let initialization = only(created.initializations);
-        let initialized = self
-            .apply(Input::Initialized(
-                initialization.resolve(WorkerInitializationOutcome::ReadyForStartup),
-            ))
-            .silent();
-        let startup = only(initialized.startups);
-        let started = self.apply(Input::Startup(startup.started())).silent();
-        assert_eq!(started.progress(), Progress::Running);
-        (worker, startup)
+        (worker, initialization)
     }
 
     async fn start_worker(&mut self, creation: WorkerCreation) -> (CreationId, Turn) {
-        let (worker, startup) = self.begin_startup(creation);
-        let ready = self.apply(Input::Startup(startup.start(Instant::now).await));
+        let (worker, initialization) = self.begin_startup(creation);
+        let ready = self.apply(Input::Initialized(
+            initialization.resolve(WorkerInitializationOutcome::Ready),
+        ));
         (worker, ready)
     }
 
@@ -891,23 +830,14 @@ impl<P: RunningPool> Session<P> {
         let created = self
             .apply(Input::Created(worker_created(creation)))
             .silent();
-        self.stop_while(worker, outstanding, Outstanding::Initialization);
-        let initialized = self
-            .apply(Input::Initialized(
-                only(created.initializations).resolve(WorkerInitializationOutcome::ReadyForStartup),
-            ))
-            .silent();
-        match outstanding {
-            Outstanding::Creation | Outstanding::Initialization => return initialized,
-            Outstanding::StartupReceipt | Outstanding::Readiness => {}
+        if outstanding == Outstanding::Creation {
+            return created;
         }
-        let startup = only(initialized.startups);
-        self.stop_while(worker, outstanding, Outstanding::StartupReceipt);
-        let started = self.apply(Input::Startup(startup.started())).silent();
-        assert_eq!(started.lengths, LaneLengths::QUIET);
-        self.stop_while(worker, outstanding, Outstanding::Readiness);
-        self.apply(Input::Startup(startup.start(Instant::now).await))
-            .silent()
+        self.stop_while(worker, outstanding, Outstanding::Initialization);
+        self.apply(Input::Initialized(
+            only(created.initializations).resolve(WorkerInitializationOutcome::Ready),
+        ))
+        .silent()
     }
 
     /// Stop the worker when the start has reached `selected`, and repeat the
@@ -928,42 +858,22 @@ impl<P: RunningPool> Session<P> {
     }
 
     /// Fail one worker's start after its creation, returning the failing turn.
-    fn fail_start(&mut self, creation: WorkerCreation, failure: StartFailure) -> Turn {
+    fn fail_start(&mut self, creation: WorkerCreation) -> Turn {
         let created = self
             .apply(Input::Created(worker_created(creation)))
             .silent();
         let initialization = only(created.initializations);
-        let refused = match failure {
-            StartFailure::Initialization => Input::Initialized(initialization.resolve(
-                WorkerInitializationOutcome::EffectsRejected(
-                    WorkerInitializationFailure::EffectsRejected,
-                ),
-            )),
-            StartFailure::StartupReceipt | StartFailure::Startup => {
-                let initialized = self
-                    .apply(Input::Initialized(
-                        initialization.resolve(WorkerInitializationOutcome::ReadyForStartup),
-                    ))
-                    .silent();
-                self.refuse_startup(only(initialized.startups), failure)
-            }
-        };
+        let refused = self.refuse_initialization(initialization);
         self.apply(refused)
     }
 
-    /// Reach the refusal of one authorized startup without reporting it.
-    fn refuse_startup(&mut self, startup: Startup, failure: StartFailure) -> Input {
-        match failure {
-            StartFailure::Initialization | StartFailure::StartupReceipt => {
-                Input::Startup(startup.start_rejected(StartupRejection::OwnerStopped))
-            }
-            StartFailure::Startup => {
-                let started = self.apply(Input::Startup(startup.started())).silent();
-                assert_eq!(started.lengths, LaneLengths::QUIET);
-                let (_, _, grant) = startup.into_parts();
-                Input::Startup(grant.resolve(Err(StartupRefusal::IndexMissing), Instant::now()))
-            }
-        }
+    /// Reach the refusal of one authorized initialization without reporting it.
+    fn refuse_initialization(&self, initialization: InitializeWorker<SearchWorker>) -> Input {
+        Input::Initialized(
+            initialization.resolve(WorkerInitializationOutcome::EffectsRejected(
+                WorkerInitializationFailure::EffectsRejected,
+            )),
+        )
     }
 
     /// Settle the shutdown of a worker the pool gave up on, in either order.
@@ -989,8 +899,7 @@ impl<P: RunningPool> Session<P> {
     }
 
     fn return_worker(&mut self, starting: StartingPreparation) -> Turn {
-        let ControlFlow::Break(returned) =
-            starting.accept(WorkerSubmission::with_startup(SearchWorker, SearchStartup))
+        let ControlFlow::Break(returned) = starting.accept(WorkerSubmission::new(SearchWorker))
         else {
             panic!("one requested role completes its preparation");
         };
@@ -1203,12 +1112,14 @@ where
     let starting = session.crash(workers[0], 1);
     let admitted = session.return_worker(starting);
     assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 1)]);
-    let (replacement, startup) = session.begin_startup(only(admitted.creations));
+    let (replacement, initialization) = session.begin_startup(only(admitted.creations));
 
     let draining = session.apply(Input::Shutdown).silent();
     assert_eq!(draining.progress(), Progress::Running);
     let ready = session
-        .apply(Input::Startup(startup.start(Instant::now).await))
+        .apply(Input::Initialized(
+            initialization.resolve(WorkerInitializationOutcome::Ready),
+        ))
         .silent();
     assert_eq!(ready.progress(), Progress::Running);
     let progress = session.drain(&[replacement]);
@@ -1431,13 +1342,8 @@ async fn a_replacement_that_stops_before_ready_never_restarted<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
 {
-    let points = [
-        Outstanding::Creation,
-        Outstanding::Initialization,
-        Outstanding::StartupReceipt,
-        Outstanding::Readiness,
-    ];
-    for outstanding in points {
+    let points = [(Outstanding::Creation, 0), (Outstanding::Initialization, 1)];
+    for (outstanding, expected_diagnostics) in points {
         let (mut session, workers) =
             Session::ready(F::publish(Setup::alone(permanent(2)), exact_inbox())).await;
 
@@ -1450,7 +1356,7 @@ where
             returned.lengths,
             LaneLengths {
                 preparations: 1,
-                diagnostics: 1,
+                diagnostics: expected_diagnostics,
                 ..LaneLengths::QUIET
             }
         );
@@ -1491,6 +1397,77 @@ where
         returned.lengths,
         LaneLengths {
             preparations: 1,
+            ..LaneLengths::QUIET
+        }
+    );
+    let admitted = session.prepare(only(returned.preparations));
+    assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 1)]);
+}
+
+async fn an_initialization_that_reports_another_worker_stop_recovers_the_role<F: PoolFamily>()
+where
+    F::Pool<ExactInbox>: OpenPool,
+{
+    for order in [StopOrder::StopFirst, StopOrder::SettlementFirst] {
+        let (mut session, creations) =
+            Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
+        let (workers, initialization) = occupy_the_startup_slot(&mut session, creations);
+
+        let foreign_stopped = ChildStopped::new(workers[1], crash(), session.opened);
+        let returned = session
+            .apply(Input::Initialized(initialization.resolve(
+                WorkerInitializationOutcome::Stopped(foreign_stopped),
+            )))
+            .silent();
+        assert_eq!(
+            returned.lengths,
+            LaneLengths {
+                initializations: 1,
+                shutdowns: 1,
+                diagnostics: 1,
+                ..LaneLengths::QUIET
+            }
+        );
+        let next = only(returned.initializations);
+        assert_eq!(next.worker().creation(), workers[1]);
+
+        let recovering = session
+            .finish_failed_worker(workers[0], only(returned.shutdowns), order)
+            .silent();
+        assert_eq!(
+            recovering.lengths,
+            LaneLengths {
+                preparations: 1,
+                ..LaneLengths::QUIET
+            }
+        );
+        let admitted = session.prepare(only(recovering.preparations));
+        assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 1)]);
+    }
+
+    let (mut session, creations) =
+        Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
+    let (workers, initialization) = occupy_the_startup_slot(&mut session, creations);
+    let early = session.stop(workers[0], crash(), 1).silent();
+    assert_eq!(
+        early.lengths,
+        LaneLengths {
+            initializations: 1,
+            ..LaneLengths::QUIET
+        }
+    );
+    let next = only(early.initializations);
+    assert_eq!(next.worker().creation(), workers[1]);
+    let foreign_stopped = ChildStopped::new(workers[1], crash(), session.opened);
+    let returned = session
+        .apply(Input::Initialized(initialization.resolve(
+            WorkerInitializationOutcome::Stopped(foreign_stopped),
+        )))
+        .silent();
+    assert_eq!(
+        returned.lengths,
+        LaneLengths {
+            preparations: 1,
             diagnostics: 1,
             ..LaneLengths::QUIET
         }
@@ -1499,24 +1476,30 @@ where
     assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 1)]);
 }
 
-async fn an_initialization_that_reports_another_worker_stop_changes_nothing<F: PoolFamily>()
+async fn a_foreign_worker_initialization_report_changes_nothing<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
 {
-    let (mut session, mut creations) =
-        Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
-    let other = creations.remove(1).id();
-    let creation = creations.remove(0);
+    let (mut session, creations) =
+        Session::open(F::publish(Setup::alone(permanent(2)), exact_inbox()));
+    let creation = only(creations);
     let worker = creation.id();
     let created = session
         .apply(Input::Created(worker_created(creation)))
         .silent();
+    let own_initialization = only(created.initializations);
 
-    let stopped = ChildStopped::new(other, crash(), session.opened);
+    let (mut other_session, other_creations) =
+        Session::open(F::publish(Setup::alone(permanent(2)), exact_inbox()));
+    let other_created = other_session
+        .apply(Input::Created(worker_created(only(other_creations))))
+        .silent();
+    let foreign_initialization = only(other_created.initializations);
+    let foreign_stopped = ChildStopped::new(worker, crash(), session.opened);
     let returned = session
-        .apply(Input::Initialized(
-            only(created.initializations).resolve(WorkerInitializationOutcome::Stopped(stopped)),
-        ))
+        .apply(Input::Initialized(foreign_initialization.resolve(
+            WorkerInitializationOutcome::Stopped(foreign_stopped),
+        )))
         .silent();
     assert_eq!(
         returned.lengths,
@@ -1525,8 +1508,13 @@ where
             ..LaneLengths::QUIET
         }
     );
-    let stopped = session.stop(worker, crash(), 2).silent();
-    assert_eq!(stopped.lengths, LaneLengths::QUIET);
+
+    let ready = session
+        .apply(Input::Initialized(
+            own_initialization.resolve(WorkerInitializationOutcome::Ready),
+        ))
+        .silent();
+    assert_eq!(ready.lengths, LaneLengths::QUIET);
 }
 
 /// Let the first of two workers hold the only startup slot while the second
@@ -1534,21 +1522,16 @@ where
 fn occupy_the_startup_slot<P: RunningPool>(
     session: &mut Session<P>,
     creations: Vec<WorkerCreation>,
-) -> (Vec<CreationId>, Startup) {
+) -> (Vec<CreationId>, InitializeWorker<SearchWorker>) {
     let workers = creations.iter().map(CreateChild::id).collect();
-    let mut startups = Vec::new();
+    let mut initializations = Vec::new();
     for creation in creations {
         let created = session
             .apply(Input::Created(worker_created(creation)))
             .silent();
-        let initialized = session
-            .apply(Input::Initialized(
-                only(created.initializations).resolve(WorkerInitializationOutcome::ReadyForStartup),
-            ))
-            .silent();
-        startups.extend(initialized.startups);
+        initializations.extend(created.initializations);
     }
-    (workers, only(startups))
+    (workers, only(initializations))
 }
 
 async fn a_stop_while_waiting_for_startup_starts_recovery<F: PoolFamily>()
@@ -1564,7 +1547,6 @@ where
         stopped.lengths,
         LaneLengths {
             preparations: 1,
-            diagnostics: 1,
             ..LaneLengths::QUIET
         }
     );
@@ -1572,32 +1554,37 @@ where
     assert_eq!(admitted.published(), [Published::Admitted(Role::Index, 1)]);
 }
 
-async fn an_early_stop_keeps_its_startup_slot_until_the_report_returns<F: PoolFamily>()
+async fn an_early_stop_releases_its_startup_slot_once<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
 {
     let (mut session, creations) =
         Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
-    let (workers, startup) = occupy_the_startup_slot(&mut session, creations);
+    let (workers, initialization) = occupy_the_startup_slot(&mut session, creations);
 
     let stopped = session.stop(workers[0], crash(), 1).silent();
-    assert_eq!(stopped.lengths, LaneLengths::QUIET);
-    let started = session.apply(Input::Startup(startup.started())).silent();
-    assert_eq!(started.lengths, LaneLengths::QUIET);
+    assert_eq!(
+        stopped.lengths,
+        LaneLengths {
+            initializations: 1,
+            ..LaneLengths::QUIET
+        }
+    );
+    let next = only(stopped.initializations);
+    assert_eq!(next.worker().creation(), workers[1]);
     let returned = session
-        .apply(Input::Startup(startup.start(Instant::now).await))
+        .apply(Input::Initialized(
+            initialization.resolve(WorkerInitializationOutcome::Ready),
+        ))
         .silent();
     assert_eq!(
         returned.lengths,
         LaneLengths {
-            startups: 1,
             preparations: 1,
             diagnostics: 1,
             ..LaneLengths::QUIET
         }
     );
-    let next = only(returned.startups);
-    assert_eq!(next.worker().creation(), workers[1]);
 }
 
 async fn an_early_stop_retires_a_role_without_recovery<F: PoolFamily>()
@@ -1611,11 +1598,13 @@ where
     for (failure, progress) in cases {
         let (mut session, creations) =
             Session::open(F::publish(Setup::alone(temporary(failure)), exact_inbox()));
-        let (worker, startup) = session.begin_startup(only(creations));
+        let (worker, initialization) = session.begin_startup(only(creations));
 
         let stopped = session.stop(worker, crash(), 1).silent();
         assert_eq!(stopped.lengths, LaneLengths::QUIET);
-        let returned = session.apply(Input::Startup(startup.start(Instant::now).await));
+        let returned = session.apply(Input::Initialized(
+            initialization.resolve(WorkerInitializationOutcome::Ready),
+        ));
         assert_eq!(returned.published(), [Published::Retired(Role::Search)]);
         assert_eq!(
             returned.lengths,
@@ -1632,65 +1621,66 @@ async fn a_start_that_fails_after_the_stop_starts_recovery<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
 {
-    for failure in [StartFailure::StartupReceipt, StartFailure::Startup] {
-        let (mut session, creations) =
-            Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
-        let (workers, startup) = occupy_the_startup_slot(&mut session, creations);
+    let (mut session, creations) =
+        Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
+    let (workers, initialization) = occupy_the_startup_slot(&mut session, creations);
 
-        let refused = session.refuse_startup(startup, failure);
-        let stopped = session.stop(workers[0], crash(), 1).silent();
-        assert_eq!(stopped.lengths, LaneLengths::QUIET);
-        let returned = session.apply(refused).silent();
-        assert_eq!(
-            returned.lengths,
-            LaneLengths {
-                startups: 1,
-                preparations: 1,
-                diagnostics: 1,
-                ..LaneLengths::QUIET
-            }
-        );
-    }
+    let refused = session.refuse_initialization(initialization);
+    let stopped = session.stop(workers[0], crash(), 1).silent();
+    assert_eq!(
+        stopped.lengths,
+        LaneLengths {
+            initializations: 1,
+            ..LaneLengths::QUIET
+        }
+    );
+    let returned = session.apply(refused).silent();
+    assert_eq!(
+        returned.lengths,
+        LaneLengths {
+            preparations: 1,
+            diagnostics: 1,
+            ..LaneLengths::QUIET
+        }
+    );
 }
 
 async fn a_failed_start_shuts_the_worker_down_before_recovery<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
 {
-    for failure in START_FAILURES {
-        for order in [StopOrder::StopFirst, StopOrder::SettlementFirst] {
-            let (mut session, workers) =
-                Session::ready(F::publish(Setup::alone(permanent(2)), exact_inbox())).await;
+    for order in [StopOrder::StopFirst, StopOrder::SettlementFirst] {
+        let (mut session, workers) =
+            Session::ready(F::publish(Setup::alone(permanent(2)), exact_inbox())).await;
 
-            let starting = session.crash(workers[0], 1);
-            let admitted = session.return_worker(starting);
-            assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 1)]);
-            let creation = only(admitted.creations);
-            let replacement = creation.id();
-            let failed = session.fail_start(creation, failure).silent();
-            assert_eq!(
-                failed.lengths,
-                LaneLengths {
-                    shutdowns: 1,
-                    diagnostics: 1,
-                    ..LaneLengths::QUIET
-                }
-            );
-            let recovering = session
-                .finish_failed_worker(replacement, only(failed.shutdowns), order)
-                .silent();
-            assert_eq!(
-                recovering.lengths,
-                LaneLengths {
-                    preparations: 1,
-                    ..LaneLengths::QUIET
-                }
-            );
-            let admitted = session.prepare(only(recovering.preparations));
-            assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 2)]);
-            let (_, ready) = session.start_worker(only(admitted.creations)).await;
-            assert_eq!(ready.published(), [Published::Restarted(Role::Search, 2)]);
-        }
+        let starting = session.crash(workers[0], 1);
+        let admitted = session.return_worker(starting);
+        assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 1)]);
+        let creation = only(admitted.creations);
+        let replacement = creation.id();
+        let failed = session.fail_start(creation).silent();
+        assert_eq!(
+            failed.lengths,
+            LaneLengths {
+                shutdowns: 1,
+                diagnostics: 1,
+                ..LaneLengths::QUIET
+            }
+        );
+        let recovering = session
+            .finish_failed_worker(replacement, only(failed.shutdowns), order)
+            .silent();
+        assert_eq!(
+            recovering.lengths,
+            LaneLengths {
+                preparations: 1,
+                ..LaneLengths::QUIET
+            }
+        );
+        let admitted = session.prepare(only(recovering.preparations));
+        assert_eq!(admitted.published(), [Published::Admitted(Role::Search, 2)]);
+        let (_, ready) = session.start_worker(only(admitted.creations)).await;
+        assert_eq!(ready.published(), [Published::Restarted(Role::Search, 2)]);
     }
 }
 
@@ -1698,25 +1688,23 @@ async fn a_failed_start_releases_its_startup_slot<F: PoolFamily>()
 where
     F::Pool<ExactInbox>: OpenPool,
 {
-    for failure in [StartFailure::StartupReceipt, StartFailure::Startup] {
-        let (mut session, creations) =
-            Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
-        let (workers, startup) = occupy_the_startup_slot(&mut session, creations);
+    let (mut session, creations) =
+        Session::open(F::publish(Setup::pair(permanent(2)), exact_inbox()));
+    let (workers, initialization) = occupy_the_startup_slot(&mut session, creations);
 
-        let refused = session.refuse_startup(startup, failure);
-        let failed = session.apply(refused).silent();
-        assert_eq!(
-            failed.lengths,
-            LaneLengths {
-                startups: 1,
-                shutdowns: 1,
-                diagnostics: 1,
-                ..LaneLengths::QUIET
-            }
-        );
-        let next = only(failed.startups);
-        assert_eq!(next.worker().creation(), workers[1]);
-    }
+    let refused = session.refuse_initialization(initialization);
+    let failed = session.apply(refused).silent();
+    assert_eq!(
+        failed.lengths,
+        LaneLengths {
+            initializations: 1,
+            shutdowns: 1,
+            diagnostics: 1,
+            ..LaneLengths::QUIET
+        }
+    );
+    let next = only(failed.initializations);
+    assert_eq!(next.worker().creation(), workers[1]);
 }
 
 async fn a_failed_start_retires_a_role_without_recovery<F: PoolFamily>()
@@ -1727,28 +1715,26 @@ where
         (PoolFailureReaction::RetireRole, Progress::Running),
         (PoolFailureReaction::StopPool, Progress::Stopped),
     ];
-    for failure in START_FAILURES {
-        for (reaction, progress) in reactions {
-            let (mut session, creations) =
-                Session::open(F::publish(Setup::alone(temporary(reaction)), exact_inbox()));
-            let creation = only(creations);
-            let worker = creation.id();
+    for (reaction, progress) in reactions {
+        let (mut session, creations) =
+            Session::open(F::publish(Setup::alone(temporary(reaction)), exact_inbox()));
+        let creation = only(creations);
+        let worker = creation.id();
 
-            let failed = session.fail_start(creation, failure).silent();
-            let retired = session.finish_failed_worker(
-                worker,
-                only(failed.shutdowns),
-                StopOrder::SettlementFirst,
-            );
-            assert_eq!(retired.published(), [Published::Retired(Role::Search)]);
-            assert_eq!(
-                retired.lengths,
-                LaneLengths {
-                    progress,
-                    ..LaneLengths::QUIET
-                }
-            );
-        }
+        let failed = session.fail_start(creation).silent();
+        let retired = session.finish_failed_worker(
+            worker,
+            only(failed.shutdowns),
+            StopOrder::SettlementFirst,
+        );
+        assert_eq!(retired.published(), [Published::Retired(Role::Search)]);
+        assert_eq!(
+            retired.lengths,
+            LaneLengths {
+                progress,
+                ..LaneLengths::QUIET
+            }
+        );
     }
 }
 
@@ -1758,7 +1744,7 @@ where
 {
     let (mut session, creations) =
         Session::open(F::publish(Setup::alone(permanent(2)), exact_inbox()));
-    let (worker, startup) = session.begin_startup(only(creations));
+    let (worker, initialization) = session.begin_startup(only(creations));
     let stopped = session.stop(worker, crash(), 1).silent();
     assert_eq!(stopped.lengths, LaneLengths::QUIET);
 
@@ -1770,7 +1756,9 @@ where
             ..LaneLengths::QUIET
         }
     );
-    let returned = session.apply(Input::Startup(startup.start(Instant::now).await));
+    let returned = session.apply(Input::Initialized(
+        initialization.resolve(WorkerInitializationOutcome::Ready),
+    ));
     let admitted = session.prepare(only(returned.preparations));
     let (_, ready) = session.start_worker(only(admitted.creations)).await;
     assert_eq!(ready.published(), [Published::Restarted(Role::Search, 1)]);
@@ -1938,9 +1926,10 @@ laws_for_both_pools!(
     a_refused_delay_follows_admission_with_retirement,
     a_replacement_that_stops_before_ready_never_restarted,
     an_initialization_that_reports_the_stop_starts_recovery,
-    an_initialization_that_reports_another_worker_stop_changes_nothing,
+    an_initialization_that_reports_another_worker_stop_recovers_the_role,
+    a_foreign_worker_initialization_report_changes_nothing,
     a_stop_while_waiting_for_startup_starts_recovery,
-    an_early_stop_keeps_its_startup_slot_until_the_report_returns,
+    an_early_stop_releases_its_startup_slot_once,
     an_early_stop_retires_a_role_without_recovery,
     a_start_that_fails_after_the_stop_starts_recovery,
     a_failed_start_shuts_the_worker_down_before_recovery,
@@ -1953,9 +1942,7 @@ laws_for_both_pools!(
 #[test]
 fn fifo_construction_rejection_returns_the_lifecycle_route() {
     let rejection = queue::new(
-        |_: &Role| {
-            Err::<WorkerSubmission<SearchWorker, SearchStartup>, _>(WorkerRefusal::Unavailable)
-        },
+        |_: &Role| Err::<WorkerSubmission<SearchWorker>, _>(WorkerRefusal::Unavailable),
         Setup::roles(Vec::new()),
         fifo_config(permanent(1)),
     )

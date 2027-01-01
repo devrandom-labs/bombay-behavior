@@ -27,17 +27,6 @@ pub enum RecoveryDenialReason {
         /// Configured maximum active replacement count.
         maximum: u32,
     },
-    /// The interpreter-authored stop time regressed.
-    ///
-    /// Workers stop concurrently, so the supervisor accepts their stops in any
-    /// order: a stop stamped before the latest accepted one counts from that
-    /// later time. The supervisor therefore never reports this reason.
-    ClockRegressed {
-        /// Latest time accepted by the restart history.
-        previous: Instant,
-        /// Regressing time carried by the triggering worker stop.
-        observed: Instant,
-    },
     /// The triggering role's checked lifetime recovery count cannot advance.
     RecoveryCountExhausted {
         /// Greatest admitted recovery count representable by this policy.

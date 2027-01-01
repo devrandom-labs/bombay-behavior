@@ -56,11 +56,11 @@ pub struct WorkerChangeReceipt<Key> {
 
 /// Complete worker change returned when admission is rejected.
 #[derive(Debug, Eq, PartialEq)]
-pub struct WorkerChangeRejection<Key, Worker, Plan, Reason> {
+pub struct WorkerChangeRejection<Key, Worker, Reason> {
     /// Submitted application key.
     pub key: Key,
-    /// Submitted worker and its exact startup work.
-    pub submission: WorkerSubmission<Worker, Plan>,
+    /// Submitted worker.
+    pub submission: WorkerSubmission<Worker>,
     /// Operation-specific rejection reason.
     pub reason: Reason,
 }
@@ -148,14 +148,14 @@ where
 }
 
 /// Complete immediate result of one cancellation request.
-pub enum CancellationReceipt<Key, Worker, Plan>
+pub enum CancellationReceipt<Key, Worker>
 where
     Worker: Behavior,
     <Worker::Protocol as Protocol>::Addr: EndpointAddress,
 {
     Returned {
         authority: CancelAuthority<Key>,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
     },
     Pending {
         authority: CancelAuthority<Key>,
@@ -182,33 +182,33 @@ where
 /// Each command transfers its exact established reply destination into its
 /// immediate reply; lifecycle publication uses the independently configured
 /// durable route.
-pub enum DynamicCommand<Key, Worker, Plan>
+pub enum DynamicCommand<Key, Worker>
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
 {
     Start {
         key: Key,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
         reply_to: EstablishedRecipient<
             MessageProtocol<
                 BehaviorAddr<Worker>,
                 Result<
                     WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, Plan, StartRejection>,
+                    WorkerChangeRejection<Key, Worker, StartRejection>,
                 >,
             >,
         >,
     },
     Replace {
         key: Key,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
         reply_to: EstablishedRecipient<
             MessageProtocol<
                 BehaviorAddr<Worker>,
                 Result<
                     WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>,
+                    WorkerChangeRejection<Key, Worker, ReplaceRejection>,
                 >,
             >,
         >,
@@ -228,7 +228,7 @@ where
     Cancel {
         authority: CancelAuthority<Key>,
         reply_to: EstablishedRecipient<
-            MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>,
+            MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker>>,
         >,
     },
 }

@@ -5,14 +5,12 @@ use behavior::{
     EndpointAddress, LogicalDeliveryProtocols, Never, NoBirthProtocols, NoBirths, Protocol, User,
 };
 use behavior_actors::proxy::StableProxy;
-use behavior_actors::worker::{ImmediateStartup, StartupPlan};
 
-fn accepts_proxy_child<Worker, Plan>()
+fn accepts_proxy_child<Worker>()
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn accepts_behavior<Actor>()
     where
@@ -20,7 +18,7 @@ where
     {
     }
 
-    accepts_behavior::<StableProxy<Worker, Plan>>();
+    accepts_behavior::<StableProxy<Worker>>();
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -91,7 +89,7 @@ impl Behavior for AccountWorker {
 
 #[test]
 fn a_proxy_owner_needs_only_the_proxy_behavior_contract() {
-    accepts_proxy_child::<AccountWorker, ImmediateStartup>();
+    accepts_proxy_child::<AccountWorker>();
 }
 
 #[test]
@@ -105,7 +103,7 @@ fn worker_and_proxy_sends_project_distinct_logical_destinations() {
         BirthProtocol<HostedNotice, NoBirthProtocols>,
     >();
     exact::<
-        <<StableProxy<AccountWorker, ImmediateStartup> as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        <<StableProxy<AccountWorker> as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
         NoBirthProtocols,
     >();
 }

@@ -15,7 +15,7 @@ use behavior::{
 use crate::{
     ActorDrainPolicy, ChildStopped, DeliveryRoute, DiagnosticAction, DiagnosticDisposition, Exit,
     InitialWorkerOutcome, ObserveChild, ProxyOutcome, ReplacementOutcome, ScheduleAfter,
-    StartupPlan, WorkerStartResult, WorkerSubmission,
+    WorkerStartResult, WorkerSubmission,
 };
 
 use crate::proxy::{ProxyInputResult, ProxyOperation, StableProxy};
@@ -70,14 +70,13 @@ enum SupervisorAvailability {
 }
 
 /// One bounded keyed supervisor with a stable proxy per retained service.
-pub struct DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRoute>
+pub struct DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    services: BTreeMap<Key, DynamicEntry<Worker, Plan>>,
+    services: BTreeMap<Key, DynamicEntry<Worker>>,
     entries: EntryCapacity,
     startup: StartupLimit,
     generations: Option<NonZeroU64>,
@@ -91,13 +90,12 @@ where
     diagnostics: DiagnosticDisposition<DiagnosticRoute>,
 }
 
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType> BehaviorBase
-    for DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
+impl<Key, Worker, LifecycleRoute, DiagnosticRouteType> BehaviorBase
+    for DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRouteType>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     type Base = Self;
 
@@ -106,39 +104,32 @@ where
     }
 }
 
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
-    DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
+impl<Key, Worker, LifecycleRoute, DiagnosticRouteType>
+    DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRouteType>
 where
     Key: Clone + Ord + Send + Sync,
     Worker: Behavior + Send,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    EstablishedActor<StableProxy<Worker, Plan>>: Clone + Send,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedActor<StableProxy<Worker>>: Clone + Send,
     LifecycleRoute: DeliveryRoute<
-            Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicLifecycle<Key, Worker, Plan>>,
+            Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicLifecycle<Key, Worker>>,
         > + Clone,
-    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan>>,
-    DiagnosticRouteType: crate::DiagnosticRoute<DynamicDiagnostic<Key, Worker, Plan>> + Clone,
+    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker>>,
+    DiagnosticRouteType: crate::DiagnosticRoute<DynamicDiagnostic<Key, Worker>> + Clone,
 {
-    fn take_proxy_entry(
-        &mut self,
-        creation: CreationId,
-    ) -> Option<(Key, DynamicEntry<Worker, Plan>)> {
+    fn take_proxy_entry(&mut self, creation: CreationId) -> Option<(Key, DynamicEntry<Worker>)> {
         self.services
             .extract_if(.., |_, entry| entry.creation == creation)
             .next()
     }
 
-    fn reject_input(
-        &mut self,
-        input: DynamicSupervisorEvent<Key, Worker, Plan>,
-    ) -> BehaviorActed<Self> {
+    fn reject_input(&mut self, input: DynamicSupervisorEvent<Key, Worker>) -> BehaviorActed<Self> {
         Err(input)
     }
 
-    fn authorize_waiting(&mut self) -> SourceActions<ProxyOperation<behavior::Here, Worker, Plan>> {
+    fn authorize_waiting(&mut self) -> SourceActions<ProxyOperation<behavior::Here, Worker>> {
         let occupied: usize = self
             .services
             .values()
@@ -243,13 +234,13 @@ where
     fn start(
         &mut self,
         key: Key,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
         reply_to: behavior::EstablishedRecipient<
             MessageProtocol<
                 BehaviorAddr<Worker>,
                 Result<
                     WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, Plan, StartRejection>,
+                    WorkerChangeRejection<Key, Worker, StartRejection>,
                 >,
             >,
         >,
@@ -309,23 +300,20 @@ where
             key: key.clone(),
             cancel: authority,
         }));
-        let creations = Creations::one(CreateChild::birth(
-            creation,
-            StableProxy::<Worker, Plan>::new(),
-        ));
+        let creations = Creations::one(CreateChild::birth(creation, StableProxy::<Worker>::new()));
         Ok(Actions::new(requests, creations, Step::Continue))
     }
 
     fn replace(
         &mut self,
         key: Key,
-        submission: WorkerSubmission<Worker, Plan>,
+        submission: WorkerSubmission<Worker>,
         reply_to: behavior::EstablishedRecipient<
             MessageProtocol<
                 BehaviorAddr<Worker>,
                 Result<
                     WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>,
+                    WorkerChangeRejection<Key, Worker, ReplaceRejection>,
                 >,
             >,
         >,
@@ -646,7 +634,7 @@ where
         creation: CreationId,
         generation: NonZeroU64,
         operation: NonZeroU64,
-        phase: DynamicEntryPhase<Worker, Plan>,
+        phase: DynamicEntryPhase<Worker>,
         reply_to: behavior::EstablishedRecipient<
             MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>,
         >,
@@ -761,7 +749,7 @@ where
         })
     }
 
-    fn command(&mut self, command: DynamicCommand<Key, Worker, Plan>) -> BehaviorActed<Self> {
+    fn command(&mut self, command: DynamicCommand<Key, Worker>) -> BehaviorActed<Self> {
         match &self.availability {
             SupervisorAvailability::Accepting(_) => {}
             SupervisorAvailability::ShuttingDown(_) => {
@@ -801,7 +789,7 @@ where
 
     fn command_while_shutting_down(
         &mut self,
-        command: DynamicCommand<Key, Worker, Plan>,
+        command: DynamicCommand<Key, Worker>,
     ) -> BehaviorActed<Self> {
         let mut requests = DynamicSupervisorRequests::empty();
         match command {
@@ -855,7 +843,7 @@ where
         &mut self,
         authority: CancelAuthority<Key>,
         reply_to: behavior::EstablishedRecipient<
-            MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>,
+            MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker>>,
         >,
     ) -> BehaviorActed<Self> {
         let key = authority.key().clone();
@@ -1082,7 +1070,7 @@ where
 
     fn accept_creations(
         &mut self,
-        proxies: behavior::CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>,
+        proxies: behavior::CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> BehaviorActed<Self> {
         let settlements = match proxies.into_settlement() {
             behavior::CreationSettlement::Settled(settlements) => settlements,
@@ -1140,8 +1128,8 @@ where
     fn retire_departed_proxy(
         &mut self,
         key: Key,
-        entry: DynamicEntry<Worker, Plan>,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        entry: DynamicEntry<Worker>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Actions<
         BehaviorAddr<Worker>,
@@ -1231,8 +1219,8 @@ where
     fn settle_creation(
         &mut self,
         key: Key,
-        entry: DynamicEntry<Worker, Plan>,
-        settlement: StableProxyCreationSettlement<Worker, Plan>,
+        entry: DynamicEntry<Worker>,
+        settlement: StableProxyCreationSettlement<Worker>,
     ) -> BehaviorActed<Self> {
         let DynamicEntry {
             creation,
@@ -1244,11 +1232,8 @@ where
             DynamicEntryPhase::CreatingProxy { submission } => (creation, submission),
             DynamicEntryPhase::ShuttingDownProxyCreation => match resolve(settlement) {
                 StableProxyCreation::Committed(proxy) => {
-                    let (retirement, shutdown_request) = ProxyRetirement::begin(
-                        creation,
-                        proxy,
-                        RetiringWork::SupervisorShutdown(None),
-                    );
+                    let (retirement, shutdown_request) =
+                        ProxyRetirement::begin(creation, proxy, RetiringWork::SupervisorShutdown);
                     self.services.insert(
                         key,
                         DynamicEntry {
@@ -1470,7 +1455,7 @@ where
 
     fn accept_proxy_input(
         &mut self,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> BehaviorActed<Self> {
         let creation = proxy_input_creation(&input);
         let Some((key, entry)) = self.take_proxy_entry(creation) else {
@@ -1543,9 +1528,9 @@ where
         generation: NonZeroU64,
         operation: NonZeroU64,
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        pending: PendingProxyInput<Worker, Plan>,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
+        pending: PendingProxyInput<Worker>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> BehaviorActed<Self> {
         let (input, initial) = match pending.settle(input) {
             Ok(settled) => settled,
@@ -1630,8 +1615,8 @@ where
     fn accept_replacement_input(
         &mut self,
         key: Key,
-        entry: DynamicEntry<Worker, Plan>,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        entry: DynamicEntry<Worker>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> BehaviorActed<Self> {
         let DynamicEntry {
             creation,
@@ -1726,11 +1711,11 @@ where
         generation: NonZeroU64,
         operation: NonZeroU64,
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-        restorable: Option<ServiceAvailability<Plan::Ready>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
+        restorable: Option<ServiceAvailability>,
         witness: ProxyOperationWitness,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> BehaviorActed<Self> {
         let input = match witness.admit(input) {
             Ok(input) => input,
@@ -1876,8 +1861,8 @@ where
     fn accept_retiring_input(
         &mut self,
         key: Key,
-        entry: DynamicEntry<Worker, Plan>,
-        input: ProxyInputResult<behavior::Here, Worker, Plan>,
+        entry: DynamicEntry<Worker>,
+        input: ProxyInputResult<behavior::Here, Worker>,
     ) -> BehaviorActed<Self> {
         let DynamicEntry {
             creation,
@@ -2024,7 +2009,7 @@ where
         operation: u64,
         cause: EntryRetirement,
         change: WorkerChange,
-        outcome: CancellationOutcome<Worker, Plan>,
+        outcome: CancellationOutcome<Worker>,
     ) {
         let _ = self.entry_retired(key.clone(), generation, cause);
         let _ = self.operation_cancelled(key, generation, operation, change, outcome);
@@ -2051,7 +2036,7 @@ where
         generation: u64,
         operation: u64,
         change: WorkerChange,
-        outcome: CancellationOutcome<Worker, Plan>,
+        outcome: CancellationOutcome<Worker>,
     ) -> LifecycleRoute::Sends {
         let lifecycle = self.lifecycle.clone();
         lifecycle
@@ -2076,7 +2061,7 @@ where
         creation: CreationId,
         generation: NonZeroU64,
         operation: NonZeroU64,
-        retirement: ProxyRetirement<Worker, Plan>,
+        retirement: ProxyRetirement<Worker>,
     ) -> LifecycleRoute::Sends {
         match self.close_retirement(key.clone(), generation.get(), operation.get(), retirement) {
             Ok(lifecycle) => lifecycle,
@@ -2100,8 +2085,8 @@ where
         key: Key,
         generation: u64,
         operation: u64,
-        retirement: ProxyRetirement<Worker, Plan>,
-    ) -> Result<LifecycleRoute::Sends, ProxyRetirement<Worker, Plan>> {
+        retirement: ProxyRetirement<Worker>,
+    ) -> Result<LifecycleRoute::Sends, ProxyRetirement<Worker>> {
         let ProxyRetirement {
             proxy,
             shutdown,
@@ -2153,8 +2138,7 @@ where
             RetiringWork::InterruptedStart => {
                 Ok(self.entry_retired(key, generation, EntryRetirement::Stop))
             }
-            RetiringWork::SupervisorShutdown(service) => {
-                drop(service);
+            RetiringWork::SupervisorShutdown => {
                 Ok(self.entry_retired(key, generation, EntryRetirement::Shutdown))
             }
             RetiringWork::CancelledWorkerReturned(change) => Ok(self.operation_cancelled(
@@ -2501,7 +2485,7 @@ where
     fn accept_unrequested_proxy_stop(
         &mut self,
         key: Key,
-        entry: DynamicEntry<Worker, Plan>,
+        entry: DynamicEntry<Worker>,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> LifecycleRoute::Sends {
         let DynamicEntry {
@@ -2571,8 +2555,8 @@ where
     fn reject_proxy_report(
         &mut self,
         key: Key,
-        entry: DynamicEntry<Worker, Plan>,
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+        entry: DynamicEntry<Worker>,
+        report: ChildReport<ProxyOutcome<Worker>>,
     ) -> BehaviorActed<Self> {
         self.services.insert(key, entry);
         let mut requests = DynamicSupervisorRequests::empty();
@@ -2585,7 +2569,7 @@ where
 
     fn accept_proxy_report(
         &mut self,
-        report: ChildReport<ProxyOutcome<Worker, Plan>>,
+        report: ChildReport<ProxyOutcome<Worker>>,
         initial_stop: Option<(crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
     ) -> BehaviorActed<Self> {
         let (child, at) = (report.child, report.at);
@@ -2648,7 +2632,7 @@ where
                 ProxyOutcome::Initial {
                     outcome:
                         InitialWorkerOutcome::Resolved {
-                            result: WorkerStartResult::Ready { attempt, readiness },
+                            result: WorkerStartResult::Ready { attempt },
                         },
                 },
             ) => {
@@ -2661,7 +2645,6 @@ where
                         creation,
                         proxy,
                         attempt,
-                        readiness,
                         WorkerChangeDisposition::Committed,
                         (worker, stopped),
                     );
@@ -2676,10 +2659,7 @@ where
                         operation,
                         phase: DynamicEntryPhase::Available {
                             proxy: proxy.clone(),
-                            service: ServiceAvailability::Ready {
-                                worker: attempt,
-                                readiness,
-                            },
+                            service: ServiceAvailability::Ready { worker: attempt },
                             latest: WorkerChangeDisposition::Committed,
                         },
                     },
@@ -2823,46 +2803,24 @@ where
                 let replacement = match outcome {
                     ReplacementOutcome::Resolved {
                         replaces: _,
-                        result: WorkerStartResult::Ready { attempt, readiness },
-                    } => Ok(ServiceAvailability::Ready {
-                        worker: attempt,
-                        readiness,
-                    }),
-                    ReplacementOutcome::NotReplaceable {
-                        worker,
-                        startup,
-                        phase,
-                    } => Err((
-                        service,
-                        ReplacementFailure::ProxyRefused {
-                            worker,
-                            startup,
-                            phase,
-                        },
-                    )),
+                        result: WorkerStartResult::Ready { attempt },
+                    } => Ok(ServiceAvailability::Ready { worker: attempt }),
+                    ReplacementOutcome::NotReplaceable { worker, phase } => {
+                        Err((service, ReplacementFailure::ProxyRefused { worker, phase }))
+                    }
                     ReplacementOutcome::WorkerAttemptsExhausted {
                         replaces: _,
                         worker,
-                        startup,
                     } => Err((
                         service,
-                        ReplacementFailure::WorkerAttemptsExhausted { worker, startup },
+                        ReplacementFailure::WorkerAttemptsExhausted { worker },
                     )),
                     ReplacementOutcome::Resolved {
                         replaces,
-                        result:
-                            WorkerStartResult::CreationRejected {
-                                rejection,
-                                startup,
-                                stopped,
-                            },
+                        result: WorkerStartResult::CreationRejected { rejection, stopped },
                     } => Err((
                         ServiceAvailability::Empty { previous: replaces },
-                        ReplacementFailure::WorkerCreationRejected {
-                            rejection,
-                            startup,
-                            stopped,
-                        },
+                        ReplacementFailure::WorkerCreationRejected { rejection, stopped },
                     )),
                     ReplacementOutcome::Resolved {
                         replaces: _,
@@ -3023,7 +2981,7 @@ where
             (
                 DynamicEntryPhase::Available {
                     proxy,
-                    service: ServiceAvailability::Ready { worker, readiness },
+                    service: ServiceAvailability::Ready { worker },
                     latest,
                 },
                 ProxyOutcome::WorkerStopped {
@@ -3037,7 +2995,6 @@ where
                 creation,
                 proxy,
                 worker,
-                readiness,
                 latest,
                 (stopped_worker, stopped),
             ))),
@@ -3072,9 +3029,8 @@ where
         generation: NonZeroU64,
         operation: NonZeroU64,
         creation: CreationId,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         worker: crate::WorkerAttempt,
-        readiness: Plan::Ready,
         latest: WorkerChangeDisposition,
         (reported_worker, stopped): (crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>),
     ) -> <Self as Behavior>::Sends {
@@ -3111,7 +3067,6 @@ where
                     key,
                     generation: generation.get(),
                     worker: reported_worker,
-                    readiness,
                     stopped,
                     disposition,
                 });
@@ -3121,9 +3076,9 @@ where
     fn reject_start_reports(
         &self,
         creation: CreationId,
-        initial: Option<InitialProxyReport<Worker, Plan>>,
+        initial: Option<InitialProxyReport<Worker>>,
         diagnostics: &mut InterpreterRequests<
-            DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>,
+            DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker>>,
         >,
     ) {
         if let Some(InitialProxyReport {
@@ -3150,21 +3105,20 @@ where
     }
 }
 
-fn entry_stop_result<Worker, Plan>(
+fn entry_stop_result<Worker>(
     stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-    input: ProxyInputResult<behavior::Here, Worker, Plan>,
+    input: ProxyInputResult<behavior::Here, Worker>,
 ) -> Result<
-    crate::ProxyInputReceipt<Worker, Plan>,
+    crate::ProxyInputReceipt<Worker>,
     (
         EntryStopFailure<BehaviorAddr<Worker>>,
-        ProxyInputResult<behavior::Here, Worker, Plan>,
+        ProxyInputResult<behavior::Here, Worker>,
     ),
 >
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     match input {
         SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => Ok(receipt),
@@ -3195,14 +3149,11 @@ where
     }
 }
 
-fn proxy_input_creation<Worker, Plan>(
-    input: &ProxyInputResult<behavior::Here, Worker, Plan>,
-) -> CreationId
+fn proxy_input_creation<Worker>(input: &ProxyInputResult<behavior::Here, Worker>) -> CreationId
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     match input {
         SettledItem::Attempted(ItemSettlement::Accepted(receipt)) => receipt.creation(),
@@ -3221,27 +3172,26 @@ where
     }
 }
 
-impl<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType> Behavior
-    for DynamicSupervisor<Key, Worker, Plan, LifecycleRoute, DiagnosticRouteType>
+impl<Key, Worker, LifecycleRoute, DiagnosticRouteType> Behavior
+    for DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRouteType>
 where
     Key: Clone + Ord + Send + Sync,
     Worker: Behavior + Send,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
     <BehaviorAddr<Worker> as Address>::Nonce: Send,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    EstablishedActor<StableProxy<Worker, Plan>>: Clone + Send,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    EstablishedActor<StableProxy<Worker>>: Clone + Send,
     LifecycleRoute: DeliveryRoute<
-            Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicLifecycle<Key, Worker, Plan>>,
+            Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicLifecycle<Key, Worker>>,
         > + Clone,
-    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker, Plan>>,
-    DiagnosticRouteType: crate::DiagnosticRoute<DynamicDiagnostic<Key, Worker, Plan>> + Clone,
+    LifecycleRoute::Sends: behavior::SendsFor<DynamicSupervisorEvent<Key, Worker>>,
+    DiagnosticRouteType: crate::DiagnosticRoute<DynamicDiagnostic<Key, Worker>> + Clone,
 {
-    type Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicCommand<Key, Worker, Plan>>;
-    type Event = DynamicSupervisorEvent<Key, Worker, Plan>;
+    type Protocol = MessageProtocol<BehaviorAddr<Worker>, DynamicCommand<Key, Worker>>;
+    type Event = DynamicSupervisorEvent<Key, Worker>;
     type Sends = DynamicSupervisorRequests<
         InterpreterRequests<ObserveChild<Worker::Protocol, ChildHead>>,
-        SourceActions<ProxyOperation<behavior::Here, Worker, Plan>>,
+        SourceActions<ProxyOperation<behavior::Here, Worker>>,
         SourceActions<ScheduleAfter>,
         Vec<
             EstablishedDelivery<
@@ -3249,7 +3199,7 @@ where
                     BehaviorAddr<Worker>,
                     Result<
                         WorkerChangeReceipt<Key>,
-                        WorkerChangeRejection<Key, Worker, Plan, StartRejection>,
+                        WorkerChangeRejection<Key, Worker, StartRejection>,
                     >,
                 >,
             >,
@@ -3260,7 +3210,7 @@ where
                     BehaviorAddr<Worker>,
                     Result<
                         WorkerChangeReceipt<Key>,
-                        WorkerChangeRejection<Key, Worker, Plan, ReplaceRejection>,
+                        WorkerChangeRejection<Key, Worker, ReplaceRejection>,
                     >,
                 >,
             >,
@@ -3277,17 +3227,15 @@ where
         >,
         Vec<
             EstablishedDelivery<
-                MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker, Plan>>,
+                MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker>>,
             >,
         >,
         LifecycleRoute::Sends,
-        InterpreterRequests<
-            DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker, Plan>>,
-        >,
+        InterpreterRequests<DiagnosticAction<DiagnosticRouteType, DynamicDiagnostic<Key, Worker>>>,
     >;
     type Ph = Never;
-    type Error = DynamicSupervisorEvent<Key, Worker, Plan>;
-    type Birth = Births<StableProxy<Worker, Plan>>;
+    type Error = DynamicSupervisorEvent<Key, Worker>;
+    type Birth = Births<StableProxy<Worker>>;
 
     fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
         Ok(Actions::cont())

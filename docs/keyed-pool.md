@@ -17,11 +17,11 @@ completion rejection, exact busy-worker interruption, permanent role
 extraction, rejected-delivery authority reunion, worker quarantine, direct
 worker preparation, immediate and delayed replacement release, exact restart
 schedule/timer correlation, and shutdown custody for creating, initializing,
-waiting for activation capacity, activating, ready, busy, quarantined, waiting
+waiting for startup capacity, initializing, ready, busy, quarantined, waiting
 for the recovery source, preparing, scheduling a restart, and waiting for its
-timer. An unused activation plan remains in the terminal diagnostic action
-until the interpreter settles that action; it is not destroyed when the worker
-exits. Forced retirement retains the unchanged unresolved worker roster and
+timer. Unresolved initialization reports remain correlated during drain and
+settle into diagnostics rather than being dropped when the worker exits. Forced
+retirement retains the unchanged unresolved worker roster and
 exact cause in the final concrete behavior; a non-cloneable pending worker
 value proves that custody survives `Step::Stop`. Generic settlement and FIFO's
 complete direct-worker consumer are retained, and Bombay owns the documented
@@ -104,8 +104,9 @@ behavior_actors::pool::PoolRecovery::permanent(
 )
 ```
 
-`transient(source, policy)` has the same shape. `temporary(failure)` needs no
-source. Construction performs no work and retains the existing flat policy
+`transient(source, policy)` has the same shape. `temporary(failure)`
+(`PoolRecovery::<Never>::temporary(failure)` when `Source` is unconstrained) needs no
+source value. Construction performs no work and retains the existing flat policy
 storage. The limit, release timing and failure reaction remain independent.
 
 The initial factory is construction-only. `KeyedConstructionRejected` embeds
@@ -117,21 +118,20 @@ timing, binding consequences, and topology disposition. Temporary recovery has
 no worker source.
 
 FIFO and KeyedPool use one passive direct-worker component for successful child
-creation, initialization, activation admission, and readiness. That component
-cannot inspect a queue or binding and cannot emit `Actions`. KeyedPool alone
-selects the correlated role, applies the global activation capacity, and drains
-only that role's oldest queued job when its worker becomes ready. Creation
-identity and lifecycle kind are selected once by the shared ordered mapping;
-the member transition does not repeat that correlation test.
+creation, startup-limit admission, `InitializeWorker` emission, and readiness.
+That component cannot inspect a queue or binding and cannot emit `Actions`.
+KeyedPool alone selects the correlated role, applies `StartupLimit` across
+concurrent `InitializeWorker` initializations, and drains only that role's
+oldest queued job when its worker becomes ready. Creation identity and lifecycle
+kind are selected once by the shared ordered mapping; the member transition does
+not repeat that correlation test.
 
-They also use one direct-worker retirement transition. Its
-`Option<WorkerStartupCustody>` owns only a concrete startup value still local to
-the pool; absence means none remains. An exact stopped initialization joins the
-authoritative worker stop with shutdown and returns the unused activation plan.
-An exact activation `Started` receipt advances the retained attempt without a
-diagnostic; a later terminal or duplicate activation remains complete for the
-owning pool's diagnostics. This component chooses no binding, queue, customer,
-deadline, recovery, or final actor outcome.
+They also use one direct-worker retirement transition tracking any pending
+`InitializeWorker` correlation still awaited during drain; absence means no
+initialization report remains pending. An exact stopped initialization joins the
+authoritative worker stop with shutdown, while a late or duplicate initialization
+report remains complete for the owning pool's diagnostics. This component
+chooses no binding, queue, customer, deadline, recovery, or final actor outcome.
 
 FIFO and KeyedPool now also consume the same private `AssignedJob` join. A
 completion received before its delivery receipt remains attached to the
@@ -162,8 +162,8 @@ work, removes bindings when a role becomes permanently unavailable, and selects
 role retirement or pool shutdown.
 
 A fully correlated creation failure follows that configured reaction while
-returning each affected role's queued jobs, customers, bindings and activation
-plan. This includes initialization failures, unavailable definitions and whole
+returning each affected role's queued jobs, customers and bindings. This
+includes initialization failures, unavailable definitions and whole
 batch namespace rejection or corruption. Validate the complete batch before
 settling any member. Foreign IDs, wrong provenance and replay retain the whole
 input; a valid sibling can progress after another role retires. If policy stops
@@ -199,12 +199,14 @@ applies. Without `publish_lifecycle` the route type is `Infallible`, the lane is
 `router::new` returns, before initialization.
 
 A replacement that stops before it is ready does not publish `Restarted`. While
-the pool still waits for that worker's creation, initialization or startup
-report, it keeps the stop and emits nothing. When the report returns, its owned
+the pool still waits for that worker's creation or initialization
+report, it keeps the stop until the report returns; a stop during initialization
+releases the worker's startup slot at once so the next waiting role in
+declaration order can begin initialization. When the report returns, its owned
 values go to diagnostics and the role recovers or retires as it does after any
 other stop. A readiness report that arrives after the stop does not make the
-role ready. A worker waiting for a startup slot owes no report, so its stop
-starts recovery at once.
+role ready or release a second startup slot. A worker waiting for a startup slot
+owes no report, so its stop starts recovery at once.
 
 During that wait the role accepts queued jobs and new bindings only if the
 recovery policy will replace the worker. Otherwise the stop closes the role in
@@ -215,9 +217,9 @@ publishes `RoleRetired` when the report returns, and has nothing left to return
 then.
 
 A failed start without a prior stop does not retire an installed worker by
-assertion. When initialization effects, the startup request or the startup
-itself are rejected, the pool sends the returned values to diagnostics, frees
-the startup slot for the next waiting role, and requests exact worker shutdown.
+assertion. When initialization effects are rejected, the pool sends the returned
+values to diagnostics, frees the startup slot for the next waiting role, and
+requests exact worker shutdown.
 Recovery or retirement begins only after both the shutdown settlement and the
 exact worker exit arrive.
 
@@ -270,7 +272,7 @@ production-source binding harness proves final-generation issuance, permanent
 exhaustion without wrap, complete rejected-key return, and preservation of an
 existing binding when rebinding cannot issue a generation. Real aggregate
 traces now cover shutdown from every reachable direct-worker and recovery
-phase, including activation-capacity and recovery-source waiters. A separate
+phase, including startup-capacity and recovery-source waiters. A separate
 account-directory model now matches the production aggregate's automatic and
 explicit binding, capacity rejection and release, same-role preservation,
 cross-role generation, stale expectation, and unbind results without reading

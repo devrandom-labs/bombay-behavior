@@ -12,7 +12,7 @@ use behavior_actors::supervisor::directory::{
     EntryRetirement, InterruptedWorker, ReplaceRejection, StartRejection, StopRejection,
     UnexpectedExit, WorkerChange, WorkerChangeInterruption,
 };
-use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate as _, ChildStopped, Exit, ShutdownRequested};
 use behavior_core::{EstablishedRecipient, MessageProtocol, Recipient, Step};
 use libfuzzer_sys::fuzz_target;
@@ -79,17 +79,17 @@ impl CreationResolution {
 
 fuzz_target!(|input: &[u8]| {
     let lifecycle = Recipient::<
-        MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker, ImmediateStartup>>,
+        MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker>>,
     >::global(RuntimeAddress);
     let diagnostics = Recipient::<
-        MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker, ImmediateStartup>>,
+        MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker>>,
     >::global(RuntimeAddress);
     let initialized = directory::new(directory::Config {
         entries: EntryCapacity::new(1).expect("one entry is valid"),
         startup: StartupLimit::new(1).expect("one startup is valid"),
         exit: UnexpectedExit::KeepEmpty,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
-        lifecycle: lifecycle,
+        lifecycle,
         diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
     })
     .initialize()
@@ -101,7 +101,7 @@ fuzz_target!(|input: &[u8]| {
             RuntimeAddress,
             DynamicCommand::Start {
                 key: ServiceKey::Primary,
-                submission: WorkerSubmission::immediate(Worker),
+                submission: WorkerSubmission::new(Worker),
                 reply_to: EstablishedRecipient::issued(WorkerEndpoint),
             },
         )
@@ -180,7 +180,7 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Start {
                             key: ServiceKey::Probe,
-                            submission: WorkerSubmission::immediate(Worker),
+                            submission: WorkerSubmission::new(Worker),
                             reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
@@ -190,7 +190,7 @@ fuzz_target!(|input: &[u8]| {
                     Err(rejection)
                         if rejection.reason == StartRejection::ShuttingDown
                             && rejection.key == ServiceKey::Probe
-                            && rejection.submission == WorkerSubmission::immediate(Worker)
+                            && rejection.submission == WorkerSubmission::new(Worker)
                 ));
                 assert!(rejected.creates.is_empty());
             }
@@ -200,7 +200,7 @@ fuzz_target!(|input: &[u8]| {
                         RuntimeAddress,
                         DynamicCommand::Replace {
                             key: ServiceKey::Primary,
-                            submission: WorkerSubmission::immediate(Worker),
+                            submission: WorkerSubmission::new(Worker),
                             reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                         },
                     )
@@ -210,7 +210,7 @@ fuzz_target!(|input: &[u8]| {
                     Err(rejection)
                         if rejection.reason == ReplaceRejection::ShuttingDown
                             && rejection.key == ServiceKey::Primary
-                            && rejection.submission == WorkerSubmission::immediate(Worker)
+                            && rejection.submission == WorkerSubmission::new(Worker)
                 ));
                 assert!(rejected.creates.is_empty());
             }

@@ -13,7 +13,6 @@ use crate::templates::pool::{
     FairQueue, InterruptionPolicy, PoolRecoveryState, RecoveryEligibility,
 };
 use crate::templates::worker::{StopKind, stop_kind};
-use crate::worker::StartupPlan;
 
 pub(super) enum AdmissionTarget {
     Assign,
@@ -27,28 +26,25 @@ pub(super) enum ManagementTarget {
     Unavailable,
 }
 
-pub(super) struct RoleCell<Role, W, P, Job, WorkerResult, Route, Policy>
+pub(super) struct RoleCell<Role, W, Job, WorkerResult, Route, Policy>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
-    pub(super) member:
-        Member<Role, W, P, Policy::Retained, WorkerResult, KeyedCustomer<Role, Route>>,
+    pub(super) member: Member<Role, W, Policy::Retained, WorkerResult, KeyedCustomer<Role, Route>>,
     /// Waiting jobs, served round-robin over the role's bindings.
     pub(super) queue: FairQueue<CustomerJob<Job, KeyedCustomer<Role, Route>>>,
 }
 
-impl<Role, W, P, Job, WorkerResult, Route, Policy>
-    RoleCell<Role, W, P, Job, WorkerResult, Route, Policy>
+impl<Role, W, Job, WorkerResult, Route, Policy> RoleCell<Role, W, Job, WorkerResult, Route, Policy>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     Policy: InterruptionPolicy<Job>,
 {
     pub(super) fn new(
-        member: Member<Role, W, P, Policy::Retained, WorkerResult, KeyedCustomer<Role, Route>>,
+        member: Member<Role, W, Policy::Retained, WorkerResult, KeyedCustomer<Role, Route>>,
         capacity: BacklogCapacity,
     ) -> Self {
         Self {
@@ -72,10 +68,7 @@ where
         match &self.member.state {
             MemberState::Creating(CreatingWorker { stopped, .. })
             | MemberState::Worker(Worker {
-                phase:
-                    WorkerPhase::Initializing { stopped, .. }
-                    | WorkerPhase::StartupRequested { stopped, .. }
-                    | WorkerPhase::Starting { stopped, .. },
+                phase: WorkerPhase::Initializing { stopped, .. },
                 ..
             }) => match Self::eligibility(stopped.as_ref(), recovery) {
                 RecoveryEligibility::Recoverable => self.queue_target(),
@@ -97,7 +90,7 @@ where
                 ..
             }) => AdmissionTarget::Assign,
             MemberState::Worker(Worker {
-                phase: WorkerPhase::WaitingForStartup { .. } | WorkerPhase::Busy(_),
+                phase: WorkerPhase::WaitingForInitialization { .. } | WorkerPhase::Busy(_),
                 ..
             })
             | MemberState::Recovering(_) => self.queue_target(),
@@ -121,10 +114,7 @@ where
         match &self.member.state {
             MemberState::Creating(CreatingWorker { stopped, .. })
             | MemberState::Worker(Worker {
-                phase:
-                    WorkerPhase::Initializing { stopped, .. }
-                    | WorkerPhase::StartupRequested { stopped, .. }
-                    | WorkerPhase::Starting { stopped, .. },
+                phase: WorkerPhase::Initializing { stopped, .. },
                 ..
             }) => match Self::eligibility(stopped.as_ref(), recovery) {
                 RecoveryEligibility::Recoverable => ManagementTarget::Bindable,
@@ -143,7 +133,9 @@ where
             },
             MemberState::Worker(Worker {
                 phase:
-                    WorkerPhase::WaitingForStartup { .. } | WorkerPhase::Idle | WorkerPhase::Busy(_),
+                    WorkerPhase::WaitingForInitialization { .. }
+                    | WorkerPhase::Idle
+                    | WorkerPhase::Busy(_),
                 ..
             })
             | MemberState::Recovering(_) => ManagementTarget::Bindable,

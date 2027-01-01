@@ -8,8 +8,7 @@ use behavior_actors::proxy::{ProxyOutcome, StableProxy};
 use behavior_actors::supervisor::roster::{
     CapabilityResult, EstablishedRoster, FixedCommand, FixedSupervisor, Recovery,
 };
-use behavior_actors::worker::{ImmediateStartup, WorkerAttempt};
-use behavior_actors::worker::{PrepareWorkers, WorkerSource};
+use behavior_actors::worker::{PrepareWorkers, WorkerAttempt, WorkerSource};
 use behavior_core::{
     ActionItemResult, Behavior, ChildReport, EstablishedRecipient, MessageProtocol, NoSends,
     SettledItem, Step,
@@ -20,25 +19,23 @@ use crate::stable_proxy::{RuntimeAddress, Worker, WorkerEndpoint, worker_stopped
 
 pub(crate) struct SearchRecovery<Source>
 where
-    Source: WorkerSource<Role, Worker, ImmediateStartup>,
+    Source: WorkerSource<Role, Worker>,
 {
-    pub(crate) supervisor:
-        Active<FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible>>,
-    pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
+    pub(crate) supervisor: Active<FixedSupervisor<Role, Worker, Source, Infallible, Infallible>>,
+    pub(crate) proxy: Active<StableProxy<Worker>>,
     pub(crate) proxy_id: behavior_core::CreationId,
     pub(crate) previous: WorkerAttempt,
     pub(crate) preparation: PrepareWorkers<
         Source,
         Role,
         Worker,
-        ImmediateStartup,
         EstablishedRoster<Role, <Worker as Behavior>::Protocol>,
     >,
 }
 
 pub(crate) fn search_recovery<Source>(recovery: Recovery<Source>) -> SearchRecovery<Source>
 where
-    Source: WorkerSource<Role, Worker, ImmediateStartup>,
+    Source: WorkerSource<Role, Worker>,
 {
     let ready = ready_supervisor(recovery);
     let mut supervisor = ready.supervisor;
@@ -83,12 +80,10 @@ where
 }
 
 pub(crate) fn search_capability<Source>(
-    supervisor: &mut Active<
-        FixedSupervisor<Role, Worker, ImmediateStartup, Source, Infallible, Infallible>,
-    >,
+    supervisor: &mut Active<FixedSupervisor<Role, Worker, Source, Infallible, Infallible>>,
 ) -> CapabilityResult<Role, Worker>
 where
-    Source: WorkerSource<Role, Worker, ImmediateStartup>,
+    Source: WorkerSource<Role, Worker>,
 {
     let queried = supervisor
         .receive(

@@ -17,8 +17,7 @@ use crate::templates::worker::{
     WorkerCreationOutcome, WorkerCreationSettlement, settle_worker_creation,
 };
 use crate::worker::{
-    InitializationAttempt, StartupPlan, WorkerAttempt, WorkerCreationRejection,
-    WorkerInitializationReport,
+    InitializationAttempt, WorkerAttempt, WorkerCreationRejection, WorkerInitializationReport,
 };
 
 use super::ProxyDrain;
@@ -30,7 +29,7 @@ mod direct_worker_admission_contract {
     use crate::ChildStopped;
 
     use super::{CurrentWorker, PendingWorker, WorkerCreationSettlement};
-    use crate::worker::{StartupPlan, WorkerInitializationReport};
+    use crate::worker::WorkerInitializationReport;
 
     #[expect(dead_code, reason = "compile contract for exact worker input")]
     fn current_stop<W>(
@@ -45,21 +44,20 @@ mod direct_worker_admission_contract {
     }
 
     #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn current_initialization<W, P>(
+    fn current_initialization<W>(
         worker: &CurrentWorker<W>,
-        input: WorkerInitializationReport<W, P>,
-    ) -> Result<WorkerInitializationReport<W, P>, WorkerInitializationReport<W, P>>
+        input: WorkerInitializationReport<W>,
+    ) -> Result<WorkerInitializationReport<W>, WorkerInitializationReport<W>>
     where
         W: Behavior,
-        P: StartupPlan,
         BehaviorAddr<W>: EndpointAddress,
     {
         worker.admit_initialization(input)
     }
 
     #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn pending_stop<W, P>(
-        worker: &PendingWorker<P>,
+    fn pending_stop<W>(
+        worker: &PendingWorker,
         input: ChildStopped<BehaviorAddr<W>>,
     ) -> Result<ChildStopped<BehaviorAddr<W>>, ChildStopped<BehaviorAddr<W>>>
     where
@@ -70,8 +68,8 @@ mod direct_worker_admission_contract {
     }
 
     #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn pending_creation<W, P>(
-        worker: &PendingWorker<P>,
+    fn pending_creation<W>(
+        worker: &PendingWorker,
         input: WorkerCreationSettlement<W>,
     ) -> Result<WorkerCreationSettlement<W>, WorkerCreationSettlement<W>>
     where
@@ -83,84 +81,75 @@ mod direct_worker_admission_contract {
 }
 
 /// Complete result of one owner-submitted worker start.
-pub enum WorkerStartResult<W, P>
+pub enum WorkerStartResult<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>: Behavior<Protocol = W::Protocol, Ph = W::Ph, Birth = W::Birth>,
 {
     /// Worker creation rejected before a worker was committed.
     CreationRejected {
         rejection: WorkerCreationRejection<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     /// The committed worker became ready and may receive service commands.
-    Ready {
-        attempt: WorkerAttempt,
-        readiness: P::Ready,
-    },
+    Ready { attempt: WorkerAttempt },
     /// A committed worker could not become available.
     Unavailable {
         attempt: WorkerAttempt,
-        drain: ProxyDrain<W, P>,
+        drain: ProxyDrain<W>,
     },
 }
 
-pub(in super::super) struct PendingWorker<P> {
+pub(in super::super) struct PendingWorker {
     attempt: WorkerAttempt,
     initialization: InitializationAttempt,
     kind: CreationKind,
-    startup: P,
 }
 
-impl<P> PendingWorker<P> {
+impl PendingWorker {
     pub(in super::super) fn birth<W>(
         creations: &mut CreationSequence,
         worker: W,
-        startup: P,
     ) -> Result<
         (
             Self,
             CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
         ),
-        (W, P),
+        W,
     >
     where
         W: Behavior,
     {
         let Some(creation) = creations.issue() else {
-            return Err((worker, startup));
+            return Err(worker);
         };
         let request = CreateChild::birth(creation, StopOnShutdown::new(worker));
-        Ok(Self::await_creation(startup, request))
+        Ok(Self::await_creation(request))
     }
 
     pub(in super::super) fn replacement<W>(
         creations: &mut CreationSequence,
         previous: CreationId,
         worker: W,
-        startup: P,
     ) -> Result<
         (
             Self,
             CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
         ),
-        (W, P),
+        W,
     >
     where
         W: Behavior,
     {
         let Some(creation) = creations.issue() else {
-            return Err((worker, startup));
+            return Err(worker);
         };
         let request = CreateChild::replacement(creation, previous, StopOnShutdown::new(worker));
-        Ok(Self::await_creation(startup, request))
+        Ok(Self::await_creation(request))
     }
 
     fn await_creation<W>(
-        startup: P,
         request: CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
     ) -> (
         Self,
@@ -178,7 +167,6 @@ impl<P> PendingWorker<P> {
                 attempt,
                 initialization,
                 kind,
-                startup,
             },
             request,
         )
@@ -191,12 +179,12 @@ impl<P> PendingWorker<P> {
     pub(in super::super) fn cancel<W>(
         self,
         creation: CreateChild<BehaviorAddr<StopOnShutdown<W>>, StopOnShutdown<W>>,
-    ) -> (WorkerAttempt, W, P)
+    ) -> (WorkerAttempt, W)
     where
         W: Behavior,
     {
         let (_, worker, _) = creation.into_parts();
-        (self.attempt, worker.into_inner(), self.startup)
+        (self.attempt, worker.into_inner())
     }
 
     pub(in super::super) fn admit_stop<A>(
@@ -433,13 +421,10 @@ where
         }
     }
 
-    pub(in super::super) fn admit_initialization<P>(
+    pub(in super::super) fn admit_initialization(
         &self,
-        input: WorkerInitializationReport<W, P>,
-    ) -> Result<WorkerInitializationReport<W, P>, WorkerInitializationReport<W, P>>
-    where
-        P: StartupPlan,
-    {
+        input: WorkerInitializationReport<W>,
+    ) -> Result<WorkerInitializationReport<W>, WorkerInitializationReport<W>> {
         match (input.worker(), input.initialization()) {
             (worker, initialization)
                 if worker == &self.attempt && initialization == &self.initialization =>
@@ -451,34 +436,32 @@ where
     }
 }
 
-pub(in super::super) enum WorkerCreation<W, P>
+pub(in super::super) enum WorkerCreation<W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     Initializing {
         worker: CurrentWorker<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     Rejected {
         rejection: WorkerCreationRejection<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     Unexpected {
-        worker: PendingWorker<P>,
+        worker: PendingWorker,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
     },
 }
 
-impl<P> PendingWorker<P> {
+impl PendingWorker {
     pub(in super::super) fn created<W>(
         self,
         workers: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    ) -> WorkerCreation<W, P>
+    ) -> WorkerCreation<W>
     where
         W: Behavior,
         BehaviorAddr<W>: EndpointAddress,
@@ -515,7 +498,6 @@ impl<P> PendingWorker<P> {
                     rejection: WorkerCreationRejection::NamespaceExhausted {
                         worker: worker.into_inner(),
                     },
-                    startup: self.startup,
                     stopped,
                 }
             }
@@ -546,7 +528,7 @@ impl<P> PendingWorker<P> {
         self,
         worker: WorkerCreationSettlement<W>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    ) -> WorkerCreation<W, P>
+    ) -> WorkerCreation<W>
     where
         W: Behavior,
         BehaviorAddr<W>: EndpointAddress,
@@ -561,14 +543,11 @@ impl<P> PendingWorker<P> {
                         initialization: self.initialization,
                         actor,
                     },
-                    startup: self.startup,
                     stopped,
                 },
-                WorkerCreationOutcome::Rejected(rejection) => WorkerCreation::Rejected {
-                    rejection,
-                    startup: self.startup,
-                    stopped,
-                },
+                WorkerCreationOutcome::Rejected(rejection) => {
+                    WorkerCreation::Rejected { rejection, stopped }
+                }
             },
             Err(settlement) => WorkerCreation::Unexpected {
                 worker: self,

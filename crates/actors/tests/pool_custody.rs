@@ -35,9 +35,9 @@ use behavior_actors::pool::{
     SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease,
-    StartWorker, StartupLimit, WorkerInitializationOutcome, WorkerInitializationReport,
-    WorkerPreparation, WorkerSource, WorkerStartup, WorkerSubmission,
+    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationOutcome, WorkerInitializationReport, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 use behavior_actors::{
     Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ScheduleAfter,
@@ -133,7 +133,7 @@ impl Behavior for SearchWorker {
 
 struct SearchSource;
 
-impl WorkerSource<Role, SearchWorker, ImmediateStartup> for SearchSource {
+impl WorkerSource<Role, SearchWorker> for SearchSource {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -141,8 +141,8 @@ impl WorkerSource<Role, SearchWorker, ImmediateStartup> for SearchSource {
 type WorkerProtocol = <SearchWorker as Behavior>::Protocol;
 type Work = AssignWorker<WorkerProtocol, u8>;
 type WorkerCreation = CreateChild<RuntimeAddr, StopOnShutdown<SearchWorker>>;
-type Preparation = PrepareWorkers<SearchSource, Role, SearchWorker, ImmediateStartup>;
-type ReturnedPreparation = WorkerPreparation<SearchSource, Role, SearchWorker, ImmediateStartup>;
+type Preparation = PrepareWorkers<SearchSource, Role, SearchWorker>;
+type ReturnedPreparation = WorkerPreparation<SearchSource, Role, SearchWorker>;
 type Inbox = Recipient<MessageProtocol<RuntimeAddr, PoolLifecycle<Role>>>;
 
 /// Why a waiting job came back.
@@ -279,8 +279,7 @@ enum Input {
     Submit(u8, Admission),
     Shutdown,
     Created(CreationsSettled<RuntimeAddr, StopOnShutdown<SearchWorker>>),
-    Initialized(WorkerInitializationReport<SearchWorker, ImmediateStartup>),
-    Startup(WorkerStartup<SearchWorker, ImmediateStartup>),
+    Initialized(WorkerInitializationReport<SearchWorker>),
     Stopped(ChildStopped<RuntimeAddr>),
     Completed(ChildReport<Completion<u16>>),
     Assigned(ActionItemResult<Work>),
@@ -295,8 +294,7 @@ struct Turn {
     told: Vec<Told>,
     evicted: Vec<u64>,
     creations: Vec<WorkerCreation>,
-    initializations: Vec<InitializeWorker<SearchWorker, ImmediateStartup>>,
-    startups: Vec<StartWorker<SearchWorker, ImmediateStartup>>,
+    initializations: Vec<InitializeWorker<SearchWorker>>,
     work: Vec<Work>,
     preparations: Vec<Preparation>,
     timers: Vec<ScheduleAfter>,
@@ -328,7 +326,6 @@ macro_rules! read_turn {
                 .collect(),
             creations: actions.creates.into_iter().collect(),
             initializations: sends.worker_initializations.into_requests(),
-            startups: sends.worker_startups.into_requests(),
             work: sends.worker_assignments.into_items(),
             preparations: sends.worker_preparations.into_items(),
             timers: sends.restart_schedules.into_items(),
@@ -350,7 +347,6 @@ macro_rules! apply_input {
             Input::Shutdown => $pool.receive(CLIENT, $shutdown),
             Input::Created(input) => $pool.transition($event::WorkerCreationsSettled(input)),
             Input::Initialized(input) => $pool.transition($event::WorkerInitialization(input)),
-            Input::Startup(input) => $pool.transition($event::WorkerStartupReported(input)),
             Input::Stopped(input) => $pool.transition($event::WorkerStopped(input)),
             Input::Completed(input) => $pool.transition($event::WorkerCompleted(input)),
             Input::Assigned(input) => $pool.transition($event::AssignmentSettled(input)),
@@ -367,22 +363,11 @@ macro_rules! apply_input {
     };
 }
 
-type Fifo<Policy> = FifoPool<
-    Role,
-    SearchWorker,
-    ImmediateStartup,
-    SearchSource,
-    Infallible,
-    u8,
-    u16,
-    Policy,
-    Inbox,
->;
+type Fifo<Policy> = FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, Policy, Inbox>;
 
 type Keyed<Policy> = KeyedPool<
     Role,
     SearchWorker,
-    ImmediateStartup,
     SearchSource,
     fn(&u8) -> Role,
     Infallible,
@@ -507,8 +492,8 @@ trait PoolFamily {
     ) -> (Self::Running<Policy>, Vec<WorkerCreation>);
 }
 
-fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker, ImmediateStartup> {
-    WorkerSubmission::immediate(SearchWorker)
+fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker> {
+    WorkerSubmission::new(SearchWorker)
 }
 
 fn sole_role() -> OrderedRoles<Role> {
@@ -728,15 +713,9 @@ impl<P: RunningPool> Session<P> {
                 .collect(),
             ),
         )));
-        let initialized = self.pool.apply(Input::Initialized(
-            only(created.initializations).resolve(WorkerInitializationOutcome::ReadyForStartup),
-        ));
-        let startup = only(initialized.startups);
-        let started = self.pool.apply(Input::Startup(startup.started()));
-        assert_eq!(started.told, []);
-        let origin = self.origin;
-        self.pool
-            .apply(Input::Startup(startup.start(|| origin).await))
+        self.pool.apply(Input::Initialized(
+            only(created.initializations).resolve(WorkerInitializationOutcome::Ready),
+        ))
     }
 
     /// Prepare the requested replacement and make it ready.
@@ -748,8 +727,7 @@ impl<P: RunningPool> Session<P> {
                 ItemSettlement::Accepted(receipt),
             )));
         assert_eq!(started.told, []);
-        let ControlFlow::Break(returned) =
-            starting.accept(WorkerSubmission::immediate(SearchWorker))
+        let ControlFlow::Break(returned) = starting.accept(WorkerSubmission::new(SearchWorker))
         else {
             panic!("one requested role completes its preparation");
         };

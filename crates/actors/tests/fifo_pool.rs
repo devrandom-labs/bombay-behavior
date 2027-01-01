@@ -45,9 +45,8 @@ use behavior_actors::pool::{
     SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartWorker, StartupLimit,
-    StartupPlan, StartupRejection, WorkerInitializationFailure, WorkerInitializationOutcome,
-    WorkerSubmission,
+    InitializeWorker, OrderedRoles, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationFailure, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::worker::{PrepareWorkers, WorkerSource};
 use behavior_actors::{
@@ -77,16 +76,7 @@ mod retirement;
 
 #[test]
 fn fifo_pool_projects_no_logical_customer_host_from_real_behavior_sends() {
-    type ExactPool = FifoPool<
-        Role,
-        SearchWorker,
-        ImmediateStartup,
-        Never,
-        Infallible,
-        u8,
-        u16,
-        FailOnInterruption,
-    >;
+    type ExactPool = FifoPool<Role, SearchWorker, Never, Infallible, u8, u16, FailOnInterruption>;
 
     trait Same<T> {}
     impl<T> Same<T> for T {}
@@ -173,16 +163,14 @@ impl Behavior for SearchWorker {
     }
 }
 
-fn prepare_search_worker(
-    _: &Role,
-) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+fn prepare_search_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 #[derive(Debug, Eq, PartialEq)]
 struct SearchSource;
 
-impl WorkerSource<Role, SearchWorker, ImmediateStartup> for SearchSource {
+impl WorkerSource<Role, SearchWorker> for SearchSource {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -200,7 +188,7 @@ enum SearchSourceRejection {
 #[derive(Debug, Eq, PartialEq)]
 struct FallibleSearchSource;
 
-impl WorkerSource<Role, SearchWorker, ImmediateStartup> for FallibleSearchSource {
+impl WorkerSource<Role, SearchWorker> for FallibleSearchSource {
     type WorkerRejection = SearchWorkerRejection;
     type SourceRejection = SearchSourceRejection;
 }
@@ -221,57 +209,9 @@ impl Drop for TrackedSourceRejection {
     }
 }
 
-impl WorkerSource<Role, SearchWorker, ImmediateStartup> for TrackedSearchSource {
+impl WorkerSource<Role, SearchWorker> for TrackedSearchSource {
     type WorkerRejection = Never;
     type SourceRejection = TrackedSourceRejection;
-}
-
-struct HeldActivation(Arc<AtomicUsize>);
-
-impl Drop for HeldActivation {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl WorkerSource<Role, SearchWorker, HeldActivation> for SearchSource {
-    type WorkerRejection = Never;
-    type SourceRejection = Never;
-}
-
-struct SearchActivationRejection(Arc<AtomicUsize>);
-
-impl Drop for SearchActivationRejection {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-struct RejectedSearchActivation(Arc<AtomicUsize>);
-
-impl StartupPlan for RejectedSearchActivation {
-    type Ready = Never;
-    type Rejection = SearchActivationRejection;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Err(SearchActivationRejection(self.0)))
-    }
-}
-
-impl StartupPlan for HeldActivation {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        async move {
-            drop(self);
-            Ok(())
-        }
-    }
 }
 
 fn created_worker(
@@ -298,11 +238,10 @@ fn created_worker(
 
 struct ReadySearchPool<Source, Policy>
 where
-    Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Source: WorkerSource<Role, SearchWorker>,
     Policy: InterruptionPolicy<u8>,
 {
-    pool:
-        Active<FifoPool<Role, SearchWorker, ImmediateStartup, Source, Infallible, u8, u16, Policy>>,
+    pool: Active<FifoPool<Role, SearchWorker, Source, Infallible, u8, u16, Policy>>,
     workers: Vec<CreationId>,
 }
 
@@ -313,7 +252,7 @@ async fn ready_search_pool<Source, Policy>(
     recovery: PoolRecovery<Source>,
 ) -> ReadySearchPool<Source, Policy>
 where
-    Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Source: WorkerSource<Role, SearchWorker>,
     Policy: InterruptionPolicy<u8>,
 {
     ready_search_pool_with_drain(
@@ -334,7 +273,7 @@ async fn ready_search_pool_with_drain<Source, Policy>(
     actor_drain: ActorDrainPolicy,
 ) -> ReadySearchPool<Source, Policy>
 where
-    Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Source: WorkerSource<Role, SearchWorker>,
     Policy: InterruptionPolicy<u8>,
 {
     let pool = queue::new(
@@ -368,66 +307,37 @@ where
             .pop()
             .unwrap_or_else(|| panic!("created worker awaits initialization"));
         workers.push(initialization.worker().creation());
-        let initialized_worker = pool
-            .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-            .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-        let startup = initialized_worker
-            .sends
-            .worker_startups
-            .into_requests()
-            .pop()
-            .unwrap_or_else(|| panic!("initialized worker begins startup"));
-        let activation_started = pool
-            .on(startup.started())
-            .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-        assert!(activation_started.sends.worker_assignments.is_empty());
         let worker_ready = pool
-            .on(startup.start(Instant::now).await)
-            .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+            .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+            .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
         assert!(worker_ready.sends.worker_assignments.is_empty());
     }
     ReadySearchPool { pool, workers }
 }
 
-fn pending_search_activation<P>(
-    startup: P,
-) -> (
-    Active<FifoPool<Role, SearchWorker, P, Never, Infallible, u8, u16, FailOnInterruption>>,
+fn pending_search_initialization() -> (
+    Active<FifoPool<Role, SearchWorker, Never, Infallible, u8, u16, FailOnInterruption>>,
     CreationId,
-    StartWorker<SearchWorker, P>,
-)
-where
-    P: StartupPlan,
-{
-    pending_search_activation_with_drain(startup, ActorDrainPolicy::WaitForActorGraph)
+    InitializeWorker<SearchWorker>,
+) {
+    pending_search_initialization_with_drain(ActorDrainPolicy::WaitForActorGraph)
 }
 
-fn pending_search_activation_with_drain<P>(
-    startup: P,
+fn pending_search_initialization_with_drain(
     actor_drain: ActorDrainPolicy,
 ) -> (
-    Active<FifoPool<Role, SearchWorker, P, Never, Infallible, u8, u16, FailOnInterruption>>,
+    Active<FifoPool<Role, SearchWorker, Never, Infallible, u8, u16, FailOnInterruption>>,
     CreationId,
-    StartWorker<SearchWorker, P>,
-)
-where
-    P: StartupPlan,
-{
+    InitializeWorker<SearchWorker>,
+) {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let mut submission = Some(WorkerSubmission::with_startup(SearchWorker, startup));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(
-                submission
-                    .take()
-                    .unwrap_or_else(|| panic!("one-role fixture prepares one worker")),
-            )
-        },
+        prepare_search_worker,
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -457,37 +367,17 @@ where
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    (pool, worker, startup)
+    (pool, worker, initialization)
 }
 
 async fn pool_awaiting_worker_preparation<Source>(
     source: Source,
 ) -> (
-    Active<
-        FifoPool<
-            Role,
-            SearchWorker,
-            ImmediateStartup,
-            Source,
-            Infallible,
-            u8,
-            u16,
-            FailOnInterruption,
-        >,
-    >,
-    PrepareWorkers<Source, Role, SearchWorker, ImmediateStartup>,
+    Active<FifoPool<Role, SearchWorker, Source, Infallible, u8, u16, FailOnInterruption>>,
+    PrepareWorkers<Source, Role, SearchWorker>,
 )
 where
-    Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Source: WorkerSource<Role, SearchWorker>,
 {
     let roles = OrderedRoles::new(Role::Search, [Role::Index])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
@@ -548,13 +438,11 @@ where
 }
 
 fn stop_search_worker<Source, Policy>(
-    pool: &mut Active<
-        FifoPool<Role, SearchWorker, ImmediateStartup, Source, Infallible, u8, u16, Policy>,
-    >,
+    pool: &mut Active<FifoPool<Role, SearchWorker, Source, Infallible, u8, u16, Policy>>,
     worker: CreationId,
-) -> PrepareWorkers<Source, Role, SearchWorker, ImmediateStartup>
+) -> PrepareWorkers<Source, Role, SearchWorker>
 where
-    Source: WorkerSource<Role, SearchWorker, ImmediateStartup>,
+    Source: WorkerSource<Role, SearchWorker>,
     Policy: InterruptionPolicy<u8>,
 {
     pool.on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
@@ -566,12 +454,11 @@ where
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"))
 }
 
-fn assert_search_pool_unavailable<P, Source, Policy>(
-    pool: &mut Active<FifoPool<Role, SearchWorker, P, Source, Infallible, u8, u16, Policy>>,
+fn assert_search_pool_unavailable<Source, Policy>(
+    pool: &mut Active<FifoPool<Role, SearchWorker, Source, Infallible, u8, u16, Policy>>,
     submission: u64,
 ) where
-    P: StartupPlan,
-    Source: WorkerSource<Role, SearchWorker, P>,
+    Source: WorkerSource<Role, SearchWorker>,
     Policy: InterruptionPolicy<u8>,
 {
     let customer =
@@ -606,18 +493,7 @@ fn assert_search_pool_unavailable<P, Source, Policy>(
 }
 
 async fn scheduling_search_replacement() -> (
-    Active<
-        FifoPool<
-            Role,
-            SearchWorker,
-            ImmediateStartup,
-            SearchSource,
-            Infallible,
-            u8,
-            u16,
-            FailOnInterruption,
-        >,
-    >,
+    Active<FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, FailOnInterruption>>,
     ScheduleAfter,
 ) {
     scheduling_search_replacement_with_drain(ActorDrainPolicy::WaitForActorGraph).await
@@ -626,18 +502,7 @@ async fn scheduling_search_replacement() -> (
 async fn scheduling_search_replacement_with_drain(
     actor_drain: ActorDrainPolicy,
 ) -> (
-    Active<
-        FifoPool<
-            Role,
-            SearchWorker,
-            ImmediateStartup,
-            SearchSource,
-            Infallible,
-            u8,
-            u16,
-            FailOnInterruption,
-        >,
-    >,
+    Active<FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, FailOnInterruption>>,
     ScheduleAfter,
 ) {
     let roles = OrderedRoles::new(Role::Search, [])
@@ -668,7 +533,7 @@ async fn scheduling_search_replacement_with_drain(
             .unwrap_or_else(|| panic!("the ready worker exists")),
     );
     let ControlFlow::Break(preparation) =
-        start_worker_preparation!(pool, request).accept(WorkerSubmission::immediate(SearchWorker))
+        start_worker_preparation!(pool, request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -685,18 +550,7 @@ async fn scheduling_search_replacement_with_drain(
 }
 
 async fn draining_search_restart_schedule() -> (
-    Active<
-        FifoPool<
-            Role,
-            SearchWorker,
-            ImmediateStartup,
-            SearchSource,
-            Infallible,
-            u8,
-            u16,
-            FailOnInterruption,
-        >,
-    >,
+    Active<FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, FailOnInterruption>>,
     ScheduleAfter,
 ) {
     let (mut pool, schedule) = scheduling_search_replacement().await;
@@ -709,38 +563,19 @@ async fn draining_search_restart_schedule() -> (
 }
 
 fn pending_creation_with_deadline(
-    activation_drops: Arc<AtomicUsize>,
+    role_owner: Arc<()>,
 ) -> (
-    Active<
-        FifoPool<
-            Role,
-            SearchWorker,
-            HeldActivation,
-            Never,
-            Infallible,
-            u8,
-            u16,
-            FailOnInterruption,
-        >,
-    >,
+    Active<FifoPool<Arc<()>, SearchWorker, Never, Infallible, u8, u16, FailOnInterruption>>,
     ScheduleAfter,
 ) {
-    let roles = OrderedRoles::new(Role::Search, [])
+    let roles = OrderedRoles::new(role_owner, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let mut startup = Some(HeldActivation(activation_drops));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                startup
-                    .take()
-                    .unwrap_or_else(|| panic!("one-role fixture prepares one worker")),
-            ))
-        },
+        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -781,7 +616,7 @@ fn canonical_fifo_domain_surface_exists_without_structural_types() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -826,14 +661,14 @@ fn construction_rejection_returns_the_worker_roster() {
             match role {
                 WorkerRole::Index => Err(SearchWorkerRejection::Unavailable),
                 WorkerRole::Search | WorkerRole::Spellcheck => {
-                    Ok(WorkerSubmission::immediate(SearchWorker))
+                    Ok(WorkerSubmission::new(SearchWorker))
                 }
             }
         },
         roles,
         queue::Config {
             startup: startup,
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -854,26 +689,19 @@ fn construction_rejection_returns_the_worker_roster() {
     assert_eq!(rejection.workers.reason, SearchWorkerRejection::Unavailable);
     assert_eq!(rejection.workers.remaining, [WorkerRole::Spellcheck]);
     let returned = (rejection.workers.factory)(&WorkerRole::Spellcheck);
-    assert_eq!(returned, Ok(WorkerSubmission::immediate(SearchWorker)));
+    assert_eq!(returned, Ok(WorkerSubmission::new(SearchWorker)));
 }
 
 #[test]
 fn initialization_stop_completes_drain_without_a_second_stop_observation() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let factory_drops = Arc::clone(&activation_drops);
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                HeldActivation(Arc::clone(&factory_drops)),
-            ))
-        },
+        prepare_search_worker,
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -928,18 +756,14 @@ fn initialization_stop_completes_drain_without_a_second_stop_observation() {
         .unwrap_or_else(|error| panic!("initialization stop failed: {error}"));
 
     assert!(matches!(retired.become_, Step::Stop(_)));
-    assert_eq!(retired.sends.diagnostics.len(), 1);
-    assert!(retired.sends.worker_startups.is_empty());
+    assert!(retired.sends.diagnostics.is_empty());
     assert!(retired.sends.worker_shutdowns.is_empty());
     assert!(retired.creates.is_empty());
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
-    drop(retired);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn drain_advances_started_activation_without_restoring_eligibility() {
-    let (mut pool, worker, startup) = pending_search_activation(ImmediateStartup);
+async fn drain_diagnoses_late_initialization_ready_without_restoring_eligibility() {
+    let (mut pool, worker, initialization) = pending_search_initialization();
 
     let draining = pool
         .receive(RuntimeAddr(7), FifoCommand::shutdown())
@@ -957,21 +781,9 @@ async fn drain_advances_started_activation_without_restoring_eligibility() {
         .unwrap_or_else(|error| panic!("shutdown settlement failed: {error}"));
     assert!(matches!(awaiting_exit.become_, Step::Continue));
 
-    let first_started = startup.started();
-    let duplicate_started = startup.started();
-    let started = pool
-        .on(first_started)
-        .unwrap_or_else(|error| panic!("late startup start failed: {error}"));
-    assert!(started.sends.diagnostics.is_empty());
-    assert!(started.sends.worker_assignments.is_empty());
-    let duplicate = pool
-        .on(duplicate_started)
-        .unwrap_or_else(|error| panic!("duplicate startup start failed: {error}"));
-    assert_eq!(duplicate.sends.diagnostics.len(), 1);
-    assert!(duplicate.sends.worker_assignments.is_empty());
     let ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("late startup readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("late initialization readiness failed: {error}"));
     assert_eq!(ready.sends.diagnostics.len(), 1);
     assert!(ready.sends.worker_assignments.is_empty());
 
@@ -983,10 +795,9 @@ async fn drain_advances_started_activation_without_restoring_eligibility() {
 }
 
 #[tokio::test]
-async fn foreign_drain_activation_cannot_advance_the_worker() {
-    let (mut pool, worker, startup) = pending_search_activation(ImmediateStartup);
-    let (_foreign_pool, _foreign_worker, foreign_activation) =
-        pending_search_activation(ImmediateStartup);
+async fn foreign_drain_initialization_cannot_advance_the_worker() {
+    let (mut pool, worker, _initialization) = pending_search_initialization();
+    let (_foreign_pool, _foreign_worker, foreign_initialization) = pending_search_initialization();
 
     let draining = pool
         .receive(RuntimeAddr(7), FifoCommand::shutdown())
@@ -999,16 +810,10 @@ async fn foreign_drain_activation_cannot_advance_the_worker() {
         .unwrap_or_else(|| panic!("shutdown emits one exact worker request"));
 
     let foreign = pool
-        .on(foreign_activation.started())
-        .unwrap_or_else(|error| panic!("foreign startup input failed: {error}"));
+        .on(foreign_initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("foreign initialization input failed: {error}"));
     assert_eq!(foreign.sends.diagnostics.len(), 1);
     assert!(foreign.sends.worker_assignments.is_empty());
-
-    let exact = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("exact startup input failed: {error}"));
-    assert!(exact.sends.diagnostics.is_empty());
-    assert!(exact.sends.worker_assignments.is_empty());
 
     let stopped = pool
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
@@ -1023,8 +828,8 @@ async fn foreign_drain_activation_cannot_advance_the_worker() {
 }
 
 #[tokio::test]
-async fn drain_retains_activation_start_rejection_without_assigning_work() {
-    let (mut pool, worker, startup) = pending_search_activation(ImmediateStartup);
+async fn drain_retains_initialization_rejection_without_assigning_work() {
+    let (mut pool, worker, initialization) = pending_search_initialization();
 
     let draining = pool
         .receive(RuntimeAddr(7), FifoCommand::shutdown())
@@ -1037,51 +842,14 @@ async fn drain_retains_activation_start_rejection_without_assigning_work() {
         .unwrap_or_else(|| panic!("shutdown emits one exact worker request"));
 
     let rejected = pool
-        .on(startup.start_rejected(StartupRejection::OwnerStopped))
-        .unwrap_or_else(|error| panic!("startup start rejection failed: {error}"));
+        .on(
+            initialization.resolve(WorkerInitializationOutcome::EffectsRejected(
+                WorkerInitializationFailure::EffectsRejected,
+            )),
+        )
+        .unwrap_or_else(|error| panic!("initialization rejection failed: {error}"));
     assert_eq!(rejected.sends.diagnostics.len(), 1);
     assert!(rejected.sends.worker_assignments.is_empty());
-
-    let settled = pool
-        .on(EstablishedShutdownResolved::<SearchWorker>::accepted(
-            shutdown.id,
-        ))
-        .unwrap_or_else(|error| panic!("shutdown settlement failed: {error}"));
-    assert!(matches!(settled.become_, Step::Continue));
-    let retired = pool
-        .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
-        .unwrap_or_else(|error| panic!("worker exit input failed: {error}"));
-    assert!(matches!(retired.become_, Step::Stop(_)));
-}
-
-#[tokio::test]
-async fn drain_retains_activation_plan_rejection_without_assigning_work() {
-    let rejection_drops = Arc::new(AtomicUsize::new(0));
-    let (mut pool, worker, startup) =
-        pending_search_activation(RejectedSearchActivation(Arc::clone(&rejection_drops)));
-
-    let started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(started.sends.diagnostics.is_empty());
-    let draining = pool
-        .receive(RuntimeAddr(7), FifoCommand::shutdown())
-        .unwrap_or_else(|error| panic!("FIFO shutdown failed: {error}"));
-    let shutdown = draining
-        .sends
-        .worker_shutdowns
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("shutdown emits one exact worker request"));
-
-    let rejected = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("startup rejection failed: {error}"));
-    assert_eq!(rejected.sends.diagnostics.len(), 1);
-    assert!(rejected.sends.worker_assignments.is_empty());
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 0);
-    drop(rejected);
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 1);
 
     let settled = pool
         .on(EstablishedShutdownResolved::<SearchWorker>::accepted(
@@ -1099,8 +867,8 @@ async fn drain_retains_activation_plan_rejection_without_assigning_work() {
 async fn shutdown_waits_for_exact_worker_preparation_without_restarting() {
     let (mut pool, preparation) = pool_awaiting_worker_preparation(SearchSource).await;
 
-    let ControlFlow::Break(prepared) = start_worker_preparation!(pool, preparation)
-        .accept(WorkerSubmission::immediate(SearchWorker))
+    let ControlFlow::Break(prepared) =
+        start_worker_preparation!(pool, preparation).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -1201,8 +969,7 @@ async fn preparation_start_commits_before_shutdown_and_late_worker_return() {
         .unwrap_or_else(|error| panic!("remaining worker exit input failed: {error}"));
     assert!(matches!(workers_retired.become_, Step::Continue));
 
-    let ControlFlow::Break(prepared) = starting.accept(WorkerSubmission::immediate(SearchWorker))
-    else {
+    let ControlFlow::Break(prepared) = starting.accept(WorkerSubmission::new(SearchWorker)) else {
         panic!("one selected role completes in one preparation")
     };
     let returned = pool
@@ -1436,21 +1203,11 @@ async fn shutdown_cancels_an_accepted_restart_timer_without_waiting_for_elapsed(
 }
 
 #[tokio::test]
-async fn cancelled_restart_keeps_the_uncommitted_activation_until_diagnostic_delivery() {
-    let initial_drops = Arc::new(AtomicUsize::new(0));
-    let replacement_drops = Arc::new(AtomicUsize::new(0));
-    let mut initial = Some(HeldActivation(Arc::clone(&initial_drops)));
+async fn cancelled_restart_returns_the_uncommitted_replacement_in_diagnostics() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                initial
-                    .take()
-                    .unwrap_or_else(|| panic!("one-role fixture prepares one worker")),
-            ))
-        },
+        prepare_search_worker,
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
@@ -1492,24 +1249,10 @@ async fn cancelled_restart_keeps_the_uncommitted_activation_until_diagnostic_del
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
-    assert_eq!(initial_drops.load(Ordering::SeqCst), 1);
 
     let preparation = pool
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
@@ -1520,10 +1263,7 @@ async fn cancelled_restart_keeps_the_uncommitted_activation_until_diagnostic_del
         .pop()
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"));
     let ControlFlow::Break(prepared) =
-        start_worker_preparation!(pool, preparation).accept(WorkerSubmission::with_startup(
-            SearchWorker,
-            HeldActivation(Arc::clone(&replacement_drops)),
-        ))
+        start_worker_preparation!(pool, preparation).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -1552,9 +1292,6 @@ async fn cancelled_restart_keeps_the_uncommitted_activation_until_diagnostic_del
         .unwrap_or_else(|error| panic!("FIFO shutdown failed: {error}"));
     assert!(matches!(retired.become_, Step::Stop(_)));
     assert_eq!(retired.sends.diagnostics.len(), 1);
-    assert_eq!(replacement_drops.load(Ordering::SeqCst), 0);
-    drop(retired);
-    assert_eq!(replacement_drops.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1605,11 +1342,11 @@ async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
     let roles = OrderedRoles::new(Arc::clone(&role_owner), [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::immediate(SearchWorker)),
+        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -1639,22 +1376,9 @@ async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
     let draining = pool
@@ -1684,8 +1408,8 @@ async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
 
 #[test]
 fn rejected_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&activation_drops));
+    let role_owner = Arc::new(());
+    let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&role_owner));
 
     let retired = pool
         .transition(FifoEvent::RestartScheduleSettled(SettledItem::Attempted(
@@ -1697,17 +1421,17 @@ fn rejected_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
         .unwrap_or_else(|error| panic!("drain deadline rejection failed: {error}"));
     assert!(matches!(retired.become_, Step::Stop(_)));
     assert!(retired.creates.is_empty());
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
     drop(retired);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
     drop(pool);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&role_owner), 1);
 }
 
 #[test]
 fn elapsed_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&activation_drops));
+    let role_owner = Arc::new(());
+    let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&role_owner));
     let scheduled = TimerScheduled {
         id: deadline.id,
         generation: deadline.generation,
@@ -1724,18 +1448,18 @@ fn elapsed_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
         .unwrap_or_else(|error| panic!("drain deadline input failed: {error}"));
     assert!(matches!(retired.become_, Step::Stop(_)));
     assert!(retired.creates.is_empty());
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
     drop(retired);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
     drop(pool);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&role_owner), 1);
 }
 
 #[test]
 fn corrupt_and_unattempted_drain_deadlines_keep_pending_creation() {
-    let corrupt_drops = Arc::new(AtomicUsize::new(0));
+    let corrupt_owner = Arc::new(());
     let (mut corrupt_pool, corrupt_deadline) =
-        pending_creation_with_deadline(Arc::clone(&corrupt_drops));
+        pending_creation_with_deadline(Arc::clone(&corrupt_owner));
     let corrupt = corrupt_pool
         .transition(FifoEvent::RestartScheduleSettled(SettledItem::Attempted(
             ItemSettlement::Corrupt {
@@ -1745,30 +1469,32 @@ fn corrupt_and_unattempted_drain_deadlines_keep_pending_creation() {
         )))
         .unwrap_or_else(|error| panic!("corrupt drain deadline failed: {error}"));
     assert!(matches!(corrupt.become_, Step::Stop(_)));
-    assert_eq!(corrupt_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&corrupt_owner), 2);
     drop(corrupt);
+    assert_eq!(Arc::strong_count(&corrupt_owner), 2);
     drop(corrupt_pool);
-    assert_eq!(corrupt_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&corrupt_owner), 1);
 
-    let skipped_drops = Arc::new(AtomicUsize::new(0));
+    let skipped_owner = Arc::new(());
     let (mut skipped_pool, skipped_deadline) =
-        pending_creation_with_deadline(Arc::clone(&skipped_drops));
+        pending_creation_with_deadline(Arc::clone(&skipped_owner));
     let skipped = skipped_pool
         .transition(FifoEvent::RestartScheduleSettled(SettledItem::Unattempted(
             skipped_deadline,
         )))
         .unwrap_or_else(|error| panic!("unattempted drain deadline failed: {error}"));
     assert!(matches!(skipped.become_, Step::Stop(_)));
-    assert_eq!(skipped_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&skipped_owner), 2);
     drop(skipped);
+    assert_eq!(Arc::strong_count(&skipped_owner), 2);
     drop(skipped_pool);
-    assert_eq!(skipped_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&skipped_owner), 1);
 }
 
 #[test]
 fn drain_deadline_requires_exact_schedule_and_elapsed_once() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&activation_drops));
+    let role_owner = Arc::new(());
+    let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&role_owner));
     let foreign_id = TimerId(deadline.id.0 + 1);
 
     let foreign_schedule = pool
@@ -1812,16 +1538,20 @@ fn drain_deadline_requires_exact_schedule_and_elapsed_once() {
         .on(TimerElapsed::new(deadline.id, deadline.generation))
         .unwrap_or_else(|error| panic!("exact drain deadline input failed: {error}"));
     assert!(matches!(retired.become_, Step::Stop(_)));
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
+    drop(retired);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
 
     let duplicate_elapsed = pool
         .on(TimerElapsed::new(deadline.id, deadline.generation))
         .unwrap_or_else(|error| panic!("duplicate drain deadline input failed: {error}"));
     assert!(matches!(duplicate_elapsed.become_, Step::Stop(_)));
     assert_eq!(duplicate_elapsed.sends.diagnostics.len(), 1);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
+    drop(duplicate_elapsed);
+    assert_eq!(Arc::strong_count(&role_owner), 2);
     drop(pool);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&role_owner), 1);
 }
 
 #[tokio::test]
@@ -1868,14 +1598,11 @@ async fn rejected_drain_deadline_cannot_settle_a_pending_worker_restart() {
 }
 
 #[test]
-fn forced_retirement_keeps_external_activation_owned_outside_the_pool() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let (mut pool, worker, startup) = pending_search_activation_with_drain(
-        HeldActivation(Arc::clone(&activation_drops)),
-        ActorDrainPolicy::RetireActorGraphAfter {
+fn forced_retirement_diagnoses_late_initialization_and_worker_stop() {
+    let (mut pool, worker, initialization) =
+        pending_search_initialization_with_drain(ActorDrainPolicy::RetireActorGraphAfter {
             deadline: Duration::from_secs(2),
-        },
-    );
+        });
 
     let draining = pool
         .receive(RuntimeAddr(7), FifoCommand::shutdown())
@@ -1901,18 +1628,18 @@ fn forced_retirement_keeps_external_activation_owned_outside_the_pool() {
         .on(TimerElapsed::new(deadline.id, deadline.generation))
         .unwrap_or_else(|error| panic!("drain deadline input failed: {error}"));
     assert!(matches!(forced.become_, Step::Stop(_)));
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
+
+    let late_init = pool
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("late initialization input failed: {error}"));
+    assert!(matches!(late_init.become_, Step::Stop(_)));
+    assert_eq!(late_init.sends.diagnostics.len(), 1);
 
     let late_stop = pool
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
         .unwrap_or_else(|error| panic!("late worker exit input failed: {error}"));
     assert!(matches!(late_stop.become_, Step::Stop(_)));
     assert_eq!(late_stop.sends.diagnostics.len(), 1);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
-    drop(pool);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
-    drop(startup);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1992,7 +1719,7 @@ async fn forced_retirement_returns_queued_and_assigned_jobs_once() {
         roles,
         BacklogCapacity::new(1),
         RetryOnInterruption,
-        PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         ActorDrainPolicy::RetireActorGraphAfter {
             deadline: Duration::from_secs(2),
         },
@@ -2104,7 +1831,7 @@ async fn stop_before_creation_settlement_never_advertises_the_worker() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2135,19 +1862,9 @@ async fn stop_before_creation_settlement_never_advertises_the_worker() {
     let committed = pool
         .on(created_worker(creation))
         .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-    let initialization = committed
-        .sends
-        .worker_initializations
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("committed worker returns its initialization outcome"));
-    let retired = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-
-    assert!(retired.sends.worker_startups.is_empty());
-    assert!(retired.sends.worker_assignments.is_empty());
-    assert_eq!(retired.sends.diagnostics.len(), 1);
+    assert!(committed.sends.worker_initializations.is_empty());
+    assert!(committed.sends.worker_assignments.is_empty());
+    assert!(committed.sends.diagnostics.is_empty());
     assert_search_pool_unavailable(&mut pool, 50);
 }
 
@@ -2160,7 +1877,7 @@ async fn stop_during_initialization_is_retained_once_until_initialization_return
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2205,15 +1922,14 @@ async fn stop_during_initialization_is_retained_once_until_initialization_return
     assert!(duplicate.sends.worker_preparations.is_empty());
 
     let retired = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    assert!(retired.sends.worker_startups.is_empty());
     assert_eq!(retired.sends.diagnostics.len(), 1);
     assert_search_pool_unavailable(&mut pool, 51);
 }
 
 #[tokio::test]
-async fn stop_while_waiting_for_activation_retires_the_exact_role() {
+async fn stop_while_waiting_for_initialization_retires_the_exact_role() {
     let roles = OrderedRoles::new(Role::Search, [Role::Index])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
     let pool = queue::new(
@@ -2221,7 +1937,7 @@ async fn stop_while_waiting_for_activation_retires_the_exact_role() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2235,32 +1951,29 @@ async fn stop_while_waiting_for_activation_retires_the_exact_role() {
         .initialize()
         .unwrap_or_else(|error| panic!("FIFO initialization failed: {error}"));
     let mut pool = initialized.behavior;
-    let mut initializations = Vec::new();
-    for creation in initialized.actions.creates {
-        let committed = pool
-            .on(created_worker(creation))
-            .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-        initializations.push(
-            committed
-                .sends
-                .worker_initializations
-                .into_requests()
-                .pop()
-                .unwrap_or_else(|| panic!("created worker awaits initialization")),
-        );
-    }
-    let first = initializations.remove(0);
-    let first_initialized = pool
-        .on(first.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("first worker initialization failed: {error}"));
-    assert_eq!(first_initialized.sends.worker_startups.len(), 1);
+    let mut creations = initialized.actions.creates.into_iter();
+    let first_creation = creations
+        .next()
+        .unwrap_or_else(|| panic!("first role emits one creation"));
+    let second_creation = creations
+        .next()
+        .unwrap_or_else(|| panic!("second role emits one creation"));
+    let waiting_worker = second_creation.id();
 
-    let waiting = initializations.remove(0);
-    let waiting_worker = waiting.worker().creation();
-    let second_initialized = pool
-        .on(waiting.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("second worker initialization failed: {error}"));
-    assert!(second_initialized.sends.worker_startups.is_empty());
+    let first_committed = pool
+        .on(created_worker(first_creation))
+        .unwrap_or_else(|error| panic!("first worker creation failed: {error}"));
+    let first_initialization = first_committed
+        .sends
+        .worker_initializations
+        .into_requests()
+        .pop()
+        .unwrap_or_else(|| panic!("first worker occupies startup capacity"));
+
+    let second_committed = pool
+        .on(created_worker(second_creation))
+        .unwrap_or_else(|error| panic!("second worker creation failed: {error}"));
+    assert!(second_committed.sends.worker_initializations.is_empty());
 
     let retired = pool
         .on(ChildStopped::new(
@@ -2269,21 +1982,18 @@ async fn stop_while_waiting_for_activation_retires_the_exact_role() {
             Instant::now(),
         ))
         .unwrap_or_else(|error| panic!("waiting worker stop failed: {error}"));
-    assert!(retired.sends.worker_startups.is_empty());
+    assert!(retired.sends.worker_initializations.is_empty());
     assert!(retired.sends.worker_preparations.is_empty());
-    let mut diagnostics = retired.sends.diagnostics.into_requests();
-    let diagnostic = match diagnostics
-        .pop()
-        .unwrap_or_else(|| panic!("retiring a waiting worker retains its startup values"))
-    {
-        DiagnosticAction::Terminal { diagnostic } => diagnostic,
-        DiagnosticAction::Deliver { .. } => panic!("the test selects terminal diagnostics"),
-    };
-    assert_eq!(diagnostic.role(), Some(&Role::Index));
+    assert!(retired.sends.diagnostics.is_empty());
+
+    let first_ready = pool
+        .on(first_initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("first worker initialization failed: {error}"));
+    assert!(first_ready.sends.worker_initializations.is_empty());
 }
 
 #[tokio::test]
-async fn stop_before_activation_start_releases_capacity_only_after_start_returns() {
+async fn stop_during_initialization_releases_capacity_immediately_once() {
     let roles = OrderedRoles::new(Role::Search, [Role::Index])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
     let pool = queue::new(
@@ -2291,7 +2001,7 @@ async fn stop_before_activation_start_releases_capacity_only_after_start_returns
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2305,124 +2015,52 @@ async fn stop_before_activation_start_releases_capacity_only_after_start_returns
         .initialize()
         .unwrap_or_else(|error| panic!("FIFO initialization failed: {error}"));
     let mut pool = initialized.behavior;
-    let mut initializations = Vec::new();
-    for creation in initialized.actions.creates {
-        let committed = pool
-            .on(created_worker(creation))
-            .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-        initializations.push(
-            committed
-                .sends
-                .worker_initializations
-                .into_requests()
-                .pop()
-                .unwrap_or_else(|| panic!("created worker awaits initialization")),
-        );
-    }
-    let first = initializations.remove(0);
-    let first_worker = first.worker().creation();
-    let first_initialized = pool
-        .on(first.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("first worker initialization failed: {error}"));
-    let startup = first_initialized
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("first worker occupies startup capacity"));
-    let second = initializations.remove(0);
-    let second_initialized = pool
-        .on(second.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("second worker initialization failed: {error}"));
-    assert!(second_initialized.sends.worker_startups.is_empty());
-
-    let stopped = ChildStopped::new(first_worker, Ok(Exit::Normal), Instant::now());
-    let waiting = pool
-        .on(stopped)
-        .unwrap_or_else(|error| panic!("startup-dispatched worker stop failed: {error}"));
-    assert!(waiting.sends.diagnostics.is_empty());
-    assert!(waiting.sends.worker_startups.is_empty());
-
-    let duplicate = pool
-        .on(stopped)
-        .unwrap_or_else(|error| panic!("duplicate startup worker stop failed: {error}"));
-    assert_eq!(duplicate.sends.diagnostics.len(), 1);
-    assert!(duplicate.sends.worker_startups.is_empty());
-
-    let released = pool
-        .on(startup.start_rejected(StartupRejection::OwnerStopped))
-        .unwrap_or_else(|error| panic!("startup rejection failed: {error}"));
-    assert_eq!(released.sends.diagnostics.len(), 1);
-    assert_eq!(released.sends.worker_startups.len(), 1);
-}
-
-#[tokio::test]
-async fn stop_before_activation_start_remains_owned_until_late_readiness() {
-    let roles = OrderedRoles::new(Role::Search, [])
-        .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
-        prepare_search_worker,
-        roles,
-        queue::Config {
-            startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
-            backlog: BacklogCapacity::new(0),
-            dwell: None,
-            interruption: FailOnInterruption,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
-        },
-    )
-    .build()
-    .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
-    let initialized = pool
-        .initialize()
-        .unwrap_or_else(|error| panic!("FIFO initialization failed: {error}"));
-    let mut pool = initialized.behavior;
-    let creation = initialized
-        .actions
-        .creates
-        .into_iter()
+    let mut creations = initialized.actions.creates.into_iter();
+    let first_creation = creations
         .next()
-        .unwrap_or_else(|| panic!("initialization emits one worker creation"));
-    let committed = pool
-        .on(created_worker(creation))
-        .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-    let initialization = committed
+        .unwrap_or_else(|| panic!("first role emits one creation"));
+    let second_creation = creations
+        .next()
+        .unwrap_or_else(|| panic!("second role emits one creation"));
+
+    let first_committed = pool
+        .on(created_worker(first_creation))
+        .unwrap_or_else(|error| panic!("first worker creation failed: {error}"));
+    let first_initialization = first_committed
         .sends
         .worker_initializations
         .into_requests()
         .pop()
-        .unwrap_or_else(|| panic!("created worker awaits initialization"));
-    let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let stopped = pool
-        .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
-        .unwrap_or_else(|error| panic!("startup-dispatched worker stop failed: {error}"));
-    assert!(stopped.sends.diagnostics.is_empty());
-    assert!(stopped.sends.worker_preparations.is_empty());
+        .unwrap_or_else(|| panic!("first worker occupies startup capacity"));
+    let first_worker = first_initialization.worker().creation();
 
-    let started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("late startup start failed: {error}"));
-    assert!(started.sends.diagnostics.is_empty());
-    assert!(started.sends.worker_preparations.is_empty());
+    let second_committed = pool
+        .on(created_worker(second_creation))
+        .unwrap_or_else(|error| panic!("second worker creation failed: {error}"));
+    assert!(second_committed.sends.worker_initializations.is_empty());
 
-    let retired = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("late readiness failed: {error}"));
-    assert!(retired.sends.worker_assignments.is_empty());
-    assert!(retired.sends.worker_startups.is_empty());
-    assert_eq!(retired.sends.diagnostics.len(), 1);
-    assert_search_pool_unavailable(&mut pool, 52);
+    let stopped = ChildStopped::new(first_worker, Ok(Exit::Normal), Instant::now());
+    let waiting = pool
+        .on(stopped)
+        .unwrap_or_else(|error| panic!("initializing worker stop failed: {error}"));
+    assert!(waiting.sends.diagnostics.is_empty());
+    assert_eq!(waiting.sends.worker_initializations.len(), 1);
+
+    let duplicate = pool
+        .on(stopped)
+        .unwrap_or_else(|error| panic!("duplicate worker stop failed: {error}"));
+    assert_eq!(duplicate.sends.diagnostics.len(), 1);
+    assert!(duplicate.sends.worker_initializations.is_empty());
+
+    let released = pool
+        .on(
+            first_initialization.resolve(WorkerInitializationOutcome::EffectsRejected(
+                WorkerInitializationFailure::EffectsRejected,
+            )),
+        )
+        .unwrap_or_else(|error| panic!("initialization rejection failed: {error}"));
+    assert_eq!(released.sends.diagnostics.len(), 1);
+    assert!(released.sends.worker_initializations.is_empty());
 }
 
 #[tokio::test]
@@ -2434,7 +2072,7 @@ async fn initialization_reported_stop_retires_without_a_separate_stop_input() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2474,29 +2112,21 @@ async fn initialization_reported_stop_retires_without_a_separate_stop_input() {
         )
         .unwrap_or_else(|error| panic!("initialization stop failed: {error}"));
 
-    assert!(retired.sends.worker_startups.is_empty());
     assert!(retired.sends.worker_preparations.is_empty());
-    assert_eq!(retired.sends.diagnostics.len(), 1);
+    assert!(retired.sends.diagnostics.is_empty());
     assert_search_pool_unavailable(&mut pool, 53);
 }
 
 #[tokio::test]
-async fn initialization_rejection_after_stop_retires_without_losing_the_plan() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let factory_drops = Arc::clone(&activation_drops);
+async fn initialization_rejection_after_stop_retires_without_restoring_worker_eligibility() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                HeldActivation(Arc::clone(&factory_drops)),
-            ))
-        },
+        prepare_search_worker,
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2538,88 +2168,10 @@ async fn initialization_rejection_after_stop_retires_without_losing_the_plan() {
             )),
         )
         .unwrap_or_else(|error| panic!("initialization rejection failed: {error}"));
-    assert!(retired.sends.worker_startups.is_empty());
+    assert!(retired.sends.worker_assignments.is_empty());
     assert!(retired.sends.worker_preparations.is_empty());
     assert_eq!(retired.sends.diagnostics.len(), 1);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
     assert_search_pool_unavailable(&mut pool, 54);
-    drop(retired);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn activation_rejection_after_stop_never_restores_worker_eligibility() {
-    let rejection_drops = Arc::new(AtomicUsize::new(0));
-    let factory_drops = Arc::clone(&rejection_drops);
-    let roles = OrderedRoles::new(Role::Search, [])
-        .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
-        |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                RejectedSearchActivation(Arc::clone(&factory_drops)),
-            ))
-        },
-        roles,
-        queue::Config {
-            startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
-            backlog: BacklogCapacity::new(0),
-            dwell: None,
-            interruption: FailOnInterruption,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
-        },
-    )
-    .build()
-    .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
-    let initialized = pool
-        .initialize()
-        .unwrap_or_else(|error| panic!("FIFO initialization failed: {error}"));
-    let mut pool = initialized.behavior;
-    let creation = initialized
-        .actions
-        .creates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("initialization emits one worker creation"));
-    let committed = pool
-        .on(created_worker(creation))
-        .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-    let initialization = committed
-        .sends
-        .worker_initializations
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("created worker awaits initialization"));
-    let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(started.sends.diagnostics.is_empty());
-    let stopped = pool
-        .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
-        .unwrap_or_else(|error| panic!("activating worker stop failed: {error}"));
-    assert!(stopped.sends.diagnostics.is_empty());
-
-    let retired = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("startup rejection input failed: {error}"));
-    assert!(retired.sends.worker_assignments.is_empty());
-    assert!(retired.sends.worker_startups.is_empty());
-    assert_eq!(retired.sends.diagnostics.len(), 1);
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 0);
-    drop(retired);
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -2674,9 +2226,8 @@ async fn permanent_pre_ready_stop_requests_replacement_only_after_initialization
     assert!(stopped.sends.worker_preparations.is_empty());
 
     let recovering = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    assert!(recovering.sends.worker_startups.is_empty());
     assert_eq!(recovering.sends.worker_preparations.len(), 1);
     assert_eq!(recovering.sends.diagnostics.len(), 1);
 }
@@ -2690,7 +2241,7 @@ async fn foreign_stop_during_initialization_cannot_retire_the_worker() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2731,26 +2282,19 @@ async fn foreign_stop_during_initialization_cannot_retire_the_worker() {
         .unwrap_or_else(|error| panic!("foreign worker stop failed: {error}"));
     assert_eq!(rejected.sends.diagnostics.len(), 1);
 
-    let activated = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
+    let ready = pool
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    assert_eq!(activated.sends.worker_startups.len(), 1);
-    assert!(activated.sends.worker_preparations.is_empty());
+    assert!(ready.sends.diagnostics.is_empty());
+    assert!(ready.sends.worker_preparations.is_empty());
 }
 
 #[tokio::test]
 async fn initialization_failure_stops_the_worker_before_permanent_recovery() {
-    let activation_drops = Arc::new(AtomicUsize::new(0));
-    let factory_drops = Arc::clone(&activation_drops);
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                HeldActivation(Arc::clone(&factory_drops)),
-            ))
-        },
+        prepare_search_worker,
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
@@ -2799,10 +2343,9 @@ async fn initialization_failure_stops_the_worker_before_permanent_recovery() {
             )),
         )
         .unwrap_or_else(|error| panic!("initialization failure input failed: {error}"));
-    assert!(failed.sends.worker_startups.is_empty());
+    assert!(failed.sends.worker_initializations.is_empty());
     assert!(failed.sends.worker_preparations.is_empty());
     assert_eq!(failed.sends.diagnostics.len(), 1);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
     let shutdown = failed
         .sends
         .worker_shutdowns
@@ -2820,28 +2363,18 @@ async fn initialization_failure_stops_the_worker_before_permanent_recovery() {
         ))
         .unwrap_or_else(|error| panic!("failed worker shutdown settlement failed: {error}"));
     assert_eq!(recovering.sends.worker_preparations.len(), 1);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 0);
-    drop(failed.sends.diagnostics);
-    assert_eq!(activation_drops.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn activation_failure_releases_capacity_but_waits_for_worker_exit() {
-    let rejection_drops = Arc::new(AtomicUsize::new(0));
-    let factory_drops = Arc::clone(&rejection_drops);
+async fn initialization_failure_releases_capacity_immediately_while_waiting_for_worker_exit() {
     let roles = OrderedRoles::new(Role::Search, [Role::Index])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
     let pool = queue::new(
-        move |_: &Role| {
-            Ok::<_, Never>(WorkerSubmission::with_startup(
-                SearchWorker,
-                RejectedSearchActivation(Arc::clone(&factory_drops)),
-            ))
-        },
+        prepare_search_worker,
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -2855,54 +2388,46 @@ async fn activation_failure_releases_capacity_but_waits_for_worker_exit() {
         .initialize()
         .unwrap_or_else(|error| panic!("FIFO initialization failed: {error}"));
     let mut pool = initialized.behavior;
-    let mut initializations = Vec::new();
-    for creation in initialized.actions.creates {
-        let committed = pool
-            .on(created_worker(creation))
-            .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-        initializations.push(
-            committed
-                .sends
-                .worker_initializations
-                .into_requests()
-                .pop()
-                .unwrap_or_else(|| panic!("created worker awaits initialization")),
-        );
-    }
-    let first = initializations.remove(0);
-    let first_worker = first.worker().creation();
-    let first_initialized = pool
-        .on(first.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("first worker initialization failed: {error}"));
-    let startup = first_initialized
+    let mut creations = initialized.actions.creates.into_iter();
+    let first_creation = creations
+        .next()
+        .unwrap_or_else(|| panic!("first role emits one creation"));
+    let second_creation = creations
+        .next()
+        .unwrap_or_else(|| panic!("second role emits one creation"));
+
+    let first_committed = pool
+        .on(created_worker(first_creation))
+        .unwrap_or_else(|error| panic!("first worker creation failed: {error}"));
+    let first_initialization = first_committed
         .sends
-        .worker_startups
+        .worker_initializations
         .into_requests()
         .pop()
         .unwrap_or_else(|| panic!("first worker occupies startup capacity"));
-    let second = initializations.remove(0);
-    let second_initialized = pool
-        .on(second.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("second worker initialization failed: {error}"));
-    assert!(second_initialized.sends.worker_startups.is_empty());
-    let started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(started.sends.diagnostics.is_empty());
+    let first_worker = first_initialization.worker().creation();
+
+    let second_committed = pool
+        .on(created_worker(second_creation))
+        .unwrap_or_else(|error| panic!("second worker creation failed: {error}"));
+    assert!(second_committed.sends.worker_initializations.is_empty());
 
     let failed = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("startup failure input failed: {error}"));
+        .on(
+            first_initialization.resolve(WorkerInitializationOutcome::EffectsRejected(
+                WorkerInitializationFailure::EffectsRejected,
+            )),
+        )
+        .unwrap_or_else(|error| panic!("initialization failure input failed: {error}"));
     assert_eq!(failed.sends.diagnostics.len(), 1);
-    assert_eq!(failed.sends.worker_startups.len(), 1);
+    assert_eq!(failed.sends.worker_initializations.len(), 1);
     assert!(failed.sends.worker_preparations.is_empty());
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 0);
     let shutdown = failed
         .sends
         .worker_shutdowns
         .into_requests()
         .pop()
-        .unwrap_or_else(|| panic!("startup failure stops its installed worker"));
+        .unwrap_or_else(|| panic!("initialization failure stops its installed worker"));
 
     let waiting = pool
         .on(EstablishedShutdownResolved::<SearchWorker>::accepted(
@@ -2918,83 +2443,6 @@ async fn activation_failure_releases_capacity_but_waits_for_worker_exit() {
         ))
         .unwrap_or_else(|error| panic!("failed worker exit input failed: {error}"));
     assert!(retired.sends.worker_preparations.is_empty());
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 0);
-    drop(failed.sends.diagnostics);
-    assert_eq!(rejection_drops.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn activation_start_rejection_stops_the_installed_worker() {
-    let roles = OrderedRoles::new(Role::Search, [])
-        .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
-        prepare_search_worker,
-        roles,
-        queue::Config {
-            startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
-            backlog: BacklogCapacity::new(0),
-            dwell: None,
-            interruption: FailOnInterruption,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
-        },
-    )
-    .build()
-    .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
-    let initialized = pool
-        .initialize()
-        .unwrap_or_else(|error| panic!("FIFO initialization failed: {error}"));
-    let mut pool = initialized.behavior;
-    let creation = initialized
-        .actions
-        .creates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("initialization emits one worker creation"));
-    let committed = pool
-        .on(created_worker(creation))
-        .unwrap_or_else(|error| panic!("worker creation failed: {error}"));
-    let initialization = committed
-        .sends
-        .worker_initializations
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("created worker awaits initialization"));
-    let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-
-    let failed = pool
-        .on(startup.start_rejected(StartupRejection::OwnerStopped))
-        .unwrap_or_else(|error| panic!("startup start rejection failed: {error}"));
-    assert_eq!(failed.sends.diagnostics.len(), 1);
-    assert!(failed.sends.worker_startups.is_empty());
-    assert!(failed.sends.worker_preparations.is_empty());
-    let shutdown = failed
-        .sends
-        .worker_shutdowns
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("start rejection stops the installed worker"));
-    let waiting = pool
-        .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
-        .unwrap_or_else(|error| panic!("failed worker exit input failed: {error}"));
-    assert!(waiting.sends.worker_preparations.is_empty());
-    let retired = pool
-        .on(EstablishedShutdownResolved::<SearchWorker>::accepted(
-            shutdown.id,
-        ))
-        .unwrap_or_else(|error| panic!("failed worker shutdown settlement failed: {error}"));
-    assert!(retired.sends.worker_preparations.is_empty());
-    assert_search_pool_unavailable(&mut pool, 55);
 }
 
 #[tokio::test]
@@ -3006,7 +2454,7 @@ async fn delivery_and_completion_orders_complete_once() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -3037,22 +2485,9 @@ async fn delivery_and_completion_orders_complete_once() {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
     let customer =
@@ -3232,7 +2667,7 @@ async fn rejected_assignment_is_requeued_and_its_worker_is_quarantined() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -3263,22 +2698,9 @@ async fn rejected_assignment_is_requeued_and_its_worker_is_quarantined() {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
     let customer =
@@ -3406,7 +2828,7 @@ async fn rejected_quarantine_shutdown_waits_for_worker_exit() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -3437,22 +2859,9 @@ async fn rejected_quarantine_shutdown_waits_for_worker_exit() {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
     let customer =
@@ -3555,7 +2964,7 @@ async fn accepted_quarantine_shutdown_still_waits_for_worker_exit() {
         roles,
         BacklogCapacity::new(1),
         RetryOnInterruption,
-        PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
     let worker = workers
@@ -3643,7 +3052,7 @@ async fn temporary_retirement_reassigns_retry_to_a_surviving_worker() {
         roles,
         BacklogCapacity::new(1),
         RetryOnInterruption,
-        PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
     let stopped_worker = workers.remove(0);
@@ -3714,7 +3123,7 @@ async fn temporary_stop_pool_shuts_down_only_surviving_workers() {
         roles,
         BacklogCapacity::new(0),
         FailOnInterruption,
-        PoolRecovery::temporary(PoolFailureReaction::StopPool),
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::StopPool),
     )
     .await;
     let stopped_worker = workers.remove(0);
@@ -3952,7 +3361,7 @@ async fn accepted_preparation_starts_one_immediate_replacement() {
         .pop()
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"));
     let ControlFlow::Break(preparation) =
-        start_worker_preparation!(pool, request).accept(WorkerSubmission::immediate(SearchWorker))
+        start_worker_preparation!(pool, request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4006,8 +3415,8 @@ async fn returned_source_prepares_the_first_waiting_role() {
         ))
         .unwrap_or_else(|error| panic!("second worker exit input failed: {error}"));
     assert!(waiting.sends.worker_preparations.is_empty());
-    let ControlFlow::Break(preparation) = start_worker_preparation!(pool, first_request)
-        .accept(WorkerSubmission::immediate(SearchWorker))
+    let ControlFlow::Break(preparation) =
+        start_worker_preparation!(pool, first_request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4066,7 +3475,7 @@ async fn delayed_replacement_waits_for_schedule_and_timer() {
         .pop()
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"));
     let ControlFlow::Break(preparation) =
-        start_worker_preparation!(pool, request).accept(WorkerSubmission::immediate(SearchWorker))
+        start_worker_preparation!(pool, request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4136,7 +3545,7 @@ async fn restart_limit_denial_retires_the_role_without_creation() {
         .pop()
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"));
     let ControlFlow::Break(preparation) =
-        start_worker_preparation!(pool, request).accept(WorkerSubmission::immediate(SearchWorker))
+        start_worker_preparation!(pool, request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4184,8 +3593,8 @@ async fn restart_limit_keeps_a_charge_at_the_inclusive_cutoff() {
         .into_items()
         .pop()
         .unwrap_or_else(|| panic!("the first stop prepares one replacement"));
-    let ControlFlow::Break(first_preparation) = start_worker_preparation!(pool, first_request)
-        .accept(WorkerSubmission::immediate(SearchWorker))
+    let ControlFlow::Break(first_preparation) =
+        start_worker_preparation!(pool, first_request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4208,22 +3617,9 @@ async fn restart_limit_keeps_a_charge_at_the_inclusive_cutoff() {
         .pop()
         .unwrap_or_else(|| panic!("the replacement awaits initialization"));
     let replacement = initialization.worker().creation();
-    let initialized = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("replacement initialization failed: {error}"));
-    let startup = initialized
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("the replacement begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("replacement startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let replacement_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("replacement readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("replacement initialization failed: {error}"));
     assert!(replacement_ready.sends.worker_assignments.is_empty());
 
     let cutoff_stop = first_stop + Duration::from_secs(10);
@@ -4240,8 +3636,8 @@ async fn restart_limit_keeps_a_charge_at_the_inclusive_cutoff() {
         .into_items()
         .pop()
         .unwrap_or_else(|| panic!("the second stop prepares one replacement"));
-    let ControlFlow::Break(second_preparation) = start_worker_preparation!(pool, second_request)
-        .accept(WorkerSubmission::immediate(SearchWorker))
+    let ControlFlow::Break(second_preparation) =
+        start_worker_preparation!(pool, second_request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4290,7 +3686,7 @@ async fn rejected_restart_schedule_retires_without_creation() {
         .pop()
         .unwrap_or_else(|| panic!("permanent stop prepares one replacement"));
     let ControlFlow::Break(preparation) =
-        start_worker_preparation!(pool, request).accept(WorkerSubmission::immediate(SearchWorker))
+        start_worker_preparation!(pool, request).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4614,8 +4010,8 @@ async fn foreign_preparation_cannot_advance_another_pool() {
             .pop()
             .unwrap_or_else(|| panic!("the second worker exists")),
     );
-    let ControlFlow::Break(foreign) = start_worker_preparation!(first_pool, foreign)
-        .accept(WorkerSubmission::immediate(SearchWorker))
+    let ControlFlow::Break(foreign) =
+        start_worker_preparation!(first_pool, foreign).accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4628,7 +4024,7 @@ async fn foreign_preparation_cannot_advance_another_pool() {
     assert_eq!(rejected.sends.diagnostics.len(), 1);
 
     let ControlFlow::Break(expected) = start_worker_preparation!(second_pool, expected)
-        .accept(WorkerSubmission::immediate(SearchWorker))
+        .accept(WorkerSubmission::new(SearchWorker))
     else {
         panic!("one selected role completes in one preparation")
     };
@@ -4737,7 +4133,7 @@ async fn worker_exit_waits_for_delivery_then_retries_the_same_job() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             dwell: None,
             interruption: RetryOnInterruption,
@@ -4768,22 +4164,9 @@ async fn worker_exit_waits_for_delivery_then_retries_the_same_job() {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let worker_ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(worker_ready.sends.worker_assignments.is_empty());
 
     let customer =
@@ -4874,7 +4257,7 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
             interruption: FailOnInterruption,
@@ -4901,22 +4284,9 @@ async fn worker_exit_after_delivery_returns_the_job_under_fail_policy() {
             .pop()
             .unwrap_or_else(|| panic!("created worker awaits initialization"));
         workers.push(initialization.worker().creation());
-        let initialized_worker = pool
-            .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-            .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-        let startup = initialized_worker
-            .sends
-            .worker_startups
-            .into_requests()
-            .pop()
-            .unwrap_or_else(|| panic!("initialized worker begins startup"));
-        let activation_started = pool
-            .on(startup.started())
-            .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-        assert!(activation_started.sends.worker_assignments.is_empty());
         let worker_ready = pool
-            .on(startup.start(Instant::now).await)
-            .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+            .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+            .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
         assert!(worker_ready.sends.worker_assignments.is_empty());
     }
     assert_eq!(workers.len(), 2);

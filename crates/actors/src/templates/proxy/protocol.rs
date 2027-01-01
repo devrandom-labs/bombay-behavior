@@ -1,28 +1,23 @@
-//! StableProxy startup policy, owner control, outcomes, and diagnostics.
+//! StableProxy owner control, outcomes, and diagnostics.
 
 use behavior::{
     Behavior, BehaviorAddr, Births, ChildInputIngress, CreationsSettled, EndpointAddress,
     EventIngress, Here, InjectEvent, Protocol, RecoverEvent, User, UserEvent,
 };
 
-use crate::worker::{
-    ImmediateStartup, StartWorker, StartupPermit, StartupPlan, StartupRejection,
-    WorkerInitializationFailure,
-};
+use crate::worker::WorkerInitializationFailure;
 use crate::{ChildStopped, EstablishedShutdownResolved, StopOnShutdown, WorkerSubmission};
 
-use super::{
-    StableProxy, WorkerAttempt, WorkerInitializationReport, WorkerStartResult, WorkerStartup,
-};
+use super::{StableProxy, WorkerAttempt, WorkerInitializationReport, WorkerStartResult};
 
 /// Owner-only operation accepted by [`super::StableProxy`].
-pub struct ProxyControl<W, P> {
-    pub(super) command: ProxyCommand<W, P>,
+pub struct ProxyControl<W> {
+    pub(super) command: ProxyCommand<W>,
 }
 
-pub(super) enum ProxyCommand<W, P> {
-    Start(WorkerSubmission<W, P>, InitialOwner),
-    Replace(WorkerSubmission<W, P>),
+pub(super) enum ProxyCommand<W> {
+    Start(WorkerSubmission<W>, InitialOwner),
+    Replace(WorkerSubmission<W>),
     Shutdown,
 }
 
@@ -31,26 +26,24 @@ pub(super) enum InitialOwner {
     Supervisor,
 }
 
-impl<W> ProxyControl<W, ImmediateStartup> {
-    /// Start an immediately ready worker without an unused plan argument.
+impl<W> ProxyControl<W> {
+    /// Start an initial worker.
     #[must_use]
     pub const fn start(worker: W) -> Self {
         Self {
-            command: ProxyCommand::Start(WorkerSubmission::immediate(worker), InitialOwner::Direct),
+            command: ProxyCommand::Start(WorkerSubmission::new(worker), InitialOwner::Direct),
         }
     }
 
-    /// Replace with an immediately ready worker.
+    /// Replace the current worker with a successor.
     #[must_use]
     pub const fn replace(worker: W) -> Self {
         Self {
-            command: ProxyCommand::Replace(WorkerSubmission::immediate(worker)),
+            command: ProxyCommand::Replace(WorkerSubmission::new(worker)),
         }
     }
-}
 
-impl<W, P> ProxyControl<W, P> {
-    /// Shut down the proxy without an unused worker or startup input.
+    /// Shut down the proxy without an unused worker input.
     #[must_use]
     pub const fn shutdown() -> Self {
         Self {
@@ -58,28 +51,15 @@ impl<W, P> ProxyControl<W, P> {
         }
     }
 
-    /// Start a worker with application-defined startup work.
-    #[must_use]
-    pub const fn start_with(worker: W, startup: P) -> Self {
-        Self {
-            command: ProxyCommand::Start(
-                WorkerSubmission::with_startup(worker, startup),
-                InitialOwner::Direct,
-            ),
-        }
-    }
-
-    pub(super) const fn supervised_start(submission: WorkerSubmission<W, P>) -> Self {
+    pub(super) const fn supervised_start(submission: WorkerSubmission<W>) -> Self {
         Self {
             command: ProxyCommand::Start(submission, InitialOwner::Supervisor),
         }
     }
 
-    /// Replace with a worker using application-defined startup work.
-    #[must_use]
-    pub const fn replace_with(worker: W, startup: P) -> Self {
+    pub(super) const fn supervised_replace(submission: WorkerSubmission<W>) -> Self {
         Self {
-            command: ProxyCommand::Replace(WorkerSubmission::with_startup(worker, startup)),
+            command: ProxyCommand::Replace(submission),
         }
     }
 }
@@ -92,7 +72,6 @@ pub enum ProxyPhase {
     Dormant,
     Creating,
     Initializing,
-    Starting,
     Ready,
     EmptyInitial,
     EmptyAfter,
@@ -103,71 +82,50 @@ pub enum ProxyPhase {
 }
 
 /// Complete disposition of one initial worker submission.
-pub enum InitialWorkerOutcome<W, P>
+pub enum InitialWorkerOutcome<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>: Behavior<Protocol = W::Protocol, Ph = W::Ph, Birth = W::Birth>,
 {
     /// Another initial submission already owns the proxy.
-    Overlap {
-        worker: W,
-        startup: P,
-        phase: ProxyPhase,
-    },
+    Overlap { worker: W, phase: ProxyPhase },
     /// The proxy cannot reserve another non-reused worker attempt.
-    WorkerAttemptsExhausted { worker: W, startup: P },
-    /// The stopped proxy retains the original startup in its terminal state.
-    /// This disposition is emitted instead of a separate startup result.
+    WorkerAttemptsExhausted { worker: W },
+    /// The stopped proxy retains the original worker start in its terminal state.
     #[non_exhaustive]
     RetainedByProxy {},
     /// The worker-start operation reached one complete semantic result.
-    Resolved { result: WorkerStartResult<W, P> },
+    Resolved { result: WorkerStartResult<W> },
 }
 
 /// Complete disposition of one submitted replacement worker.
-pub enum ReplacementOutcome<W, P>
+pub enum ReplacementOutcome<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>: Behavior<Protocol = W::Protocol, Ph = W::Ph, Birth = W::Birth>,
 {
     /// The current proxy phase cannot accept another replacement.
-    NotReplaceable {
-        worker: W,
-        startup: P,
-        phase: ProxyPhase,
-    },
+    NotReplaceable { worker: W, phase: ProxyPhase },
     /// The proxy cannot reserve another non-reused worker attempt.
-    WorkerAttemptsExhausted {
-        replaces: WorkerAttempt,
-        worker: W,
-        startup: P,
-    },
+    WorkerAttemptsExhausted { replaces: WorkerAttempt, worker: W },
     /// Owner shutdown returned a successor before its creation was emitted.
-    CancelledBeforeBirth {
-        replaces: WorkerAttempt,
-        worker: W,
-        startup: P,
-    },
-    /// The stopped proxy retains the original replacement startup in its terminal state.
-    /// This disposition is emitted instead of a separate startup result.
+    CancelledBeforeBirth { replaces: WorkerAttempt, worker: W },
+    /// The stopped proxy retains the original replacement start in its terminal state.
     #[non_exhaustive]
     RetainedByProxy { replaces: WorkerAttempt },
     /// The successor start produced one complete result.
     Resolved {
         replaces: WorkerAttempt,
-        result: WorkerStartResult<W, P>,
+        result: WorkerStartResult<W>,
     },
 }
 
 /// Lifecycle input returned without changing the current proxy state.
-pub enum ProxyDiagnostic<W, P>
+pub enum ProxyDiagnostic<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     /// A worker-creation settlement did not belong to the current start.
@@ -183,12 +141,7 @@ where
     /// A child-host result did not belong to the worker expected by this phase.
     UnexpectedWorkerInitialization {
         phase: ProxyPhase,
-        initialization: WorkerInitializationReport<W, P>,
-    },
-    /// A startup input did not belong to the worker expected by this phase.
-    UnexpectedWorkerStartup {
-        phase: ProxyPhase,
-        startup: WorkerStartup<W, P>,
+        initialization: WorkerInitializationReport<W>,
     },
     /// An exact shutdown resolution did not belong to the current worker drain.
     UnexpectedWorkerShutdown {
@@ -198,17 +151,16 @@ where
 }
 
 /// Complete report emitted to the structural owner of a stable proxy.
-pub enum ProxyOutcome<W, P>
+pub enum ProxyOutcome<W>
 where
     W: Behavior,
-    P: StartupPlan,
     StopOnShutdown<W>: Behavior<Protocol = W::Protocol, Ph = W::Ph, Birth = W::Birth>,
     <W::Protocol as Protocol>::Addr: EndpointAddress,
 {
     /// Result of the first submitted worker.
-    Initial { outcome: InitialWorkerOutcome<W, P> },
+    Initial { outcome: InitialWorkerOutcome<W> },
     /// Result of one submitted replacement worker.
-    Replacement { outcome: ReplacementOutcome<W, P> },
+    Replacement { outcome: ReplacementOutcome<W> },
     /// The exact ready worker stopped and left the stable service unavailable.
     WorkerStopped {
         worker: WorkerAttempt,
@@ -224,75 +176,47 @@ where
 
 /// Complete retained values proving how one unavailable worker was returned.
 #[must_use = "a proxy return retains affine worker lifecycle values"]
-pub enum ProxyDrain<W, P>
+pub enum ProxyDrain<W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
-    P: StartupPlan,
 {
     /// Pure initialization rejected after the worker was committed.
     InitializationRejected {
         failure: WorkerInitializationFailure,
-        startup: P,
         shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
     /// Initialization stopped after the worker was committed.
     InitializationStopped {
-        startup: P,
         observed: Option<ChildStopped<BehaviorAddr<W>>>,
         returned: ChildStopped<BehaviorAddr<W>>,
     },
-    /// Initialization completed, but an exact worker stop prevented startup.
+    /// Initialization completed after an exact worker stop prevented readiness.
     InitializationCompleted {
-        permit: StartupPermit<W>,
-        startup: P,
-        stopped: ChildStopped<BehaviorAddr<W>>,
-    },
-    /// The startup request was rejected before the plan ran.
-    StartupRefused {
-        request: StartWorker<W, P>,
-        reason: StartupRejection,
-        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
-        stopped: ChildStopped<BehaviorAddr<W>>,
-    },
-    /// The startup plan rejected after its request was accepted.
-    StartupRejected {
-        rejection: P::Rejection,
-        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
-        stopped: ChildStopped<BehaviorAddr<W>>,
-    },
-    /// Startup completed while worker exit or owner shutdown prevented availability.
-    StartupCompleted {
-        readiness: P::Ready,
-        /// The exact worker shutdown settlement when a request was issued.
-        shutdown: Option<EstablishedShutdownResolved<W::Protocol>>,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
 }
 
 #[doc(hidden)]
-pub enum ProxyEvent<W, P>
+pub enum ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     Service(User<BehaviorAddr<W>, <W::Protocol as Protocol>::Msg>),
-    Owner(ProxyControl<W, P>),
+    Owner(ProxyControl<W>),
     WorkerCreationsSettled(CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>),
-    WorkerInitialization(WorkerInitializationReport<W, P>),
-    WorkerStartupReported(WorkerStartup<W, P>),
+    WorkerInitialization(WorkerInitializationReport<W>),
     WorkerShutdownResolved(EstablishedShutdownResolved<W::Protocol>),
     WorkerStopped(ChildStopped<BehaviorAddr<W>>),
 }
 
-impl<W, P>
+impl<W>
     EventIngress<Births<StopOnShutdown<W>>, CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>>
-    for ProxyEvent<W, P>
+    for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn ingress(input: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>) -> Self {
@@ -300,11 +224,9 @@ where
     }
 }
 
-impl<W, P> InjectEvent<CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>, Here>
-    for ProxyEvent<W, P>
+impl<W> InjectEvent<CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn inject_at(input: CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>) -> Self {
@@ -312,10 +234,9 @@ where
     }
 }
 
-impl<W, P> UserEvent for ProxyEvent<W, P>
+impl<W> UserEvent for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     type Addr = BehaviorAddr<W>;
@@ -333,39 +254,36 @@ where
     }
 }
 
-impl<W, P> InjectEvent<ProxyControl<W, P>, Here> for ProxyEvent<W, P>
+impl<W> InjectEvent<ProxyControl<W>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    fn inject_at(input: ProxyControl<W, P>) -> Self {
+    fn inject_at(input: ProxyControl<W>) -> Self {
         Self::Owner(input)
     }
 }
 
-impl<W, P> ChildInputIngress<StableProxy<W, P>, ProxyControl<W, P>> for ProxyEvent<W, P>
+impl<W> ChildInputIngress<StableProxy<W>, ProxyControl<W>> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    fn child_input(input: ProxyControl<W, P>) -> Self {
+    fn child_input(input: ProxyControl<W>) -> Self {
         Self::Owner(input)
     }
 
-    fn recover_child_input(event: Self) -> Result<ProxyControl<W, P>, Self> {
-        <Self as RecoverEvent<ProxyControl<W, P>, Here>>::recover(event)
+    fn recover_child_input(event: Self) -> Result<ProxyControl<W>, Self> {
+        <Self as RecoverEvent<ProxyControl<W>, Here>>::recover(event)
     }
 }
 
-impl<W, P> RecoverEvent<ProxyControl<W, P>, Here> for ProxyEvent<W, P>
+impl<W> RecoverEvent<ProxyControl<W>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    fn recover(event: Self) -> Result<ProxyControl<W, P>, Self> {
+    fn recover(event: Self) -> Result<ProxyControl<W>, Self> {
         match event {
             Self::Owner(control) => Ok(control),
             other => Err(other),
@@ -373,11 +291,9 @@ where
     }
 }
 
-impl<W, P> RecoverEvent<CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>, Here>
-    for ProxyEvent<W, P>
+impl<W> RecoverEvent<CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn recover(event: Self) -> Result<CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>, Self> {
@@ -388,10 +304,9 @@ where
     }
 }
 
-impl<W, P> InjectEvent<ChildStopped<BehaviorAddr<W>>, Here> for ProxyEvent<W, P>
+impl<W> InjectEvent<ChildStopped<BehaviorAddr<W>>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn inject_at(input: ChildStopped<BehaviorAddr<W>>) -> Self {
@@ -399,10 +314,9 @@ where
     }
 }
 
-impl<W, P> RecoverEvent<ChildStopped<BehaviorAddr<W>>, Here> for ProxyEvent<W, P>
+impl<W> RecoverEvent<ChildStopped<BehaviorAddr<W>>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn recover(event: Self) -> Result<ChildStopped<BehaviorAddr<W>>, Self> {
@@ -413,24 +327,22 @@ where
     }
 }
 
-impl<W, P> InjectEvent<WorkerInitializationReport<W, P>, Here> for ProxyEvent<W, P>
+impl<W> InjectEvent<WorkerInitializationReport<W>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    fn inject_at(input: WorkerInitializationReport<W, P>) -> Self {
+    fn inject_at(input: WorkerInitializationReport<W>) -> Self {
         Self::WorkerInitialization(input)
     }
 }
 
-impl<W, P> RecoverEvent<WorkerInitializationReport<W, P>, Here> for ProxyEvent<W, P>
+impl<W> RecoverEvent<WorkerInitializationReport<W>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
-    fn recover(event: Self) -> Result<WorkerInitializationReport<W, P>, Self> {
+    fn recover(event: Self) -> Result<WorkerInitializationReport<W>, Self> {
         match event {
             Self::WorkerInitialization(initialization) => Ok(initialization),
             other => Err(other),
@@ -438,35 +350,9 @@ where
     }
 }
 
-impl<W, P> InjectEvent<WorkerStartup<W, P>, Here> for ProxyEvent<W, P>
+impl<W> InjectEvent<EstablishedShutdownResolved<W::Protocol>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    fn inject_at(input: WorkerStartup<W, P>) -> Self {
-        Self::WorkerStartupReported(input)
-    }
-}
-
-impl<W, P> RecoverEvent<WorkerStartup<W, P>, Here> for ProxyEvent<W, P>
-where
-    W: Behavior,
-    P: StartupPlan,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    fn recover(event: Self) -> Result<WorkerStartup<W, P>, Self> {
-        match event {
-            Self::WorkerStartupReported(startup) => Ok(startup),
-            other => Err(other),
-        }
-    }
-}
-
-impl<W, P> InjectEvent<EstablishedShutdownResolved<W::Protocol>, Here> for ProxyEvent<W, P>
-where
-    W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn inject_at(input: EstablishedShutdownResolved<W::Protocol>) -> Self {
@@ -474,10 +360,9 @@ where
     }
 }
 
-impl<W, P> RecoverEvent<EstablishedShutdownResolved<W::Protocol>, Here> for ProxyEvent<W, P>
+impl<W> RecoverEvent<EstablishedShutdownResolved<W::Protocol>, Here> for ProxyEvent<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     fn recover(event: Self) -> Result<EstablishedShutdownResolved<W::Protocol>, Self> {

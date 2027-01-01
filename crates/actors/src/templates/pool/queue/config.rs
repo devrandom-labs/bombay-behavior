@@ -28,7 +28,7 @@ use crate::worker::{OrderedRoles, StartupLimit};
 /// ```compile_fail,E0308
 /// let config = behavior_actors::pool::queue::Config {
 ///     startup: behavior_actors::pool::BacklogCapacity::new(4),
-///     recovery: behavior_actors::pool::PoolRecovery::temporary(
+///     recovery: behavior_actors::pool::PoolRecovery::<behavior::Never>::temporary(
 ///         behavior_actors::pool::PoolFailureReaction::RetireRole,
 ///     ),
 ///     backlog: behavior_actors::pool::BacklogCapacity::new(4),
@@ -60,7 +60,6 @@ pub struct FifoConstructionRejected<
     Factory,
     Role,
     W,
-    P,
     Rejection,
     Source,
     DiagnosticRoute,
@@ -68,7 +67,7 @@ pub struct FifoConstructionRejected<
     Lifecycle = Infallible,
 > {
     /// Complete initial-worker rejection.
-    pub workers: InitialWorkerRejection<Factory, Role, W, P, Rejection>,
+    pub workers: InitialWorkerRejection<Factory, Role, W, Rejection>,
     /// Complete named choices, unchanged from construction.
     pub config: Config<Source, DiagnosticRoute, Policy>,
     /// Lifecycle route given to [`FifoBuilder::publish_lifecycle`], if any.
@@ -139,15 +138,14 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
     /// The factory may return `WorkerSubmission` directly or a fallible
     /// `Result`. Rejection preserves the factory, prepared prefix, rejected
     /// role and reason, untouched suffix and policies.
-    pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
+    pub fn build<W, Preparation, Job, WorkerResult, Path>(
         self,
     ) -> Result<
-        FifoPool<Role, W, P, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle>,
+        FifoPool<Role, W, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle>,
         FifoConstructionRejected<
             Factory,
             Role,
             W,
-            P,
             Preparation::Rejection,
             Source,
             DiagnosticRoute,
@@ -157,7 +155,7 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
     >
     where
         Factory: FnMut(&Role) -> Preparation,
-        Preparation: InitialWorkerPreparation<Worker = W, Plan = P>,
+        Preparation: InitialWorkerPreparation<Worker = W>,
         Role: Eq,
         W: Behavior,
         W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,

@@ -8,7 +8,7 @@ use behavior::{
     ItemSettlement, Never, NoBirths, NoSends, Protocol, Recipient, ResolveChildOccurrence,
     SendEffects, SendLayer, Step, User, UserEvent,
 };
-use behavior_actors::worker::{ImmediateStartup, WorkerSubmission};
+use behavior_actors::worker::WorkerSubmission;
 use behavior_actors::{
     Activate as _, CancelObservation, DeliveryRoute, EstablishedObservation,
     EstablishedTerminationMonitor, Exit, InterpretEstablishedObservation,
@@ -1385,7 +1385,7 @@ fn existing_worker_factory_result_accepts_affine_observation_definitions() {
     type Definition = EstablishedTerminationMonitor<Observer, WorkerProtocol>;
     fn owning_factory<F>(factory: F) -> F
     where
-        F: FnMut(&u64) -> Result<WorkerSubmission<Definition, ImmediateStartup>, u64>,
+        F: FnMut(&u64) -> Result<WorkerSubmission<Definition>, u64>,
     {
         factory
     }
@@ -1399,7 +1399,7 @@ fn existing_worker_factory_result_accepts_affine_observation_definitions() {
             request,
             record_observation,
         );
-        Ok(WorkerSubmission::immediate(monitor))
+        Ok(WorkerSubmission::new(monitor))
     });
     let first_role = 101;
     let second_role = 103;

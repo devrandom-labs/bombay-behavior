@@ -10,9 +10,8 @@ use behavior_actors::supervisor::roster;
 use behavior_actors::supervisor::roster::{
     FailureReaction, FixedDiagnostic, FixedSupervisor, Recovery,
 };
-use behavior_actors::worker::WorkerSource;
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerAttempt, WorkerSubmission,
+    OrderedRoles, StartupLimit, WorkerAttempt, WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{Activate as _, Active};
 use behavior_core::{
@@ -33,26 +32,22 @@ pub(crate) enum Role {
 
 pub(crate) struct ReadyMember {
     pub(crate) role: Role,
-    pub(crate) proxy: Active<StableProxy<Worker, ImmediateStartup>>,
+    pub(crate) proxy: Active<StableProxy<Worker>>,
     pub(crate) proxy_id: CreationId,
     pub(crate) worker: WorkerAttempt,
 }
 
 pub(crate) struct ReadyRoster<Source>
 where
-    Source: WorkerSource<Role, Worker, ImmediateStartup>,
+    Source: WorkerSource<Role, Worker>,
 {
     pub(crate) supervisor: Active<
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Source,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<Role, Worker, ImmediateStartup, Source>,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Source>>,
             >,
             Infallible,
         >,
@@ -60,18 +55,18 @@ where
     pub(crate) members: Vec<ReadyMember>,
 }
 
-fn initial_worker(role: &Role) -> WorkerSubmission<Worker, ImmediateStartup> {
+fn initial_worker(role: &Role) -> WorkerSubmission<Worker> {
     let worker = match role {
         Role::Search => Worker::new(1),
         Role::Index => Worker::new(2),
         Role::Spellcheck => Worker::new(3),
     };
-    WorkerSubmission::immediate(worker)
+    WorkerSubmission::new(worker)
 }
 
 fn committed_proxies(
-    creations: Creations<CreateChild<RuntimeAddress, StableProxy<Worker, ImmediateStartup>>>,
-) -> CreationsSettled<RuntimeAddress, StableProxy<Worker, ImmediateStartup>> {
+    creations: Creations<CreateChild<RuntimeAddress, StableProxy<Worker>>>,
+) -> CreationsSettled<RuntimeAddress, StableProxy<Worker>> {
     CreationsSettled::new(CreationSettlement::Settled(
         creations
             .into_iter()
@@ -96,7 +91,7 @@ fn committed_proxies(
 
 pub(crate) fn ready_three_role_roster<Source>(recovery: Recovery<Source>) -> ReadyRoster<Source>
 where
-    Source: WorkerSource<Role, Worker, ImmediateStartup>,
+    Source: WorkerSource<Role, Worker>,
 {
     let initialized = roster::new(
         initial_worker,
@@ -104,7 +99,7 @@ where
             .expect("three distinct roles form one fixed roster"),
         roster::Config {
             startup: StartupLimit::new(3).expect("three workers may activate together"),
-            recovery: recovery,
+            recovery,
             failure: FailureReaction::StopSupervisor,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(EstablishedRecipient::issued(
@@ -142,11 +137,11 @@ where
         };
         let (proxy_id, control, receipt) = admit_proxy_operation(
             operation,
-            EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
+            EstablishedActor::<StableProxy<Worker>>::issued(
                 crate::stable_proxy::installed_control::InstalledControl::new(WorkerEndpoint),
             ),
         );
-        let (proxy, _, outcome) = drive_ready_proxy(StableProxy::immediate(), control);
+        let (proxy, _, outcome) = drive_ready_proxy(StableProxy::new(), control);
         let worker = match &outcome {
             ProxyOutcome::Initial {
                 outcome:

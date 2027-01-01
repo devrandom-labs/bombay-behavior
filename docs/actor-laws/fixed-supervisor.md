@@ -19,7 +19,7 @@ Fresh allocation is the actor-model law used here: every stable proxy and
 every worker incarnation behind it is freshly established rather than written
 over an existing address. Creator-local child reservations, commit before
 dependent effects, exact installed capabilities, action settlement,
-activation authorization, and actor-graph drain are Bombay derivations or
+startup authorization, and actor-graph drain are Bombay derivations or
 policy choices. Ordered semantic roles, stable proxies, recovery policy, and
 fixed-topology failure reaction are template laws.
 
@@ -36,17 +36,17 @@ The model must falsify designs that make any of these claims false:
 1. The roster is non-empty, ordered, and contains each semantic role once.
 2. Each live role owns at most one exact stable proxy.
 3. The supervisor consumes one atomic proxy outcome; it never reconstructs
-   worker creation, initialization, activation, or readiness.
+   worker creation, initialization, or readiness.
 4. A role is advertised ready only after its exact proxy reports a successful
    initial or replacement outcome.
-5. The configured positive activation bound limits unresolved proxy
+5. The configured positive startup bound limits unresolved proxy
    install/replace operations across the complete supervisor.
 6. A recovery admission is selected from one immutable roster snapshot. The
    membership partition, prepared replacements, fallible correlations, and
    budget charge commit in one fold; failure before that fold changes none of
    them. Later cross-actor realization resolves each admitted participant
    independently.
-7. Recovery timing, readiness, and activation authorization are independent
+7. Recovery timing, readiness, and startup authorization are independent
    prerequisites joined without flags.
 8. Stale, duplicate, foreign, wrong-kind, and contradictory facts cannot
    advance a member or charge recovery twice.
@@ -82,8 +82,8 @@ OperationKind =
 OperationTicket = one affine ID paired with one private supervisor witness
 
 ProxyControl =
-    Start { definition, activation }
-  | Replace { definition, activation }
+    Start { definition }
+  | Replace { definition }
 
 OperationInput = {
     ticket: OperationTicket,
@@ -167,7 +167,7 @@ implementation targets that contract and does not wait for the present Bombay
 API shape. The old callable instruction below is not an alternate accepted path.
 
 The source contract is a method-free static declaration over the concrete
-role, worker, and activation-plan types. One non-empty action owns the complete
+role and worker types. One non-empty action owns the complete
 selected immutable-name batch; it never owns the unique member-role authorities,
 which remain in the pending recovery. Bombay observes each name only as
 `&Role`. Its late result is exactly a complete prepared group, the prepared
@@ -181,8 +181,7 @@ One complete definition contains:
 FixedDefinition = {
     initial_factory: ConstructionOnly,
     roles: OrderedNonEmptyUnique<Role>,
-    activation,
-    activation_limit: PositiveMaximum,
+    startup_limit: PositiveMaximum,
     recovery: {
         eligibility,
         worker_source: OnlyWhenAutomatic,
@@ -197,7 +196,7 @@ FixedDefinition = {
 }
 ```
 
-Duplicate roles, an empty roster, invalid timing, a non-positive activation
+Duplicate roles, an empty roster, invalid timing, a non-positive startup
 limit, and a rejected initial factory call are construction failures. The
 initial factory prepares every initial definition before the supervisor exists
 or any initialization action is emitted. A failure returns all still-owned
@@ -289,7 +288,7 @@ participants are one dependent semantic value: there is no separately mutable
 member map plus batch map whose flags may disagree. A later Rust experiment
 must find a concrete representation that preserves this equation.
 
-The configured activation maximum is immutable. Occupancy is not a second
+The configured startup maximum is immutable. Occupancy is not a second
 counter: every occupied slot is owned by exactly one initial operation or one
 replacement whose input or proxy outcome is still pending. An exact proxy
 outcome releases the slot even when the predecessor stop is still outstanding.
@@ -364,6 +363,7 @@ InitialPhase =
         settlement: InputSettlementCorrelation,
     }
   | AwaitingOutcome { ticket: OperationTicket }
+  | InitialInputRejected
 
 ProxyStopPhase =
     ShutdownDispatched { settlement: ShutdownSettlementCorrelation }
@@ -484,7 +484,7 @@ stored release phase.
 
 Readiness is derived from the participant's current worker ownership, timing
 from the batch's current `RestartReleaseState`, and authorization from current
-activation occupancy. There is no stored cross-product of these prerequisites.
+startup occupancy. There is no stored cross-product of these prerequisites.
 The transition that sees all three immediately emits the replacement input and
 stores one `WorkerReplacement` with exact stop absence or presence and
 `InputPending`; a ready-to-issue phase is never committed between turns.
@@ -582,8 +582,10 @@ not-attempted settlement from the current action product
 ```
 
 Workers and callers cannot author `observed_at`. The interpreter's monotonic
-clock supplies it with the authoritative stop or timer fact. A regressing
-clock fact is a typed rejection and cannot prune future evidence.
+clock supplies it with the authoritative stop or timer fact. A stop timestamp
+earlier than the latest recorded restart charge is clamped monotonically to
+that latest charge and cannot prune future evidence; stale or out-of-order
+timer deliveries remain unexpected inputs (`F-`).
 
 ### Unexpected input
 
@@ -606,8 +608,8 @@ Status is a total read-only projection in declaration order:
 ```text
 MemberStatus =
     CreatingProxy
-  | WaitingForActivationAuthorization
-  | AwaitingProxyOutcome
+  | WaitingForStartup
+  | AwaitingProxy
   | Ready { proxy: ProxyIncarnation }
   | Empty
   | Recovering
@@ -625,16 +627,17 @@ The projections are exact:
 | Owned state | Status | Capability |
 |---|---|---|
 | `CreatingProxy*` | `CreatingProxy` | `Unavailable` |
-| `Starting(WaitingForAuthorization)` | `WaitingForActivationAuthorization` | `Unavailable` |
-| `Starting(Dispatched \| AwaitingOutcome)` | `AwaitingProxyOutcome` | `Unavailable` |
+| `Starting(WaitingForAuthorization)` | `WaitingForStartup` | `Unavailable` |
+| `Starting(Dispatched \| AwaitingOutcome)` | `AwaitingProxy` | `Unavailable` |
+| `Starting(InitialInputRejected)` | `Stopping` | `Unavailable` |
 | `Online` | `Ready { proxy }` | `Ready { proxy }` |
 | `Empty` | `Empty` | `Unavailable` |
 | any `RecoveryMember` | `Recovering` | `Unavailable` |
 | `Stopping` or any drain member | `Stopping` | `Unavailable` |
 | `Retired` or drained member | `Retired` | `Unavailable` |
 
-The supervisor never reports proxy-private worker-creation, initialization, or
-activation phases. Query emits one management reply and leaves the complete
+The supervisor never reports proxy-private worker-creation or initialization
+phases. Query emits one management reply and leaves the complete
 state byte-for-byte semantically unchanged. Reply rejection belongs to action
 settlement and cannot mutate the snapshot that was already produced.
 
@@ -672,7 +675,6 @@ RecoveryDenialReason =
     RecoveryTicketsExhausted
   | RestartTimersExhausted
   | RestartLimitReached { active, requested, maximum }
-  | ClockRegressed { previous, observed }
   | RecoveryCountExhausted { admitted }
   | ReleaseCalculationFailed { reason }
 
@@ -800,10 +802,10 @@ remain focused proof obligations.
 
 | Value | Before acceptance | After action emission | Rejection or final settlement |
 |---|---|---|---|
-| Initial definition and activation | construction, then `CreatingProxy` or `Starting(WaitingForAuthorization)` | proxy creation settlement, then exact install-input settlement | returned complete on factory/creation/input rejection; never reconstructed |
+| Initial submission | construction, then `CreatingProxy` or `Starting(WaitingForAuthorization)` | proxy creation settlement, then exact install-input settlement | returned complete on factory/creation/input rejection; never reconstructed |
 | Proxy reservation | exact member state | staged creation and observation settlement share one scoped reservation | consumed by matching birth/exit result; collision never overwrites a route |
 | Exact proxy | member after committed proxy birth | inputs and shutdowns borrow its delivery authority; member retains lifecycle ownership | moves through exact stop or forced-transfer drain; never inferred from role |
-| Activation slot | free capacity derived from member states | one operation ticket in a dispatched/awaiting state | released only by matching atomic proxy outcome, rejected input, or forced drain transfer |
+| Startup slot | free capacity derived from member states | one operation ticket in a dispatched/awaiting state | released only by matching atomic proxy outcome, rejected input, or forced drain transfer |
 | Prepared replacement | recovery participant | exact replacement-input settlement | returned on input rejection or transferred through drain; never cloned for retry |
 | Recovery decision | local prepared candidate before admission | committed budget plus one exact `RecoveryBatch` | pre-commit failure changes no peer; post-commit facts consume only matching participants |
 | Timer request | recovery batch | restart-schedule settlement | rejected request remains diagnostic ownership; accepted timer is consumed once by exact input |
@@ -865,6 +867,7 @@ not five separately stored Rust alternatives.
 | `CreatingDormantProxyAfterExit` | PB | F- | F- | F- | F- | F- | F- |
 | `DormantProxy` | F- | PE | F- | F- | F- | F- | PR |
 | `Starting` | F- | PE | IS | PR | F- | F- | PR |
+| `Starting(InitialInputRejected)` | F- | PE | F- | F- | F- | F- | PR |
 | `Online` | F- | PE | F- | F- | F- | PR | PR |
 | `Empty` | F- | PE | F- | F- | F- | F- | PR |
 | `RecoveryMember(AwaitingInitial)` | F- | PE | IS | PR | F- | F- | PR |
@@ -915,7 +918,7 @@ owner query.
 For an exact `ProxyBirthResult`:
 
 - `Committed` enters `Starting(WaitingForAuthorization)` with the exact proxy
-  and retained initial input. It does not consume activation capacity merely
+  and retained initial input. It does not consume startup capacity merely
   because the proxy exists.
 - `FoldRejected` or `HostRejected` retains the complete initial input and
   applies the configured topology-failure reaction. `RetireMember` enters
@@ -953,7 +956,7 @@ settlement before drain and settlement during drain reach the same state.
 
 If proxy exit races an emitted initial or replacement operation, the exit
 atomically transfers that operation's input/report settlement to the surviving
-lifecycle host and releases its activation slot by transfer, not by pretending
+lifecycle host and releases its startup slot by transfer, not by pretending
 an atomic proxy outcome arrived. The affected participant leaves its recovery
 batch. The complete exit moves into the `ProxyDied` diagnostic settlement;
 the retired member retains only exact terminal correlation. Any later proxy
@@ -966,7 +969,7 @@ shared-settlement realization. An executable prototype must prove that the
 locked interpreter can perform the transfer; otherwise the focused finding is
 recorded rather than replaced by a mailbox flag.
 
-After every transition that releases activation capacity, the supervisor scans
+After every transition that releases startup capacity, the supervisor scans
 waiting roles in declaration order. It reserves at most the remaining positive
 capacity and emits each eligible initial or replacement input in that same
 order. Reservation and emission are one commit.
@@ -988,9 +991,13 @@ settlement then follows:
 
 - `Accepted` changes `Dispatched` to `AwaitingOutcome`; the operation ticket
   remains occupied.
-- `Rejected` releases the ticket and returns the exact input. It emits one
-  `ProxyInputRejected` diagnostic and applies the configured failure reaction.
-  There is no automatic retry.
+- `Rejected` releases the ticket and returns the exact input (including when a
+  preparing or admitted coordinated recovery selected the member meanwhile). It
+  emits one `ProxyInputRejected` diagnostic and applies the configured failure
+  reaction. Under `RetireMember`, the member leaves any coordinated recovery and
+  enters `Starting(InitialInputRejected)` so the proxy's expected exit retires
+  the role once without emitting `UnexpectedInput { ProxyStopped }`. There is no
+  automatic retry.
 - An initial outcome from the exact dispatched proxy may arrive before its
   receipt. Retain the first outcome and keep the startup slot occupied until
   the original operation settles. Acceptance joins the retained outcome with
@@ -1038,7 +1045,9 @@ from the pre-transition fleet snapshot:
    and every fallible timer correlation;
 9. prune budget evidence at the interpreter-authored stop time using an
    inclusive window;
-10. reject clock regression explicitly;
+10. clamp any stop timestamp earlier than the latest recorded charge
+    monotonically to that latest charge so older timestamps never prune active
+    evidence;
 11. validate the complete multi-role budget charge;
 12. compute the checked one-based delay from the triggering role's next
     admitted `RecoveryOrdinal`; and
@@ -1128,7 +1137,7 @@ Replacement issue requires these three current truths:
 
 - its exact predecessor/readiness prerequisite is satisfied;
 - its batch release is `Ready`; and
-- activation capacity is currently available.
+- startup capacity is currently available.
 
 Readiness and timing remain satisfied in their owning participant and release state.
 Capacity is derived afresh and is consumed only in the transition that issues
@@ -1175,15 +1184,15 @@ charges another recovery decision. A duplicate or stop for another worker is
 
 For an exact `NeedsStopAndOutcome` or `NeedsOutcome` participant:
 
-- every exact replacement outcome releases the activation ticket immediately;
+- every exact replacement outcome releases the startup ticket immediately;
 - if worker stop is already owned, `Replacement::Ready { worker }`
   leaves the recovery batch, enters `Online`, and optionally emits one
   `Restarted` carrying the exact proxy and recovery ticket;
 - if worker stop is still required, the complete result enters `NeedsStop`;
   readiness is not externally published until
   the matching stop report or its typed delivery settlement closes the join;
-- after the join closes, every rejection, activation failure, pre-ready stop,
-  or contradiction applies topology failure and never emits `Restarted`;
+- after the join closes, every rejection, initialization failure, pre-ready
+  stop, or contradiction applies topology failure and never emits `Restarted`;
 - an initial-installation report is wrong-kind even if its nested payload has
   the same worker type.
 
@@ -1374,7 +1383,7 @@ event is fabricated.
 The supervisor selects normal actor termination only when every member is
 `Drained` and every action in the final transition has a settlement owner. A
 forced actor-graph summary is not the application result: the live root remains
-in residual settlement until late activation, proxy, and delivery ownership
+in residual settlement until late initialization, proxy, and delivery ownership
 resolves.
 
 Unrelated application children and application births never enter
@@ -1409,19 +1418,19 @@ Unrelated application children and application births never enter
 | Requirement family | Model evidence |
 |---|---|
 | `FS-BUILD` | construction domain, non-empty unique role order, common protocol, optional lifecycle publication |
-| `FS-TOPOLOGY` | normalized state, independent-member sum, exact proxy creation, activation occupancy derived from operation states |
+| `FS-TOPOLOGY` | normalized state, independent-member sum, exact proxy creation, startup occupancy derived from operation states |
 | `FS-FACTS` | complete proxy lifecycle input, operating-member matrix, predecessor stop/outcome join, stale and contradiction laws |
 | `FS-OPERATE` | total status/capability projection, distinct query/lifecycle/diagnostic routes |
 | `FS-ELIGIBILITY` | complete permanent/transient/temporary table and selected intact-proxy `Empty` policy |
 | `FS-STRATEGY` | immutable snapshot, ordered selection, awaiting-initial participant, disjoint overlap law |
-| `FS-BUDGET` | pre-commit pruning, inclusive window, atomic counted charge, zero maximum, clock regression |
+| `FS-BUDGET` | pre-commit pruning, inclusive window, atomic counted charge, zero maximum, monotonic clock clamping |
 | `FS-TIMING` | exact timer settlement, trigger ordinal, checked delay, eight-state prerequisite sum |
 | `FS-ATOMICITY` | twelve-step recovery preparation and one batch/budget commit |
 | `FS-FAILURE` | exact operational diagnostic followed by `RetireMember` or whole-supervisor drain |
 | `FS-SHUTDOWN` | normalized drain partition, pending creation, emitted-operation transfer, exact shutdown rejection, deadline residual |
 
 Every family remains a model claim, not implementation or verification
-status. Open shared settlement, diagnostic, activation, terminal-lift, and
+status. Open shared settlement, diagnostic, startup-limit, terminal-lift, and
 deadline mechanisms keep their dependent production coverage rows open.
 
 ## Independent-model obligations
@@ -1436,7 +1445,7 @@ At minimum later tasks must cover:
 - empty and duplicate-role construction rejection;
 - initial proxy creation in declaration order and partial-preparation failure;
 - proxy exit before/after birth resolution;
-- positive activation bounds of one and two with declaration-order release;
+- positive startup bounds of one and two with declaration-order release;
 - foreign, duplicate, and stale initial or replacement operation IDs, including
   proof that every new operation pair differs from every earlier pair;
 - accepted and rejected install settlement before atomic proxy outcome;
@@ -1447,7 +1456,7 @@ At minimum later tasks must cover:
 - one-for-one, one-for-all, and rest-for-one selection from immutable snapshots;
 - unresolved-initial participants and overlapping failure rejection;
 - zero budget, inclusive window boundary, pruning, multi-role atomic charge,
-  and clock regression;
+  and monotonic clamping of regressing stop timestamps;
 - immediate, constant, linear, and exponential timing, checked overflow, and
   all eight readiness/timer/authorization gates;
 - factory rejection at every selected position with no peer mutation;
@@ -1465,8 +1474,8 @@ AA-10 intentionally does not provide:
 - Rust supervisor, fleet, recovery, builder, protocol, event, or effect types;
 - an executable fold or independent model implementation;
 - a shared recovery framework or reuse of dynamic-supervisor/pool state;
-- proxy-private worker creation, initialization, activation, or worker routing;
-- an interpreter for activation capacity, delivery settlement, timers,
+- proxy-private worker creation, initialization, or worker routing;
+- an interpreter for startup capacity, delivery settlement, timers,
   diagnostics, deadlines, or residual root ownership;
 - wrapper-composition, initialization-order, compiler/DevX, or migration proof;
 - a capability-safe heterogeneous public-protocol supervisor; or

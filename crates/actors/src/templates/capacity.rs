@@ -13,8 +13,19 @@ pub struct ZeroCapacity;
 pub(in crate::templates) struct PositiveCapacity(NonZeroUsize);
 
 impl PositiveCapacity {
-    pub(in crate::templates) fn new(maximum: usize) -> Result<Self, ZeroCapacity> {
-        NonZeroUsize::new(maximum).map(Self).ok_or(ZeroCapacity)
+    pub(in crate::templates) const fn new(maximum: usize) -> Result<Self, ZeroCapacity> {
+        match NonZeroUsize::new(maximum) {
+            Some(maximum) => Ok(Self(maximum)),
+            None => Err(ZeroCapacity),
+        }
+    }
+
+    pub(in crate::templates) const fn from_non_zero(maximum: NonZeroUsize) -> Self {
+        Self(maximum)
+    }
+
+    pub(in crate::templates) const fn non_zero(self) -> NonZeroUsize {
+        self.0
     }
 
     pub(in crate::templates) const fn get(self) -> usize {

@@ -75,10 +75,9 @@ pub use discovery::{
     PubSubLimits, PubSubMessage, PubSubOutcome, PubSubSends, Publication, PublicationId, ReplySink,
     SlowSubscriber,
 };
-pub(crate) use lifecycle::ActorDrainPolicy;
 pub use lifecycle::{
-    EstablishedTerminationMonitor, EstablishedTerminationReaction, EstablishedTerminationTarget,
-    TerminationMonitorError, TerminationObservation,
+    ActorDrainPolicy, EstablishedTerminationMonitor, EstablishedTerminationReaction,
+    EstablishedTerminationTarget, TerminationMonitorError, TerminationObservation,
 };
 pub use protocol::timer;
 pub use protocol::{
@@ -99,11 +98,12 @@ pub(crate) use proxy::{
 pub use retention::{InputLimit, InputRetention};
 pub use routing::{
     Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle, BatcherMessage,
-    BatcherOutcome, BatcherRejection, BatcherSends, BreakerAttempt, BreakerCompletion,
-    BreakerConfigError, BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase,
-    BreakerRejection, BreakerSends, CircuitBreaker, ClosedPhase, DeliveryOutcomes, FlushCause,
+    BatcherOutcome, BatcherRejection, BatcherSends, BreakerAttempt, BreakerConfigError,
+    BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase, BreakerPolicy, BreakerRejection,
+    BreakerReport, BreakerSends, CircuitBreaker, ClosedPhase, DeliveryOutcomes, FlushCause,
     PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase, RateLimiter,
-    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
+    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy, RateTracker,
+    STANDARD_ATTEMPT_LEASE,
 };
 pub use shutdown::{FinalizeOnShutdown, ShutdownEvent, ShutdownReaction, StopOnShutdown};
 pub use stash::{Stash, StashRoute, StashSends, StashStatus, StaticallyInfallible, UnlimitedStash};
@@ -115,4 +115,4 @@ pub use time::{
     Deadline, DeadlineReaction, OneShot, Periodic, ReceiveTimeout, TimedEvent, TimedReaction,
 };
 pub use worker::WorkerCreationRejection;
-pub(crate) use worker::{RestartReleaseFailure, StartupPlan, WorkerAttempt, WorkerSubmission};
+pub(crate) use worker::{RestartReleaseFailure, WorkerAttempt, WorkerSubmission};

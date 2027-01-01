@@ -16,10 +16,45 @@ pub struct RestartLimit {
 }
 
 impl RestartLimit {
+    /// Default sliding-window allowance: 3 replacements within 5 seconds.
+    pub const DEFAULT: Self = Self::new(3, Duration::from_secs(5));
+
     /// Define the admitted replacement count and inclusive time window.
     #[must_use]
     pub const fn new(maximum: u32, window: Duration) -> Self {
         Self { maximum, window }
+    }
+
+    /// Maximum replacements admitted within [`Self::window`].
+    #[must_use]
+    pub const fn max_restarts(self) -> u32 {
+        self.maximum
+    }
+
+    /// Inclusive time window over which replacements are counted.
+    #[must_use]
+    pub const fn window(self) -> Duration {
+        self.window
+    }
+
+    /// Multiply [`Self::max_restarts`] by a positive `factor`, returning `None`
+    /// when `factor` is zero, `factor` exceeds `u32::MAX as usize`, or the
+    /// scaled maximum exceeds `u32::MAX`.
+    #[must_use]
+    pub const fn checked_scale(self, factor: usize) -> Option<Self> {
+        if factor == 0 || factor > u32::MAX as usize {
+            return None;
+        }
+        let Some(scaled) = self.maximum.checked_mul(factor as u32) else {
+            return None;
+        };
+        Some(Self::new(scaled, self.window))
+    }
+}
+
+impl Default for RestartLimit {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -43,6 +78,12 @@ enum RestartReleaseSchedule {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RestartRelease {
     schedule: RestartReleaseSchedule,
+}
+
+impl Default for RestartRelease {
+    fn default() -> Self {
+        Self::immediate()
+    }
 }
 
 /// Invalid delay configuration rejected before an aggregate exists.
@@ -287,6 +328,70 @@ impl RestartBudget {
     }
 }
 
+/// Verdict of recording one replacement against a [`SlidingRestartWindow`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestartWindowVerdict {
+    /// The replacement fits within the configured [`RestartLimit`] and was recorded.
+    WithinLimit,
+    /// Recording another replacement at the supplied instant would exceed [`RestartLimit`].
+    Exceeded,
+}
+
+/// Route-free inclusive-cutoff sliding window for [`RestartLimit`] admission.
+///
+/// Timestamps older than the latest recorded charge are clamped monotonically
+/// to that latest stamp, matching supervisor and pool restart-budget semantics.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SlidingRestartWindow {
+    limit: RestartLimit,
+    budget: RestartBudget,
+}
+
+impl SlidingRestartWindow {
+    /// Construct an empty sliding window governed by `limit`.
+    #[must_use]
+    pub const fn new(limit: RestartLimit) -> Self {
+        Self {
+            limit,
+            budget: RestartBudget::empty(),
+        }
+    }
+
+    /// Configured [`RestartLimit`] of this window.
+    #[must_use]
+    pub const fn limit(&self) -> RestartLimit {
+        self.limit
+    }
+
+    /// Clear all recorded charges without changing [`Self::limit`].
+    pub fn reset(&mut self) {
+        self.budget.charges.clear();
+    }
+
+    /// Record one replacement at `observed_at` when [`Self::limit`] permits it.
+    ///
+    /// Expired charges strictly older than `observed_at - limit.window()` are
+    /// pruned when admitted; charges on the exact cutoff remain active. When
+    /// [`RestartWindowVerdict::Exceeded`] is returned, retained charges are
+    /// left unchanged.
+    #[must_use]
+    pub fn record(&mut self, observed_at: Instant) -> RestartWindowVerdict {
+        match self
+            .budget
+            .preview(self.limit, observed_at, NonZeroUsize::MIN)
+        {
+            BudgetCheck::Admitted { expired, charge } => {
+                for _ in 0..expired {
+                    self.budget.charges.pop_front();
+                }
+                self.budget.charges.push_back(charge);
+                RestartWindowVerdict::WithinLimit
+            }
+            BudgetCheck::Denied(_) => RestartWindowVerdict::Exceeded,
+        }
+    }
+}
+
 impl RestartProposal<'_> {
     pub(in crate::templates) const fn ordinal(&self) -> RecoveryOrdinal {
         self.recovery.ordinal()
@@ -444,7 +549,8 @@ mod tests {
 
     use super::{
         RecoveryCount, RecoveryRelease, RestartAdmission, RestartBudget, RestartDenial,
-        RestartLimit, RestartRelease, RestartReleaseFailure, admit_restart,
+        RestartLimit, RestartRelease, RestartReleaseFailure, RestartWindowVerdict,
+        SlidingRestartWindow, admit_restart,
     };
 
     fn workers(count: usize) -> NonZeroUsize {
@@ -788,5 +894,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn restart_limit_defaults_getters_and_checked_scale_cover_all_arithmetic_edges() {
+        assert_eq!(
+            RestartLimit::DEFAULT,
+            RestartLimit::new(3, Duration::from_secs(5))
+        );
+        assert_eq!(RestartLimit::default(), RestartLimit::DEFAULT);
+        assert_eq!(RestartLimit::DEFAULT.max_restarts(), 3);
+        assert_eq!(RestartLimit::DEFAULT.window(), Duration::from_secs(5));
+        assert_eq!(RestartRelease::default(), RestartRelease::immediate());
+
+        assert_eq!(RestartLimit::DEFAULT.checked_scale(0), None);
+        assert_eq!(
+            RestartLimit::new(0, Duration::from_secs(2)).checked_scale(0),
+            None
+        );
+        assert_eq!(
+            RestartLimit::DEFAULT.checked_scale(4),
+            Some(RestartLimit::new(12, Duration::from_secs(5)))
+        );
+
+        let unit = RestartLimit::new(1, Duration::from_secs(7));
+        assert_eq!(
+            unit.checked_scale(u32::MAX as usize),
+            Some(RestartLimit::new(u32::MAX, Duration::from_secs(7)))
+        );
+
+        let pair = RestartLimit::new(2, Duration::from_secs(7));
+        assert_eq!(pair.checked_scale((u32::MAX as usize / 2) + 1), None);
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(unit.checked_scale((u32::MAX as usize) + 1), None);
+    }
+
+    #[test]
+    fn sliding_restart_window_enforces_inclusive_cutoff_pruning_clamping_and_reset() {
+        let origin = Instant::now();
+        let limit = RestartLimit::new(2, Duration::from_secs(10));
+        let mut window = SlidingRestartWindow::new(limit);
+        assert_eq!(window.limit(), limit);
+
+        let first = window.record(origin);
+        assert_eq!(first, RestartWindowVerdict::WithinLimit);
+        assert_eq!(window.budget.retained_len(), 1);
+
+        let later = origin + Duration::from_secs(4);
+        let second = window.record(later);
+        assert_eq!(second, RestartWindowVerdict::WithinLimit);
+        assert_eq!(window.budget.retained_len(), 2);
+
+        // Inclusive cutoff: origin + 10s still counts `origin`.
+        let on_cutoff = origin + Duration::from_secs(10);
+        let exceeded = window.record(on_cutoff);
+        assert_eq!(exceeded, RestartWindowVerdict::Exceeded);
+        assert_eq!(window.budget.retained_len(), 2);
+
+        // Strictly past cutoff: origin + 10s + 1ns expires `origin` and pops it.
+        let past_cutoff = on_cutoff + Duration::from_nanos(1);
+        let third = window.record(past_cutoff);
+        assert_eq!(third, RestartWindowVerdict::WithinLimit);
+        assert_eq!(window.budget.retained_len(), 2);
+
+        // Out-of-order earlier stamp clamps to latest (`past_cutoff`), where 2 charges remain active.
+        let regressed = window.record(origin);
+        assert_eq!(regressed, RestartWindowVerdict::Exceeded);
+
+        window.reset();
+        assert_eq!(window.budget.retained_len(), 0);
+        let after_reset = window.record(origin);
+        assert_eq!(after_reset, RestartWindowVerdict::WithinLimit);
+        assert_eq!(window.budget.retained_len(), 1);
+
+        let mut zero_limit =
+            SlidingRestartWindow::new(RestartLimit::new(0, Duration::from_secs(5)));
+        let zero_verdict = zero_limit.record(origin);
+        assert_eq!(zero_verdict, RestartWindowVerdict::Exceeded);
     }
 }

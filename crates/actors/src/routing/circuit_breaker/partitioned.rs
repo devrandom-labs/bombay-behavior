@@ -13,9 +13,9 @@ use foldhash::fast::RandomState;
 use hashlink::LruCache;
 
 use super::{
-    BreakerActions, BreakerAttempt, BreakerCompletion, BreakerConfigError, BreakerError,
-    BreakerOutcome, BreakerPhase, BreakerRejection, BreakerSends, BreakerSequence, BreakerTimers,
-    CircuitPolicy, CircuitState, IdleEvictionTier, OpenResetMatch, ScheduledTimer,
+    BreakerActions, BreakerAttempt, BreakerConfigError, BreakerError, BreakerOutcome, BreakerPhase,
+    BreakerPolicy, BreakerRejection, BreakerReport, BreakerSends, BreakerSequence, BreakerTimers,
+    CircuitState, IdleEvictionTier, OpenResetMatch, ScheduledTimer,
 };
 use crate::{DeliveryRoute, ScheduleAfter, TimedEvent, TimerElapsed, TimerGeneration, TimerId};
 
@@ -93,7 +93,7 @@ where
     A: Address,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
 {
-    policy: CircuitPolicy,
+    policy: BreakerPolicy,
     max_partitions: NonZeroUsize,
     timers: BreakerTimers,
     sequence: BreakerSequence,
@@ -108,6 +108,25 @@ where
     A: Address,
     Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
 {
+    /// Construct an empty partitioned breaker directly from a validated [`BreakerPolicy`].
+    #[must_use]
+    pub fn from_policy(
+        policy: BreakerPolicy,
+        max_partitions: NonZeroUsize,
+        timer_id: TimerId,
+    ) -> Self {
+        Self {
+            policy,
+            max_partitions,
+            timers: BreakerTimers::new(timer_id),
+            sequence: BreakerSequence::new(),
+            partitions: LruCache::with_hasher(usize::MAX, RandomState::default()),
+            active_attempts: HashMap::default(),
+            active_resets: HashMap::default(),
+            marker: core::marker::PhantomData,
+        }
+    }
+
     /// Construct an empty partitioned breaker bounded to `max_partitions`
     /// tracked circuits, each single-flight while closed and leased for 30
     /// seconds by default.
@@ -130,16 +149,11 @@ where
         max_partitions: NonZeroUsize,
         timer_id: TimerId,
     ) -> Result<Self, BreakerConfigError> {
-        Ok(Self {
-            policy: CircuitPolicy::new(threshold, reset_after)?,
+        Ok(Self::from_policy(
+            BreakerPolicy::new(threshold, reset_after)?,
             max_partitions,
-            timers: BreakerTimers::new(timer_id),
-            sequence: BreakerSequence::new(),
-            partitions: LruCache::with_hasher(usize::MAX, RandomState::default()),
-            active_attempts: HashMap::default(),
-            active_resets: HashMap::default(),
-            marker: core::marker::PhantomData,
-        })
+            timer_id,
+        ))
     }
 
     /// Select how long one admitted operation may take before it has failed.
@@ -163,6 +177,30 @@ where
     pub const fn with_max_in_flight_per_partition(mut self, max_in_flight: NonZeroUsize) -> Self {
         self.policy = self.policy.with_max_in_flight(max_in_flight);
         self
+    }
+
+    /// Configured [`BreakerPolicy`] shared by every partition.
+    #[must_use]
+    pub const fn policy(&self) -> BreakerPolicy {
+        self.policy
+    }
+
+    /// Consecutive closed-epoch failures required to open one partition's circuit.
+    #[must_use]
+    pub const fn threshold(&self) -> NonZeroU32 {
+        self.policy.threshold
+    }
+
+    /// Cooldown duration while a partition is [`BreakerPhase::Open`].
+    #[must_use]
+    pub const fn reset_after(&self) -> Duration {
+        self.policy.reset_after
+    }
+
+    /// Maximum duration one admitted operation may remain unsettled before failing.
+    #[must_use]
+    pub const fn attempt_lease(&self) -> Duration {
+        self.policy.attempt_lease
     }
 
     /// Maximum number of partitions retained simultaneously.
@@ -286,7 +324,7 @@ where
 
     fn complete(
         &mut self,
-        completion: BreakerCompletion,
+        completion: BreakerReport,
     ) -> Result<BreakerActions<A, Route::Sends>, BreakerError> {
         let attempt = completion.attempt();
         if let Some(partition) = self.active_attempts.remove(&attempt)
@@ -327,7 +365,7 @@ where
                     &self.policy,
                     &mut self.sequence,
                     &mut self.timers,
-                    BreakerCompletion::Failed { attempt },
+                    BreakerReport::Failed { attempt },
                 )
             {
                 if let ScheduledTimer::OpenReset { generation, .. } = scheduled {
@@ -395,10 +433,10 @@ where
                     reply_to,
                 } => Ok(self.admit(partition, reply_to)),
                 PartitionedBreakerMessage::Succeeded { attempt } => {
-                    self.complete(BreakerCompletion::Succeeded { attempt })
+                    self.complete(BreakerReport::Succeeded { attempt })
                 }
                 PartitionedBreakerMessage::Failed { attempt } => {
-                    self.complete(BreakerCompletion::Failed { attempt })
+                    self.complete(BreakerReport::Failed { attempt })
                 }
             },
             EventLayer::Owned(elapsed) => Ok(self.elapse(elapsed)),
@@ -1951,7 +1989,7 @@ mod tests {
         assert_eq!(
             never_admitted.err(),
             Some(BreakerError::UnexpectedCompletion(
-                BreakerCompletion::Succeeded {
+                BreakerReport::Succeeded {
                     attempt: BreakerAttempt(99),
                 }
             ))
@@ -2217,7 +2255,7 @@ mod tests {
 
         fn settle_attempt(
             &mut self,
-            completion: BreakerCompletion,
+            completion: BreakerReport,
         ) -> Option<(Vec<(MailAddr, BreakerOutcome)>, Vec<ScheduleAfter>)> {
             let attempt = completion.attempt().0;
             let keys: Vec<u8> = self.slots.keys().copied().collect();
@@ -2259,7 +2297,7 @@ mod tests {
                 };
                 return match found {
                     Found::ClosedActive { caller, failures } => match completion {
-                        BreakerCompletion::Succeeded { attempt } => {
+                        BreakerReport::Succeeded { attempt } => {
                             if let ReferenceMode::Closed {
                                 failures: count, ..
                             } = &mut self.slots.get_mut(&part).unwrap().mode
@@ -2271,7 +2309,7 @@ mod tests {
                                 Vec::new(),
                             ))
                         }
-                        BreakerCompletion::Failed { attempt } => {
+                        BreakerReport::Failed { attempt } => {
                             let next_failures = failures + 1;
                             if next_failures < self.threshold {
                                 if let ReferenceMode::Closed {
@@ -2321,11 +2359,11 @@ mod tests {
                         }
                     },
                     Found::ProbeActive { caller } => match completion {
-                        BreakerCompletion::Succeeded { attempt } => Some((
+                        BreakerReport::Succeeded { attempt } => Some((
                             vec![(MailAddr(caller), BreakerOutcome::Succeeded { attempt })],
                             Vec::new(),
                         )),
-                        BreakerCompletion::Failed { attempt } => {
+                        BreakerReport::Failed { attempt } => {
                             let reset_timer = self.lowest_free_timer();
                             let reset_gen = self.next_reset;
                             self.next_reset += 1;
@@ -2351,10 +2389,10 @@ mod tests {
                     },
                     Found::Draining { caller } => {
                         let outcome = match completion {
-                            BreakerCompletion::Succeeded { attempt } => {
+                            BreakerReport::Succeeded { attempt } => {
                                 BreakerOutcome::DrainedSucceeded { attempt }
                             }
-                            BreakerCompletion::Failed { attempt } => {
+                            BreakerReport::Failed { attempt } => {
                                 BreakerOutcome::DrainedFailed { attempt }
                             }
                         };
@@ -2375,7 +2413,7 @@ mod tests {
                     return (Vec::new(), Vec::new());
                 }
                 return self
-                    .settle_attempt(BreakerCompletion::Failed {
+                    .settle_attempt(BreakerReport::Failed {
                         attempt: BreakerAttempt(attempt),
                     })
                     .unwrap_or_else(|| (Vec::new(), Vec::new()));
@@ -2463,11 +2501,11 @@ mod tests {
                         let (message, completion) = match op {
                             PropOp::Succeeded { .. } => (
                                 PartitionedBreakerMessage::Succeeded { attempt },
-                                BreakerCompletion::Succeeded { attempt },
+                                BreakerReport::Succeeded { attempt },
                             ),
                             PropOp::Failed { .. } => (
                                 PartitionedBreakerMessage::Failed { attempt },
-                                BreakerCompletion::Failed { attempt },
+                                BreakerReport::Failed { attempt },
                             ),
                             _ => unreachable!(),
                         };
@@ -2632,5 +2670,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn partitioned_breaker_from_policy_exposes_exact_policy_getters() {
+        let thresh = NonZeroU32::new(5).expect("5 > 0");
+        let flights = NonZeroUsize::new(4).expect("4 > 0");
+        let max_parts = NonZeroUsize::new(8).expect("8 > 0");
+        let custom = BreakerPolicy::new(thresh, Duration::from_secs(9))
+            .expect("valid policy")
+            .with_attempt_lease(Duration::from_secs(15))
+            .expect("valid lease")
+            .with_max_in_flight(flights);
+
+        let constructed = Subject::from_policy(custom, max_parts, TimerId(20));
+        assert_eq!(constructed.policy(), custom);
+        assert_eq!(constructed.threshold(), thresh);
+        assert_eq!(constructed.reset_after(), Duration::from_secs(9));
+        assert_eq!(constructed.attempt_lease(), Duration::from_secs(15));
+        assert_eq!(constructed.max_partitions(), max_parts);
+        assert_eq!(constructed.max_in_flight_per_partition(), flights);
     }
 }

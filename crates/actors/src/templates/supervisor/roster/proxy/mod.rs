@@ -18,7 +18,7 @@ use super::protocol::{CapabilityResult, FixedSnapshot, UnavailablePhase};
 use super::recovery::UnissuedReplacements;
 use super::role::{MemberRole, RosterPosition};
 use super::shutdown::FixedShutdown;
-use super::{FixedSupervisorError, PreparedWorker, StartupPlan};
+use super::{FixedSupervisorError, PreparedWorker};
 pub(super) use crate::templates::proxy_creation::{
     StableProxyCreation as ProxyBirthResolution,
     StableProxyCreationSettlement as ProxyCreationSettlement,
@@ -28,37 +28,35 @@ pub(super) use outcome::InitialProxyDecision;
 pub(super) use start::{ProxyStartingMember, start_prepared_workers};
 pub(super) use stop::{ProxyCustody, ProxyExit, ProxyStoppingMember, RetiredProxyMember};
 
-pub(super) enum FixedRoster<Role, Worker, Plan>
+pub(super) enum FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    New(Vec<PreparedWorker<Role, Worker, Plan>>),
+    New(Vec<PreparedWorker<Role, Worker>>),
     Deferred(Vec<Role>),
-    CreatingInitialProxies(Vec<RosterOwner<Role, Worker, Plan>>),
+    CreatingInitialProxies(Vec<RosterOwner<Role, Worker>>),
     PreparingInitialWorkers {
         expected: WorkerPreparationExpectation,
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
     },
-    Operating(Vec<RosterOwner<Role, Worker, Plan>>),
-    ShuttingDown(FixedShutdown<Role, Worker, Plan>),
+    Operating(Vec<RosterOwner<Role, Worker>>),
+    ShuttingDown(FixedShutdown<Role, Worker>),
     Terminating {
         #[expect(dead_code, reason = "retained by the stopped supervisor")]
-        owners: Vec<RosterOwner<Role, Worker, Plan>>,
+        owners: Vec<RosterOwner<Role, Worker>>,
         #[expect(dead_code, reason = "retained by the stopped supervisor")]
-        unissued: Option<UnissuedReplacements<Role, Worker, Plan>>,
+        unissued: Option<UnissuedReplacements<Role, Worker>>,
     },
     Stopped,
 }
 
-impl<Role, Worker, Plan> FixedRoster<Role, Worker, Plan>
+impl<Role, Worker> FixedRoster<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn snapshot(&self) -> Option<FixedSnapshot<Worker::Protocol>> {
         let mut members = Vec::new();
@@ -119,7 +117,7 @@ where
         }
     }
 
-    pub(super) const fn new(members: Vec<PreparedWorker<Role, Worker, Plan>>) -> Self {
+    pub(super) const fn new(members: Vec<PreparedWorker<Role, Worker>>) -> Self {
         Self::New(members)
     }
 
@@ -130,11 +128,11 @@ where
         (
             Self,
             Vec<ObserveChild<Worker::Protocol, behavior::ChildHead>>,
-            Creations<CreateChild<BehaviorAddr<Worker>, StableProxy<Worker, Plan>>>,
+            Creations<CreateChild<BehaviorAddr<Worker>, StableProxy<Worker>>>,
         ),
         (
             Self,
-            FixedSupervisorError<Role, Worker, Plan, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
         ),
     > {
         let count = match &self {

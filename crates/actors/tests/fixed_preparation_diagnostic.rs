@@ -7,7 +7,6 @@ use behavior::{
 use behavior_actors::supervisor::roster::{
     FixedDiagnostic, WorkerPreparationFailure, WorkerPreparationFailureReason,
 };
-use behavior_actors::worker::StartupPlan;
 use behavior_actors::worker::WorkerSource;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,36 +66,17 @@ impl Behavior for SearchWorker {
     }
 }
 
-struct SearchPlan;
-
-impl StartupPlan for SearchPlan {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(()))
-    }
-}
-
 struct SearchSource;
 struct WorkerRefused;
 struct SourceUnavailable;
 
-impl WorkerSource<SearchRole, SearchWorker, SearchPlan> for SearchSource {
+impl WorkerSource<SearchRole, SearchWorker> for SearchSource {
     type WorkerRejection = WorkerRefused;
     type SourceRejection = SourceUnavailable;
 }
 
 fn inspect_failure(
-    failure: &WorkerPreparationFailure<
-        SearchRole,
-        SearchWorker,
-        SearchPlan,
-        WorkerRefused,
-        SourceUnavailable,
-    >,
+    failure: &WorkerPreparationFailure<SearchRole, SearchWorker, WorkerRefused, SourceUnavailable>,
 ) {
     match failure.role() {
         SearchRole => {}
@@ -130,10 +110,7 @@ fn accepts_inspector<Inspector>(_: Inspector) {}
 fn diagnostic_route_names_only_domain_types() {
     accepts_inspector(inspect_failure);
     let route: Recipient<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<SearchRole, SearchWorker, SearchPlan, SearchSource>,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchSource>>,
     > = Recipient::global(RuntimeAddr(8));
     assert_eq!(route.address(), RuntimeAddr(8));
 }

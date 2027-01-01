@@ -101,13 +101,13 @@ fn select_role(key: &u64) -> SearchRole {
 #[test]
 fn initial_workers_preserve_roster_order_and_fresh_creation() {
     let pool = router::new(
-        |_: &SearchRole| WorkerSubmission::immediate(SearchWorker),
+        |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Reserve])
             .expect("two distinct search roles"),
         select_role,
         router::Config {
             startup: StartupLimit::new(1).expect("one startup"),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(3).expect("three retained bindings"),
             dwell: None,
@@ -123,7 +123,6 @@ fn initial_workers_preserve_roster_order_and_fresh_creation() {
     assert_eq!(initialized.actions.creates.len(), 2);
     assert_eq!(initialized.actions.sends.worker_observations.len(), 2);
     assert!(initialized.actions.sends.worker_initializations.is_empty());
-    assert!(initialized.actions.sends.worker_startups.is_empty());
     assert!(initialized.actions.sends.customer_outcomes.is_empty());
     assert!(
         initialized
@@ -172,9 +171,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     let startup = StartupLimit::new(2).expect("two startups");
     let mut rejection = match router::new(
         |role: &SearchRole| match role {
-            SearchRole::Primary | SearchRole::Reserve => {
-                Ok(WorkerSubmission::immediate(SearchWorker))
-            }
+            SearchRole::Primary | SearchRole::Reserve => Ok(WorkerSubmission::new(SearchWorker)),
             SearchRole::Secondary => Err(Box::new(vec![181_u8, 191])),
         },
         OrderedRoles::new(
@@ -185,7 +182,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
         selector,
         router::Config {
             startup,
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(3).expect("three retained bindings"),
             dwell: None,
@@ -207,7 +204,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(rejection.workers.prepared[0].role, SearchRole::Primary);
     assert_eq!(
         rejection.workers.prepared[0].submission,
-        WorkerSubmission::immediate(SearchWorker)
+        WorkerSubmission::new(SearchWorker)
     );
     assert_eq!(rejection.workers.role, SearchRole::Secondary);
     assert_eq!(*rejection.workers.reason, [181_u8, 191]);
@@ -215,7 +212,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(rejection.config.startup, startup);
     assert_eq!(
         rejection.config.recovery,
-        PoolRecovery::temporary(PoolFailureReaction::RetireRole)
+        PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole)
     );
     assert_eq!(rejection.config.backlog, BacklogCapacity::new(4));
     assert_eq!(
@@ -233,7 +230,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     assert_eq!(core::ptr::from_ref(route.as_ref()), route_address);
     assert_eq!(*route, [173_u8, 179]);
     let returned = (rejection.workers.factory)(&SearchRole::Reserve);
-    assert_eq!(returned, Ok(WorkerSubmission::immediate(SearchWorker)));
+    assert_eq!(returned, Ok(WorkerSubmission::new(SearchWorker)));
 }
 
 #[test]

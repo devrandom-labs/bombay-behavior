@@ -11,25 +11,23 @@ use behavior::{
 use crate::templates::roster::RoleName;
 use crate::{ChildStopped, DeliveryRoute, ProxyPhase, StableProxy};
 
-use super::StartupPlan;
 use super::WorkerUnavailable;
 
 mod sealed {
-    pub trait FixedLifecycleRoute<Role, Worker, Plan> {}
+    pub trait FixedLifecycleRoute<Role, Worker> {}
 }
 
-enum FixedLifecycleChange<Worker, Plan>
+enum FixedLifecycleChange<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Started {
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
     },
     Restarted {
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         recovery: NonZeroU64,
     },
     WorkerStoppedIneligible {
@@ -52,34 +50,32 @@ where
 /// The role is stored once even though the lifecycle change is exhaustive.
 /// [`FixedLifecycle::event`] exposes a borrowed application view without
 /// requiring `Role: Clone`.
-pub struct FixedLifecycle<Role, Worker, Plan>
+pub struct FixedLifecycle<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     role: RoleName<Role>,
-    change: FixedLifecycleChange<Worker, Plan>,
+    change: FixedLifecycleChange<Worker>,
 }
 
 /// Borrowed exhaustive view of one fixed-supervisor lifecycle message.
-pub enum FixedLifecycleEvent<'a, Role, Worker, Plan>
+pub enum FixedLifecycleEvent<'a, Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     /// One fixed role's first worker became ready.
     Started {
         role: &'a Role,
-        proxy: &'a EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: &'a EstablishedActor<StableProxy<Worker>>,
     },
     /// A replacement worker became ready after its predecessor stopped.
     Restarted {
         role: &'a Role,
-        proxy: &'a EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: &'a EstablishedActor<StableProxy<Worker>>,
         recovery: NonZeroU64,
     },
     /// A worker stopped without automatic recovery.
@@ -104,16 +100,15 @@ where
     MemberRetired { role: &'a Role },
 }
 
-impl<Role, Worker, Plan> FixedLifecycle<Role, Worker, Plan>
+impl<Role, Worker> FixedLifecycle<Role, Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) const fn started(
         role: RoleName<Role>,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
     ) -> Self {
         Self {
             role,
@@ -123,7 +118,7 @@ where
 
     pub(super) const fn restarted(
         role: RoleName<Role>,
-        proxy: EstablishedActor<StableProxy<Worker, Plan>>,
+        proxy: EstablishedActor<StableProxy<Worker>>,
         recovery: NonZeroU64,
     ) -> Self {
         Self {
@@ -195,7 +190,7 @@ where
     /// Inspect the complete lifecycle change while borrowing its role and
     /// affine payloads.
     #[must_use]
-    pub fn event(&self) -> FixedLifecycleEvent<'_, Role, Worker, Plan> {
+    pub fn event(&self) -> FixedLifecycleEvent<'_, Role, Worker> {
         let role = self.role.role();
         match &self.change {
             FixedLifecycleChange::Started { proxy } => FixedLifecycleEvent::Started { role, proxy },
@@ -231,89 +226,81 @@ where
 
 /// Static lifecycle delivery product selected by the configured capability.
 #[doc(hidden)]
-pub trait FixedLifecycleRoute<Role, Worker, Plan>:
-    sealed::FixedLifecycleRoute<Role, Worker, Plan> + Sized
+pub trait FixedLifecycleRoute<Role, Worker>:
+    sealed::FixedLifecycleRoute<Role, Worker> + Sized
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     type Sends: SendEffects;
 
-    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker, Plan>) -> Self::Sends;
+    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker>) -> Self::Sends;
 }
 
-impl<Role, Worker, Plan> sealed::FixedLifecycleRoute<Role, Worker, Plan> for Infallible
+impl<Role, Worker> sealed::FixedLifecycleRoute<Role, Worker> for Infallible
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
 }
 
-impl<Role, Worker, Plan> FixedLifecycleRoute<Role, Worker, Plan> for Infallible
+impl<Role, Worker> FixedLifecycleRoute<Role, Worker> for Infallible
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     type Sends = NoSends;
 
-    fn deliver(self, _: FixedLifecycle<Role, Worker, Plan>) -> Self::Sends {
+    fn deliver(self, _: FixedLifecycle<Role, Worker>) -> Self::Sends {
         match self {}
     }
 }
 
-impl<Role, Worker, Plan, P> sealed::FixedLifecycleRoute<Role, Worker, Plan> for Recipient<P>
+impl<Role, Worker, P> sealed::FixedLifecycleRoute<Role, Worker> for Recipient<P>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
 {
 }
 
-impl<Role, Worker, Plan, P> FixedLifecycleRoute<Role, Worker, Plan> for Recipient<P>
+impl<Role, Worker, P> FixedLifecycleRoute<Role, Worker> for Recipient<P>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
 {
     type Sends = Vec<Delivery<P>>;
 
-    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker, Plan>) -> Self::Sends {
+    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker>) -> Self::Sends {
         DeliveryRoute::deliver(self, lifecycle)
     }
 }
 
-impl<Role, Worker, Plan, P> sealed::FixedLifecycleRoute<Role, Worker, Plan>
-    for EstablishedRecipient<P>
+impl<Role, Worker, P> sealed::FixedLifecycleRoute<Role, Worker> for EstablishedRecipient<P>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
 {
 }
 
-impl<Role, Worker, Plan, P> FixedLifecycleRoute<Role, Worker, Plan> for EstablishedRecipient<P>
+impl<Role, Worker, P> FixedLifecycleRoute<Role, Worker> for EstablishedRecipient<P>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker, Plan>>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
 {
     type Sends = Vec<EstablishedDelivery<P>>;
 
-    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker, Plan>) -> Self::Sends {
+    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker>) -> Self::Sends {
         DeliveryRoute::deliver(self, lifecycle)
     }
 }

@@ -17,18 +17,15 @@ use crate::{
 use super::super::restart::{RecoveryCount, RecoveryOrdinal};
 use super::super::schedule::ScheduleKey;
 use super::super::worker::{
-    WorkerCreationOutcome, WorkerCreationSettlement, settle_worker_creation,
-};
-use super::super::worker::{
-    WorkerPreparationExpectation, WorkerPreparationOutcome, WorkerStartupGrant,
-    WorkerStartupOutcome,
+    WorkerCreationOutcome, WorkerCreationSettlement, WorkerPreparationExpectation,
+    WorkerPreparationOutcome, settle_worker_creation,
 };
 use super::assignment::{AssignedJob, AssignmentShutdown};
 use crate::templates::roster::RoleName;
 use crate::worker::{
-    InitializationAttempt, InitializeWorker, PrepareWorkers, PreparedWorker, StartWorker,
-    StartupPermit, StartupPlan, WorkerAttempt, WorkerCreationRejection, WorkerInitializationReport,
-    WorkerPreparation, WorkerSource, WorkerStartup, WorkerSubmission,
+    InitializationAttempt, InitializeWorker, PrepareWorkers, PreparedWorker, WorkerAttempt,
+    WorkerCreationRejection, WorkerInitializationReport, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 
 #[derive(Clone, Copy)]
@@ -121,36 +118,26 @@ where
     }
 }
 
-pub(in crate::templates) struct CreatingWorker<W, P>
+pub(in crate::templates) struct CreatingWorker<W>
 where
     W: Behavior,
 {
     pub(in crate::templates) attempt: WorkerAttempt,
     pub(in crate::templates) initialization: InitializationAttempt,
-    pub(in crate::templates) startup: P,
     pub(in crate::templates) kind: behavior::CreationKind,
     pub(in crate::templates) stopped: Option<ChildStopped<BehaviorAddr<W>>>,
 }
 
-pub(in crate::templates) enum WorkerPhase<W, P, Assigned>
+pub(in crate::templates) enum WorkerPhase<W, Assigned>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
+    WaitingForInitialization {
+        initialization: InitializationAttempt,
+    },
     Initializing {
         initialization: InitializationAttempt,
-        stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    },
-    WaitingForStartup {
-        permit: StartupPermit<W>,
-        startup: P,
-    },
-    StartupRequested {
-        attempt: WorkerStartupGrant<W, P>,
-        stopped: Option<ChildStopped<BehaviorAddr<W>>>,
-    },
-    Starting {
-        attempt: WorkerStartupGrant<W, P>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     Idle,
@@ -173,35 +160,16 @@ pub(in crate::templates) enum StoppingWorker {
     Ready,
 }
 
-pub(in crate::templates) struct Worker<W, P, Assigned>
+pub(in crate::templates) struct Worker<W, Assigned>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) current: CurrentWorker<W>,
-    pub(in crate::templates) phase: WorkerPhase<W, P, Assigned>,
+    pub(in crate::templates) phase: WorkerPhase<W, Assigned>,
 }
 
-impl<W, P, Assigned> Worker<W, P, Assigned>
-where
-    W: Behavior,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    /// Startup whose report this worker still waits for.
-    pub(in crate::templates) const fn startup(&self) -> Option<&WorkerStartupGrant<W, P>> {
-        match &self.phase {
-            WorkerPhase::StartupRequested { attempt, .. }
-            | WorkerPhase::Starting { attempt, .. } => Some(attempt),
-            WorkerPhase::Initializing { .. }
-            | WorkerPhase::WaitingForStartup { .. }
-            | WorkerPhase::Idle
-            | WorkerPhase::Busy(_)
-            | WorkerPhase::Stopping { .. } => None,
-        }
-    }
-}
-
-pub(in crate::templates) enum RecoveringWorker<W, P>
+pub(in crate::templates) enum RecoveringWorker<W>
 where
     W: Behavior,
 {
@@ -217,18 +185,18 @@ where
     Scheduling {
         previous: WorkerAttempt,
         stopped: ChildStopped<BehaviorAddr<W>>,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         timer: ScheduleKey,
     },
     WaitingForTimer {
         previous: WorkerAttempt,
         stopped: ChildStopped<BehaviorAddr<W>>,
-        submission: WorkerSubmission<W, P>,
+        submission: WorkerSubmission<W>,
         timer: ScheduleKey,
     },
 }
 
-pub(in crate::templates) struct PreparedReplacement<Role, W, P, Source>
+pub(in crate::templates) struct PreparedReplacement<Role, W, Source>
 where
     W: Behavior,
 {
@@ -237,7 +205,7 @@ where
     pub(in crate::templates) previous: WorkerAttempt,
     pub(in crate::templates) stopped: ChildStopped<BehaviorAddr<W>>,
     pub(in crate::templates) source: Source,
-    pub(in crate::templates) submission: WorkerSubmission<W, P>,
+    pub(in crate::templates) submission: WorkerSubmission<W>,
 }
 
 #[expect(
@@ -261,24 +229,23 @@ pub(in crate::templates) enum WorkerReplacementRelease {
     },
 }
 
-pub(in crate::templates) struct PendingWorkerReplacement<W, P>
+pub(in crate::templates) struct PendingWorkerReplacement<W>
 where
     W: Behavior,
 {
     pub(in crate::templates) previous: WorkerAttempt,
     pub(in crate::templates) stopped: ChildStopped<BehaviorAddr<W>>,
-    pub(in crate::templates) submission: WorkerSubmission<W, P>,
+    pub(in crate::templates) submission: WorkerSubmission<W>,
 }
 
-pub(in crate::templates) enum WorkerRecoveryPreparation<Role, W, P, Source>
+pub(in crate::templates) enum WorkerRecoveryPreparation<Role, W, Source>
 where
     Role: Send + Sync,
     W: Behavior + Send,
     BehaviorAddr<W>: EndpointAddress,
-    Source: WorkerSource<Role, W, P>,
-    P: StartupPlan,
+    Source: WorkerSource<Role, W>,
 {
-    Ready(PreparedReplacement<Role, W, P, Source>),
+    Ready(PreparedReplacement<Role, W, Source>),
     Failed {
         role: RoleName<Role>,
         recoveries: RecoveryCount,
@@ -307,10 +274,9 @@ where
     pub(in crate::templates) fault: WorkerPreparationStartFault,
 }
 
-impl<W, P> RecoveringWorker<W, P>
+impl<W> RecoveringWorker<W>
 where
     W: Behavior,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) fn accepts_restart_schedule(
@@ -345,7 +311,7 @@ where
     ) -> Result<
         ControlFlow<
             (
-                PendingWorkerReplacement<W, P>,
+                PendingWorkerReplacement<W>,
                 behavior::ActionItemResult<crate::ScheduleAfter>,
             ),
             Self,
@@ -404,7 +370,7 @@ where
     pub(in crate::templates) fn admit_restart_timer(
         self,
         elapsed: crate::TimerElapsed,
-    ) -> Result<PendingWorkerReplacement<W, P>, (RecoveringWorker<W, P>, crate::TimerElapsed)> {
+    ) -> Result<PendingWorkerReplacement<W>, (RecoveringWorker<W>, crate::TimerElapsed)> {
         let Self::WaitingForTimer {
             previous,
             stopped,
@@ -438,7 +404,7 @@ where
         previous: WorkerAttempt,
         stopped: ChildStopped<BehaviorAddr<W>>,
         expected: WorkerPreparationExpectation,
-        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> Result<
         ControlFlow<
             FailedWorkerPreparation<Role, W, Source>,
@@ -456,13 +422,13 @@ where
             WorkerAttempt,
             ChildStopped<BehaviorAddr<W>>,
             WorkerPreparationExpectation,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
         ),
     >
     where
         Role: Send + Sync,
         W: Send,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         if !expected.accepts_issued(&input) {
             return Err((role, recoveries, previous, stopped, expected, input));
@@ -518,22 +484,22 @@ where
         previous: WorkerAttempt,
         stopped: ChildStopped<BehaviorAddr<W>>,
         expected: WorkerPreparationExpectation,
-        returned: WorkerPreparation<Source, Role, W, P>,
+        returned: WorkerPreparation<Source, Role, W>,
     ) -> Result<
-        WorkerRecoveryPreparation<Role, W, P, Source>,
+        WorkerRecoveryPreparation<Role, W, Source>,
         (
             RoleName<Role>,
             RecoveryCount,
             WorkerAttempt,
             ChildStopped<BehaviorAddr<W>>,
             WorkerPreparationExpectation,
-            WorkerPreparation<Source, Role, W, P>,
+            WorkerPreparation<Source, Role, W>,
         ),
     >
     where
         Role: Send + Sync,
         W: Send,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         if !expected.accepts_return(&returned) {
             return Err((role, recoveries, previous, stopped, expected, returned));
@@ -666,40 +632,25 @@ where
     }
 }
 
-pub(in crate::templates) enum MemberState<W, P, Retained, WorkerResult, Customer>
+pub(in crate::templates) enum MemberState<W, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    Creating(CreatingWorker<W, P>),
-    Worker(Worker<W, P, AssignedJob<Retained, Customer, WorkerResult, BehaviorAddr<W>>>),
-    Recovering(RecoveringWorker<W, P>),
+    Creating(CreatingWorker<W>),
+    Worker(Worker<W, AssignedJob<Retained, Customer, WorkerResult, BehaviorAddr<W>>>),
+    Recovering(RecoveringWorker<W>),
     Retired,
 }
 
-pub(in crate::templates) struct Member<Role, W, P, Retained, WorkerResult, Customer>
+pub(in crate::templates) struct Member<Role, W, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) role: RoleName<Role>,
     pub(in crate::templates) recoveries: RecoveryCount,
-    pub(in crate::templates) state: MemberState<W, P, Retained, WorkerResult, Customer>,
-}
-
-pub(in crate::templates) enum WorkerStartupCustody<W, P>
-where
-    W: Behavior,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    StartupPlan(P),
-    Initializing(InitializationAttempt),
-    StartupPermit {
-        permit: StartupPermit<W>,
-        startup: P,
-    },
-    StartupRequested(WorkerStartupGrant<W, P>),
-    Starting(WorkerStartupGrant<W, P>),
+    pub(in crate::templates) state: MemberState<W, Retained, WorkerResult, Customer>,
 }
 
 pub(in crate::templates) enum WorkerShutdownStatus<P, A>
@@ -711,15 +662,15 @@ where
     Waiting(ShutdownJoin<P, A>),
 }
 
-pub(in crate::templates) enum RetirementStatus<W, P>
+pub(in crate::templates) enum RetirementStatus<W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    AwaitingCreation(CreatingWorker<W, P>),
+    AwaitingCreation(CreatingWorker<W>),
     Established {
         current: CurrentWorker<W>,
-        startup: Option<WorkerStartupCustody<W, P>>,
+        initialization: Option<InitializationAttempt>,
         shutdown: WorkerShutdownStatus<W::Protocol, BehaviorAddr<W>>,
     },
     AwaitingPreparation {
@@ -729,32 +680,31 @@ where
         preparation: WorkerPreparationExpectation,
     },
     AwaitingRestartSchedule {
-        replacement: PendingWorkerReplacement<W, P>,
+        replacement: PendingWorkerReplacement<W>,
         timer: ScheduleKey,
     },
     Drained,
 }
 
-pub(in crate::templates) struct RetiringWorker<Role, W, P>
+pub(in crate::templates) struct RetiringWorker<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) role: RoleName<Role>,
-    pub(in crate::templates) state: RetirementStatus<W, P>,
+    pub(in crate::templates) state: RetirementStatus<W>,
 }
 
-pub(in crate::templates) struct WorkerDeparture<Role, W, P>
+pub(in crate::templates) struct WorkerDeparture<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     pub(in crate::templates) role: RoleName<Role>,
-    pub(in crate::templates) startup: Option<WorkerStartupCustody<W, P>>,
     pub(in crate::templates) shutdown: EstablishedShutdownResolved<W::Protocol>,
 }
 
-pub(in crate::templates) enum WorkerCustody<Role, W, P>
+pub(in crate::templates) enum WorkerCustody<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
@@ -762,87 +712,47 @@ where
     Running {
         role: RoleName<Role>,
         worker: CurrentWorker<W>,
-        startup: P,
     },
     Rejected {
         role: RoleName<Role>,
         rejection: WorkerCreationRejection<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     Stopped {
         role: RoleName<Role>,
         worker: CurrentWorker<W>,
-        startup: P,
         stopped: ChildStopped<BehaviorAddr<W>>,
     },
 }
 
-pub(in crate::templates) enum RetiringWorkerInitialization<Role, W, P>
+pub(in crate::templates) enum RetiringWorkerInitialization<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     Returned {
-        workers: Vec<RetiringWorker<Role, W, P>>,
-        report: WorkerInitializationReport<W, P>,
+        workers: Vec<RetiringWorker<Role, W>>,
+        report: WorkerInitializationReport<W>,
     },
     WorkerStopped {
-        workers: Vec<RetiringWorker<Role, W, P>>,
-        departure: Option<WorkerDeparture<Role, W, P>>,
-        role: RoleName<Role>,
-        startup: P,
+        workers: Vec<RetiringWorker<Role, W>>,
+        departure: Option<WorkerDeparture<Role, W>>,
     },
 }
 
-pub(in crate::templates) enum RetiringWorkerStartup<Role, W, P>
-where
-    W: Behavior,
-    P: StartupPlan,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    Started {
-        workers: Vec<RetiringWorker<Role, W, P>>,
-    },
-    Returned {
-        workers: Vec<RetiringWorker<Role, W, P>>,
-        role: RoleName<Role>,
-        worker: WorkerAttempt,
-        startup: WorkerStartupGrant<W, P>,
-        outcome: WorkerStartupOutcome<W, P>,
-    },
-    Unrelated {
-        workers: Vec<RetiringWorker<Role, W, P>>,
-        startup: WorkerStartup<W, P>,
-    },
-}
-
-impl<Role, W, P> RetiringWorker<Role, W, P>
+impl<Role, W> RetiringWorker<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    fn initialization(&self) -> Option<&InitializationAttempt> {
+    fn matches_initialization(&self, report: &WorkerInitializationReport<W>) -> bool {
         match &self.state {
             RetirementStatus::Established {
-                startup: Some(WorkerStartupCustody::Initializing(initialization)),
+                current,
+                initialization: Some(initialization),
                 ..
-            } => Some(initialization),
-            _ => None,
-        }
-    }
-
-    fn startup(&self) -> Option<&WorkerStartupGrant<W, P>> {
-        match &self.state {
-            RetirementStatus::Established {
-                startup:
-                    Some(
-                        WorkerStartupCustody::StartupRequested(startup)
-                        | WorkerStartupCustody::Starting(startup),
-                    ),
-                ..
-            } => Some(startup),
-            _ => None,
+            } => current.attempt == *report.worker() && initialization == report.initialization(),
+            _ => false,
         }
     }
 
@@ -860,7 +770,7 @@ where
         }
     }
 
-    pub(in crate::templates) fn waiting(&self) -> Option<&RetirementStatus<W, P>> {
+    pub(in crate::templates) fn waiting(&self) -> Option<&RetirementStatus<W>> {
         match &self.state {
             state @ (RetirementStatus::AwaitingCreation(_)
             | RetirementStatus::Established { .. }
@@ -873,7 +783,7 @@ where
     pub(in crate::templates) fn accept_exit(
         self,
         stopped: ChildStopped<BehaviorAddr<W>>,
-    ) -> Result<ControlFlow<WorkerDeparture<Role, W, P>, Self>, (Self, ChildStopped<BehaviorAddr<W>>)>
+    ) -> Result<ControlFlow<WorkerDeparture<Role, W>, Self>, (Self, ChildStopped<BehaviorAddr<W>>)>
     {
         let Self { role, state } = self;
         match state {
@@ -899,28 +809,26 @@ where
             }
             RetirementStatus::Established {
                 current,
-                startup,
+                initialization,
                 shutdown: WorkerShutdownStatus::Waiting(join),
             } => match join.stopped(stopped, &current.attempt) {
                 Ok(ControlFlow::Continue(join)) => Ok(ControlFlow::Continue(Self {
                     role,
                     state: RetirementStatus::Established {
                         current,
-                        startup,
+                        initialization,
                         shutdown: WorkerShutdownStatus::Waiting(join),
                     },
                 })),
-                Ok(ControlFlow::Break((shutdown, _))) => Ok(ControlFlow::Break(WorkerDeparture {
-                    role,
-                    startup,
-                    shutdown,
-                })),
+                Ok(ControlFlow::Break((shutdown, _))) => {
+                    Ok(ControlFlow::Break(WorkerDeparture { role, shutdown }))
+                }
                 Err((join, stopped)) => Err((
                     Self {
                         role,
                         state: RetirementStatus::Established {
                             current,
-                            startup,
+                            initialization,
                             shutdown: WorkerShutdownStatus::Waiting(join),
                         },
                     },
@@ -934,10 +842,9 @@ where
     pub(in crate::templates) fn accept_creation(
         self,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
-    ) -> Result<WorkerCustody<Role, W, P>, (Self, ChildCreationSettled<StopOnShutdown<W>, ChildHead>)>
+    ) -> Result<WorkerCustody<Role, W>, (Self, ChildCreationSettled<StopOnShutdown<W>, ChildHead>)>
     where
         W: BehaviorBase,
-        P: StartupPlan,
         StopOnShutdown<W>:
             Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
         <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
@@ -963,20 +870,17 @@ where
                     Some(stopped) => Ok(WorkerCustody::Stopped {
                         role,
                         worker: current,
-                        startup: worker.startup,
                         stopped,
                     }),
                     None => Ok(WorkerCustody::Running {
                         role,
                         worker: current,
-                        startup: worker.startup,
                     }),
                 }
             }
             WorkerCreationOutcome::Rejected(rejection) => Ok(WorkerCustody::Rejected {
                 role,
                 rejection,
-                startup: worker.startup,
                 stopped: worker.stopped,
             }),
         }
@@ -988,7 +892,7 @@ where
         kind: CreationKind,
         rejection: WorkerCreationRejection<W>,
     ) -> Result<
-        WorkerCustody<Role, W, P>,
+        WorkerCustody<Role, W>,
         (
             Self,
             behavior::CreationId,
@@ -1014,7 +918,6 @@ where
         Ok(WorkerCustody::Rejected {
             role,
             rejection,
-            startup: worker.startup,
             stopped: worker.stopped,
         })
     }
@@ -1023,13 +926,13 @@ where
         self,
         settlement: EstablishedShutdownResolved<W::Protocol>,
     ) -> Result<
-        ControlFlow<WorkerDeparture<Role, W, P>, Self>,
+        ControlFlow<WorkerDeparture<Role, W>, Self>,
         (Self, EstablishedShutdownResolved<W::Protocol>),
     > {
         let Self { role, state } = self;
         let RetirementStatus::Established {
             current,
-            startup,
+            initialization,
             shutdown: WorkerShutdownStatus::Waiting(join),
         } = state
         else {
@@ -1040,21 +943,19 @@ where
                 role,
                 state: RetirementStatus::Established {
                     current,
-                    startup,
+                    initialization,
                     shutdown: WorkerShutdownStatus::Waiting(join),
                 },
             })),
-            Ok(ControlFlow::Break((shutdown, _))) => Ok(ControlFlow::Break(WorkerDeparture {
-                role,
-                startup,
-                shutdown,
-            })),
+            Ok(ControlFlow::Break((shutdown, _))) => {
+                Ok(ControlFlow::Break(WorkerDeparture { role, shutdown }))
+            }
             Err((join, settlement)) => Err((
                 Self {
                     role,
                     state: RetirementStatus::Established {
                         current,
-                        startup,
+                        initialization,
                         shutdown: WorkerShutdownStatus::Waiting(join),
                     },
                 },
@@ -1064,28 +965,27 @@ where
     }
 }
 
-pub(in crate::templates) fn accept_retiring_worker_preparation_start<Role, W, P, Source>(
-    mut workers: Vec<RetiringWorker<Role, W, P>>,
-    input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+pub(in crate::templates) fn accept_retiring_worker_preparation_start<Role, W, Source>(
+    mut workers: Vec<RetiringWorker<Role, W>>,
+    input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
 ) -> Result<
     ControlFlow<
         (
-            Vec<RetiringWorker<Role, W, P>>,
+            Vec<RetiringWorker<Role, W>>,
             FailedWorkerPreparation<Role, W, Source>,
         ),
-        Vec<RetiringWorker<Role, W, P>>,
+        Vec<RetiringWorker<Role, W>>,
     >,
     (
-        Vec<RetiringWorker<Role, W, P>>,
-        behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        Vec<RetiringWorker<Role, W>>,
+        behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ),
 >
 where
     Role: Send + Sync,
     W: Behavior + Send,
     BehaviorAddr<W>: EndpointAddress,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
 {
     let Some(position) = workers.iter().position(|worker| match &worker.state {
         RetirementStatus::AwaitingPreparation { preparation, .. } => {
@@ -1110,7 +1010,7 @@ where
         return Err((workers, input));
     };
     let drained_role = role.clone();
-    match RecoveringWorker::<W, P>::accept_preparation_start(
+    match RecoveringWorker::<W>::accept_preparation_start(
         role,
         recoveries,
         previous,
@@ -1161,25 +1061,24 @@ where
     }
 }
 
-pub(in crate::templates) fn accept_retiring_worker_preparation_return<Role, W, P, Source>(
-    mut workers: Vec<RetiringWorker<Role, W, P>>,
-    returned: WorkerPreparation<Source, Role, W, P>,
+pub(in crate::templates) fn accept_retiring_worker_preparation_return<Role, W, Source>(
+    mut workers: Vec<RetiringWorker<Role, W>>,
+    returned: WorkerPreparation<Source, Role, W>,
 ) -> Result<
     (
-        Vec<RetiringWorker<Role, W, P>>,
-        WorkerRecoveryPreparation<Role, W, P, Source>,
+        Vec<RetiringWorker<Role, W>>,
+        WorkerRecoveryPreparation<Role, W, Source>,
     ),
     (
-        Vec<RetiringWorker<Role, W, P>>,
-        WorkerPreparation<Source, Role, W, P>,
+        Vec<RetiringWorker<Role, W>>,
+        WorkerPreparation<Source, Role, W>,
     ),
 >
 where
     Role: Send + Sync,
     W: Behavior + Send,
     BehaviorAddr<W>: EndpointAddress,
-    P: StartupPlan,
-    Source: WorkerSource<Role, W, P>,
+    Source: WorkerSource<Role, W>,
 {
     let Some(position) =
         workers
@@ -1212,7 +1111,7 @@ where
         return Err((workers, returned));
     };
     let drained_role = role.clone();
-    match RecoveringWorker::<W, P>::accept_preparation_return(
+    match RecoveringWorker::<W>::accept_preparation_return(
         role,
         recoveries,
         previous,
@@ -1248,24 +1147,24 @@ where
     }
 }
 
-pub(in crate::templates) fn accept_worker_initialization<Role, W, P>(
-    mut workers: Vec<RetiringWorker<Role, W, P>>,
-    report: WorkerInitializationReport<W, P>,
-) -> RetiringWorkerInitialization<Role, W, P>
+pub(in crate::templates) fn accept_worker_initialization<Role, W>(
+    mut workers: Vec<RetiringWorker<Role, W>>,
+    report: WorkerInitializationReport<W>,
+) -> RetiringWorkerInitialization<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     let Some(position) = workers
         .iter()
-        .position(|worker| worker.initialization() == Some(report.initialization()))
+        .position(|worker| worker.matches_initialization(&report))
     else {
         return RetiringWorkerInitialization::Returned { workers, report };
     };
     let RetiringWorker { role, state } = workers.remove(position);
     let RetirementStatus::Established {
         current,
-        startup: Some(WorkerStartupCustody::Initializing(expected)),
+        initialization: Some(_),
         shutdown: WorkerShutdownStatus::Waiting(join),
     } = state
     else {
@@ -1276,10 +1175,8 @@ where
         WorkerInitializationReport::Stopped {
             worker,
             initialization,
-            startup,
             stopped,
         } => {
-            let result_role = role.clone();
             match join.stopped(stopped, &current.attempt) {
                 Ok(ControlFlow::Continue(join)) => workers.insert(
                     position,
@@ -1287,7 +1184,7 @@ where
                         role,
                         state: RetirementStatus::Established {
                             current,
-                            startup: None,
+                            initialization: None,
                             shutdown: WorkerShutdownStatus::Waiting(join),
                         },
                     },
@@ -1295,13 +1192,7 @@ where
                 Ok(ControlFlow::Break((shutdown, _))) => {
                     return RetiringWorkerInitialization::WorkerStopped {
                         workers,
-                        departure: Some(WorkerDeparture {
-                            role,
-                            startup: None,
-                            shutdown,
-                        }),
-                        role: result_role,
-                        startup,
+                        departure: Some(WorkerDeparture { role, shutdown }),
                     };
                 }
                 Err((join, stopped)) => {
@@ -1311,7 +1202,7 @@ where
                             role,
                             state: RetirementStatus::Established {
                                 current,
-                                startup: Some(WorkerStartupCustody::Initializing(expected)),
+                                initialization: None,
                                 shutdown: WorkerShutdownStatus::Waiting(join),
                             },
                         },
@@ -1321,7 +1212,6 @@ where
                         report: WorkerInitializationReport::Stopped {
                             worker,
                             initialization,
-                            startup,
                             stopped,
                         },
                     };
@@ -1330,8 +1220,6 @@ where
             RetiringWorkerInitialization::WorkerStopped {
                 workers,
                 departure: None,
-                role: result_role,
-                startup,
             }
         }
         report => {
@@ -1341,7 +1229,7 @@ where
                     role,
                     state: RetirementStatus::Established {
                         current,
-                        startup: None,
+                        initialization: None,
                         shutdown: WorkerShutdownStatus::Waiting(join),
                     },
                 },
@@ -1351,136 +1239,15 @@ where
     }
 }
 
-pub(in crate::templates) fn accept_worker_startup<Role, W, P>(
-    mut workers: Vec<RetiringWorker<Role, W, P>>,
-    input: WorkerStartup<W, P>,
-) -> RetiringWorkerStartup<Role, W, P>
-where
-    W: Behavior,
-    P: StartupPlan,
-    BehaviorAddr<W>: EndpointAddress,
-{
-    let Some(position) = workers
-        .iter()
-        .position(|worker| worker.startup() == Some(input.attempt()))
-    else {
-        return RetiringWorkerStartup::Unrelated {
-            workers,
-            startup: input,
-        };
-    };
-    let RetiringWorker { role, state } = workers.remove(position);
-    let RetirementStatus::Established {
-        current,
-        startup,
-        shutdown,
-    } = state
-    else {
-        workers.insert(position, RetiringWorker { role, state });
-        return RetiringWorkerStartup::Unrelated {
-            workers,
-            startup: input,
-        };
-    };
-    match startup {
-        Some(WorkerStartupCustody::StartupRequested(_)) => {
-            let (worker, startup, outcome) = input.into_parts();
-            match outcome {
-                WorkerStartupOutcome::Started => {
-                    workers.insert(
-                        position,
-                        RetiringWorker {
-                            role,
-                            state: RetirementStatus::Established {
-                                current,
-                                startup: Some(WorkerStartupCustody::Starting(startup)),
-                                shutdown,
-                            },
-                        },
-                    );
-                    RetiringWorkerStartup::Started { workers }
-                }
-                outcome => {
-                    workers.insert(
-                        position,
-                        RetiringWorker {
-                            role: role.clone(),
-                            state: RetirementStatus::Established {
-                                current,
-                                startup: None,
-                                shutdown,
-                            },
-                        },
-                    );
-                    RetiringWorkerStartup::Returned {
-                        workers,
-                        role,
-                        worker,
-                        startup,
-                        outcome,
-                    }
-                }
-            }
-        }
-        Some(WorkerStartupCustody::Starting(expected)) => {
-            let (worker, grant, outcome) = input.into_parts();
-            let startup = match &outcome {
-                WorkerStartupOutcome::Started => Some(WorkerStartupCustody::Starting(expected)),
-                WorkerStartupOutcome::StartRejected { .. }
-                | WorkerStartupOutcome::Ready { .. }
-                | WorkerStartupOutcome::Rejected(_) => None,
-            };
-            workers.insert(
-                position,
-                RetiringWorker {
-                    role: role.clone(),
-                    state: RetirementStatus::Established {
-                        current,
-                        startup,
-                        shutdown,
-                    },
-                },
-            );
-            RetiringWorkerStartup::Returned {
-                workers,
-                role,
-                worker,
-                startup: grant,
-                outcome,
-            }
-        }
-        startup => {
-            workers.insert(
-                position,
-                RetiringWorker {
-                    role,
-                    state: RetirementStatus::Established {
-                        current,
-                        startup,
-                        shutdown,
-                    },
-                },
-            );
-            RetiringWorkerStartup::Unrelated {
-                workers,
-                startup: input,
-            }
-        }
-    }
-}
-
-pub(in crate::templates) fn accept_worker_exit<Role, W, P>(
-    mut workers: Vec<RetiringWorker<Role, W, P>>,
+pub(in crate::templates) fn accept_worker_exit<Role, W>(
+    mut workers: Vec<RetiringWorker<Role, W>>,
     mut stopped: ChildStopped<BehaviorAddr<W>>,
 ) -> Result<
     ControlFlow<
-        (Vec<RetiringWorker<Role, W, P>>, WorkerDeparture<Role, W, P>),
-        Vec<RetiringWorker<Role, W, P>>,
+        (Vec<RetiringWorker<Role, W>>, WorkerDeparture<Role, W>),
+        Vec<RetiringWorker<Role, W>>,
     >,
-    (
-        Vec<RetiringWorker<Role, W, P>>,
-        ChildStopped<BehaviorAddr<W>>,
-    ),
+    (Vec<RetiringWorker<Role, W>>, ChildStopped<BehaviorAddr<W>>),
 >
 where
     W: Behavior,
@@ -1504,16 +1271,16 @@ where
     Err((workers, stopped))
 }
 
-pub(in crate::templates) fn accept_worker_shutdown<Role, W, P>(
-    mut workers: Vec<RetiringWorker<Role, W, P>>,
+pub(in crate::templates) fn accept_worker_shutdown<Role, W>(
+    mut workers: Vec<RetiringWorker<Role, W>>,
     mut settlement: EstablishedShutdownResolved<W::Protocol>,
 ) -> Result<
     ControlFlow<
-        (Vec<RetiringWorker<Role, W, P>>, WorkerDeparture<Role, W, P>),
-        Vec<RetiringWorker<Role, W, P>>,
+        (Vec<RetiringWorker<Role, W>>, WorkerDeparture<Role, W>),
+        Vec<RetiringWorker<Role, W>>,
     >,
     (
-        Vec<RetiringWorker<Role, W, P>>,
+        Vec<RetiringWorker<Role, W>>,
         EstablishedShutdownResolved<W::Protocol>,
     ),
 >
@@ -1542,69 +1309,66 @@ where
     Err((workers, settlement))
 }
 
-pub(in crate::templates) struct MemberRetirement<Role, W, P, Retained, Customer, WorkerResult>
+pub(in crate::templates) struct MemberRetirement<Role, W, Retained, Customer, WorkerResult>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    pub(in crate::templates) member: RetiringWorker<Role, W, P>,
+    pub(in crate::templates) member: RetiringWorker<Role, W>,
     pub(in crate::templates) request: Option<ShutdownEstablished<StopOnShutdown<W>, Here>>,
-    pub(in crate::templates) custody: RetirementReturns<W, P, Retained, Customer, WorkerResult>,
+    pub(in crate::templates) custody: RetirementReturns<W, Retained, Customer, WorkerResult>,
 }
 
-pub(in crate::templates) enum RetirementReturns<W, P, Retained, Customer, WorkerResult>
+pub(in crate::templates) enum RetirementReturns<W, Retained, Customer, WorkerResult>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     NoTransfer,
     Assignment(AssignmentShutdown<Retained, Customer, WorkerResult, BehaviorAddr<W>>),
-    Replacement(PendingWorkerReplacement<W, P>),
+    Replacement(PendingWorkerReplacement<W>),
 }
 
-pub(in crate::templates) enum WorkerCreationAdmission<Role, W, P, Retained, WorkerResult, Customer>
+pub(in crate::templates) enum WorkerCreationAdmission<Role, W, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    Initializing {
-        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
-        request: InitializeWorker<W, P>,
+    WaitingForInitialization {
+        member: Member<Role, W, Retained, WorkerResult, Customer>,
+    },
+    StoppedBeforeInitialization {
+        role: RoleName<Role>,
+        recoveries: RecoveryCount,
+        previous: WorkerAttempt,
+        stopped: ChildStopped<BehaviorAddr<W>>,
     },
     Rejected {
-        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
+        member: Member<Role, W, Retained, WorkerResult, Customer>,
         role: RoleName<Role>,
         rejection: WorkerCreationRejection<W>,
-        startup: P,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     },
     Unrelated {
-        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
+        member: Member<Role, W, Retained, WorkerResult, Customer>,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
     },
 }
 
-/// Progress of one member after an exact startup report.
-pub(in crate::templates) enum WorkerStartupAdmission<Role, W, P, Retained, WorkerResult, Customer>
+/// Progress of one member after an exact initialization report.
+pub(in crate::templates) struct ReadyMember<Role, W, Retained, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    /// The runtime began the authorized startup.
-    Starting(Member<Role, W, P, Retained, WorkerResult, Customer>),
-    /// Startup finished and the member is ready for its first job.
-    Ready {
-        member: Member<Role, W, P, Retained, WorkerResult, Customer>,
-        /// Recovery that admitted this worker; absent for an initial worker.
-        recovery: Option<RecoveryOrdinal>,
-    },
+    pub(in crate::templates) member: Member<Role, W, Retained, WorkerResult, Customer>,
+    /// Recovery that admitted this worker; absent for an initial worker.
+    pub(in crate::templates) recovery: Option<RecoveryOrdinal>,
 }
 
-impl<Role, W, P, Retained, WorkerResult, Customer>
-    Member<Role, W, P, Retained, WorkerResult, Customer>
+impl<Role, W, Retained, WorkerResult, Customer> Member<Role, W, Retained, WorkerResult, Customer>
 where
     W: Behavior + behavior::BehaviorBase,
-    P: StartupPlan,
     BehaviorAddr<W>: EndpointAddress,
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
@@ -1631,15 +1395,12 @@ where
         match &mut self.state {
             MemberState::Creating(CreatingWorker { stopped, .. })
             | MemberState::Worker(Worker {
-                phase:
-                    WorkerPhase::Initializing { stopped, .. }
-                    | WorkerPhase::StartupRequested { stopped, .. }
-                    | WorkerPhase::Starting { stopped, .. },
+                phase: WorkerPhase::Initializing { stopped, .. },
                 ..
             }) => Some(stopped),
             MemberState::Worker(Worker {
                 phase:
-                    WorkerPhase::WaitingForStartup { .. }
+                    WorkerPhase::WaitingForInitialization { .. }
                     | WorkerPhase::Idle
                     | WorkerPhase::Busy(_)
                     | WorkerPhase::Stopping { .. },
@@ -1650,7 +1411,9 @@ where
         }
     }
 
-    pub(in crate::templates) fn authorize_startup(self) -> Result<(Self, StartWorker<W, P>), Self> {
+    pub(in crate::templates) fn authorize_initialization(
+        self,
+    ) -> Result<(Self, InitializeWorker<W>), Self> {
         let Self {
             role,
             recoveries,
@@ -1659,18 +1422,21 @@ where
         match state {
             MemberState::Worker(Worker {
                 current,
-                phase: WorkerPhase::WaitingForStartup { permit, startup },
+                phase: WorkerPhase::WaitingForInitialization { initialization },
             }) => {
-                let request = StartWorker::new(startup, permit);
-                let attempt = request.attempt();
+                let request = InitializeWorker::new(
+                    current.attempt.clone(),
+                    initialization.clone(),
+                    current.recipient(),
+                );
                 Ok((
                     Self {
                         role,
                         recoveries,
                         state: MemberState::Worker(Worker {
                             current,
-                            phase: WorkerPhase::StartupRequested {
-                                attempt,
+                            phase: WorkerPhase::Initializing {
+                                initialization,
                                 stopped: None,
                             },
                         }),
@@ -1688,18 +1454,18 @@ where
 
     pub(in crate::templates) fn accept_preparation_start<Source>(
         self,
-        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+        input: behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
     ) -> Result<
         ControlFlow<FailedWorkerPreparation<Role, W, Source>, Self>,
         (
             Self,
-            behavior::ActionItemResult<PrepareWorkers<Source, Role, W, P>>,
+            behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
         ),
     >
     where
         Role: Eq + Send + Sync,
         W: Send,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         let Self {
             role,
@@ -1752,15 +1518,15 @@ where
 
     pub(in crate::templates) fn accept_preparation_return<Source>(
         self,
-        returned: WorkerPreparation<Source, Role, W, P>,
+        returned: WorkerPreparation<Source, Role, W>,
     ) -> Result<
-        WorkerRecoveryPreparation<Role, W, P, Source>,
-        (Self, WorkerPreparation<Source, Role, W, P>),
+        WorkerRecoveryPreparation<Role, W, Source>,
+        (Self, WorkerPreparation<Source, Role, W>),
     >
     where
         Role: Eq + Send + Sync,
         W: Send,
-        Source: WorkerSource<Role, W, P>,
+        Source: WorkerSource<Role, W>,
     {
         let Self {
             role,
@@ -1819,10 +1585,8 @@ where
             return None;
         };
         match &worker.phase {
-            WorkerPhase::Initializing { stopped: None, .. }
-            | WorkerPhase::WaitingForStartup { .. }
-            | WorkerPhase::StartupRequested { stopped: None, .. }
-            | WorkerPhase::Starting { stopped: None, .. }
+            WorkerPhase::WaitingForInitialization { .. }
+            | WorkerPhase::Initializing { stopped: None, .. }
             | WorkerPhase::Idle => Some(&worker.current),
             WorkerPhase::Busy(assignment) => match assignment.observed_stop() {
                 Some(_) => None,
@@ -1831,18 +1595,12 @@ where
             WorkerPhase::Initializing {
                 stopped: Some(_), ..
             }
-            | WorkerPhase::StartupRequested {
-                stopped: Some(_), ..
-            }
-            | WorkerPhase::Starting {
-                stopped: Some(_), ..
-            }
             | WorkerPhase::Stopping { .. } => None,
         }
     }
 
     pub(in crate::templates) fn begin(
-        prepared: PreparedWorker<Role, W, P>,
+        prepared: PreparedWorker<Role, W>,
         creation: behavior::CreationId,
     ) -> (
         Self,
@@ -1850,13 +1608,13 @@ where
         crate::ObserveChild<W::Protocol, behavior::ChildHead>,
     ) {
         let PreparedWorker { role, submission } = prepared;
-        let WorkerSubmission { worker, startup } = submission;
+        let WorkerSubmission { worker } = submission;
         let request = CreateChild::birth(creation, StopOnShutdown::new(worker));
-        Self::start(RoleName::new(role), RecoveryCount::new(), startup, request)
+        Self::start(RoleName::new(role), RecoveryCount::new(), request)
     }
 
     pub(in crate::templates) fn begin_replacement(
-        prepared: PreparedWorker<RoleName<Role>, W, P>,
+        prepared: PreparedWorker<RoleName<Role>, W>,
         recoveries: RecoveryCount,
         previous: behavior::CreationId,
         creation: behavior::CreationId,
@@ -1866,15 +1624,14 @@ where
         crate::ObserveChild<W::Protocol, behavior::ChildHead>,
     ) {
         let PreparedWorker { role, submission } = prepared;
-        let WorkerSubmission { worker, startup } = submission;
+        let WorkerSubmission { worker } = submission;
         let request = CreateChild::replacement(creation, previous, StopOnShutdown::new(worker));
-        Self::start(role, recoveries, startup, request)
+        Self::start(role, recoveries, request)
     }
 
     fn start(
         role: RoleName<Role>,
         recoveries: RecoveryCount,
-        startup: P,
         request: CreateChild<BehaviorAddr<W>, StopOnShutdown<W>>,
     ) -> (
         Self,
@@ -1892,7 +1649,6 @@ where
                 state: MemberState::Creating(CreatingWorker {
                     attempt,
                     initialization,
-                    startup,
                     kind,
                     stopped: None,
                 }),
@@ -1905,7 +1661,7 @@ where
     pub(in crate::templates) fn admit_creation(
         self,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
-    ) -> WorkerCreationAdmission<Role, W, P, Retained, WorkerResult, Customer> {
+    ) -> WorkerCreationAdmission<Role, W, Retained, WorkerResult, Customer> {
         let Self {
             role,
             recoveries,
@@ -1934,11 +1690,29 @@ where
         }
 
         match settle_worker_creation(settlement) {
-            WorkerCreationOutcome::Established(actor) => {
-                let (member, request) =
-                    Self::begin_initialization(role, recoveries, starting, actor);
-                WorkerCreationAdmission::Initializing { member, request }
-            }
+            WorkerCreationOutcome::Established(actor) => match starting.stopped {
+                Some(stopped) => {
+                    drop(actor);
+                    WorkerCreationAdmission::StoppedBeforeInitialization {
+                        role,
+                        recoveries,
+                        previous: starting.attempt,
+                        stopped,
+                    }
+                }
+                None => WorkerCreationAdmission::WaitingForInitialization {
+                    member: Self {
+                        role,
+                        recoveries,
+                        state: MemberState::Worker(Worker {
+                            current: CurrentWorker::new(starting.attempt, actor),
+                            phase: WorkerPhase::WaitingForInitialization {
+                                initialization: starting.initialization,
+                            },
+                        }),
+                    },
+                },
+            },
             WorkerCreationOutcome::Rejected(rejection) => WorkerCreationAdmission::Rejected {
                 member: Self {
                     role: role.clone(),
@@ -1947,45 +1721,18 @@ where
                 },
                 role,
                 rejection,
-                startup: starting.startup,
                 stopped: starting.stopped,
             },
         }
     }
 
-    fn begin_initialization(
-        role: RoleName<Role>,
-        recoveries: RecoveryCount,
-        starting: CreatingWorker<W, P>,
-        actor: EstablishedActor<StopOnShutdown<W>>,
-    ) -> (Self, InitializeWorker<W, P>) {
-        let current = CurrentWorker::new(starting.attempt.clone(), actor);
-        let request = InitializeWorker::new(
-            starting.attempt,
-            starting.initialization.clone(),
-            current.recipient(),
-            starting.startup,
-        );
-        (
-            Self {
-                role,
-                recoveries,
-                state: MemberState::Worker(Worker {
-                    current,
-                    phase: WorkerPhase::Initializing {
-                        initialization: starting.initialization,
-                        stopped: starting.stopped,
-                    },
-                }),
-            },
-            request,
-        )
-    }
-
     pub(in crate::templates) fn admit_initialization(
         self,
-        input: WorkerInitializationReport<W, P>,
-    ) -> Result<Self, (Self, WorkerInitializationReport<W, P>)> {
+        input: WorkerInitializationReport<W>,
+    ) -> Result<
+        ReadyMember<Role, W, Retained, WorkerResult, Customer>,
+        (Self, WorkerInitializationReport<W>),
+    > {
         let Self {
             role,
             recoveries,
@@ -2010,19 +1757,25 @@ where
             ));
         };
         match input {
-            WorkerInitializationReport::ReadyForStartup {
-                worker: _,
-                initialization: _,
-                startup,
-                permit,
-            } => Ok(Self {
-                role,
-                recoveries,
-                state: MemberState::Worker(Worker {
-                    current,
-                    phase: WorkerPhase::WaitingForStartup { permit, startup },
-                }),
-            }),
+            WorkerInitializationReport::Ready {
+                worker: reported_worker,
+                initialization: reported_initialization,
+            } if reported_worker == current.attempt
+                && reported_initialization == initialization =>
+            {
+                let recovery = recoveries.latest();
+                Ok(ReadyMember {
+                    member: Self {
+                        role,
+                        recoveries,
+                        state: MemberState::Worker(Worker {
+                            current,
+                            phase: WorkerPhase::Idle,
+                        }),
+                    },
+                    recovery,
+                })
+            }
             input => Err((
                 Self {
                     role,
@@ -2040,107 +1793,10 @@ where
         }
     }
 
-    pub(in crate::templates) fn admit_startup(
-        self,
-        input: WorkerStartup<W, P>,
-    ) -> Result<
-        WorkerStartupAdmission<Role, W, P, Retained, WorkerResult, Customer>,
-        (Self, WorkerStartup<W, P>),
-    > {
-        let Self {
-            role,
-            recoveries,
-            state,
-        } = self;
-        let MemberState::Worker(Worker { current, phase }) = state else {
-            return Err((
-                Self {
-                    role,
-                    recoveries,
-                    state,
-                },
-                input,
-            ));
-        };
-        if current.attempt != input.worker() {
-            return Err((
-                Self {
-                    role,
-                    recoveries,
-                    state: MemberState::Worker(Worker { current, phase }),
-                },
-                input,
-            ));
-        }
-        match phase {
-            WorkerPhase::StartupRequested { attempt, stopped } if &attempt == input.attempt() => {
-                match input.into_started() {
-                    Ok(()) => Ok(WorkerStartupAdmission::Starting(Self {
-                        role,
-                        recoveries,
-                        state: MemberState::Worker(Worker {
-                            current,
-                            phase: WorkerPhase::Starting { attempt, stopped },
-                        }),
-                    })),
-                    Err(input) => Err((
-                        Self {
-                            role,
-                            recoveries,
-                            state: MemberState::Worker(Worker {
-                                current,
-                                phase: WorkerPhase::StartupRequested { attempt, stopped },
-                            }),
-                        },
-                        input,
-                    )),
-                }
-            }
-            WorkerPhase::Starting {
-                attempt,
-                stopped: None,
-            } if &attempt == input.attempt() => match input.into_ready() {
-                Ok(_) => Ok(WorkerStartupAdmission::Ready {
-                    member: Self {
-                        role,
-                        recoveries,
-                        state: MemberState::Worker(Worker {
-                            current,
-                            phase: WorkerPhase::Idle,
-                        }),
-                    },
-                    recovery: recoveries.latest(),
-                }),
-                Err(input) => Err((
-                    Self {
-                        role,
-                        recoveries,
-                        state: MemberState::Worker(Worker {
-                            current,
-                            phase: WorkerPhase::Starting {
-                                attempt,
-                                stopped: None,
-                            },
-                        }),
-                    },
-                    input,
-                )),
-            },
-            phase => Err((
-                Self {
-                    role,
-                    recoveries,
-                    state: MemberState::Worker(Worker { current, phase }),
-                },
-                input,
-            )),
-        }
-    }
-
     pub(in crate::templates) fn shutdown(
         self,
         shutdown: Option<ShutdownId>,
-    ) -> MemberRetirement<Role, W, P, Retained, Customer, WorkerResult>
+    ) -> MemberRetirement<Role, W, Retained, Customer, WorkerResult>
     where
         <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
     {
@@ -2159,69 +1815,20 @@ where
                 custody: RetirementReturns::NoTransfer,
             },
             MemberState::Worker(Worker { current, phase }) => match phase {
+                WorkerPhase::WaitingForInitialization { .. } | WorkerPhase::Idle => {
+                    let (member, request) = retire_worker(role, current, None, shutdown);
+                    MemberRetirement {
+                        member,
+                        request,
+                        custody: RetirementReturns::NoTransfer,
+                    }
+                }
                 WorkerPhase::Initializing {
                     initialization,
                     stopped: None,
                 } => {
-                    let (member, request) = retire_worker(
-                        role,
-                        current,
-                        Some(WorkerStartupCustody::Initializing(initialization)),
-                        shutdown,
-                    );
-                    MemberRetirement {
-                        member,
-                        request,
-                        custody: RetirementReturns::NoTransfer,
-                    }
-                }
-                WorkerPhase::WaitingForStartup { permit, startup } => {
-                    let (member, request) = retire_worker(
-                        role,
-                        current,
-                        Some(WorkerStartupCustody::StartupPermit { permit, startup }),
-                        shutdown,
-                    );
-                    MemberRetirement {
-                        member,
-                        request,
-                        custody: RetirementReturns::NoTransfer,
-                    }
-                }
-                WorkerPhase::StartupRequested {
-                    attempt,
-                    stopped: None,
-                } => {
-                    let (member, request) = retire_worker(
-                        role,
-                        current,
-                        Some(WorkerStartupCustody::StartupRequested(attempt)),
-                        shutdown,
-                    );
-                    MemberRetirement {
-                        member,
-                        request,
-                        custody: RetirementReturns::NoTransfer,
-                    }
-                }
-                WorkerPhase::Starting {
-                    attempt,
-                    stopped: None,
-                } => {
-                    let (member, request) = retire_worker(
-                        role,
-                        current,
-                        Some(WorkerStartupCustody::Starting(attempt)),
-                        shutdown,
-                    );
-                    MemberRetirement {
-                        member,
-                        request,
-                        custody: RetirementReturns::NoTransfer,
-                    }
-                }
-                WorkerPhase::Idle => {
-                    let (member, request) = retire_worker(role, current, None, shutdown);
+                    let (member, request) =
+                        retire_worker(role, current, Some(initialization), shutdown);
                     MemberRetirement {
                         member,
                         request,
@@ -2257,7 +1864,7 @@ where
                         role,
                         state: RetirementStatus::Established {
                             current,
-                            startup: None,
+                            initialization: None,
                             shutdown: WorkerShutdownStatus::Waiting(join),
                         },
                     },
@@ -2265,12 +1872,6 @@ where
                     custody: RetirementReturns::NoTransfer,
                 },
                 WorkerPhase::Initializing {
-                    stopped: Some(_), ..
-                }
-                | WorkerPhase::StartupRequested {
-                    stopped: Some(_), ..
-                }
-                | WorkerPhase::Starting {
                     stopped: Some(_), ..
                 }
                 | WorkerPhase::Stopping {
@@ -2352,13 +1953,13 @@ where
     }
 }
 
-pub(in crate::templates) fn retire_worker<Role, W, P>(
+pub(in crate::templates) fn retire_worker<Role, W>(
     role: RoleName<Role>,
     current: CurrentWorker<W>,
-    startup: Option<WorkerStartupCustody<W, P>>,
+    initialization: Option<InitializationAttempt>,
     shutdown: Option<ShutdownId>,
 ) -> (
-    RetiringWorker<Role, W, P>,
+    RetiringWorker<Role, W>,
     Option<ShutdownEstablished<StopOnShutdown<W>, Here>>,
 )
 where
@@ -2375,7 +1976,7 @@ where
                     role,
                     state: RetirementStatus::Established {
                         current,
-                        startup,
+                        initialization,
                         shutdown: WorkerShutdownStatus::Waiting(ShutdownJoin::AwaitingBoth(
                             shutdown,
                         )),
@@ -2389,7 +1990,7 @@ where
                 role,
                 state: RetirementStatus::Established {
                     current,
-                    startup,
+                    initialization,
                     shutdown: WorkerShutdownStatus::NotRequested,
                 },
             },
@@ -2445,9 +2046,8 @@ pub(in crate::templates) fn ordered_creation_positions(
 }
 
 #[cfg(test)]
-mod startup_correlation {
+mod initialization_correlation {
     use std::sync::Arc;
-    use std::time::Instant;
 
     use behavior::{
         ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, CreationSequence,
@@ -2458,8 +2058,8 @@ mod startup_correlation {
     use super::{CurrentWorker, Member, MemberState, RecoveryCount, RoleName, Worker, WorkerPhase};
     use crate::StopOnShutdown;
     use crate::worker::{
-        ImmediateStartup, InitializationAttempt, InitializeWorker, StartWorker, WorkerAttempt,
-        WorkerInitializationOutcome, WorkerInitializationReport,
+        InitializationAttempt, InitializeWorker, WorkerAttempt, WorkerInitializationOutcome,
+        WorkerInitializationReport,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2519,93 +2119,17 @@ mod startup_correlation {
         }
     }
 
-    fn initialized_startup(
+    fn issue_initialization(
         worker: WorkerAttempt,
         target: EstablishedRecipient<MessageProtocol<StartupAddress, Never>>,
-    ) -> StartWorker<StartupWorker, ImmediateStartup> {
+    ) -> (InitializationAttempt, InitializeWorker<StartupWorker>) {
         let initialization = InitializationAttempt::issued(&worker);
-        let request = InitializeWorker::new(
-            worker.clone(),
-            initialization.clone(),
-            target,
-            ImmediateStartup,
-        );
-        let report = request.resolve(WorkerInitializationOutcome::ReadyForStartup);
-        let WorkerInitializationReport::ReadyForStartup {
-            worker: returned_worker,
-            initialization: returned_initialization,
-            startup,
-            permit,
-        } = report
-        else {
-            panic!("the original ready initialization returns its permit")
-        };
-        assert_eq!(returned_worker, worker);
-        assert_eq!(returned_initialization, initialization);
-        StartWorker::new(startup, permit)
+        let request = InitializeWorker::new(worker, initialization.clone(), target);
+        (initialization, request)
     }
 
     #[test]
-    fn live_member_returns_a_same_worker_started_from_another_attempt() {
-        let mut creations = CreationSequence::new();
-        let creation = creations
-            .issue()
-            .expect("one real creation correlation is available");
-        let worker = WorkerAttempt::issued(creation);
-        let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(19));
-        let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let foreign = initialized_startup(worker.clone(), actor.recipient());
-        let expected_attempt = original.attempt();
-        let foreign_attempt = foreign.attempt();
-        assert!(expected_attempt != foreign_attempt);
-        let role = RoleName::new(23_u64);
-        let expected_role = role.clone().into_role();
-        let member: Member<u64, StartupWorker, ImmediateStartup, Never, Never, Never> = Member {
-            role,
-            recoveries: RecoveryCount::default(),
-            state: MemberState::Worker(Worker {
-                current: CurrentWorker::new(worker.clone(), actor),
-                phase: WorkerPhase::StartupRequested {
-                    attempt: expected_attempt.clone(),
-                    stopped: None,
-                },
-            }),
-        };
-        let input = foreign.started();
-        let admission = member.admit_startup(input);
-        drop(original);
-        drop(foreign);
-        let Err((returned_member, returned_input)) = admission else {
-            panic!("same worker identity cannot substitute a different startup attempt")
-        };
-        let Member {
-            role,
-            recoveries,
-            state,
-        } = returned_member;
-        let MemberState::Worker(Worker { current, phase }) = state else {
-            panic!("rejected startup preserves the complete worker state")
-        };
-        let WorkerPhase::StartupRequested { attempt, stopped } = phase else {
-            panic!("foreign Started must not advance the original dispatched phase")
-        };
-        let returned_role = role.into_role();
-        assert!(Arc::ptr_eq(&returned_role, &expected_role));
-        assert_eq!(*returned_role, 23);
-        assert_eq!(recoveries, RecoveryCount::default());
-        assert_eq!(current.attempt, worker);
-        assert_eq!(current.actor, expected_actor);
-        assert!(attempt == expected_attempt);
-        assert!(stopped.is_none());
-        assert_eq!(returned_input.worker(), worker);
-        assert!(returned_input.attempt() == &foreign_attempt);
-        let started = returned_input.into_started();
-        assert!(started.is_ok());
-    }
-
-    #[tokio::test]
-    async fn live_member_returns_a_same_worker_ready_from_another_attempt() {
+    fn live_member_returns_a_same_worker_ready_from_another_initialization_attempt() {
         let mut creations = CreationSequence::new();
         let creation = creations
             .issue()
@@ -2613,29 +2137,28 @@ mod startup_correlation {
         let worker = WorkerAttempt::issued(creation);
         let actor = EstablishedActor::<StopOnShutdown<StartupWorker>>::issued(StartupEndpoint(29));
         let expected_actor = actor.clone();
-        let original = initialized_startup(worker.clone(), actor.recipient());
-        let foreign = initialized_startup(worker.clone(), actor.recipient());
-        let expected_attempt = original.attempt();
-        let foreign_attempt = foreign.attempt();
-        assert!(expected_attempt != foreign_attempt);
+        let (expected_initialization, _original) =
+            issue_initialization(worker.clone(), actor.recipient());
+        let (foreign_initialization, foreign_request) =
+            issue_initialization(worker.clone(), actor.recipient());
+        assert_ne!(expected_initialization, foreign_initialization);
         let role = RoleName::new(31_u64);
         let expected_role = role.clone().into_role();
-        let member: Member<u64, StartupWorker, ImmediateStartup, Never, Never, Never> = Member {
+        let member: Member<u64, StartupWorker, Never, Never, Never> = Member {
             role,
             recoveries: RecoveryCount::default(),
             state: MemberState::Worker(Worker {
                 current: CurrentWorker::new(worker.clone(), actor),
-                phase: WorkerPhase::Starting {
-                    attempt: expected_attempt.clone(),
+                phase: WorkerPhase::Initializing {
+                    initialization: expected_initialization.clone(),
                     stopped: None,
                 },
             }),
         };
-        let input = foreign.start(Instant::now).await;
-        let admission = member.admit_startup(input);
-        drop(original);
+        let input = foreign_request.resolve(WorkerInitializationOutcome::Ready);
+        let admission = member.admit_initialization(input);
         let Err((returned_member, returned_input)) = admission else {
-            panic!("same worker identity cannot substitute a different startup attempt")
+            panic!("same worker identity cannot substitute a different initialization attempt")
         };
         let Member {
             role,
@@ -2643,10 +2166,14 @@ mod startup_correlation {
             state,
         } = returned_member;
         let MemberState::Worker(Worker { current, phase }) = state else {
-            panic!("rejected startup preserves the complete worker state")
+            panic!("rejected initialization preserves the complete worker state")
         };
-        let WorkerPhase::Starting { attempt, stopped } = phase else {
-            panic!("foreign Ready must not make the original startup idle")
+        let WorkerPhase::Initializing {
+            initialization,
+            stopped,
+        } = phase
+        else {
+            panic!("foreign Ready must not make the original initialization idle")
         };
         let returned_role = role.into_role();
         assert!(Arc::ptr_eq(&returned_role, &expected_role));
@@ -2654,12 +2181,14 @@ mod startup_correlation {
         assert_eq!(recoveries, RecoveryCount::default());
         assert_eq!(current.attempt, worker);
         assert_eq!(current.actor, expected_actor);
-        assert!(attempt == expected_attempt);
+        assert_eq!(initialization, expected_initialization);
         assert!(stopped.is_none());
-        assert_eq!(returned_input.worker(), worker);
-        assert!(returned_input.attempt() == &foreign_attempt);
-        let ready = returned_input.into_ready();
-        assert!(matches!(ready, Ok(())));
+        assert_eq!(returned_input.worker(), &worker);
+        assert_eq!(returned_input.initialization(), &foreign_initialization);
+        assert!(matches!(
+            returned_input,
+            WorkerInitializationReport::Ready { .. }
+        ));
     }
 }
 
@@ -2676,14 +2205,13 @@ mod preparation_correlation {
         WorkerRecoveryPreparation, accept_retiring_worker_preparation_return,
     };
     use crate::worker::{
-        ImmediateStartup, PrepareWorkers, WorkerAttempt, WorkerPreparation, WorkerSource,
-        WorkerSubmission,
+        PrepareWorkers, WorkerAttempt, WorkerPreparation, WorkerSource, WorkerSubmission,
     };
     use crate::{ChildStopped, Exit};
 
     struct StartupSource;
 
-    impl WorkerSource<u64, StartupWorker, ImmediateStartup> for StartupSource {
+    impl WorkerSource<u64, StartupWorker> for StartupSource {
         type WorkerRejection = Never;
         type SourceRejection = Never;
     }
@@ -2692,8 +2220,8 @@ mod preparation_correlation {
         role: u64,
         creation: CreationId,
     ) -> (
-        RetiringWorker<u64, StartupWorker, ImmediateStartup>,
-        WorkerPreparation<StartupSource, u64, StartupWorker, ImmediateStartup>,
+        RetiringWorker<u64, StartupWorker>,
+        WorkerPreparation<StartupSource, u64, StartupWorker>,
     ) {
         let role = RoleName::new(role);
         let (ticket, request) = PrepareWorkers::new(StartupSource, role.clone(), Vec::new());
@@ -2702,8 +2230,7 @@ mod preparation_correlation {
         else {
             panic!("the receipt starts its own preparation")
         };
-        let ControlFlow::Break(returned) =
-            starting.accept(WorkerSubmission::immediate(StartupWorker))
+        let ControlFlow::Break(returned) = starting.accept(WorkerSubmission::new(StartupWorker))
         else {
             panic!("one role completes its preparation")
         };
@@ -2755,10 +2282,7 @@ pub(in crate::templates) mod startup_pool_correlation {
     use super::CurrentWorker;
     use crate::StopOnShutdown;
     use crate::pool::{Assignment, Completion};
-    use crate::worker::{
-        ImmediateStartup, InitializationAttempt, InitializeWorker, StartWorker, WorkerAttempt,
-        WorkerInitializationOutcome, WorkerInitializationReport,
-    };
+    use crate::worker::{InitializationAttempt, InitializeWorker, WorkerAttempt};
     use behavior::{
         Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, EndpointAddress,
         EstablishedActor, EstablishedRecipient, InterpreterRequests, MessageProtocol, Never,
@@ -2817,30 +2341,13 @@ pub(in crate::templates) mod startup_pool_correlation {
         }
     }
 
-    pub(in crate::templates) fn initialized_startup(
+    pub(in crate::templates) fn issue_initialization(
         worker: WorkerAttempt,
         target: EstablishedRecipient<MessageProtocol<StartupAddress, Assignment<u8>>>,
-    ) -> StartWorker<StartupWorker, ImmediateStartup> {
+    ) -> (InitializationAttempt, InitializeWorker<StartupWorker>) {
         let initialization = InitializationAttempt::issued(&worker);
-        let report = InitializeWorker::new(
-            worker.clone(),
-            initialization.clone(),
-            target,
-            ImmediateStartup,
-        )
-        .resolve(WorkerInitializationOutcome::ReadyForStartup);
-        let WorkerInitializationReport::ReadyForStartup {
-            worker: returned_worker,
-            initialization: returned_initialization,
-            startup,
-            permit,
-        } = report
-        else {
-            panic!("original ready initialization returns its exact permit")
-        };
-        assert_eq!(returned_worker, worker);
-        assert_eq!(returned_initialization, initialization);
-        StartWorker::new(startup, permit)
+        let request = InitializeWorker::new(worker, initialization.clone(), target);
+        (initialization, request)
     }
 
     pub(in crate::templates) fn assert_current_worker(

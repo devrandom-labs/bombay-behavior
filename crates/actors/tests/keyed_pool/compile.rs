@@ -114,7 +114,7 @@ fn keyed_construction_and_commands_need_only_domain_types() {
         },
         router::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<behavior::Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
             dwell: None,
@@ -471,7 +471,7 @@ fn rejected_submission_keeps_both_customer_capabilities() {
         |_: &Account| SearchRole::Primary,
         router::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<behavior::Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,

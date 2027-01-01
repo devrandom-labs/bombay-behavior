@@ -40,9 +40,11 @@ matrices instead of copying them.
 
 `Worker` means the concrete application-defined `W: Behavior`, not a Bombay
 trait or wrapper. Atomic templates may privately host that value through fresh
-creation, initialization, activation, exact capability ownership, and stop.
-`WorkerSubmission<W, P>` is the affine construction product pairing the worker
-with its activation work; it is not another actor abstraction. Stable service
+creation, initialization, exact capability ownership, and stop.
+`WorkerSubmission<W>` is the affine construction wrapper around the prepared
+worker value; it is not another actor abstraction. Asynchronous pre-birth
+preparation belongs to `WorkerSource` (`PrepareWorkers`), and post-birth
+readiness is settled by the single `InitializeWorker` handshake. Stable service
 identity and replacement belong to `StableProxy`; roster and recovery policy
 belong to supervisors; assignments belong to pools; bindings belong to
 `KeyedPool`. Shared worker-hosting data may encode only equations that are
@@ -55,9 +57,9 @@ that value beside only its own policies. The private preparation operation runs
 before a behavior exists; it cannot run application code during a transition.
 
 The StableProxy source location does not make intrinsic worker values
-proxy-owned. `StartupPlan`, `WorkerSubmission`, opaque worker/
-initialization/activation correlations, initialization and activation requests
-and results, exact established-worker custody, and pre-commit worker rejection
+proxy-owned. `WorkerSubmission`, `WorkerPreparation`, opaque worker and
+initialization correlations, initialization requests and results, exact
+established-worker custody, and pre-commit worker rejection
 are aggregate-neutral data. FIFO and KeyedPool now share only their proven
 direct-worker relationship beneath the private `templates::pool::worker` hierarchy. Public module owners are
 `supervisor::{roster, directory}`, `pool::{queue, router}`, `proxy` and `worker`;
@@ -118,8 +120,6 @@ stable_proxy/
     operation.rs
     worker/
         mod.rs
-        initialization.rs
-        activation.rs
 ```
 
 Thus `stable_proxy/worker/mod.rs` reads as the proxy's exact worker ownership, without a

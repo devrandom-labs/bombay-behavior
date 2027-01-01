@@ -1,4 +1,4 @@
-use behavior::{Actions, BehaviorActed, Delivery, Protocol, Recipient};
+use behavior::{Actions, BehaviorActed, Delivery, Never, Protocol, Recipient};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::Assignment;
@@ -36,7 +36,7 @@ impl Clerk {
 fn main() {
     let _pool = router::new(
         |_: &Role| {
-            WorkerSubmission::immediate(Clerk {
+            WorkerSubmission::new(Clerk {
                 audits: Recipient::global(RuntimeAddr(17)),
             })
         },
@@ -44,7 +44,7 @@ fn main() {
         |_: &u64| Role::Clerk,
         router::Config {
             startup: StartupLimit::new(1).expect("one clerk startup"),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
             dwell: None,
             interruption: RetryOnInterruption,

@@ -12,7 +12,7 @@ use behavior::{
     prepare_item,
 };
 use behavior_actors::proxy::{ProxyDiagnostic, ProxyEffects, ProxyOutcome, StableProxy};
-use behavior_actors::worker::{ImmediateStartup, InitializeWorker, StartWorker};
+use behavior_actors::worker::InitializeWorker;
 use behavior_actors::{
     BreakerSends, DeliveryOutcomes, ObserveChild, ShutdownEstablished, StashSends, StopOnShutdown,
 };
@@ -158,43 +158,16 @@ impl<RootEvent, Path> InterpretItem<ObserveChild<ProxyWorker, ChildHead>, RootEv
     }
 }
 
-impl<RootEvent, Path>
-    InterpretItem<InitializeWorker<ProxyWorker, ImmediateStartup>, RootEvent, Path>
+impl<RootEvent, Path> InterpretItem<InitializeWorker<ProxyWorker>, RootEvent, Path>
     for ProxyRuntimeWitness
 {
     fn interpret_item<'a>(
         &'a mut self,
-        input: &'a mut Option<InitializeWorker<ProxyWorker, ImmediateStartup>>,
-        received: &'a mut Option<
-            <InitializeWorker<ProxyWorker, ImmediateStartup> as ActionItem>::Reply,
-        >,
+        input: &'a mut Option<InitializeWorker<ProxyWorker>>,
+        received: &'a mut Option<<InitializeWorker<ProxyWorker> as ActionItem>::Reply>,
     ) -> impl Future<Output = ()> + Send + 'a
     where
-        InitializeWorker<ProxyWorker, ImmediateStartup>: 'a,
-    {
-        async move {
-            if received.is_none() {
-                if let Some(item) = input.take() {
-                    *received = Some(ItemSettlement::Corrupt {
-                        item,
-                        fault: InterpreterFault::MissingCapability,
-                    });
-                }
-            }
-        }
-    }
-}
-
-impl<RootEvent, Path> InterpretItem<StartWorker<ProxyWorker, ImmediateStartup>, RootEvent, Path>
-    for ProxyRuntimeWitness
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<StartWorker<ProxyWorker, ImmediateStartup>>,
-        received: &'a mut Option<<StartWorker<ProxyWorker, ImmediateStartup> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        StartWorker<ProxyWorker, ImmediateStartup>: 'a,
+        InitializeWorker<ProxyWorker>: 'a,
     {
         async move {
             if received.is_none() {
@@ -260,19 +233,16 @@ impl<RootEvent, Path> InterpretItem<EstablishedDelivery<ProxyWorker>, RootEvent,
     }
 }
 
-impl<RootEvent, Path>
-    InterpretItem<ReportToParent<ProxyOutcome<ProxyWorker, ImmediateStartup>>, RootEvent, Path>
+impl<RootEvent, Path> InterpretItem<ReportToParent<ProxyOutcome<ProxyWorker>>, RootEvent, Path>
     for ProxyRuntimeWitness
 {
     fn interpret_item<'a>(
         &'a mut self,
-        input: &'a mut Option<ReportToParent<ProxyOutcome<ProxyWorker, ImmediateStartup>>>,
-        received: &'a mut Option<
-            <ReportToParent<ProxyOutcome<ProxyWorker, ImmediateStartup>> as ActionItem>::Reply,
-        >,
+        input: &'a mut Option<ReportToParent<ProxyOutcome<ProxyWorker>>>,
+        received: &'a mut Option<<ReportToParent<ProxyOutcome<ProxyWorker>> as ActionItem>::Reply>,
     ) -> impl Future<Output = ()> + Send + 'a
     where
-        ReportToParent<ProxyOutcome<ProxyWorker, ImmediateStartup>>: 'a,
+        ReportToParent<ProxyOutcome<ProxyWorker>>: 'a,
     {
         async move {
             if received.is_none() {
@@ -287,19 +257,18 @@ impl<RootEvent, Path>
     }
 }
 
-impl<RootEvent, Path>
-    InterpretItem<ReportToParent<ProxyDiagnostic<ProxyWorker, ImmediateStartup>>, RootEvent, Path>
+impl<RootEvent, Path> InterpretItem<ReportToParent<ProxyDiagnostic<ProxyWorker>>, RootEvent, Path>
     for ProxyRuntimeWitness
 {
     fn interpret_item<'a>(
         &'a mut self,
-        input: &'a mut Option<ReportToParent<ProxyDiagnostic<ProxyWorker, ImmediateStartup>>>,
+        input: &'a mut Option<ReportToParent<ProxyDiagnostic<ProxyWorker>>>,
         received: &'a mut Option<
-            <ReportToParent<ProxyDiagnostic<ProxyWorker, ImmediateStartup>> as ActionItem>::Reply,
+            <ReportToParent<ProxyDiagnostic<ProxyWorker>> as ActionItem>::Reply,
         >,
     ) -> impl Future<Output = ()> + Send + 'a
     where
-        ReportToParent<ProxyDiagnostic<ProxyWorker, ImmediateStartup>>: 'a,
+        ReportToParent<ProxyDiagnostic<ProxyWorker>>: 'a,
     {
         async move {
             if received.is_none() {
@@ -481,7 +450,6 @@ async fn proxy_observations_settle_before_owner_outcomes_and_diagnostics() {
     let sends = ProxyEffects {
         worker_observations: InterpreterRequests::one(Work(5)),
         worker_initializations: InterpreterRequests::one(Work(6)),
-        worker_startups: InterpreterRequests::one(Work(7)),
         worker_shutdowns: InterpreterRequests::one(Work(8)),
         worker_deliveries: InterpreterRequests::one(Work(9)),
         owner_outcomes: InterpreterRequests::one(Work(10)),
@@ -498,7 +466,7 @@ async fn proxy_observations_settle_before_owner_outcomes_and_diagnostics() {
         settlement
     };
 
-    assert_eq!(runtime.attempts, [5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(runtime.attempts, [5, 6, 8, 9, 10, 11]);
     let Interpretation::Complete(settlement) = settlement else {
         panic!("accepted proxy reports cannot corrupt interpretation");
     };
@@ -509,10 +477,6 @@ async fn proxy_observations_settle_before_owner_outcomes_and_diagnostics() {
     assert!(matches!(
         settlement.worker_initializations.as_slice(),
         [SettledItem::Attempted(ItemSettlement::Accepted(Work(6)))]
-    ));
-    assert!(matches!(
-        settlement.worker_startups.as_slice(),
-        [SettledItem::Attempted(ItemSettlement::Accepted(Work(7)))]
     ));
     assert!(matches!(
         settlement.worker_shutdowns.as_slice(),
@@ -540,5 +504,5 @@ fn concrete_proxy_effects_have_one_total_interpretation_path() {
     {
     }
 
-    requires_total::<<StableProxy<ProxyWorker, ImmediateStartup> as Behavior>::Sends>();
+    requires_total::<<StableProxy<ProxyWorker> as Behavior>::Sends>();
 }
