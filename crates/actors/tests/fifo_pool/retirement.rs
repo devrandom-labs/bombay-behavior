@@ -6,10 +6,10 @@ use behavior_actors::Activate as _;
 
 use super::{
     ActorDrainPolicy, BacklogCapacity, ChildStopped, DiagnosticDisposition,
-    EstablishedShutdownResolved, Exit, FailOnInterruption, FifoCommand, FifoEvent, ItemSettlement,
-    Never, OrderedRoles, PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection,
-    SearchWorker, SettledItem, StartupLimit, Step, TimerElapsed, TimerScheduled,
-    WorkerInitializationOutcome, WorkerSubmission, created_worker, queue,
+    EstablishedShutdownResolved, Exit, FifoCommand, FifoEvent, ItemSettlement, Never, OrderedRoles,
+    PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection, SearchWorker,
+    SettledItem, StartupLimit, Step, TimerElapsed, TimerScheduled, WorkerInitializationOutcome,
+    WorkerSubmission, created_worker, queue,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,7 +292,6 @@ async fn compare_sequence(sequence: &[DeskInput]) {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::RetireActorGraphAfter {
                 deadline: Duration::from_secs(2),
             },

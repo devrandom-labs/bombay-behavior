@@ -26,6 +26,7 @@ pub use preparation::{
 };
 pub(in crate::templates) use preparation::{
     PreparationTicket, WorkerPreparationExpectation, WorkerPreparationOutcome,
+    preparation_start_ticket,
 };
 pub(in crate::templates) use roster::prepare_initial_workers;
 pub use roster::{InitialWorkerPreparation, InitialWorkerRejection};
@@ -34,7 +35,7 @@ static NEXT_WORKER_PROVENANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Private unforgeable capability provenance shared across worker attempts,
 /// initialization attempts, and worker-preparation tickets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::templates) struct WorkerProvenance(NonZeroU64);
 
 impl WorkerProvenance {

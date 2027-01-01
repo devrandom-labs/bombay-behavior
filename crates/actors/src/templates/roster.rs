@@ -5,13 +5,23 @@ use std::sync::Arc;
 
 pub(crate) struct RoleName<Role> {
     role: Arc<Role>,
+    slot: usize,
 }
 
 impl<Role> RoleName<Role> {
     pub(crate) fn new(role: Role) -> Self {
+        Self::indexed(0, role)
+    }
+
+    pub(crate) fn indexed(slot: usize, role: Role) -> Self {
         Self {
             role: Arc::new(role),
+            slot,
         }
+    }
+
+    pub(crate) const fn slot(&self) -> usize {
+        self.slot
     }
 
     pub(crate) fn into_role(self) -> Arc<Role> {
@@ -32,6 +42,7 @@ impl<Role> Clone for RoleName<Role> {
     fn clone(&self) -> Self {
         Self {
             role: Arc::clone(&self.role),
+            slot: self.slot,
         }
     }
 }

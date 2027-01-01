@@ -15,11 +15,10 @@ use super::{WorkerInitializationOutcome, created_worker};
 use std::time::{Duration, Instant};
 
 use super::{
-    BacklogCapacity, ChildStopped, DiagnosticAction, Exit, FailOnInterruption,
-    FallibleSearchSource, FifoCommand, FifoEvent, InterpreterFault, ItemSettlement, OrderedRoles,
-    PoolFailureReaction, PoolRecovery, ReadySearchPool, RestartLimit, RestartRelease, Role,
-    RuntimeAddr, SearchSourceRejection, SearchWorker, SearchWorkerRejection, SettledItem, Step,
-    WorkerSubmission, ready_search_pool,
+    BacklogCapacity, ChildStopped, DiagnosticAction, Exit, FallibleSearchSource, FifoCommand,
+    FifoEvent, InterpreterFault, ItemSettlement, OrderedRoles, PoolFailureReaction, PoolRecovery,
+    ReadySearchPool, RestartLimit, RestartRelease, Role, RuntimeAddr, SearchSourceRejection,
+    SearchWorker, SearchWorkerRejection, SettledItem, Step, WorkerSubmission, ready_search_pool,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,7 +90,6 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                 } = ready_search_pool(
                     roles,
                     BacklogCapacity::new(0),
-                    FailOnInterruption,
                     PoolRecovery::permanent(
                         FallibleSearchSource,
                         RecoveryPolicy {
@@ -257,7 +255,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
             ),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

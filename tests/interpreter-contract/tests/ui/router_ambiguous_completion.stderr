@@ -1,24 +1,24 @@
 error[E0283]: type annotations needed
-  --> tests/ui/router_ambiguous_completion.rs:41:17
+  --> tests/ui/router_ambiguous_completion.rs:39:17
    |
-41 |       let _pool = router::new(
+39 |       let _pool = router::new(
    |  _________________^
-42 | |         |_: &Role| {
-43 | |             WorkerSubmission::new(Clerk {
-44 | |                 audits: Recipient::global(RuntimeAddr(17)),
+40 | |         |_: &Role| {
+41 | |             WorkerSubmission::new(Clerk {
+42 | |                 audits: Recipient::global(RuntimeAddr(17)),
 ...  |
-58 | |         },
-59 | |     );
+55 | |         },
+56 | |     );
    | |_____^ cannot infer type for struct `ReportToParent<Completion<_>>`
    |
 note: multiple `impl`s satisfying `ClerkSends: SendInput<ReportToParent<Completion<_>>, _>` found
-  --> tests/ui/router_ambiguous_completion.rs:30:1
+  --> tests/ui/router_ambiguous_completion.rs:28:1
    |
-30 | / #[behavior::behavior(addr = RuntimeAddr, message = Assignment<u64>, sends = {
-31 | | first: InterpreterRequests<ReportToParent<Completion<u64>>>,
-32 | |     second: InterpreterRequests<ReportToParent<Completion<u64>>>,
-33 | |     audits: Vec<Delivery<Audits>>,
-34 | | })]
+28 | / #[behavior::behavior(addr = RuntimeAddr, message = Assignment<u64>, sends = {
+29 | | first: InterpreterRequests<ReportToParent<Completion<u64>>>,
+30 | |     second: InterpreterRequests<ReportToParent<Completion<u64>>>,
+31 | |     audits: Vec<Delivery<Audits>>,
+32 | | })]
    | |___^
    = note: the type must also implement `Send`
 note: required by a bound in `behavior_actors::pool::router::new`

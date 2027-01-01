@@ -196,7 +196,6 @@ KeyedPoolDefinition = {
     binding_capacity: PositiveMaximum,
     binding_retention: RejectWhenFull | EvictIdleLru,
     queue_dwell: None | Some(PositiveDuration),
-    interruption: FailOnInterruption | RetryOnInterruption,
     actor_drain: ActorDrainPolicy,
     diagnostics: DeliverTo { route } | Terminate,
 }
@@ -277,7 +276,7 @@ Each role partition owns one queue with its own full
 of one binding stay first-in, first-out, and bindings with waiting jobs take
 turns. A job admitted to role `R` can inhabit only `R`'s
 queue or active assignment state. It cannot consume the queue budget of role
-`S`, even when `S` is idle. A refused or retried job is reinserted within the
+`S`, even when `S` is idle. A job whose assignment delivery was refused is reinserted within the
 same role and binding by immutable admission ordinal rather than unconditional
 front insertion.
 
@@ -298,12 +297,10 @@ CustomerObligation = {
 QueuedJob = {
     obligation: CustomerObligation,
     payload,
-    origin: NeverAssigned | Retried { interruption },
 }
 
 AssignedJob = {
     obligation: CustomerObligation,
-    retained: InterruptionPolicy::Retained,
     assignment: AssignmentId,
     completion: CompletionCorrelation,
     worker: CurrentWorker,
@@ -315,10 +312,8 @@ exactly one per-role queue, exact member assignment, or terminal settlement.
 The admitted-binding evidence is historical correlation data; it neither owns
 the key nor preserves or recreates a removed binding. The caller's
 `RequestCorrelation` is moved into the emitted `Accepted` admission outcome
-and is not retained in actor state. Assignment moves the payload to the worker.
-`RetryOnInterruption` keeps a copy meanwhile, but that represents one semantic
-obligation and explicitly at-least-once execution, not exactly-once external
-side effects.
+and is not retained in actor state. Assignment moves the payload to the worker without retaining a hidden copy, so
+interrupted active work fails authoritatively rather than re-executing.
 
 ## Total admission target eligibility
 
@@ -652,10 +647,8 @@ admitted role, exact worker birth, and active phase. Binding-table contents are
 not part of completion matching and cannot retarget accepted work.
 
 Matching completion emits one `Completed` outcome and fills only the admitted
-role's next queued job. Matching exit after accepted delivery applies the
-interruption policy once: `FailOnInterruption` emits `AssignedFailed` without a
-payload, and `RetryOnInterruption` keeps the admitted role and reinserts its copy
-by ordinal in that same role. An unattempted or corrupt assignment follows the
+role's next queued job. Matching exit after accepted delivery emits
+`AssignedFailed` without a payload. An unattempted or corrupt assignment follows the
 rejected branch, because the request comes back with its payload; a corrupt one
 is also diagnosed. Assignment rejection must reunite the returned affine authority
 with the retained half before the proven-unaccepted job can requeue. Mismatch
@@ -682,9 +675,7 @@ QueuedReturnReason =
 
 AssignedReturnReason =
     PoolShutdown
-  | RolePermanentlyUnavailable
   | WorkerStopped
-  | RetryPreparationRejected
   | ContradictoryAssignmentSettlement
 ```
 
@@ -712,10 +703,9 @@ In that transition:
 1. admission and management projection for the role becomes unavailable;
 2. every queued obligation is extracted in admission order and moved to one
    `ReturnedQueued` outcome;
-3. an active assignment loses retry authority and moves with its complete join
+3. an active assignment moves with its complete join
    to terminal assignment settlement; it produces completion if completion had
-   already lawfully won, otherwise exactly one `AssignedFailed`, or
-   `ReturnedAssigned` when the interruption policy retained a copy;
+   already lawfully won, otherwise `AssignedFailed`;
 4. every binding whose role matches is removed from the table, releasing
    capacity immediately;
 5. each complete removed `Binding` moves to one diagnostic containing its key,
@@ -809,8 +799,7 @@ The first `Shutdown` atomically:
 3. extracts every per-role queue in role order and FIFO order and emits one
    `ReturnedQueued { PoolShutdown }` per obligation;
 4. removes the customer right from every active assignment and emits exactly
-   one `AssignedFailed { PoolShutdown }`, or `ReturnedAssigned { PoolShutdown }`
-   when the interruption policy retained a copy; any retained completion becomes
+   one `AssignedFailed { PoolShutdown }`; any retained completion becomes
    stale diagnostic ownership and the remaining affine delivery join moves to
    drain;
 5. disables dispatch, retry, recovery admission, and readiness publication;

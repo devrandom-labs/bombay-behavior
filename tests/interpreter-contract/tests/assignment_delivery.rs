@@ -16,8 +16,8 @@ use behavior_actors::pool::queue::{
     FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, FailOnInterruption,
-    PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, PoolFailureReaction,
+    PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -101,7 +101,7 @@ impl Behavior for Worker {
     }
 }
 
-type Pool = FifoPool<Role, Worker, Never, Infallible, Box<str>, u16, FailOnInterruption>;
+type Pool = FifoPool<Role, Worker, Never, Infallible, Box<str>, u16>;
 type Customer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, Box<str>, u16>>;
 
 fn prepare_worker(_: &Role) -> Result<WorkerSubmission<Worker>, Never> {
@@ -139,7 +139,6 @@ fn ready_pool() -> (Active<Pool>, CreationId) {
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

@@ -23,7 +23,7 @@ use behavior_actors::pool::router::{
 };
 use behavior_actors::pool::{
     Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
-    RecoveryPolicy, RetryOnInterruption, SubmissionId,
+    RecoveryPolicy, SubmissionId,
 };
 use behavior_actors::worker::{
     InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
@@ -69,7 +69,6 @@ type Pool = Active<
         Account,
         SearchJob,
         SearchResult,
-        RetryOnInterruption,
     >,
 >;
 
@@ -261,7 +260,6 @@ impl Desk {
                 bindings: BindingCapacity::new(3)
                     .unwrap_or_else(|_| panic!("three bindings are valid")),
                 dwell: None,
-                interruption: RetryOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },

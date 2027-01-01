@@ -1,11 +1,75 @@
-//! Customer outcome delivery with exact rejected-submission custody.
+//! Customer outcome delivery and unsealed pool customer sinks.
 
 use behavior::{
-    Delivery, EndpointAddress, EstablishedDelivery, ExactDeliveryReason, InterpreterRequest,
-    LogicalDeliveryReason, NoReturnToEmitter, OwnedItem, Protocol,
+    Delivery, EndpointAddress, EstablishedDelivery, EstablishedRecipient, ExactDeliveryReason,
+    InterpreterRequest, InterpreterRequests, LogicalDeliveryReason, NoReturnToEmitter, OwnedItem,
+    Protocol, Recipient, SendEffects,
 };
 
 use crate::{ReplyDelivery, ReplyRoute};
+
+/// Unsealed destination capability for direct-worker pool customer outcomes.
+///
+/// A pool clones its customer capability once on job acceptance (delivering the
+/// immediate `Accepted` outcome while retaining the capability for the later
+/// terminal outcome). Runtimes whose workers already carry direct reply tokens
+/// may implement this trait for a lightweight local sink returning
+/// [`InterpreterRequests::empty`] on `Accepted` and `Completed`, eliminating
+/// intermediate outcome-settler actors.
+pub trait CustomerSink<Outcome>: Clone + Sized {
+    /// Concrete send effect produced by delivering one pool outcome.
+    type Sends: SendEffects;
+
+    /// Stage delivery of an accepted or terminal pool outcome.
+    fn deliver(self, outcome: Outcome) -> Self::Sends;
+
+    /// Stage delivery of a synchronously rejected submission outcome.
+    ///
+    /// Defaults to [`Self::deliver`]. [`ReplyRoute`] overrides this to retain
+    /// both the cloned target delivery and original route custody on rejection.
+    fn deliver_rejected(self, outcome: Outcome) -> Self::Sends {
+        self.deliver(outcome)
+    }
+}
+
+impl<P> CustomerSink<P::Msg> for EstablishedRecipient<P>
+where
+    P: Protocol,
+    P::Addr: EndpointAddress,
+{
+    type Sends = Vec<EstablishedDelivery<P>>;
+
+    fn deliver(self, outcome: P::Msg) -> Self::Sends {
+        vec![EstablishedDelivery::new(self, outcome)]
+    }
+}
+
+impl<P> CustomerSink<P::Msg> for Recipient<P>
+where
+    P: Protocol,
+{
+    type Sends = Vec<Delivery<P>>;
+
+    fn deliver(self, outcome: P::Msg) -> Self::Sends {
+        vec![Delivery::new(self, outcome)]
+    }
+}
+
+impl<P> CustomerSink<P::Msg> for ReplyRoute<P>
+where
+    P: Protocol,
+    P::Addr: EndpointAddress,
+{
+    type Sends = InterpreterRequests<CustomerDelivery<P>>;
+
+    fn deliver(self, outcome: P::Msg) -> Self::Sends {
+        InterpreterRequests::one(CustomerDelivery::outcome(self, outcome))
+    }
+
+    fn deliver_rejected(self, outcome: P::Msg) -> Self::Sends {
+        InterpreterRequests::one(CustomerDelivery::rejected(self, outcome))
+    }
+}
 
 /// One customer outcome and every capability required if delivery rejects.
 ///

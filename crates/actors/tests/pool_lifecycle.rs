@@ -25,9 +25,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
 use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedEvent, KeyedPool};
 use behavior_actors::pool::{
-    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, FailOnInterruption,
-    PoolFailureReaction, PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
-    SubmissionId,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, PoolFailureReaction,
+    PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy, SubmissionId,
 };
 use behavior_actors::worker::{
     InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease,
@@ -321,7 +320,7 @@ fn only<T>(mut values: Vec<T>) -> T {
 }
 
 macro_rules! read_turn {
-    ($actions:expr, $management_replies:ident) => {{
+    ($actions:expr $(, $management_replies:ident)?) => {{
         let actions = $actions;
         let sends = actions.sends;
         let creations: Vec<_> = actions.creates.into_iter().collect();
@@ -335,13 +334,14 @@ macro_rules! read_turn {
             .into_iter()
             .map(|request| request.id)
             .collect();
+        let management_replies = 0 $(+ sends.$management_replies.as_slice().len())?;
         Turn {
             lengths: LaneLengths {
                 creations: creations.len(),
                 observations: sends.worker_observations.len(),
                 initializations: initializations.len(),
                 outcomes: sends.customer_outcomes.as_slice().len(),
-                management_replies: sends.$management_replies.as_slice().len(),
+                management_replies,
                 assignments: assignments.len(),
                 preparations: preparations.len(),
                 schedules: schedules.len(),
@@ -394,8 +394,7 @@ trait RunningPool {
     fn apply(&mut self, input: Input) -> Turn;
 }
 
-type Fifo<Route> =
-    FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, FailOnInterruption, Route>;
+type Fifo<Route> = FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, Route>;
 
 type Keyed<Route> = KeyedPool<
     Role,
@@ -406,7 +405,6 @@ type Keyed<Route> = KeyedPool<
     Role,
     u8,
     u16,
-    FailOnInterruption,
     Route,
 >;
 
@@ -425,7 +423,7 @@ macro_rules! running_pools {
                     };
                     let actions =
                         apply_input!(self, FifoEvent, submit, FifoCommand::shutdown(), input);
-                    read_turn!(actions, cancel_replies)
+                    read_turn!(actions)
                 }
             }
 
@@ -509,15 +507,12 @@ fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker> {
     WorkerSubmission::new(SearchWorker)
 }
 
-fn fifo_config(
-    recovery: PoolRecovery<SearchSource>,
-) -> queue::Config<SearchSource, Infallible, FailOnInterruption> {
+fn fifo_config(recovery: PoolRecovery<SearchSource>) -> queue::Config<SearchSource, Infallible> {
     queue::Config {
         startup: one_startup(),
         recovery,
         backlog: BacklogCapacity::new(4),
         dwell: None,
-        interruption: FailOnInterruption,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         diagnostics: DiagnosticDisposition::terminate(),
     }
@@ -580,7 +575,6 @@ impl PoolFamily for KeyAffinity {
                 bindings: BindingCapacity::new(4)
                     .unwrap_or_else(|_| panic!("four bindings are valid")),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -610,7 +604,7 @@ macro_rules! open_pools {
                     let initialized = self
                         .initialize()
                         .unwrap_or_else(|error| panic!("initialization failed: {error}"));
-                    let turn = read_turn!(initialized.actions, cancel_replies);
+                    let turn = read_turn!(initialized.actions);
                     (initialized.behavior, turn)
                 }
             }

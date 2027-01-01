@@ -19,8 +19,8 @@ use behavior_actors::pool::router::{
     self, BindingCapacity, KeyRetentionPolicy, KeyedCommand, KeyedEvent, KeyedPool,
 };
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use behavior_actors::worker::{
     OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -117,17 +117,7 @@ impl Behavior for SearchWorker {
 }
 
 type Pool = Active<
-    KeyedPool<
-        SearchRole,
-        SearchWorker,
-        Never,
-        fn(&u64) -> SearchRole,
-        Infallible,
-        u64,
-        u64,
-        u64,
-        FailOnInterruption,
-    >,
+    KeyedPool<SearchRole, SearchWorker, Never, fn(&u64) -> SearchRole, Infallible, u64, u64, u64>,
 >;
 
 /// One pool whose only worker is ready, and the next key it has never seen.
@@ -153,7 +143,6 @@ impl Admissions {
                     .unwrap_or_else(|_| panic!("the binding capacity is positive"))
                     .with_retention(KeyRetentionPolicy::EvictIdleLru),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },

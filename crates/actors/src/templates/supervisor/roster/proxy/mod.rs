@@ -11,7 +11,7 @@ use behavior::{
 
 use crate::templates::roster::RoleName;
 use crate::templates::worker::WorkerPreparationExpectation;
-use crate::{ObserveChild, ProxyOperation, StableProxy};
+use crate::{ObserveChild, ProxyOperation, ReplyChannel, StableProxy};
 
 use super::member::RosterOwner;
 use super::protocol::{CapabilityResult, FixedSnapshot, UnavailablePhase};
@@ -121,7 +121,7 @@ where
         Self::New(members)
     }
 
-    pub(super) fn begin<PreparationStart, PreparationReturn>(
+    pub(super) fn begin<PreparationStart, PreparationReturn, Replies>(
         self,
         creations: &mut CreationSequence,
     ) -> Result<
@@ -132,9 +132,12 @@ where
         ),
         (
             Self,
-            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn, Replies>,
         ),
-    > {
+    >
+    where
+        Replies: ReplyChannel<BehaviorAddr<Worker>>,
+    {
         let count = match &self {
             Self::New(members) => members.len(),
             Self::Deferred(roles) => roles.len(),

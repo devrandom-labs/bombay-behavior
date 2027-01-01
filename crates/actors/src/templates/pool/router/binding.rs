@@ -3,12 +3,12 @@
 use core::hash::Hash;
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use foldhash::fast::RandomState;
 use hashlink::LruCache;
 
 use crate::templates::capacity::{PositiveCapacity, ZeroCapacity};
+use crate::templates::pool::PoolProvenance;
 use crate::templates::roster::RoleName;
 
 /// Policy applied when a submission for an unbound key arrives at a full binding table.
@@ -103,15 +103,18 @@ impl Default for BindingCapacity {
 /// ```compile_fail,E0599
 /// let _ = behavior_actors::pool::router::BindingGeneration::new(1);
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct BindingGeneration {
     ordinal: NonZeroU64,
-    token: Arc<()>,
+    provenance: PoolProvenance,
 }
 
 impl BindingGeneration {
-    fn issued(ordinal: NonZeroU64, token: Arc<()>) -> Self {
-        Self { ordinal, token }
+    const fn issued(ordinal: NonZeroU64, provenance: PoolProvenance) -> Self {
+        Self {
+            ordinal,
+            provenance,
+        }
     }
 
     /// Inspect the pool-local ordinal without gaining construction authority.
@@ -129,14 +132,6 @@ impl core::fmt::Debug for BindingGeneration {
             .finish()
     }
 }
-
-impl PartialEq for BindingGeneration {
-    fn eq(&self, other: &Self) -> bool {
-        self.ordinal == other.ordinal && Arc::ptr_eq(&self.token, &other.token)
-    }
-}
-
-impl Eq for BindingGeneration {}
 
 /// Exact binding state expected by one rebalance or unbind command.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -216,21 +211,21 @@ impl BindingRequestId {
 
 struct GenerationSequence {
     next: Option<NonZeroU64>,
-    token: Arc<()>,
+    provenance: PoolProvenance,
 }
 
 impl GenerationSequence {
     fn new() -> Self {
         Self {
             next: Some(NonZeroU64::MIN),
-            token: Arc::new(()),
+            provenance: PoolProvenance::issue(),
         }
     }
 
     fn issue(&mut self) -> Option<BindingGeneration> {
         let ordinal = self.next?;
         self.next = ordinal.checked_add(1);
-        Some(BindingGeneration::issued(ordinal, Arc::clone(&self.token)))
+        Some(BindingGeneration::issued(ordinal, self.provenance))
     }
 }
 
@@ -389,12 +384,12 @@ impl<'table, Key, Role> RetainedBinding<'table, Key, Role>
 where
     Key: Clone + Eq + Hash,
 {
-    pub(super) fn role(&self) -> &Role {
-        self.evidence.role()
+    pub(super) const fn slot(&self) -> usize {
+        self.evidence.role.slot()
     }
 
-    pub(super) fn into_key(self) -> Key {
-        self.key
+    pub(super) fn role(&self) -> &Role {
+        self.evidence.role()
     }
 
     pub(super) fn into_evidence(self) -> BindingEvidence<Role> {
@@ -613,7 +608,6 @@ where
 mod tests {
     use core::num::{NonZeroU64, NonZeroUsize};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use proptest::prelude::*;
 
@@ -623,6 +617,7 @@ mod tests {
         GenerationSequence, KeyRetentionPolicy, ReservedBinding,
     };
     use crate::templates::capacity::ZeroCapacity;
+    use crate::templates::pool::PoolProvenance;
     use crate::templates::roster::RoleName;
 
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -710,7 +705,7 @@ mod tests {
     fn first_generation() -> BindingGeneration {
         BindingGeneration {
             ordinal: NonZeroU64::MIN,
-            token: Arc::new(()),
+            provenance: PoolProvenance::issue(),
         }
     }
 
@@ -818,7 +813,7 @@ mod tests {
             .unwrap_or_else(|| panic!("the maximum unsigned value is non-zero"));
         let mut sequence = GenerationSequence {
             next: Some(maximum),
-            token: Arc::new(()),
+            provenance: PoolProvenance::issue(),
         };
         let final_generation = sequence
             .issue()

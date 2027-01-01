@@ -14,10 +14,8 @@ use crate::{ScheduleAfter, TimerElapsed, TimerGeneration, TimerId};
 /// Longest time an accepted job may wait in a pool's queue.
 ///
 /// A job that reaches this limit before a worker receives it returns to its
-/// customer as `DwellExceeded`. Running does not count as waiting: a job that is
-/// queued again because its worker stopped has the whole limit once more. Every
-/// waiting customer is released by a timer, so the limit holds while all workers
-/// are busy or stuck.
+/// customer as `DwellExceeded`. Every waiting customer is released by a timer,
+/// so the limit holds while all workers are busy or stuck.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueDwell(Duration);
 
@@ -108,13 +106,6 @@ impl DwellClock {
     pub(in crate::templates) fn deadline(&self, submitted_at: Instant) -> Option<Instant> {
         self.limit
             .and_then(|dwell| submitted_at.checked_add(dwell.limit()))
-    }
-
-    /// Deadline of a job that returns to the queue from a worker now.
-    ///
-    /// The dwell limits waiting, not execution, so the job waits afresh.
-    pub(in crate::templates) fn renewed_deadline(&self) -> Option<Instant> {
-        self.latest().and_then(|now| self.deadline(now))
     }
 
     /// Whether the pool has been shown an instant at or after `deadline`.

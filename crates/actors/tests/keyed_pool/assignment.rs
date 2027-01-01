@@ -13,7 +13,7 @@ use behavior_actors::pool::router::{
 };
 use behavior_actors::pool::{
     Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
-    RetryOnInterruption, SubmissionId,
+    SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerInitializationOutcome};
 use behavior_actors::{Activate, ChildStopped, EstablishedShutdownResolved, Exit, StopOnShutdown};
@@ -65,7 +65,6 @@ async fn rejected_assignments_wait_for_worker_shutdown_before_returning_to_custo
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -301,7 +300,6 @@ async fn exact_completion_selects_the_busy_nonzero_role() {
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },

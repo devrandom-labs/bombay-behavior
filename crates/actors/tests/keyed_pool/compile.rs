@@ -10,8 +10,7 @@ use behavior_actors::pool::router::{
     KeyedAdmissionRejection, KeyedCommand, KeyedOutcome,
 };
 use behavior_actors::pool::{
-    Admission, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
-    RetryOnInterruption, SubmissionId,
+    Admission, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit};
 use behavior_actors::{Activate, ReplyRoute};
@@ -118,7 +117,6 @@ fn keyed_construction_and_commands_need_only_domain_types() {
             backlog: BacklogCapacity::new(8),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -475,7 +473,6 @@ fn rejected_submission_keeps_both_customer_capabilities() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },

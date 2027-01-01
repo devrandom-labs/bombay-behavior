@@ -10,8 +10,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{FifoCommand, FifoOutcome};
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use behavior_actors::proxy::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyOutcome, ProxyPhase, StableProxy,
@@ -288,7 +288,6 @@ fn fifo_unavailable_uses_only_configured_failure_reaction() {
                 recovery: PoolRecovery::<Never>::temporary(reaction),
                 backlog: BacklogCapacity::new(4),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },

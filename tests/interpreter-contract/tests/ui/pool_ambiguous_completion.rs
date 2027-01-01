@@ -5,9 +5,7 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::Assignment;
 use behavior_actors::pool::Completion;
 use behavior_actors::pool::queue;
-use behavior_actors::pool::{
-    BacklogCapacity, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
-};
+use behavior_actors::pool::{BacklogCapacity, PoolFailureReaction, PoolRecovery};
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
 #[path = "../pool/address.rs"]
@@ -50,7 +48,6 @@ fn main() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },

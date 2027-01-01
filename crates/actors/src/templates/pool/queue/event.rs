@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, Births, ChildReport, CreationsSettled,
-    EndpointAddress, EventIngress, InjectEvent, Protocol, RecoverEvent, User, UserEvent,
+    EndpointAddress, EstablishedRecipient, EventIngress, InjectEvent, MessageProtocol, Protocol,
+    RecoverEvent, User, UserEvent,
 };
 
 use crate::{
@@ -12,20 +13,29 @@ use crate::{
     TimerElapsed,
 };
 
-use super::{AssignWorker, Completion, FifoCommand};
+use super::{AssignWorker, Completion, FifoCommand, FifoOutcome};
 use crate::worker::{PrepareWorkers, WorkerInitializationReport, WorkerPreparation, WorkerSource};
 
 /// Every typed input accepted by one FIFO pool.
 #[doc(hidden)]
-pub enum FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
-where
+pub enum FifoEvent<
+    Role,
+    W,
+    Job,
+    WorkerResult,
+    PreparationStart,
+    PreparationReturn,
+    Customer = EstablishedRecipient<
+        MessageProtocol<BehaviorAddr<W>, FifoOutcome<Role, Job, WorkerResult>>,
+    >,
+> where
     W: Behavior,
     W::Protocol: Protocol<Msg = super::Assignment<Job>>,
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    Command(User<BehaviorAddr<W>, FifoCommand<BehaviorAddr<W>, Role, Job, WorkerResult>>),
+    Command(User<BehaviorAddr<W>, FifoCommand<BehaviorAddr<W>, Role, Job, WorkerResult, Customer>>),
     WorkerCreationsSettled(CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>),
     WorkerInitialization(WorkerInitializationReport<W>),
     WorkerStopped(ChildStopped<BehaviorAddr<W>>),
@@ -39,8 +49,8 @@ where
     Shutdown(ShutdownRequested),
 }
 
-impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn> UserEvent
-    for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer> UserEvent
+    for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
 where
     W: Behavior,
     W::Protocol: Protocol<Msg = super::Assignment<Job>>,
@@ -49,7 +59,7 @@ where
     Job: Send,
 {
     type Addr = BehaviorAddr<W>;
-    type Message = FifoCommand<BehaviorAddr<W>, Role, Job, WorkerResult>;
+    type Message = FifoCommand<BehaviorAddr<W>, Role, Job, WorkerResult, Customer>;
 
     fn user(from: Self::Addr, message: Self::Message) -> Self {
         Self::Command(User::new(from, message))
@@ -63,8 +73,8 @@ where
     }
 }
 
-impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
-    FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
+    FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
 where
     W: Behavior,
     W::Protocol: Protocol<Msg = super::Assignment<Job>>,
@@ -98,9 +108,9 @@ where
 
 macro_rules! injected_fifo_input {
     ($input:ty, $variant:ident) => {
-        impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+        impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
             InjectEvent<$input, behavior::Here>
-            for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+            for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
         where
             W: Behavior,
             W::Protocol: Protocol<Msg = super::Assignment<Job>>,
@@ -113,9 +123,9 @@ macro_rules! injected_fifo_input {
             }
         }
 
-        impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+        impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
             RecoverEvent<$input, behavior::Here>
-            for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+            for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
         where
             W: Behavior,
             W::Protocol: Protocol<Msg = super::Assignment<Job>>,
@@ -135,9 +145,9 @@ macro_rules! injected_fifo_input {
 
 macro_rules! returned_fifo_input {
     ($request:ty, $input:ty, $variant:ident) => {
-        impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+        impl<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
             EventIngress<$request, $input>
-            for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn>
+            for FifoEvent<Role, W, Job, WorkerResult, PreparationStart, PreparationReturn, Customer>
         where
             W: Behavior,
             W::Protocol: Protocol<Msg = super::Assignment<Job>>,
@@ -187,7 +197,7 @@ returned_fifo_input!(
     RestartScheduleSettled
 );
 
-impl<Role, W, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult, Customer>
     EventIngress<PrepareWorkers<Source, Role, W>, ActionItemResult<PrepareWorkers<Source, Role, W>>>
     for FifoEvent<
         Role,
@@ -196,6 +206,7 @@ impl<Role, W, Source, Job, WorkerResult>
         WorkerResult,
         ActionItemResult<PrepareWorkers<Source, Role, W>>,
         WorkerPreparation<Source, Role, W>,
+        Customer,
     >
 where
     Role: Send + Sync,
@@ -211,7 +222,7 @@ where
     }
 }
 
-impl<Role, W, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult, Customer>
     InjectEvent<WorkerPreparation<Source, Role, W>, behavior::Here>
     for FifoEvent<
         Role,
@@ -220,6 +231,7 @@ impl<Role, W, Source, Job, WorkerResult>
         WorkerResult,
         ActionItemResult<PrepareWorkers<Source, Role, W>>,
         WorkerPreparation<Source, Role, W>,
+        Customer,
     >
 where
     Role: Send + Sync,
@@ -235,7 +247,7 @@ where
     }
 }
 
-impl<Role, W, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult, Customer>
     RecoverEvent<WorkerPreparation<Source, Role, W>, behavior::Here>
     for FifoEvent<
         Role,
@@ -244,6 +256,7 @@ impl<Role, W, Source, Job, WorkerResult>
         WorkerResult,
         ActionItemResult<PrepareWorkers<Source, Role, W>>,
         WorkerPreparation<Source, Role, W>,
+        Customer,
     >
 where
     Role: Send + Sync,

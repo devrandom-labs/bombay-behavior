@@ -36,6 +36,18 @@ impl ScheduleKey {
         }
     }
 
+    pub(super) const fn result_id(input: &ActionItemResult<ScheduleAfter>) -> TimerId {
+        match input {
+            SettledItem::Attempted(ItemSettlement::Accepted(scheduled)) => scheduled.id,
+            SettledItem::Attempted(ItemSettlement::Rejected { item, .. })
+            | SettledItem::Attempted(ItemSettlement::Corrupt { item, .. })
+            | SettledItem::Unattempted(item) => item.id,
+            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
+                match *prerequisite {}
+            }
+        }
+    }
+
     pub(super) fn accepts_result(&self, input: &ActionItemResult<ScheduleAfter>) -> bool {
         match input {
             SettledItem::Attempted(ItemSettlement::Accepted(scheduled)) => {

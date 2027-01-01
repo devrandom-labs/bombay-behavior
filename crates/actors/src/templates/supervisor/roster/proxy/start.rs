@@ -11,7 +11,7 @@ use behavior::{
 use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
 use crate::templates::roster::RoleName;
 use crate::worker::PreparedWorker;
-use crate::{ChildStopped, ProxyInputResult, ProxyOperation, StableProxy};
+use crate::{ChildStopped, ProxyInputResult, ProxyOperation, ReplyChannel, StableProxy};
 
 use super::super::member::{LiveProxy, RosterOwner};
 use super::super::protocol::{MemberStatus, UnavailablePhase};
@@ -176,16 +176,19 @@ where
         }
     }
 
-    pub(in super::super) fn accept_births<PreparationStart, PreparationReturn>(
+    pub(in super::super) fn accept_births<PreparationStart, PreparationReturn, Replies>(
         self,
         proxies: CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> Result<
         Self,
         (
             Self,
-            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn, Replies>,
         ),
-    > {
+    >
+    where
+        Replies: ReplyChannel<BehaviorAddr<Worker>>,
+    {
         let (members, phase): (_, fn(Vec<RosterOwner<Role, Worker>>) -> Self) = match self {
             Self::Operating(members) => (members, Self::Operating),
             Self::CreatingInitialProxies(members) => (members, Self::CreatingInitialProxies),
@@ -247,16 +250,19 @@ where
         Ok(phase(members))
     }
 
-    pub(in super::super) fn authorize<PreparationStart, PreparationReturn>(
+    pub(in super::super) fn authorize<PreparationStart, PreparationReturn, Replies>(
         self,
         maximum: usize,
     ) -> Result<
         (Self, Vec<ProxyOperation<behavior::Here, Worker>>),
         (
             Self,
-            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn, Replies>,
         ),
-    > {
+    >
+    where
+        Replies: ReplyChannel<BehaviorAddr<Worker>>,
+    {
         match self {
             Self::Operating(mut members) => {
                 members.sort_by_key(RosterOwner::first_roster_position);
@@ -305,16 +311,19 @@ where
         }
     }
 
-    pub(in super::super) fn accept_operation<PreparationStart, PreparationReturn>(
+    pub(in super::super) fn accept_operation<PreparationStart, PreparationReturn, Replies>(
         self,
         settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<
         (Self, Option<RoleName<Role>>),
         (
             Self,
-            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn>,
+            FixedSupervisorError<Role, Worker, PreparationStart, PreparationReturn, Replies>,
         ),
-    > {
+    >
+    where
+        Replies: ReplyChannel<BehaviorAddr<Worker>>,
+    {
         match self {
             Self::Operating(mut members) => {
                 let mut settlement = settlement;

@@ -5,8 +5,8 @@ use crate::lifecycle::ActorDrainPolicy;
 use crate::pool::queue;
 use crate::pool::queue::{FifoCommand, FifoOutcome};
 use crate::pool::{
-    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use crate::worker::{
     OrderedRoles, StartupLimit, WorkerCreationRejection, WorkerInitializationOutcome,
@@ -130,7 +130,6 @@ fn fifo_unavailable_diagnostic_preserves_exact_receipt_and_prior_stop() {
                 recovery: PoolRecovery::<Never>::temporary(reaction),
                 backlog: BacklogCapacity::new(4),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },

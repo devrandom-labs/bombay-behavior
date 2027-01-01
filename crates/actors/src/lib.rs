@@ -68,17 +68,23 @@ mod termination;
 pub mod time;
 
 pub use activation::{Activate, Active, Initialized};
-pub use composition::{DeliveryRoute, ReplyDelivery, ReplyRoute};
-pub(crate) use diagnostic::{DiagnosticAction, DiagnosticDisposition, DiagnosticRoute};
+pub use composition::{
+    DeliveryRoute, EstablishedReplies, LifecycleRoute, LogicalReplies, ReplyChannel, ReplyDelivery,
+    ReplyRoute, ReplySink,
+};
+pub use diagnostic::{
+    DiagnosticAccepted, DiagnosticAction, DiagnosticDisposition, DiagnosticRoute,
+};
 pub use discovery::{
     OfferedPublication, PruneReason, PubSub, PubSubEvent, PubSubLifecycle, PubSubLimit,
-    PubSubLimits, PubSubMessage, PubSubOutcome, PubSubSends, Publication, PublicationId, ReplySink,
+    PubSubLimits, PubSubMessage, PubSubOutcome, PubSubSends, Publication, PublicationId,
     SlowSubscriber,
 };
 pub use lifecycle::{
     ActorDrainPolicy, EstablishedTerminationMonitor, EstablishedTerminationReaction,
     EstablishedTerminationTarget, TerminationMonitorError, TerminationObservation,
 };
+pub use pool::CustomerSink;
 pub use protocol::timer;
 pub use protocol::{
     CancelObservation, ChildShutdownRejected, ChildShutdownRejection, ChildStopped,

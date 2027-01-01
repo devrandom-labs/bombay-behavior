@@ -1,21 +1,14 @@
 //! Lifecycle messages published by one fixed supervisor.
 
-use core::convert::Infallible;
 use core::num::NonZeroU64;
 
-use behavior::{
-    Behavior, BehaviorAddr, Delivery, EndpointAddress, EstablishedActor, EstablishedDelivery,
-    EstablishedRecipient, NoSends, Protocol, Recipient, SendEffects,
-};
+use behavior::{Behavior, BehaviorAddr, EndpointAddress, EstablishedActor, Protocol, SendEffects};
 
+use crate::composition::LifecycleRoute;
 use crate::templates::roster::RoleName;
-use crate::{ChildStopped, DeliveryRoute, ProxyPhase, StableProxy};
+use crate::{ChildStopped, ProxyPhase, StableProxy};
 
 use super::WorkerUnavailable;
-
-mod sealed {
-    pub trait FixedLifecycleRoute<Role, Worker> {}
-}
 
 enum FixedLifecycleChange<Worker>
 where
@@ -224,83 +217,33 @@ where
     }
 }
 
-/// Static lifecycle delivery product selected by the configured capability.
-#[doc(hidden)]
-pub trait FixedLifecycleRoute<Role, Worker>:
-    sealed::FixedLifecycleRoute<Role, Worker> + Sized
+/// Unsealed static lifecycle delivery product selected by a configured capability.
+///
+/// Blanket-implemented for every [`LifecycleRoute`] accepting
+/// [`FixedLifecycle<Role, Worker>`].
+pub trait FixedLifecycleRoute<Role, Worker>: Sized
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
+    /// Concrete send effect produced when one lifecycle message is published.
     type Sends: SendEffects;
 
+    /// Stage delivery of one fixed-supervisor lifecycle message.
     fn deliver(self, lifecycle: FixedLifecycle<Role, Worker>) -> Self::Sends;
 }
 
-impl<Role, Worker> sealed::FixedLifecycleRoute<Role, Worker> for Infallible
+impl<Role, Worker, Route> FixedLifecycleRoute<Role, Worker> for Route
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    Route: LifecycleRoute<FixedLifecycle<Role, Worker>, BehaviorAddr<Worker>>,
 {
-}
-
-impl<Role, Worker> FixedLifecycleRoute<Role, Worker> for Infallible
-where
-    Worker: Behavior,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
-{
-    type Sends = NoSends;
-
-    fn deliver(self, _: FixedLifecycle<Role, Worker>) -> Self::Sends {
-        match self {}
-    }
-}
-
-impl<Role, Worker, P> sealed::FixedLifecycleRoute<Role, Worker> for Recipient<P>
-where
-    Worker: Behavior,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
-{
-}
-
-impl<Role, Worker, P> FixedLifecycleRoute<Role, Worker> for Recipient<P>
-where
-    Worker: Behavior,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
-{
-    type Sends = Vec<Delivery<P>>;
+    type Sends = Route::Sends;
 
     fn deliver(self, lifecycle: FixedLifecycle<Role, Worker>) -> Self::Sends {
-        DeliveryRoute::deliver(self, lifecycle)
-    }
-}
-
-impl<Role, Worker, P> sealed::FixedLifecycleRoute<Role, Worker> for EstablishedRecipient<P>
-where
-    Worker: Behavior,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
-{
-}
-
-impl<Role, Worker, P> FixedLifecycleRoute<Role, Worker> for EstablishedRecipient<P>
-where
-    Worker: Behavior,
-    BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
-    P: Protocol<Addr = BehaviorAddr<Worker>, Msg = FixedLifecycle<Role, Worker>>,
-{
-    type Sends = Vec<EstablishedDelivery<P>>;
-
-    fn deliver(self, lifecycle: FixedLifecycle<Role, Worker>) -> Self::Sends {
-        DeliveryRoute::deliver(self, lifecycle)
+        self.publish(lifecycle)
     }
 }

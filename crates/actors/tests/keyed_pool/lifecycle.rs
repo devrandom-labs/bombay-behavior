@@ -20,8 +20,8 @@ use behavior_actors::pool::router::{
     KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, FailOnInterruption,
-    PoolFailureReaction, PoolRecovery, RetryOnInterruption, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use behavior_actors::worker::WorkerSource;
 use behavior_actors::worker::{
@@ -88,7 +88,6 @@ fn construction_rejection_returns_the_worker_roster() {
             backlog: BacklogCapacity::new(4),
             bindings: BindingCapacity::new(4).unwrap_or_else(|_| panic!("four bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -221,7 +220,6 @@ async fn concurrent_worker_failures_claim_one_recovery_source() {
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -356,7 +354,6 @@ async fn nonzero_role_delayed_recovery_requires_the_exact_schedule_and_timer() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -506,7 +503,6 @@ async fn shutdown_cancels_a_replacement_waiting_for_its_restart_timer() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -625,7 +621,6 @@ async fn preparation_failures_and_restart_denial_obey_the_unavailable_role_polic
                     bindings: BindingCapacity::new(1)
                         .unwrap_or_else(|_| panic!("one binding is valid")),
                     dwell: None,
-                    interruption: RetryOnInterruption,
                     shutdown: ActorDrainPolicy::WaitForActorGraph,
                     diagnostics: DiagnosticDisposition::terminate(),
                 },
@@ -814,7 +809,6 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -884,7 +878,6 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -980,7 +973,6 @@ async fn rejected_restart_schedule_retires_the_role_and_returns_its_queue() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1121,7 +1113,6 @@ async fn shutdown_retains_an_inflight_restart_schedule_until_it_returns() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1226,7 +1217,6 @@ async fn ready_worker_drains_only_its_role_queue() {
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1308,7 +1298,6 @@ async fn ready_worker_drains_only_its_role_queue() {
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1558,20 +1547,13 @@ async fn ready_worker_drains_only_its_role_queue() {
         .unwrap_or_else(|| panic!("retiring the role returns its assigned job"));
     match returned {
         CustomerDelivery::Logical { delivery } => match delivery.message {
-            KeyedOutcome::ReturnedAssigned {
-                binding,
-                payload,
-                reason,
-                ..
+            KeyedOutcome::AssignedFailed {
+                binding, reason, ..
             } => {
                 assert_eq!(binding.role(), &SearchRole::Primary);
-                assert_eq!(payload, SearchJob(11));
-                assert_eq!(
-                    reason,
-                    KeyedAssignedReturnReason::RolePermanentlyUnavailable
-                );
+                assert_eq!(reason, KeyedAssignedReturnReason::WorkerStopped);
             }
-            _ => panic!("retiring the role returns the interrupted assignment"),
+            _ => panic!("retiring the role fails the interrupted assignment"),
         },
         CustomerDelivery::Established { .. }
         | CustomerDelivery::RejectedLogical { .. }
@@ -1589,20 +1571,16 @@ async fn ready_worker_drains_only_its_role_queue() {
         .customer_outcomes
         .into_requests()
         .pop()
-        .unwrap_or_else(|| panic!("shutdown returns the replica assignment"));
+        .unwrap_or_else(|| panic!("shutdown fails the active replica assignment"));
     match returned {
         CustomerDelivery::Logical { delivery } => match delivery.message {
-            KeyedOutcome::ReturnedAssigned {
-                binding,
-                payload,
-                reason,
-                ..
+            KeyedOutcome::AssignedFailed {
+                binding, reason, ..
             } => {
                 assert_eq!(binding.role(), &SearchRole::Replica);
-                assert_eq!(payload, SearchJob(20));
                 assert_eq!(reason, KeyedAssignedReturnReason::PoolShutdown);
             }
-            _ => panic!("shutdown returns the replica assignment"),
+            _ => panic!("shutdown fails the active replica assignment"),
         },
         CustomerDelivery::Established { .. }
         | CustomerDelivery::RejectedLogical { .. }
@@ -1650,7 +1628,6 @@ async fn shutdown_retains_a_worker_waiting_for_activation_capacity() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1750,7 +1727,6 @@ async fn shutdown_cancels_a_worker_waiting_for_the_recovery_source() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(2).unwrap_or_else(|_| panic!("two bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1842,7 +1818,6 @@ async fn shutdown_keeps_pending_workers_until_the_runtime_returns_them() {
             bindings: BindingCapacity::new(8)
                 .unwrap_or_else(|_| panic!("eight bindings are valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1930,7 +1905,6 @@ async fn initialization_stop_completes_the_worker_shutdown_join() {
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1995,7 +1969,6 @@ async fn initialization_ready_during_shutdown_is_diagnosed_while_drain_continues
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -2079,7 +2052,6 @@ async fn shutdown_retains_every_failed_worker_preparation_return() {
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
                 dwell: None,
-                interruption: RetryOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -2199,7 +2171,6 @@ async fn shutdown_retains_every_failed_restart_schedule_return() {
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
                 dwell: None,
-                interruption: RetryOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -2320,7 +2291,6 @@ async fn shutdown_settlement_and_worker_exit_are_order_independent() {
                     bindings: BindingCapacity::new(1)
                         .unwrap_or_else(|_| panic!("one binding is valid")),
                     dwell: None,
-                    interruption: RetryOnInterruption,
                     shutdown: ActorDrainPolicy::WaitForActorGraph,
                     diagnostics: DiagnosticDisposition::terminate(),
                 },
@@ -2461,7 +2431,6 @@ fn forced_retirement_keeps_a_pending_worker_until_the_pool_is_dropped() {
             backlog: BacklogCapacity::new(0),
             bindings: BindingCapacity::new(1).unwrap_or_else(|_| panic!("one binding is valid")),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::RetireActorGraphAfter {
                 deadline: Duration::from_secs(2),
             },

@@ -57,10 +57,9 @@ without importing a private pool phase.
 
 ## Responsibility
 
-`FifoPool` owns direct worker incarnations, one bounded global backlog,
-immutable admission order, single-job queued cancellation of unexecuted backlog
-work, direct assignment authority, completion correlation,
-worker interruption, at-least-once retry or exact failure return, direct-worker
+`FifoPool` owns direct worker births, one bounded global backlog,
+immutable admission order, direct assignment authority, completion correlation,
+worker interruption, authoritative fail-on-interruption return, direct-worker
 restart policy, exactly one terminal customer outcome per accepted job, and
 complete shutdown extraction and drain.
 
@@ -84,9 +83,8 @@ four-way order-independent join owned by the aggregate; a generic settlement
 lane cannot replace it.
 
 A queued obligation stores only its immutable admission order and an optional
-assigned role. The role remains necessary for a later assigned-job return. The
-event that caused retry does not remain in queue state because worker exit and
-rejected delivery have identical future behavior. Forced-retirement and emitted
+assigned role. The role remains necessary when an unaccepted assignment delivery
+returns the job to the queue. Forced-retirement and emitted
 diagnostic payloads are different: they remain complete affine custody until
 Bombay or the selected diagnostic route accepts them.
 
@@ -97,11 +95,13 @@ the pool later receives only `EstablishedShutdownResolved<P>` and the exact
 `ChildStopped` input. Direct-worker state must not duplicate the emitted request
 or import StableProxy's private worker state.
 
-An assignment moves the job to the worker. `FailOnInterruption` keeps nothing,
-so it accepts a job that cannot be cloned and reports an interrupted one as
-`AssignedFailed` without a payload. `RetryOnInterruption` keeps a copy and runs
-the job again. A delivery that no worker accepted returns the original job under
-both policies.
+An assignment moves the job to the worker and retains no hidden copy, so
+`FifoPool` accepts jobs that cannot be cloned and reports an interrupted
+assignment as `AssignedFailed` without silently re-executing a partially applied
+turn. A delivery that no worker accepted returns the original job. Customers may
+use any unsealed `CustomerSink` (defaulting to `EstablishedRecipient`), and
+lifecycle and diagnostic dispositions accept unsealed `LifecycleRoute` and
+`DiagnosticRoute` sinks.
 
 `Config::dwell` optionally limits how long an accepted job may wait; a job that
 reaches the limit returns as `DwellExceeded`, also while every worker is busy.
@@ -244,7 +244,7 @@ environment residual rather than being duplicated inside the pool.
 Canonical construction, submission, outcomes, and the required
 `assignment.complete(result)` worker expression are owned by
 [`atomic-actor-devx.md`](engineering/atomic-actor-devx.md). The implementation must prove
-capacity zero/full boundaries, FIFO fill, multiple interrupted reinsertion,
+capacity zero/full boundaries, FIFO fill, rejected-delivery reinsertion,
 every assignment join order, authority reunion, duplicate/stale/foreign
 completion, recovery, complete shutdown, and exactly one terminal outcome.
 

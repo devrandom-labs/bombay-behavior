@@ -13,8 +13,8 @@ use behavior_actors::pool::router::{
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, FailOnInterruption,
-    PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerInitializationOutcome};
 use behavior_actors::{Activate as _, Active, StopOnShutdown};
@@ -37,7 +37,6 @@ type Pool = Active<
         Account,
         SearchJob,
         SearchResult,
-        FailOnInterruption,
     >,
 >;
 
@@ -76,7 +75,6 @@ async fn evicting_pool(bindings: usize) -> (Pool, CreationId) {
             backlog: BacklogCapacity::new(4),
             bindings,
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },

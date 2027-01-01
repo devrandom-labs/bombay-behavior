@@ -87,12 +87,9 @@ where
         EstablishedActor<StableProxy<Worker>>,
         ProxyInputResult<behavior::Here, Worker>,
     )>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a prepared replacement paired before retirement remains owned until supervisor retirement"
-        )
+    #[expect(
+        dead_code,
+        reason = "a prepared replacement paired before retirement remains owned until supervisor retirement"
     )]
     prepared: Option<crate::WorkerSubmission<Worker>>,
 }

@@ -11,8 +11,7 @@ use behavior_actors::pool::router::{
     BindingCapacity, KeyedAssignedReturnReason, KeyedCommand, KeyedEvent, KeyedOutcome,
 };
 use behavior_actors::pool::{
-    Admission, BacklogCapacity, CustomerDelivery, FailOnInterruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerInitializationOutcome};
 use behavior_actors::{Activate, ChildStopped, Exit, StopOnShutdown};
@@ -103,9 +102,7 @@ fn keyed_customer_notice(
             let reason = match reason {
                 KeyedAssignedReturnReason::WorkerStopped => DeskFailure::WorkerExited,
                 KeyedAssignedReturnReason::PoolShutdown => DeskFailure::PoolClosed,
-                KeyedAssignedReturnReason::RolePermanentlyUnavailable
-                | KeyedAssignedReturnReason::RetryPreparationRejected
-                | KeyedAssignedReturnReason::ContradictoryAssignmentSettlement => {
+                KeyedAssignedReturnReason::ContradictoryAssignmentSettlement => {
                     panic!("the selected scenario cannot produce this return")
                 }
             };
@@ -144,7 +141,6 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
                 bindings: BindingCapacity::new(1)
                     .unwrap_or_else(|_| panic!("one binding is valid")),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },

@@ -1,21 +1,55 @@
 //! Complete construction choices and refusal for a keyed worker router.
 
+use core::convert::Infallible;
 use core::marker::PhantomData;
 
-use behavior::{Behavior, BehaviorAddr, CreationSequence, EndpointAddress, Protocol};
-
-use super::{
-    AcceptedJobSequence, AssignmentSequence, BindingCapacity, KeyedPool, KeyedPoolState,
-    SelectRole, ShutdownSequence,
+use behavior::{
+    Address, Behavior, BehaviorAddr, EndpointAddress, MessageProtocol, Protocol, ReplyRoute,
 };
+
+use super::{BindingCapacity, KeyedOutcome, KeyedPool, KeyedPoolState, SelectRole};
+use crate::EstablishedReplies;
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
-use crate::pool::{Assignment, BacklogCapacity, InterruptionPolicy, PoolRecovery, QueueDwell};
-use crate::templates::pool::DwellClock;
+use crate::pool::{Assignment, BacklogCapacity, PoolRecovery, QueueDwell};
+use crate::templates::pool::worker::PoolCore;
 use crate::templates::worker::{
     InitialWorkerPreparation, InitialWorkerRejection, prepare_initial_workers,
 };
 use crate::worker::{OrderedRoles, StartupLimit};
+
+/// Default customer selector resolving to [`ReplyRoute`].
+#[doc(hidden)]
+pub struct DefaultKeyedCustomer;
+
+/// Explicit customer selector resolving to `Customer`.
+#[doc(hidden)]
+pub struct CustomKeyedCustomer<Customer>(PhantomData<fn() -> Customer>);
+
+/// Type-level selector mapping a keyed builder's customer choice to a concrete sink.
+#[doc(hidden)]
+pub trait SelectKeyedCustomer<A, Key, Role, Job, WorkerResult>
+where
+    A: Address + EndpointAddress,
+{
+    type Customer;
+}
+
+impl<A, Key, Role, Job, WorkerResult> SelectKeyedCustomer<A, Key, Role, Job, WorkerResult>
+    for DefaultKeyedCustomer
+where
+    A: Address + EndpointAddress,
+{
+    type Customer = ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>;
+}
+
+impl<A, Key, Role, Job, WorkerResult, Customer> SelectKeyedCustomer<A, Key, Role, Job, WorkerResult>
+    for CustomKeyedCustomer<Customer>
+where
+    A: Address + EndpointAddress,
+{
+    type Customer = Customer;
+}
 
 /// Named choices for one direct-worker pool with per-role queues and key affinity.
 ///
@@ -23,7 +57,7 @@ use crate::worker::{OrderedRoles, StartupLimit};
 /// Preparation either succeeds for every worker or returns this complete product
 /// with the original selector, prepared prefix, refused role and untouched suffix.
 /// Backlog and binding capacities retain their distinct validated meanings.
-pub struct Config<Source, Diagnostics, Policy> {
+pub struct Config<Source, Diagnostics> {
     /// Bound concurrent worker startup.
     pub startup: StartupLimit,
     /// Select eligibility, worker source and recovery failure policy.
@@ -34,8 +68,6 @@ pub struct Config<Source, Diagnostics, Policy> {
     pub dwell: Option<QueueDwell>,
     /// Bound the number of retained key-to-role bindings.
     pub bindings: BindingCapacity,
-    /// Select whether interrupted jobs fail or run again.
-    pub interruption: Policy,
     /// Select how the worker graph drains during shutdown.
     pub shutdown: ActorDrainPolicy,
     /// Deliver complete diagnostics through a typed route or terminate.
@@ -51,22 +83,239 @@ pub struct KeyedConstructionRejected<
     Rejection,
     Source,
     Diagnostics,
-    Policy,
+    Lifecycle = Infallible,
 > {
     /// Complete initial-worker rejection.
     pub workers: InitialWorkerRejection<Factory, Role, W, Rejection>,
     /// Complete key selector.
     pub selector: Selector,
     /// Complete named choices, unchanged from construction.
-    pub config: Config<Source, Diagnostics, Policy>,
+    pub config: Config<Source, Diagnostics>,
+    /// Lifecycle route given to [`KeyedBuilder::publish_lifecycle`], if any.
+    pub lifecycle: Option<Lifecycle>,
 }
 
-impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
-    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>
+/// Own the complete keyed-pool inputs until ordered worker preparation is requested.
+pub struct KeyedBuilder<
+    Factory,
+    Selector,
+    Role,
+    Source,
+    Diagnostics,
+    Lifecycle = Infallible,
+    CustomerChoice = DefaultKeyedCustomer,
+    Replies = EstablishedReplies,
+> {
+    factory: Factory,
+    roles: OrderedRoles<Role>,
+    selector: Selector,
+    config: Config<Source, Diagnostics>,
+    lifecycle: Option<Lifecycle>,
+    channels: PhantomData<fn() -> (CustomerChoice, Replies)>,
+}
+
+/// Begin keyed-pool construction with configurable lifecycle, customer, and reply channels.
+#[must_use]
+pub fn builder<Factory, Selector, Role, Source, Diagnostics, Preparation>(
+    factory: Factory,
+    roles: OrderedRoles<Role>,
+    selector: Selector,
+    config: Config<Source, Diagnostics>,
+) -> KeyedBuilder<Factory, Selector, Role, Source, Diagnostics>
+where
+    Factory: FnMut(&Role) -> Preparation,
+{
+    KeyedBuilder {
+        factory,
+        roles,
+        selector,
+        config,
+        lifecycle: None,
+        channels: PhantomData,
+    }
+}
+
+impl<Factory, Selector, Role, Source, Diagnostics, CustomerChoice, Replies>
+    KeyedBuilder<Factory, Selector, Role, Source, Diagnostics, Infallible, CustomerChoice, Replies>
+{
+    /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
+    /// one typed route.
+    #[must_use]
+    pub fn publish_lifecycle<Route>(
+        self,
+        route: Route,
+    ) -> KeyedBuilder<Factory, Selector, Role, Source, Diagnostics, Route, CustomerChoice, Replies>
+    {
+        KeyedBuilder {
+            factory: self.factory,
+            roles: self.roles,
+            selector: self.selector,
+            config: self.config,
+            lifecycle: Some(route),
+            channels: PhantomData,
+        }
+    }
+}
+
+impl<Factory, Selector, Role, Source, Diagnostics, Lifecycle, CustomerChoice, Replies>
+    KeyedBuilder<Factory, Selector, Role, Source, Diagnostics, Lifecycle, CustomerChoice, Replies>
+{
+    /// Select an unsealed [`CustomerSink`](crate::CustomerSink) for accepted,
+    /// rejected, and terminal keyed outcomes.
+    #[must_use]
+    pub fn with_customer<NextCustomer>(
+        self,
+    ) -> KeyedBuilder<
+        Factory,
+        Selector,
+        Role,
+        Source,
+        Diagnostics,
+        Lifecycle,
+        CustomKeyedCustomer<NextCustomer>,
+        Replies,
+    > {
+        KeyedBuilder {
+            factory: self.factory,
+            roles: self.roles,
+            selector: self.selector,
+            config: self.config,
+            lifecycle: self.lifecycle,
+            channels: PhantomData,
+        }
+    }
+
+    /// Select the [`ReplyChannel`](crate::ReplyChannel) used for binding management replies.
+    #[must_use]
+    pub fn with_replies<NextReplies>(
+        self,
+    ) -> KeyedBuilder<
+        Factory,
+        Selector,
+        Role,
+        Source,
+        Diagnostics,
+        Lifecycle,
+        CustomerChoice,
+        NextReplies,
+    > {
+        KeyedBuilder {
+            factory: self.factory,
+            roles: self.roles,
+            selector: self.selector,
+            config: self.config,
+            lifecycle: self.lifecycle,
+            channels: PhantomData,
+        }
+    }
+
+    /// Prepare every declared worker in order or return complete custody.
+    pub fn build<W, Preparation, Key, Job, WorkerResult, Path>(
+        self,
+    ) -> Result<
+        KeyedPool<
+            Role,
+            W,
+            Source,
+            Selector,
+            Diagnostics,
+            Key,
+            Job,
+            WorkerResult,
+            Lifecycle,
+            <CustomerChoice as SelectKeyedCustomer<
+                BehaviorAddr<W>,
+                Key,
+                Role,
+                Job,
+                WorkerResult,
+            >>::Customer,
+            Replies,
+        >,
+        KeyedConstructionRejected<
+            Factory,
+            Selector,
+            Role,
+            W,
+            Preparation::Rejection,
+            Source,
+            Diagnostics,
+            Lifecycle,
+        >,
+    >
+    where
+        Factory: FnMut(&Role) -> Preparation,
+        Preparation: InitialWorkerPreparation<Worker = W>,
+        Selector: SelectRole<Key, Role>,
+        Role: Eq,
+        W: Behavior,
+        W::Protocol: Protocol<Msg = Assignment<Job>>,
+        W::Sends: behavior::SendInput<
+                behavior::ReportToParent<crate::pool::Completion<WorkerResult>>,
+                Path,
+            >,
+        WorkerResult: Send,
+        BehaviorAddr<W>: EndpointAddress,
+        CustomerChoice: SelectKeyedCustomer<BehaviorAddr<W>, Key, Role, Job, WorkerResult>,
+    {
+        let Self {
+            factory,
+            roles,
+            selector,
+            config,
+            lifecycle,
+            channels: _,
+        } = self;
+        let prepared = match prepare_initial_workers(factory, roles) {
+            Ok(prepared) => prepared,
+            Err(workers) => {
+                return Err(KeyedConstructionRejected {
+                    workers,
+                    selector,
+                    config,
+                    lifecycle,
+                });
+            }
+        };
+        let Config {
+            startup,
+            recovery,
+            backlog,
+            dwell,
+            bindings: binding_capacity,
+            shutdown: actor_drain,
+            diagnostics,
+        } = config;
+        Ok(KeyedPool {
+            state: KeyedPoolState::Constructed(prepared),
+            selector,
+            core: PoolCore::new(startup, recovery, dwell, actor_drain),
+            backlog,
+            binding_capacity,
+            diagnostics,
+            lifecycle,
+            channels: PhantomData,
+        })
+    }
+}
+
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Customer, Replies>
+    KeyedPool<
+        Role,
+        W,
+        Source,
+        Selector,
+        Diagnostics,
+        Key,
+        Job,
+        WorkerResult,
+        Infallible,
+        Customer,
+        Replies,
+    >
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
-    Policy: InterruptionPolicy<Job>,
 {
     /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
     /// one typed route.
@@ -77,26 +326,76 @@ where
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy, Route>
-    {
+    ) -> KeyedPool<
+        Role,
+        W,
+        Source,
+        Selector,
+        Diagnostics,
+        Key,
+        Job,
+        WorkerResult,
+        Route,
+        Customer,
+        Replies,
+    > {
         KeyedPool {
             state: self.state,
             selector: self.selector,
-            startup: self.startup,
-            recovery: self.recovery,
-            restarts: self.restarts,
+            core: self.core,
             backlog: self.backlog,
             binding_capacity: self.binding_capacity,
-            interruption: PhantomData,
-            clock: self.clock,
-            actor_drain: self.actor_drain,
             diagnostics: self.diagnostics,
             lifecycle: Some(route),
-            creations: self.creations,
-            jobs: self.jobs,
-            assignments: self.assignments,
-            shutdowns: self.shutdowns,
-            next_restart_timer: self.next_restart_timer,
+            channels: PhantomData,
+        }
+    }
+}
+
+impl<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Lifecycle, Customer, Replies>
+    KeyedPool<
+        Role,
+        W,
+        Source,
+        Selector,
+        Diagnostics,
+        Key,
+        Job,
+        WorkerResult,
+        Lifecycle,
+        Customer,
+        Replies,
+    >
+where
+    W: Behavior,
+    BehaviorAddr<W>: EndpointAddress,
+{
+    /// Select the [`ReplyChannel`](crate::ReplyChannel) used for binding management replies.
+    #[must_use]
+    pub fn with_replies<NextReplies>(
+        self,
+    ) -> KeyedPool<
+        Role,
+        W,
+        Source,
+        Selector,
+        Diagnostics,
+        Key,
+        Job,
+        WorkerResult,
+        Lifecycle,
+        Customer,
+        NextReplies,
+    > {
+        KeyedPool {
+            state: self.state,
+            selector: self.selector,
+            core: self.core,
+            backlog: self.backlog,
+            binding_capacity: self.binding_capacity,
+            diagnostics: self.diagnostics,
+            lifecycle: self.lifecycle,
+            channels: PhantomData,
         }
     }
 }
@@ -120,15 +419,14 @@ pub fn new<
     Key,
     Job,
     WorkerResult,
-    Policy,
     Path,
 >(
     factory: Factory,
     roles: OrderedRoles<Role>,
     selector: Selector,
-    config: Config<Source, Diagnostics, Policy>,
+    config: Config<Source, Diagnostics>,
 ) -> Result<
-    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult, Policy>,
+    KeyedPool<Role, W, Source, Selector, Diagnostics, Key, Job, WorkerResult>,
     KeyedConstructionRejected<
         Factory,
         Selector,
@@ -137,14 +435,12 @@ pub fn new<
         Preparation::Rejection,
         Source,
         Diagnostics,
-        Policy,
     >,
 >
 where
     Factory: FnMut(&Role) -> Preparation,
     Preparation: InitialWorkerPreparation<Worker = W>,
     Selector: SelectRole<Key, Role>,
-    Policy: InterruptionPolicy<Job>,
     Role: Eq,
     W: Behavior,
     W::Protocol: Protocol<Msg = Assignment<Job>>,
@@ -153,43 +449,5 @@ where
     WorkerResult: Send,
     BehaviorAddr<W>: EndpointAddress,
 {
-    let prepared = match prepare_initial_workers(factory, roles) {
-        Ok(prepared) => prepared,
-        Err(workers) => {
-            return Err(KeyedConstructionRejected {
-                workers,
-                selector,
-                config,
-            });
-        }
-    };
-    let Config {
-        startup,
-        recovery,
-        backlog,
-        dwell,
-        bindings: binding_capacity,
-        interruption: _,
-        shutdown: actor_drain,
-        diagnostics,
-    } = config;
-    Ok(KeyedPool {
-        state: KeyedPoolState::Constructed(prepared),
-        selector,
-        startup,
-        recovery: recovery.into(),
-        restarts: crate::templates::restart::RestartBudget::empty(),
-        backlog,
-        binding_capacity,
-        interruption: PhantomData,
-        clock: DwellClock::new(dwell),
-        actor_drain,
-        diagnostics,
-        lifecycle: None,
-        creations: CreationSequence::new(),
-        jobs: AcceptedJobSequence::new(),
-        assignments: AssignmentSequence::new(),
-        shutdowns: ShutdownSequence::new(),
-        next_restart_timer: 1,
-    })
+    builder(factory, roles, selector, config).build()
 }

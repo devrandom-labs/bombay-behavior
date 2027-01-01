@@ -1,11 +1,13 @@
 //! Named construction choices for a dynamic service directory.
 
+use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 
 use behavior::{Behavior, BehaviorAddr, CreationSequence, EndpointAddress};
 
 use super::{DynamicSupervisor, EntryCapacity, SupervisorAvailability, UnexpectedExit};
+use crate::EstablishedReplies;
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::StableProxy;
@@ -39,7 +41,7 @@ pub struct Config<LifecycleRoute, DiagnosticRoute> {
 #[must_use]
 pub fn new<Key, Worker, LifecycleRoute, DiagnosticRoute>(
     config: Config<LifecycleRoute, DiagnosticRoute>,
-) -> DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute>
+) -> DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute, EstablishedReplies>
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
@@ -65,5 +67,35 @@ where
         early_exits: Vec::new(),
         lifecycle,
         diagnostics,
+        replies: PhantomData,
+    }
+}
+
+impl<Key, Worker, LifecycleRoute, DiagnosticRoute, Replies>
+    DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute, Replies>
+where
+    Worker: Behavior,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+{
+    /// Select the [`ReplyChannel`](crate::ReplyChannel) used for management and query replies.
+    #[must_use]
+    pub fn with_replies<NextReplies>(
+        self,
+    ) -> DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute, NextReplies> {
+        DynamicSupervisor {
+            services: self.services,
+            entries: self.entries,
+            startup: self.startup,
+            generations: self.generations,
+            operations: self.operations,
+            creations: self.creations,
+            unexpected_exit: self.unexpected_exit,
+            availability: self.availability,
+            early_exits: self.early_exits,
+            lifecycle: self.lifecycle,
+            diagnostics: self.diagnostics,
+            replies: PhantomData,
+        }
     }
 }

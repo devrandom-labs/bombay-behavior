@@ -5,7 +5,7 @@ use crate::pool::router::{BindingCapacity, BindingEvidence};
 use crate::pool::router::{KeyedEvent, KeyedPool, KeyedPoolState};
 use crate::pool::{
     Admission, Assignment, BacklogCapacity, Completion, CustomerDelivery, JobId,
-    PoolFailureReaction, PoolRecovery, RetryOnInterruption, SubmissionId,
+    PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use crate::templates::pool::assignment::AdmissionOrdinal;
 use crate::templates::pool::worker::{MemberState, RetirementStatus};
@@ -119,7 +119,6 @@ type SearchPool = KeyedPool<
     u64,
     SearchJob,
     usize,
-    RetryOnInterruption,
 >;
 type SearchActions =
     Actions<SearchAddress, Never, <SearchPool as Behavior>::Sends, <SearchPool as Behavior>::Birth>;
@@ -143,7 +142,6 @@ fn search_pool_with_roles(
             backlog: BacklogCapacity::new(2),
             bindings: BindingCapacity::new(2).expect("both accepted keys have binding capacity"),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -263,11 +261,11 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
     match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             assert!(matches!(
-                operating.roles[0].member.state,
+                operating.slots.slot(0).state,
                 MemberState::Creating(_)
             ));
             assert!(matches!(
-                operating.roles[1].member.state,
+                operating.slots.slot(1).state,
                 MemberState::Creating(_)
             ));
         }
@@ -378,10 +376,10 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
         panic!("replica remains operational");
     };
     assert!(matches!(
-        operating.roles[0].member.state,
+        operating.slots.slot(0).state,
         MemberState::Retired
     ));
-    assert_eq!(operating.roles[0].queue.len(), 0);
+    assert_eq!(operating.queues[0].len(), 0);
     assert!(operating.bindings.binding(&2).is_none());
     assert_eq!(
         operating
@@ -399,13 +397,12 @@ fn matched_creation_failure_returns_only_primary_queue_and_preserves_replica() {
             .role(),
         replica_binding.role()
     );
-    let replica_queued = operating.roles[1]
-        .queue
+    let replica_queued = operating.queues[1]
         .get(AdmissionOrdinal::from_job(&replica_job))
         .expect("untouched replica queue");
     assert_eq!(replica_queued.id, replica_job);
     assert_eq!(replica_queued.payload.0.as_ptr(), replica_allocation);
-    let MemberState::Creating(replica_pending) = &operating.roles[1].member.state else {
+    let MemberState::Creating(replica_pending) = &operating.slots.slot(1).state else {
         panic!("original replica creation remains");
     };
     assert_eq!(replica_pending.attempt.creation(), replica_id);
@@ -438,11 +435,11 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
     match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             assert!(matches!(
-                operating.roles[0].member.state,
+                operating.slots.slot(0).state,
                 MemberState::Creating(_)
             ));
             assert!(matches!(
-                operating.roles[1].member.state,
+                operating.slots.slot(1).state,
                 MemberState::Creating(_)
             ));
         }
@@ -575,11 +572,13 @@ fn matched_creation_failure_stops_pool_and_returns_both_queues() {
         panic!("pending sibling remains retirement custody");
     };
     let primary_retired = workers
+        .as_slice()
         .iter()
         .find(|worker| worker.role.role() == &SearchRole::Primary)
         .expect("original drained primary role");
     assert!(matches!(primary_retired.state, RetirementStatus::Drained));
     let replica_retiring = workers
+        .as_slice()
         .iter()
         .find(|worker| worker.role.role() == &SearchRole::Replica)
         .expect("genuine pending sibling role");
@@ -635,11 +634,11 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
     match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             assert!(matches!(
-                operating.roles[0].member.state,
+                operating.slots.slot(0).state,
                 MemberState::Creating(_)
             ));
             assert!(matches!(
-                operating.roles[1].member.state,
+                operating.slots.slot(1).state,
                 MemberState::Creating(_)
             ));
         }
@@ -731,17 +730,16 @@ fn unrelated_creation_failure_returns_foreign_id_and_wrong_kind_twice() {
             .role(),
         binding.role()
     );
-    let queued = operating.roles[0]
-        .queue
+    let queued = operating.queues[0]
         .get(AdmissionOrdinal::from_job(&job))
         .expect("original queued job");
     assert_eq!(queued.id, job);
     assert_eq!(queued.payload.0.as_ptr(), payload_allocation);
     assert_eq!(&*queued.payload.0, &[67, 71]);
-    let MemberState::Creating(primary) = &operating.roles[0].member.state else {
+    let MemberState::Creating(primary) = &operating.slots.slot(0).state else {
         panic!("original primary creation");
     };
-    let MemberState::Creating(replica_pending) = &operating.roles[1].member.state else {
+    let MemberState::Creating(replica_pending) = &operating.slots.slot(1).state else {
         panic!("original replica creation");
     };
     assert_eq!(primary.attempt.creation(), primary_id);
@@ -783,11 +781,11 @@ fn settled_creation_failure_replay_returns_complete_original_input_twice() {
         panic!("replay cannot retire pool");
     };
     assert!(matches!(
-        operating.roles[0].member.state,
+        operating.slots.slot(0).state,
         MemberState::Worker(_)
     ));
     assert!(matches!(
-        operating.roles[1].member.state,
+        operating.slots.slot(1).state,
         MemberState::Creating(_)
     ));
     drop(replica);
@@ -815,11 +813,11 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
     match &pool.definition().state {
         KeyedPoolState::Retiring { workers, .. } => {
             assert!(matches!(
-                workers[0].state,
+                workers.as_slice()[0].state,
                 RetirementStatus::AwaitingCreation(_)
             ));
             assert!(matches!(
-                workers[1].state,
+                workers.as_slice()[1].state,
                 RetirementStatus::AwaitingCreation(_)
             ));
         }
@@ -859,8 +857,12 @@ fn retiring_creation_failure_preserves_original_startup_and_prior_stop() {
     let KeyedPoolState::Retiring { workers, .. } = &pool.definition().state else {
         panic!("pending replica remains owned");
     };
-    assert_eq!(workers.len(), 1);
-    let RetirementStatus::AwaitingCreation(pending) = &workers[0].state else {
+    assert_eq!(workers.as_slice().len(), 2);
+    assert!(matches!(
+        workers.as_slice()[0].state,
+        RetirementStatus::Drained
+    ));
+    let RetirementStatus::AwaitingCreation(pending) = &workers.as_slice()[1].state else {
         panic!("original replica custody");
     };
     assert_eq!(pending.attempt.creation(), replica_id);
@@ -893,11 +895,11 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
     let allocation = worker.definition.as_ptr();
     let primary_id = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
-            .roles
+            .slots
             .iter()
-            .find_map(|cell| {
-                if cell.member.role.role() == &SearchRole::Primary {
-                    let MemberState::Creating(starting) = &cell.member.state else {
+            .find_map(|member| {
+                if member.role.role() == &SearchRole::Primary {
+                    let MemberState::Creating(starting) = &member.state else {
                         panic!("public primary startup");
                     };
                     Some(starting.attempt.creation())
@@ -971,11 +973,11 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
                 panic!("sibling remains operating");
             };
             let replica = operating
-                .roles
+                .slots
                 .iter()
-                .find(|cell| cell.member.role.role() == &SearchRole::Replica)
+                .find(|member| member.role.role() == &SearchRole::Replica)
                 .expect("genuine sibling");
-            assert!(matches!(replica.member.state, MemberState::Worker(_)));
+            assert!(matches!(replica.state, MemberState::Worker(_)));
         }
         PoolFailureReaction::StopPool => {
             assert_eq!(
@@ -996,11 +998,13 @@ fn mixed_creation_batch(policy: PoolFailureReaction, first: SearchRole) {
                 panic!("committed sibling retained until actual retirement");
             };
             let primary = workers
+                .as_slice()
                 .iter()
                 .find(|worker| worker.role.role() == &SearchRole::Primary)
                 .expect("original drained primary role");
             assert!(matches!(primary.state, RetirementStatus::Drained));
             let replica = workers
+                .as_slice()
                 .iter()
                 .find(|worker| worker.role.role() == &SearchRole::Replica)
                 .expect("genuine committed sibling role");
@@ -1101,9 +1105,9 @@ fn matching_namespace_batch_failure_preserves_both_creating_workers() {
     };
     assert!(
         operating
-            .roles
+            .slots
             .iter()
-            .all(|cell| matches!(cell.member.state, MemberState::Retired))
+            .all(|member| matches!(member.state, MemberState::Retired))
     );
 }
 
@@ -1169,9 +1173,9 @@ fn matching_corrupt_batch_failure_preserves_both_creating_workers() {
     };
     assert!(
         operating
-            .roles
+            .slots
             .iter()
-            .all(|cell| matches!(cell.member.state, MemberState::Retired))
+            .all(|member| matches!(member.state, MemberState::Retired))
     );
 }
 
@@ -1399,10 +1403,10 @@ fn unrelated_batch(
     };
     let expected_attempts: Vec<_> = match &pool.definition().state {
         KeyedPoolState::Operating(operating) => operating
-            .roles
+            .slots
             .iter()
-            .map(|cell| {
-                let MemberState::Creating(starting) = &cell.member.state else {
+            .map(|member| {
+                let MemberState::Creating(starting) = &member.state else {
                     panic!("original creating owner");
                 };
                 starting.attempt.creation()
@@ -1472,15 +1476,14 @@ fn unrelated_batch(
             .generation(),
         binding.generation()
     );
-    let queued = operating.roles[0]
-        .queue
+    let queued = operating.queues[0]
         .get(AdmissionOrdinal::from_job(&job))
         .expect("valid first role preserves original queue");
     assert_eq!(queued.id, job);
     assert_eq!(queued.payload.0.as_ptr(), payload_allocation);
     assert_eq!(&*queued.payload.0, &[67, 71]);
-    for (cell, expected_attempt) in operating.roles.iter().zip(expected_attempts) {
-        let MemberState::Creating(starting) = &cell.member.state else {
+    for (member, expected_attempt) in operating.slots.iter().zip(expected_attempts) {
+        let MemberState::Creating(starting) = &member.state else {
             panic!("every current member unchanged");
         };
         assert_eq!(starting.attempt.creation(), expected_attempt);
@@ -1612,9 +1615,9 @@ fn replay_batch(
     };
     assert!(
         operating
-            .roles
+            .slots
             .iter()
-            .all(|cell| matches!(cell.member.state, MemberState::Retired))
+            .all(|member| matches!(member.state, MemberState::Retired))
     );
 }
 #[test]
@@ -1652,11 +1655,11 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
     match &pool.definition().state {
         KeyedPoolState::Operating(operating) => {
             assert!(matches!(
-                operating.roles[0].member.state,
+                operating.slots.slot(0).state,
                 MemberState::Creating(_)
             ));
             assert!(matches!(
-                operating.roles[1].member.state,
+                operating.slots.slot(1).state,
                 MemberState::Creating(_)
             ));
         }
@@ -1839,10 +1842,10 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
                 panic!("independent sibling remains operating");
             };
             assert!(matches!(
-                operating.roles[0].member.state,
+                operating.slots.slot(0).state,
                 MemberState::Retired
             ));
-            assert_eq!(operating.roles[0].queue.len(), 0);
+            assert_eq!(operating.queues[0].len(), 0);
             assert!(operating.bindings.binding(&2).is_none());
             assert_eq!(
                 operating
@@ -1852,13 +1855,12 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
                     .generation(),
                 replica_binding.generation()
             );
-            let queued = operating.roles[1]
-                .queue
+            let queued = operating.queues[1]
                 .get(AdmissionOrdinal::from_job(&replica_job))
                 .expect("unaffected sibling job");
             assert_eq!(queued.id, replica_job);
             assert_eq!(queued.payload.0.as_ptr(), replica_allocation);
-            let MemberState::Creating(sibling) = &operating.roles[1].member.state else {
+            let MemberState::Creating(sibling) = &operating.slots.slot(1).state else {
                 panic!("unaffected sibling creation");
             };
             assert_eq!(sibling.attempt.creation(), replica_id);
@@ -1872,6 +1874,7 @@ fn unavailable_creation_policy(policy: PoolFailureReaction) {
                 panic!("original pending sibling retirement custody");
             };
             let sibling = workers
+                .as_slice()
                 .iter()
                 .find(|worker| worker.role.role() == &SearchRole::Replica)
                 .expect("original sibling");

@@ -1,10 +1,8 @@
 //! Commands and immediate replies for one dynamic supervisor.
 
-use behavior::{
-    Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient, MessageProtocol, Protocol,
-};
+use behavior::{Behavior, BehaviorAddr, EndpointAddress, Protocol};
 
-use crate::WorkerSubmission;
+use crate::{EstablishedReplies, ReplyChannel, WorkerSubmission};
 
 /// Affine authority to cancel one accepted start or replacement.
 ///
@@ -179,57 +177,39 @@ where
 
 /// Five application operations accepted by one dynamic supervisor.
 ///
-/// Each command transfers its exact established reply destination into its
-/// immediate reply; lifecycle publication uses the independently configured
-/// durable route.
-pub enum DynamicCommand<Key, Worker>
+/// Each command transfers its reply sink into its immediate reply; lifecycle
+/// publication uses the independently configured durable route.
+pub enum DynamicCommand<Key, Worker, Replies = EstablishedReplies>
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
+    Replies: ReplyChannel<BehaviorAddr<Worker>>,
 {
     Start {
         key: Key,
         submission: WorkerSubmission<Worker>,
-        reply_to: EstablishedRecipient<
-            MessageProtocol<
-                BehaviorAddr<Worker>,
-                Result<
-                    WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, StartRejection>,
-                >,
-            >,
+        reply_to: Replies::Sink<
+            Result<WorkerChangeReceipt<Key>, WorkerChangeRejection<Key, Worker, StartRejection>>,
         >,
     },
     Replace {
         key: Key,
         submission: WorkerSubmission<Worker>,
-        reply_to: EstablishedRecipient<
-            MessageProtocol<
-                BehaviorAddr<Worker>,
-                Result<
-                    WorkerChangeReceipt<Key>,
-                    WorkerChangeRejection<Key, Worker, ReplaceRejection>,
-                >,
-            >,
+        reply_to: Replies::Sink<
+            Result<WorkerChangeReceipt<Key>, WorkerChangeRejection<Key, Worker, ReplaceRejection>>,
         >,
     },
     Stop {
         key: Key,
-        reply_to: EstablishedRecipient<
-            MessageProtocol<BehaviorAddr<Worker>, Result<Key, StopRejection<Key>>>,
-        >,
+        reply_to: Replies::Sink<Result<Key, StopRejection<Key>>>,
     },
     Query {
         key: Key,
-        reply_to: EstablishedRecipient<
-            MessageProtocol<BehaviorAddr<Worker>, QueryReply<Key, Worker::Protocol>>,
-        >,
+        reply_to: Replies::Sink<QueryReply<Key, Worker::Protocol>>,
     },
     Cancel {
         authority: CancelAuthority<Key>,
-        reply_to: EstablishedRecipient<
-            MessageProtocol<BehaviorAddr<Worker>, CancellationReceipt<Key, Worker>>,
-        >,
+        reply_to: Replies::Sink<CancellationReceipt<Key, Worker>>,
     },
 }
 

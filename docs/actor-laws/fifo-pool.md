@@ -14,7 +14,7 @@ The actor-model laws used here are isolated processing of one communication,
 communications to known recipients, fresh actor creation, and explicit next
 behavior. The pool itself, direct worker ownership, FIFO admission, bounded
 backlog, circular worker selection, startup authorization, recovery,
-at-least-once retry, opaque completion authority, action settlement, and
+fail-on-interruption conservation, opaque completion authority, action settlement, and
 actor-graph drain are derived constructions or deliberate Bombay policies.
 Neither Agha's actor model nor message-arrival indeterminacy supplies FIFO pool
 semantics.
@@ -64,9 +64,8 @@ The model must falsify designs that make any of these claims false:
 10. A completion must match its opaque authority, assignment, creator-local
     child nonce, private worker-birth evidence, role, and active phase. It
     resolves one customer outcome.
-11. A matching worker stop resolves its active assignment once before recovery.
-    `RetryOnInterruption` is at-least-once execution and preserves the
-    admission order of each flow.
+11. A matching worker stop resolves its active assignment once before recovery
+    as `AssignedFailed` without silent re-execution.
 12. Assignment delivery, completion, and worker stop may arrive in any order.
     Their join cannot duplicate a retry, terminal customer outcome, or recovery
     decision.
@@ -160,7 +159,6 @@ FifoPoolDefinition = {
     recovery: RecoveryPolicy,
     backlog_capacity: NonNegativeMaximum,
     queue_dwell: None | Some(PositiveDuration),
-    interruption: FailOnInterruption | RetryOnInterruption,
     distribution: RoundRobinOverFlows { FIFO within a flow },
     actor_drain: ActorDrainPolicy,
     diagnostics: DeliverTo { route } | Terminate,
@@ -235,10 +233,9 @@ never inserted, removed, or reordered. `Retired` remains as a terminal cell so
 cursor order and late-fact classification do not depend on sequence arithmetic.
 
 The backlog owns the jobs of each flow in original admission order and serves
-flows round-robin, as RFC 970 describes for gateway hosts. `backlog_capacity` is the
-new-admission waiting bound: a submission may queue only while the current
-backlog length is below it. A refused assignment, or an interrupted one under
-`RetryOnInterruption`, may re-enter even when that admission bound is full. Reinsertion is by
+flows round-robin, as RFC 970 describes for gateway hosts. `backlog_capacity` is the new-admission waiting bound: a submission may queue
+only while the current backlog length is below it. A refused assignment
+delivery may re-enter even when that admission bound is full. Reinsertion is by
 its immutable `AdmissionOrdinal`, before every later-admitted queued job of its
 flow and after every earlier-admitted one; it is not unconditional front
 insertion. The absolute queue bound is therefore
@@ -275,7 +272,6 @@ QueuedJob = {
 
 AssignedJob = {
     obligation: CustomerObligation,
-    retained: InterruptionPolicy::Retained,
     assignment: AssignmentId,
     completion: CompletionCorrelation,
     worker: WorkerIncarnation,
@@ -292,14 +288,10 @@ The queue owns `QueuedJob`. One busy member owns `AssignedJob`. The worker owns
 only the moved `AssignmentCommand`; it never owns the customer route or the
 canonical customer obligation.
 
-A job has one holder. Assignment moves the payload to the worker, and the pool
-keeps only what its interruption policy retains: nothing under
-`FailOnInterruption`, which therefore accepts a job that cannot be cloned, and
-one copy under `RetryOnInterruption`. A delivery that no worker accepted returns
-the original payload under both policies. The copy is made before the candidate
-transition commits. If application cloning unwinds, no next state or `Actions`
-exists; the model does not promise to reconstruct a value already moved into a
-panicking fold.
+A job has one holder. Assignment moves the payload to the worker without
+retaining a hidden copy, so the pool accepts jobs that cannot be cloned and
+fails interrupted active work as `AssignedFailed`. A delivery that no worker
+accepted returns the original payload.
 
 The customer protocol is one closed sum:
 
@@ -484,7 +476,6 @@ worker.
 ```text
 FifoPoolInput =
     Submit { request: RequestCorrelation, payload, customer: CustomerRoute }
-  | Cancel { job: JobId, reply_to: CancelReplyRoute }
   | Shutdown
 
   | WorkerBirthResolved(WorkerBirthResolution)
@@ -592,7 +583,6 @@ FifoPoolActions = {
     deadline_schedules: [ScheduleDrainDeadline { timer, deadline }],
     admission_deliveries: [DeliverAdmission { route, outcome }],
     terminal_customer_deliveries: [DeliverCustomerTerminal { route, outcome }],
-    cancel_replies: [DeliverCancelReply { route, reply }],
     diagnostic_deliveries: [DeliverDiagnostic { route, diagnostic }],
     terminal_diagnostic_transfers: [TransferTerminalDiagnostic { diagnostic }],
     rejected_fact_transfers: [TransferRejectedFact { fact, reason }],
@@ -621,7 +611,6 @@ OwnedOperation =
   | ScheduleDrainDeadline { timer, deadline }
   | DeliverAdmission { route, outcome }
   | DeliverCustomerTerminal { route, outcome }
-  | DeliverCancelReply { route, reply }
   | DeliverDiagnostic { route, diagnostic }
   | TransferTerminalDiagnostic { diagnostic }
   | TransferRejectedFact { fact, reason }
@@ -639,7 +628,6 @@ AppliedOperation =
   | DrainDeadlineScheduleSubmitted { timer }
   | AdmissionDelivered { request }
   | CustomerTerminalDelivered { job }
-  | CancelReplyDelivered { job }
   | DiagnosticDelivered { diagnostic_correlation }
   | TerminalDiagnosticTransferred { diagnostic }
   | RejectedFactTransferred { fact, reason }
@@ -678,10 +666,6 @@ complete prefix result nor the rejected parent operation: local parent
 reporting discards a closed-parent send rejection. Both are explicit AA-30
 blockers.
 
-A rejected `DeliverCancelReply` returns the route and reply in the rejected
-operation. The reply carries no customer custody. The cancelled payload travels
-only with `DeliverCustomerTerminal` and settles through that operation.
-
 These are named semantic operations. No positional `.inner` traversal, proxy lane,
 supervisor report, runtime registry, callback, channel, untyped envelope, or
 ambient effect occurs inside the fold. A production representation may reuse
@@ -690,7 +674,7 @@ every lane, source, ordering, and rejection owner.
 
 Initialization creation is interpreted before dependent observations. For one
 fold, the `customer_outcomes` lane carries admission and terminal customer
-outcomes before `cancel_replies`, which precedes `worker_assignments`.
+outcomes before `worker_assignments`.
 Diagnostics precede a terminal verdict.
 These interpretation orders are explicit Bombay policies, not general actor-
 model ordering guarantees.
@@ -832,31 +816,10 @@ The `Accepted` delivery attempt does not gate assignment or queue ownership.
 Its rejection transfers the complete admission outcome to the lifecycle host;
 it cannot roll the job back or become its terminal outcome.
 
-## Single-job queued cancellation
-
-`Cancel { job, reply_to }` removes at most one waiting, never-assigned job while
-keeping global pool admission open:
-
-1. in `Draining`, reply `ShuttingDown { job }` without emitting a second
-   customer outcome (waiting work was already extracted by `PoolShutdown`);
-2. in `Operating`, if `job`'s pool provenance does not match this pool
-   instance, reply `Unknown { job }`;
-3. if `backlog` contains `job`'s `AdmissionOrdinal` with `assigned_role: None`,
-   remove that one entry, preserve the relative FIFO order of remaining jobs, emit
-   `ReturnedQueued { job, payload, Cancelled }` on `customer_outcomes`, and
-   reply `Removed { job }` on `cancel_replies`. A new submission may queue only
-   while the total backlog, including requeued retries, is below capacity;
-4. if `backlog` contains `job` with `assigned_role: Some(_)` (requeued after
-   rejected delivery or worker interruption) or an active `Busy` worker owns
-   `job`, leave customer custody untouched and reply `AlreadyAssigned { job }`;
-   and
-5. otherwise `job` was issued by this pool and has already terminally settled
-   (including an earlier cancellation), so reply `Stale { job }`.
-
 ## FIFO fill and correlation failure
 
 `fill_fifo` is a pure finite transition applied after readiness, completion,
-retry insertion, assignment return, or member retirement:
+rejected-delivery reinsertion, assignment return, or member retirement:
 
 1. maintain each flow sorted by immutable `AdmissionOrdinal`; a requeued job is
    inserted after all smaller ordinals and before all larger ordinals of its
@@ -867,9 +830,9 @@ retry insertion, assignment return, or member retirement:
 3. reserve a fresh assignment/completion pair and prepare the retained value;
 4. on success, remove that head, commit the member to `Busy`, advance the
    cursor, and append one assignment action;
-5. on correlation exhaustion/collision, remove that head and emit exactly one
-   terminal outcome selected by its origin—`ReturnedQueued` for
-   `NeverAssigned`, or `ReturnedAssigned` for `Retried`—then continue; and
+5. on correlation exhaustion/collision, remove that head and emit
+   `ReturnedQueued` (or `ReturnedAssigned` if previously rejected at delivery),
+   then continue; and
 6. on no idle member or empty queue, stop.
 
 ## Queue dwell
@@ -918,7 +881,7 @@ cross-path order. `AssignmentJoin` consumes them as follows:
   `later_completion`; stop remains the winning terminal ordering.
 - `CompletionBeforeDelivery + Accepted` resolves `Completed`, then evaluates
   its retained later stop once when present.
-- `StopBeforeDelivery + Accepted` applies the interruption policy once, diagnoses any
+- `StopBeforeDelivery + Accepted` emits `AssignedFailed { WorkerStopped }` once, diagnoses any
   retained later completion as stale, then evaluates recovery once.
 - An exact `Unattempted` or `Corrupt` settlement returns the same request, so it
   follows the `Rejected` branch. `Corrupt` also diagnoses its interpreter fault.
@@ -956,30 +919,11 @@ tombstone.
 
 An exact stop of `Idle` makes the role unavailable and evaluates recovery.
 An exact stop after accepted delivery removes the active completion
-correlation:
-
-- `FailOnInterruption` emits `AssignedFailed { WorkerStopped }` once. It carries
-  no payload: the worker held the only one, and the job may have run;
-- `RetryOnInterruption` puts its copy back with the obligation, by immutable
-  `AdmissionOrdinal` with
-  its prior assigned role; the next dispatch
-  reserves fresh authority only when an exact idle worker is available; and
-- dispatch-correlation rejection for that retried head emits
-  `ReturnedAssigned { RetryPreparationRejected }` once.
-
-Ordered reinsertion handles multiple interrupted workers: if A was admitted
-before B, stopping A then B still produces `[A, B]`, not `[B, A]`. Retry is not
-a new admission: it may exceed the new-admission backlog limit, but the
-complete queue remains bounded by `backlog_capacity + roles.len()`.
-`fill_fifo` may assign the job to a different exact idle role in the same fold.
-Because the prior worker may have executed before stopping, this is explicitly
-at-least-once execution.
+correlation and emits `AssignedFailed { WorkerStopped }` once. It carries
+no payload: the worker held the only one, and the job may have run.
 
 The queue retains only the immutable ordinal and whether the obligation was
-previously assigned to one role. Worker exit and rejected delivery have
-identical future ordering, dispatch, shutdown, and customer-outcome semantics,
-so retaining which event caused reinsertion would store history rather than
-current queue truth.
+requeued after a rejected assignment delivery.
 The authoritative stop remains solely in `AssignmentJoin` until recovery
 consumes it, then in `Recovering`; it is never copied into the queued job.
 Duplicate stop during recovery is `F-`.
@@ -1007,9 +951,7 @@ The first `Shutdown` atomically:
 2. removes every queued obligation in FIFO order and emits one
    `ReturnedQueued { PoolShutdown }` for each;
 3. removes every assigned correlation and emits one
-   `AssignedFailed { PoolShutdown }` for each under `FailOnInterruption`, or one
-   `ReturnedAssigned { PoolShutdown }` with its copy under
-   `RetryOnInterruption`;
+   `AssignedFailed { PoolShutdown }` for each;
 4. disables retry, recovery admission, readiness publication, and successor
    dispatch;
 5. cancels un-emitted prepared replacement and restart-timer ownership;
@@ -1128,7 +1070,7 @@ complete `RejectedPoolFact` through the selected diagnostic disposition.
 | `FP-ADMIT` | complete customer submission, bounded queue, zero-capacity rule, typed reservation failure, accepted/rejected split |
 | `FP-ASSIGN` | private affine authority, one busy assignment, exact circular cursor, maintained no-idle-with-backlog invariant |
 | `FP-COMPLETE` | nonce plus private birth evidence, affine reunion, order-independent settlement/completion/stop join, one terminal result |
-| `FP-INTERRUPT` | sealed fail/retry policy, admission-ordinal reinsertion, at-least-once law, no duplicated stop fact |
+| `FP-INTERRUPT` | fail-on-interruption conservation, rejected-delivery admission-ordinal reinsertion, no duplicated stop fact |
 | `FP-FAILURE` | one-role retirement, surviving dispatch, complete stranded-work return, separate diagnostics |
 | `FP-RETENTION` | accepted-job customer obligations plus assignment-only completion correlation and bounded action-settlement joins, no permanent tombstones |
 | `FP-SHUTDOWN` | admission closure, exact queued/assigned extraction, pending creation, direct worker drain, forced residual transfer |
@@ -1159,8 +1101,8 @@ At minimum it must cover:
   completion with result preservation;
 - assignment settlement before stop, stop before settlement, and replay of
   each side;
-- completion-before-stop and stop-before-completion under both interruption policies;
-- ordered reinsertion for two or more interrupted workers and immediate
+- completion-before-stop and stop-before-completion conservation;
+- ordered reinsertion after rejected assignment delivery and immediate
   reassignment to another idle worker;
 - permanent/transient/temporary recovery for normal and abnormal stop, budget
   boundaries, checked timing, schedule rejection, and restart exhaustion;

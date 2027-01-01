@@ -8,15 +8,14 @@ use std::collections::HashMap;
 
 use behavior::{
     ActionItemResult, Actions, Behavior, BehaviorActed, BehaviorBase, EndpointAddress,
-    EstablishedRecipient, EventIngress, InjectEvent, InterpreterRequests, ItemSettlement, Never,
-    NoBirths, Offer, OfferRejection, Offers, OffersSettled, Protocol, Recipient, RecipientAddress,
-    RecoverEvent, ReplyRoute, SendEffects, SettledItem, SourceActions, User, UserEvent,
+    EventIngress, InjectEvent, InterpreterRequests, ItemSettlement, Never, NoBirths, Offer,
+    OfferRejection, Offers, OffersSettled, Protocol, RecipientAddress, RecoverEvent, ReplyRoute,
+    SendEffects, SettledItem, SourceActions, User, UserEvent,
 };
 use foldhash::fast::RandomState;
 use hashlink::LinkedHashMap;
 use hashlink::linked_hash_map::Entry;
 
-use crate::DeliveryRoute;
 use crate::composition::{LifecycleRoute, publish};
 use crate::protocol::{
     CancelObservation, EstablishedObservation, ObservationAuthority, ObservationId,
@@ -107,47 +106,7 @@ pub struct OfferedPublication<K> {
     pub publication: PublicationId,
 }
 
-/// Where one command's outcome goes.
-///
-/// `settle` consumes the sink and the trait requires no `Clone`, so an affine
-/// sink answers at most once. `settle` performs nothing: it returns the effect
-/// that delivers the answer.
-///
-/// ```
-/// fn answer<Sink: behavior_actors::ReplySink<u8>>(sink: Sink) -> Sink::Sends {
-///     sink.settle(1)
-/// }
-/// ```
-///
-/// ```compile_fail,E0382
-/// fn answer_twice<Sink: behavior_actors::ReplySink<u8>>(sink: Sink) {
-///     drop(sink.settle(1));
-///     drop(sink.settle(2));
-/// }
-/// ```
-pub trait ReplySink<Outcome>: Sized {
-    /// The concrete effect that delivers the answer.
-    type Sends: SendEffects;
-
-    /// Consume the sink into the delivery of its one answer.
-    fn settle(self, outcome: Outcome) -> Self::Sends;
-}
-
-impl<P: Protocol> ReplySink<P::Msg> for Recipient<P> {
-    type Sends = <Self as DeliveryRoute>::Sends;
-
-    fn settle(self, outcome: P::Msg) -> Self::Sends {
-        self.deliver(outcome)
-    }
-}
-
-impl<P: Protocol<Addr: EndpointAddress>> ReplySink<P::Msg> for EstablishedRecipient<P> {
-    type Sends = <Self as DeliveryRoute>::Sends;
-
-    fn settle(self, outcome: P::Msg) -> Self::Sends {
-        self.deliver(outcome)
-    }
-}
+pub use crate::composition::ReplySink;
 
 /// Commands accepted by [`PubSub`].
 pub enum PubSubMessage<K, P, Sub: Protocol<Addr: EndpointAddress>, Sink> {
@@ -988,7 +947,9 @@ mod tests {
     use crate::ObservationRelationship;
     use crate::runtime_address::{RuntimeAddr, exact};
     use crate::{Activate as _, Active, Exit};
-    use behavior::{InterpreterFault, MessageProtocol, OfferOutcome};
+    use behavior::{
+        EstablishedRecipient, InterpreterFault, MessageProtocol, OfferOutcome, Recipient,
+    };
     use proptest::prelude::*;
     use std::collections::BTreeMap;
     use std::time::Instant;

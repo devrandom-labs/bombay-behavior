@@ -1,6 +1,8 @@
 //! FixedSupervisor commands and read-only replies.
 
-use behavior::{Address, EndpointAddress, EstablishedRecipient, MessageProtocol, Protocol};
+use behavior::{Address, EndpointAddress, EstablishedRecipient, Protocol};
+
+use crate::{EstablishedReplies, ReplyChannel};
 
 /// Read-only phase of one fixed roster member.
 pub enum MemberStatus<Service>
@@ -107,7 +109,7 @@ where
 ///
 /// A recipient for another reply protocol cannot be substituted:
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0271
 /// #[derive(Clone, Copy, Eq, PartialEq)]
 /// struct RuntimeAddress;
 /// impl behavior::Address for RuntimeAddress { type Nonce = u64; }
@@ -143,37 +145,37 @@ where
 /// let _: behavior_actors::supervisor::roster::FixedCommand<RuntimeAddress, u16, Service> =
 ///     behavior_actors::supervisor::roster::FixedCommand::status(wrong);
 /// ```
-pub enum FixedCommand<A, Role, Service>
+pub enum FixedCommand<A, Role, Service, Replies = EstablishedReplies>
 where
     A: Address + EndpointAddress,
     Service: Protocol<Addr = A>,
+    Replies: ReplyChannel<A>,
 {
     /// Query every member status in declaration order.
     Status {
-        /// Temporary exact status recipient.
-        reply_to: EstablishedRecipient<MessageProtocol<A, FixedSnapshot<Service>>>,
+        /// Temporary status reply capability.
+        reply_to: Replies::Sink<FixedSnapshot<Service>>,
     },
     /// Query the stable service capability for one semantic role.
     Capability {
         /// Submitted role value, returned in every capability result.
         role: Role,
-        /// Temporary exact capability-result recipient.
-        reply_to: EstablishedRecipient<MessageProtocol<A, CapabilityResult<Role, Service>>>,
+        /// Temporary capability-result reply capability.
+        reply_to: Replies::Sink<CapabilityResult<Role, Service>>,
     },
     /// Close recovery admission and retire the complete owned actor graph.
     Shutdown,
 }
 
-impl<A, Role, Service> FixedCommand<A, Role, Service>
+impl<A, Role, Service, Replies> FixedCommand<A, Role, Service, Replies>
 where
     A: Address + EndpointAddress,
     Service: Protocol<Addr = A>,
+    Replies: ReplyChannel<A>,
 {
     /// Construct a declaration-ordered status query.
     #[must_use]
-    pub const fn status(
-        reply_to: EstablishedRecipient<MessageProtocol<A, FixedSnapshot<Service>>>,
-    ) -> Self {
+    pub const fn status(reply_to: Replies::Sink<FixedSnapshot<Service>>) -> Self {
         Self::Status { reply_to }
     }
 
@@ -181,7 +183,7 @@ where
     #[must_use]
     pub const fn capability(
         role: Role,
-        reply_to: EstablishedRecipient<MessageProtocol<A, CapabilityResult<Role, Service>>>,
+        reply_to: Replies::Sink<CapabilityResult<Role, Service>>,
     ) -> Self {
         Self::Capability { role, reply_to }
     }

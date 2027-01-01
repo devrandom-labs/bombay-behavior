@@ -11,7 +11,7 @@ use crate::templates::roster::RoleName;
 
 use super::{FifoEvent, PrepareWorkers};
 use crate::templates::pool::worker::{
-    CurrentWorker, WorkerPreparationError, WorkerReplacementError,
+    CurrentWorker, SlotDiagnostic, WorkerPreparationError, WorkerReplacementError,
 };
 use crate::templates::pool::{Admission, Assignment, JobId, SubmissionId};
 use crate::worker::{
@@ -41,8 +41,6 @@ pub enum QueuedReturnReason {
     NoRecoverableWorkers,
     /// Assignment correlation could not be issued while a worker was ready.
     AssignmentCorrelationUnavailable,
-    /// Single-job queued cancellation removed the waiting job before worker assignment.
-    Cancelled,
     /// Pool shutdown extracted the waiting job.
     PoolShutdown,
     /// The job waited for the configured [`QueueDwell`](crate::pool::QueueDwell),
@@ -56,8 +54,6 @@ pub enum QueuedReturnReason {
 pub enum AssignedReturnReason {
     /// The exact assigned worker stopped before completing the job.
     WorkerStopped,
-    /// A retried job could not reserve fresh assignment authority.
-    RetryPreparationRejected,
     /// Pool shutdown extracted the assigned customer obligation.
     PoolShutdown,
     /// Delivery returned authority that contradicted an already received completion.
@@ -319,51 +315,14 @@ impl<Role, Job, WorkerResult> FifoOutcome<Role, Job, WorkerResult> {
     }
 }
 
-/// Immediate reply to one [`FifoCommand::Cancel`] request.
-///
-/// Queued cancellation removes only unexecuted waiting work that has never been
-/// dispatched to a worker. Once worker assignment has been issued—whether the
-/// worker is currently executing or the job was requeued after rejected delivery
-/// or worker interruption—Bombay's queued-cancellation policy refuses to cancel
-/// the job and leaves its customer custody and position untouched.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FifoCancelReply {
-    /// One waiting job was removed from the backlog before worker assignment.
-    /// Its payload is returned to its customer via [`FifoOutcome::into_returned_queued`]
-    /// with [`QueuedReturnReason::Cancelled`]. New work can queue once the total
-    /// backlog, including requeued retries, is below capacity.
-    Removed {
-        /// Pool-issued accepted-job correlation.
-        job: JobId,
-    },
-    /// Worker assignment already won (currently executing, or requeued in the
-    /// backlog after rejected delivery or worker interruption).
-    AlreadyAssigned {
-        /// Pool-issued accepted-job correlation.
-        job: JobId,
-    },
-    /// The job was issued by this pool and has already terminally settled
-    /// (including repeated cancellation).
-    Stale {
-        /// Pool-issued accepted-job correlation.
-        job: JobId,
-    },
-    /// The job correlation belongs to a different pool instance.
-    Unknown {
-        /// Foreign job correlation.
-        job: JobId,
-    },
-    /// Global pool shutdown has already closed management and extracted queued
-    /// work.
-    ShuttingDown {
-        /// Submitted job correlation.
-        job: JobId,
-    },
-}
-
 /// Application commands accepted by one FIFO pool.
-pub enum FifoCommand<A, Role, Job, WorkerResult>
-where
+pub enum FifoCommand<
+    A,
+    Role,
+    Job,
+    WorkerResult,
+    Customer = EstablishedRecipient<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
+> where
     A: Address + EndpointAddress,
 {
     /// Submit one payload and its customer correlation and reply capability.
@@ -372,25 +331,21 @@ where
         submission: SubmissionId,
         /// Payload retained by the pool while accepted.
         payload: Job,
-        /// Temporary typed customer capability.
-        customer: EstablishedRecipient<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
+        /// Typed customer capability.
+        customer: Customer,
         /// Submission instant and scheduling flow.
         admission: Admission,
     },
-    /// Cancel one waiting accepted job before worker assignment. A successful
-    /// cancellation removes one backlog entry. New work can queue only while
-    /// the total backlog, including requeued retries, is below capacity.
-    Cancel {
-        /// Pool-issued correlation returned when the submission was accepted.
-        job: JobId,
-        /// Temporary typed reply capability for the immediate cancellation verdict.
-        reply_to: EstablishedRecipient<MessageProtocol<A, FifoCancelReply>>,
-    },
     /// Close admission and retire the complete owned actor graph.
     Shutdown,
+    #[doc(hidden)]
+    __Unreachable(
+        core::convert::Infallible,
+        core::marker::PhantomData<fn() -> (A, Role, WorkerResult)>,
+    ),
 }
 
-impl<A, Role, Job, WorkerResult> FifoCommand<A, Role, Job, WorkerResult>
+impl<A, Role, Job, WorkerResult, Customer> FifoCommand<A, Role, Job, WorkerResult, Customer>
 where
     A: Address + EndpointAddress,
 {
@@ -399,7 +354,7 @@ where
     pub const fn submit(
         submission: SubmissionId,
         payload: Job,
-        customer: EstablishedRecipient<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>,
+        customer: Customer,
         admission: Admission,
     ) -> Self {
         Self::Submit {
@@ -410,19 +365,20 @@ where
         }
     }
 
-    /// Construct one single-job queued cancellation command.
-    #[must_use]
-    pub const fn cancel(
-        job: JobId,
-        reply_to: EstablishedRecipient<MessageProtocol<A, FifoCancelReply>>,
-    ) -> Self {
-        Self::Cancel { job, reply_to }
-    }
-
     /// Construct shutdown without a reply placeholder.
     #[must_use]
     pub const fn shutdown() -> Self {
         Self::Shutdown
+    }
+
+    /// Extract the submitted payload when this command is a work submission.
+    #[must_use]
+    pub fn into_payload(self) -> Option<Job> {
+        match self {
+            Self::Submit { payload, .. } => Some(payload),
+            Self::Shutdown => None,
+            Self::__Unreachable(never, _) => match never {},
+        }
     }
 }
 
@@ -430,8 +386,16 @@ where
     dead_code,
     reason = "diagnostic disposition transfers complete affine values to their next owner"
 )]
-pub(super) enum FifoDiagnosticCause<Role, W, Source, Job, WorkerResult>
-where
+pub(super) enum FifoDiagnosticCause<
+    Role,
+    W,
+    Source,
+    Job,
+    WorkerResult,
+    Customer = EstablishedRecipient<
+        MessageProtocol<BehaviorAddr<W>, FifoOutcome<Role, Job, WorkerResult>>,
+    >,
+> where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
     W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
@@ -448,6 +412,7 @@ where
             WorkerResult,
             behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
             WorkerPreparation<Source, Role, W>,
+            Customer,
         >,
     ),
     WorkerCreationRejected {
@@ -491,16 +456,9 @@ where
     },
 }
 
-/// Complete FIFO input or precise aggregate failure selected for diagnostics.
-///
-/// The value is opaque so runtime correlation and private role-sharing evidence
-/// cannot become application construction syntax. The selected diagnostic route
-/// or Bombay's terminal custodian receives the complete owned value. Applications
-/// can borrow the associated semantic role when one exists, or consume an original
-/// worker or source rejection with [`Self::into_worker_rejection`] or
-/// [`Self::into_source_rejection`]. Each projection retains
-/// shared role ownership and returns every other complete diagnostic unchanged.
-pub struct FifoDiagnostic<Role, W, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult, Customer>
+    From<SlotDiagnostic<Role, W, Source, WorkerResult>>
+    for FifoDiagnosticCause<Role, W, Source, Job, WorkerResult, Customer>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -510,10 +468,112 @@ where
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
 {
-    cause: FifoDiagnosticCause<Role, W, Source, Job, WorkerResult>,
+    fn from(diagnostic: SlotDiagnostic<Role, W, Source, WorkerResult>) -> Self {
+        match diagnostic {
+            SlotDiagnostic::WorkerCreationRejected {
+                role,
+                rejection,
+                stopped,
+            } => Self::WorkerCreationRejected {
+                role,
+                rejection,
+                stopped,
+            },
+            SlotDiagnostic::StoppedWorkerEstablished {
+                role,
+                worker,
+                stopped,
+            } => Self::StoppedWorkerEstablished {
+                role,
+                worker,
+                stopped,
+            },
+            SlotDiagnostic::UnmatchedWorkerReturn {
+                id,
+                kind,
+                rejection,
+            } => Self::UnmatchedWorkerReturn {
+                id,
+                kind,
+                rejection,
+            },
+            SlotDiagnostic::WorkersReturned(workers) => Self::WorkersReturned(workers),
+            SlotDiagnostic::AssignmentCorrupt { role, fault } => {
+                Self::AssignmentCorrupt { role, fault }
+            }
+            SlotDiagnostic::WorkerShutdownRejected { role, shutdown } => {
+                Self::WorkerShutdownRejected { role, shutdown }
+            }
+            SlotDiagnostic::WorkerPreparationFailed {
+                role,
+                previous,
+                stopped,
+                returned_source,
+                error,
+            } => Self::WorkerPreparationFailed {
+                role,
+                previous,
+                stopped,
+                returned_source,
+                error,
+            },
+            SlotDiagnostic::WorkerReplacementFailed {
+                role,
+                previous,
+                stopped,
+                submission,
+                returned_source,
+                error,
+            } => Self::WorkerReplacementFailed {
+                role,
+                previous,
+                stopped,
+                submission,
+                returned_source,
+                error,
+            },
+            SlotDiagnostic::UnexpectedInitialization(report) => {
+                Self::Unexpected(FifoEvent::WorkerInitialization(report))
+            }
+            SlotDiagnostic::UnexpectedCompletion(completion) => {
+                Self::Unexpected(FifoEvent::WorkerCompleted(completion))
+            }
+        }
+    }
 }
 
-impl<Role, W, Source, Job, WorkerResult> FifoDiagnostic<Role, W, Source, Job, WorkerResult>
+/// Complete FIFO input or precise aggregate failure selected for diagnostics.
+///
+/// The value is opaque so runtime correlation and private role-sharing evidence
+/// cannot become application construction syntax. The selected diagnostic route
+/// or Bombay's terminal custodian receives the complete owned value. Applications
+/// can borrow the associated semantic role when one exists, or consume an original
+/// worker or source rejection with [`Self::into_worker_rejection`] or
+/// [`Self::into_source_rejection`]. Each projection retains
+/// shared role ownership and returns every other complete diagnostic unchanged.
+pub struct FifoDiagnostic<
+    Role,
+    W,
+    Source,
+    Job,
+    WorkerResult,
+    Customer = EstablishedRecipient<
+        MessageProtocol<BehaviorAddr<W>, FifoOutcome<Role, Job, WorkerResult>>,
+    >,
+> where
+    Role: Send + Sync,
+    W: behavior::Behavior + Send,
+    W::Protocol: behavior::Protocol<Msg = Assignment<Job>>,
+    Source: WorkerSource<Role, W>,
+    BehaviorAddr<W>: EndpointAddress,
+    <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
+    Job: Send,
+{
+    cause: FifoDiagnosticCause<Role, W, Source, Job, WorkerResult, Customer>,
+}
+
+impl<Role, W, Source, Job, WorkerResult, Customer>
+    FifoDiagnostic<Role, W, Source, Job, WorkerResult, Customer>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -524,7 +584,7 @@ where
     Job: Send,
 {
     pub(super) const fn new(
-        cause: FifoDiagnosticCause<Role, W, Source, Job, WorkerResult>,
+        cause: FifoDiagnosticCause<Role, W, Source, Job, WorkerResult, Customer>,
     ) -> Self {
         Self { cause }
     }
@@ -602,8 +662,8 @@ where
     }
 }
 
-impl<Role, W, Source, Job, WorkerResult> core::fmt::Debug
-    for FifoDiagnostic<Role, W, Source, Job, WorkerResult>
+impl<Role, W, Source, Job, WorkerResult, Customer> core::fmt::Debug
+    for FifoDiagnostic<Role, W, Source, Job, WorkerResult, Customer>
 where
     Role: Send + Sync,
     W: behavior::Behavior + Send,
@@ -625,19 +685,19 @@ mod live_startup_correlation {
     use super::super::requests::FifoRequests;
     use super::super::{FifoEvent, FifoOperating, FifoPool, PoolState};
     use super::{
-        AdmissionRejection, FifoCancelReply, FifoCommand, FifoDiagnostic, FifoDiagnosticCause,
-        QueuedReturnReason,
+        AdmissionRejection, FifoCommand, FifoDiagnostic, FifoDiagnosticCause, QueuedReturnReason,
     };
     use crate::lifecycle::ActorDrainPolicy;
     use crate::pool::{
-        Admission, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
-        RetryOnInterruption, SubmissionId,
+        Admission, BacklogCapacity, PoolFailureReaction, PoolRecovery, SubmissionId,
     };
     use crate::templates::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
     use crate::templates::pool::worker::startup_pool_correlation::{
         StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
     };
-    use crate::templates::pool::worker::{CurrentWorker, Member, MemberState, Worker, WorkerPhase};
+    use crate::templates::pool::worker::{
+        CurrentWorker, Member, MemberState, PoolCore, Worker, WorkerPhase, WorkerSlots,
+    };
     use crate::templates::pool::{DwellClock, FairQueue, ShutdownSequence};
     use crate::templates::restart::RecoveryCount;
     use crate::templates::restart::RestartBudget;
@@ -657,7 +717,7 @@ mod live_startup_correlation {
     use std::time::Instant;
 
     #[test]
-    fn failed_dispatch_retires_the_job_id_before_later_queued_cancellation() {
+    fn failed_dispatch_retires_the_job_id_before_later_queued_submission() {
         let mut creations = CreationSequence::new();
         let busy = creations
             .issue()
@@ -665,8 +725,8 @@ mod live_startup_correlation {
         let idle = creations
             .issue()
             .expect("second worker creation correlation");
-        let workers = [(busy, 19), (idle, 23)].map(|(creation, address)| Member {
-            role: RoleName::new(address),
+        let workers = [(0, busy, 19), (1, idle, 23)].map(|(slot, creation, address)| Member {
+            role: RoleName::indexed(slot, address),
             recoveries: RecoveryCount::default(),
             state: MemberState::Worker(Worker {
                 current: CurrentWorker::new(
@@ -678,28 +738,29 @@ mod live_startup_correlation {
                 phase: WorkerPhase::Idle,
             }),
         });
-        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, RetryOnInterruption> =
-            FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: workers.into(),
-                    backlog: FairQueue::new(BacklogCapacity::new(1)),
-                    cursor: 0,
-                }),
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16> = FifoPool {
+            state: PoolState::Operating(FifoOperating {
+                slots: WorkerSlots::from_members(workers.into()),
+                backlog: FairQueue::new(BacklogCapacity::new(1)),
+                cursor: 0,
+            }),
+            core: PoolCore {
                 startup: StartupLimit::new(1).expect("one startup slot is valid"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(1),
-                interruption: PhantomData,
                 clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
                 creations,
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::with_one_remaining(),
                 shutdowns: ShutdownSequence::new(),
                 next_restart_timer: 1,
-            };
+            },
+            backlog: BacklogCapacity::new(1),
+            diagnostics: DiagnosticDisposition::terminate(),
+            lifecycle: None,
+            customer: PhantomData,
+        };
         let mut pool = Active { behavior: pool };
         let customer = EstablishedRecipient::issued(StartupEndpoint(88));
         let mut outcomes = Vec::new();
@@ -751,33 +812,21 @@ mod live_startup_correlation {
             .unwrap_or_else(|_| panic!("the next job queues behind the busy worker"));
         assert_eq!(queued_job.get(), first_job.get() + 2);
 
-        let cancelled = pool
-            .receive(
-                StartupAddress(7),
-                FifoCommand::cancel(
-                    queued_job.clone(),
-                    EstablishedRecipient::issued(StartupEndpoint(89)),
-                ),
-            )
-            .expect("queued cancellation settles");
-        let Ok([reply]): Result<[_; 1], _> = cancelled.sends.cancel_replies.try_into() else {
-            panic!("cancellation emits one exact reply");
-        };
-        assert_eq!(
-            reply.message,
-            FifoCancelReply::Removed {
-                job: queued_job.clone()
-            }
-        );
-        let Ok([outcome]): Result<[_; 1], _> = cancelled.sends.customer_outcomes.try_into() else {
-            panic!("cancellation emits one exact customer outcome");
-        };
-        let returned = outcome
+        let shutdown = pool
+            .receive(StartupAddress(7), FifoCommand::shutdown())
+            .expect("shutdown extracts queued custody");
+        let mut outcomes = shutdown.sends.customer_outcomes.into_iter();
+        let queued_returned = outcomes
+            .next()
+            .expect("queued job returns first")
             .message
             .into_returned_queued()
-            .unwrap_or_else(|_| panic!("cancellation returns queued custody"));
-        assert_eq!(returned, (queued_job, 43, QueuedReturnReason::Cancelled));
-        assert!(cancelled.sends.worker_assignments.is_empty());
+            .unwrap_or_else(|_| panic!("shutdown returns queued custody"));
+        assert_eq!(
+            queued_returned,
+            (queued_job, 43, QueuedReturnReason::PoolShutdown)
+        );
+        assert!(shutdown.sends.worker_assignments.is_empty());
     }
 
     #[test]
@@ -805,28 +854,29 @@ mod live_startup_correlation {
                 },
             }),
         };
-        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, FailOnInterruption> =
-            FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16> = FifoPool {
+            state: PoolState::Operating(FifoOperating {
+                slots: WorkerSlots::from_members(vec![member]),
+                backlog: FairQueue::new(BacklogCapacity::new(2)),
+                cursor: 0,
+            }),
+            core: PoolCore {
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
                 clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
                 shutdowns: ShutdownSequence::new(),
                 next_restart_timer: 1,
-            };
+            },
+            backlog: BacklogCapacity::new(2),
+            diagnostics: DiagnosticDisposition::terminate(),
+            lifecycle: None,
+            customer: PhantomData,
+        };
         let mut pool = Active { behavior: pool };
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
@@ -844,7 +894,6 @@ mod live_startup_correlation {
                 worker_observations,
                 worker_initializations,
                 customer_outcomes,
-                cancel_replies,
                 worker_assignments,
                 worker_preparations,
                 restart_schedules,
@@ -855,7 +904,6 @@ mod live_startup_correlation {
             assert!(worker_observations.is_empty());
             assert!(worker_initializations.is_empty());
             assert!(customer_outcomes.as_slice().is_empty());
-            assert!(cancel_replies.as_slice().is_empty());
             assert!(worker_assignments.is_empty());
             assert!(worker_preparations.is_empty());
             assert!(restart_schedules.is_empty());
@@ -881,10 +929,10 @@ mod live_startup_correlation {
             let PoolState::Operating(operating) = &pool.definition().state else {
                 panic!("foreign initialization must not retire the original pool")
             };
-            assert_eq!(operating.members.len(), 1);
+            assert_eq!(operating.slots.len(), 1);
             assert!(operating.backlog.len() == 0);
             assert_eq!(operating.cursor, 0);
-            let member = &operating.members[0];
+            let member = operating.slots.slot(0);
             let role = member.role.clone().into_role();
             assert!(Arc::ptr_eq(&role, &expected_role));
             assert_eq!(*role, 23);
@@ -932,28 +980,29 @@ mod live_startup_correlation {
                 },
             }),
         };
-        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, FailOnInterruption> =
-            FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16> = FifoPool {
+            state: PoolState::Operating(FifoOperating {
+                slots: WorkerSlots::from_members(vec![member]),
+                backlog: FairQueue::new(BacklogCapacity::new(2)),
+                cursor: 0,
+            }),
+            core: PoolCore {
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
                 clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
                 shutdowns: ShutdownSequence::new(),
                 next_restart_timer: 1,
-            };
+            },
+            backlog: BacklogCapacity::new(2),
+            diagnostics: DiagnosticDisposition::terminate(),
+            lifecycle: None,
+            customer: PhantomData,
+        };
         let mut pool = Active { behavior: pool };
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
@@ -971,7 +1020,6 @@ mod live_startup_correlation {
                 worker_observations,
                 worker_initializations,
                 customer_outcomes,
-                cancel_replies,
                 worker_assignments,
                 worker_preparations,
                 restart_schedules,
@@ -982,7 +1030,6 @@ mod live_startup_correlation {
             assert!(worker_observations.is_empty());
             assert!(worker_initializations.is_empty());
             assert!(customer_outcomes.as_slice().is_empty());
-            assert!(cancel_replies.as_slice().is_empty());
             assert!(worker_assignments.is_empty());
             assert!(worker_preparations.is_empty());
             assert!(restart_schedules.is_empty());
@@ -1008,10 +1055,10 @@ mod live_startup_correlation {
             let PoolState::Operating(operating) = &pool.definition().state else {
                 panic!("foreign initialization must not retire the original pool")
             };
-            assert_eq!(operating.members.len(), 1);
+            assert_eq!(operating.slots.len(), 1);
             assert!(operating.backlog.len() == 0);
             assert_eq!(operating.cursor, 0);
-            let member = &operating.members[0];
+            let member = operating.slots.slot(0);
             let role = member.role.clone().into_role();
             assert!(Arc::ptr_eq(&role, &expected_role));
             assert_eq!(*role, 23);
@@ -1060,28 +1107,29 @@ mod live_startup_correlation {
                 },
             }),
         };
-        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16, RetryOnInterruption> =
-            FifoPool {
-                state: PoolState::Operating(FifoOperating {
-                    members: vec![member],
-                    backlog: FairQueue::new(BacklogCapacity::new(2)),
-                    cursor: 0,
-                }),
+        let pool: FifoPool<u64, StartupWorker, Never, Infallible, u8, u16> = FifoPool {
+            state: PoolState::Operating(FifoOperating {
+                slots: WorkerSlots::from_members(vec![member]),
+                backlog: FairQueue::new(BacklogCapacity::new(2)),
+                cursor: 0,
+            }),
+            core: PoolCore {
                 startup: StartupLimit::new(1).expect("one actual startup slot"),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
                 restarts: RestartBudget::empty(),
-                backlog: BacklogCapacity::new(2),
-                interruption: PhantomData,
                 clock: DwellClock::new(None),
                 actor_drain: ActorDrainPolicy::WaitForActorGraph,
-                diagnostics: DiagnosticDisposition::terminate(),
-                lifecycle: None,
                 creations: CreationSequence::new(),
                 jobs: AcceptedJobSequence::new(),
                 assignments: AssignmentSequence::new(),
                 shutdowns: ShutdownSequence::new(),
                 next_restart_timer: 1,
-            };
+            },
+            backlog: BacklogCapacity::new(2),
+            diagnostics: DiagnosticDisposition::terminate(),
+            lifecycle: None,
+            customer: PhantomData,
+        };
         let mut pool = Active { behavior: pool };
 
         let actions = pool
@@ -1100,7 +1148,6 @@ mod live_startup_correlation {
             worker_observations,
             worker_initializations,
             customer_outcomes,
-            cancel_replies,
             worker_assignments,
             worker_preparations,
             restart_schedules,
@@ -1111,7 +1158,6 @@ mod live_startup_correlation {
         assert!(worker_observations.is_empty());
         assert!(worker_initializations.is_empty());
         assert!(customer_outcomes.as_slice().is_empty());
-        assert!(cancel_replies.as_slice().is_empty());
         assert!(worker_assignments.is_empty());
         assert!(worker_preparations.is_empty());
         assert!(restart_schedules.is_empty());
@@ -1122,10 +1168,10 @@ mod live_startup_correlation {
         let PoolState::Operating(operating) = &pool.definition().state else {
             panic!("original initialization leaves the pool operating")
         };
-        assert_eq!(operating.members.len(), 1);
+        assert_eq!(operating.slots.len(), 1);
         assert!(operating.backlog.len() == 0);
         assert_eq!(operating.cursor, 0);
-        let member = &operating.members[0];
+        let member = operating.slots.slot(0);
         let actual_role = member.role.clone().into_role();
         assert!(Arc::ptr_eq(&actual_role, &expected_role));
         assert_eq!(*actual_role, 23);

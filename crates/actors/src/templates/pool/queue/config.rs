@@ -3,18 +3,52 @@
 use core::convert::Infallible;
 use core::marker::PhantomData;
 
-use behavior::{Behavior, BehaviorAddr, EndpointAddress};
+use behavior::{
+    Address, Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient, MessageProtocol,
+};
 
-use super::{AcceptedJobSequence, AssignmentSequence, FifoPool, PoolState, ShutdownSequence};
+use super::{FifoOutcome, FifoPool, PoolState};
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
-use crate::templates::pool::{
-    Assignment, BacklogCapacity, DwellClock, InterruptionPolicy, PoolRecovery, QueueDwell,
-};
+use crate::templates::pool::worker::PoolCore;
+use crate::templates::pool::{Assignment, BacklogCapacity, PoolRecovery, QueueDwell};
 use crate::templates::worker::{
     InitialWorkerPreparation, InitialWorkerRejection, prepare_initial_workers,
 };
 use crate::worker::{OrderedRoles, StartupLimit};
+
+/// Default customer selector resolving to [`EstablishedRecipient`].
+#[doc(hidden)]
+pub struct DefaultFifoCustomer;
+
+/// Explicit customer selector resolving to `Customer`.
+#[doc(hidden)]
+pub struct CustomFifoCustomer<Customer>(PhantomData<fn() -> Customer>);
+
+/// Type-level selector mapping a builder's customer choice to a concrete sink.
+#[doc(hidden)]
+pub trait SelectFifoCustomer<A, Role, Job, WorkerResult>
+where
+    A: Address + EndpointAddress,
+{
+    type Customer;
+}
+
+impl<A, Role, Job, WorkerResult> SelectFifoCustomer<A, Role, Job, WorkerResult>
+    for DefaultFifoCustomer
+where
+    A: Address + EndpointAddress,
+{
+    type Customer = EstablishedRecipient<MessageProtocol<A, FifoOutcome<Role, Job, WorkerResult>>>;
+}
+
+impl<A, Role, Job, WorkerResult, Customer> SelectFifoCustomer<A, Role, Job, WorkerResult>
+    for CustomFifoCustomer<Customer>
+where
+    A: Address + EndpointAddress,
+{
+    type Customer = Customer;
+}
 
 /// Named choices for one direct-worker FIFO pool.
 ///
@@ -33,12 +67,11 @@ use crate::worker::{OrderedRoles, StartupLimit};
 ///     ),
 ///     backlog: behavior_actors::pool::BacklogCapacity::new(4),
 ///     dwell: None,
-///     interruption: behavior_actors::pool::RetryOnInterruption,
 ///     shutdown: behavior_actors::lifecycle::ActorDrainPolicy::WaitForActorGraph,
 ///     diagnostics: behavior_actors::diagnostic::DiagnosticDisposition::terminate(),
 /// };
 /// ```
-pub struct Config<Source, DiagnosticRoute, Policy> {
+pub struct Config<Source, DiagnosticRoute> {
     /// Bound concurrent worker startup.
     pub startup: StartupLimit,
     /// Select eligibility, worker source and recovery failure policy.
@@ -47,8 +80,6 @@ pub struct Config<Source, DiagnosticRoute, Policy> {
     pub backlog: BacklogCapacity,
     /// Bound how long an accepted job may wait for a worker, if at all.
     pub dwell: Option<QueueDwell>,
-    /// Select whether interrupted jobs fail or run again.
-    pub interruption: Policy,
     /// Select how the worker graph drains during shutdown.
     pub shutdown: ActorDrainPolicy,
     /// Deliver complete diagnostics through a typed route or terminate.
@@ -63,13 +94,12 @@ pub struct FifoConstructionRejected<
     Rejection,
     Source,
     DiagnosticRoute,
-    Policy,
     Lifecycle = Infallible,
 > {
     /// Complete initial-worker rejection.
     pub workers: InitialWorkerRejection<Factory, Role, W, Rejection>,
     /// Complete named choices, unchanged from construction.
-    pub config: Config<Source, DiagnosticRoute, Policy>,
+    pub config: Config<Source, DiagnosticRoute>,
     /// Lifecycle route given to [`FifoBuilder::publish_lifecycle`], if any.
     pub lifecycle: Option<Lifecycle>,
 }
@@ -77,11 +107,19 @@ pub struct FifoConstructionRejected<
 /// Own the complete pool inputs until ordered worker preparation is requested.
 ///
 /// Construction performs no work.
-pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle = Infallible> {
+pub struct FifoBuilder<
+    Factory,
+    Role,
+    Source,
+    DiagnosticRoute,
+    Lifecycle = Infallible,
+    CustomerChoice = DefaultFifoCustomer,
+> {
     factory: Factory,
     roles: OrderedRoles<Role>,
-    config: Config<Source, DiagnosticRoute, Policy>,
+    config: Config<Source, DiagnosticRoute>,
     lifecycle: Option<Lifecycle>,
+    customer: PhantomData<fn() -> CustomerChoice>,
 }
 
 /// Begin pool construction with named policies and exact customer replies.
@@ -89,11 +127,11 @@ pub struct FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle
 /// The factory accepts a borrowed role. Its parameter and return types are
 /// inferred here; preparation runs only when [`FifoBuilder::build`] is called.
 #[must_use]
-pub fn new<Factory, Role, Source, DiagnosticRoute, Policy, Preparation>(
+pub fn new<Factory, Role, Source, DiagnosticRoute, Preparation>(
     factory: Factory,
     roles: OrderedRoles<Role>,
-    config: Config<Source, DiagnosticRoute, Policy>,
-) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy>
+    config: Config<Source, DiagnosticRoute>,
+) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute>
 where
     Factory: FnMut(&Role) -> Preparation,
 {
@@ -102,11 +140,12 @@ where
         roles,
         config,
         lifecycle: None,
+        customer: PhantomData,
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Policy>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy>
+impl<Factory, Role, Source, DiagnosticRoute, CustomerChoice>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Infallible, CustomerChoice>
 {
     /// Publish [`PoolLifecycle`](crate::pool::PoolLifecycle) messages through
     /// one typed route.
@@ -116,19 +155,42 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy>
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Route> {
+    ) -> FifoBuilder<Factory, Role, Source, DiagnosticRoute, Route, CustomerChoice> {
         FifoBuilder {
             factory: self.factory,
             roles: self.roles,
             config: self.config,
             lifecycle: Some(route),
+            customer: PhantomData,
         }
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
-    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
+impl<Factory, Role, Source, DiagnosticRoute, Lifecycle, CustomerChoice>
+    FifoBuilder<Factory, Role, Source, DiagnosticRoute, Lifecycle, CustomerChoice>
 {
+    /// Select an unsealed [`CustomerSink`](crate::CustomerSink) for accepted,
+    /// rejected, and terminal outcomes.
+    #[must_use]
+    pub fn with_customer<NextCustomer>(
+        self,
+    ) -> FifoBuilder<
+        Factory,
+        Role,
+        Source,
+        DiagnosticRoute,
+        Lifecycle,
+        CustomFifoCustomer<NextCustomer>,
+    > {
+        FifoBuilder {
+            factory: self.factory,
+            roles: self.roles,
+            config: self.config,
+            lifecycle: self.lifecycle,
+            customer: PhantomData,
+        }
+    }
+
     /// Prepare every worker in declaration order or return complete custody.
     ///
     /// Workers may emit ordinary business sends alongside assignment completion.
@@ -141,7 +203,16 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
     pub fn build<W, Preparation, Job, WorkerResult, Path>(
         self,
     ) -> Result<
-        FifoPool<Role, W, Source, DiagnosticRoute, Job, WorkerResult, Policy, Lifecycle>,
+        FifoPool<
+            Role,
+            W,
+            Source,
+            DiagnosticRoute,
+            Job,
+            WorkerResult,
+            Lifecycle,
+            <CustomerChoice as SelectFifoCustomer<BehaviorAddr<W>, Role, Job, WorkerResult>>::Customer,
+        >,
         FifoConstructionRejected<
             Factory,
             Role,
@@ -149,7 +220,6 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
             Preparation::Rejection,
             Source,
             DiagnosticRoute,
-            Policy,
             Lifecycle,
         >,
     >
@@ -163,13 +233,14 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
             behavior::SendInput<behavior::ReportToParent<super::Completion<WorkerResult>>, Path>,
         WorkerResult: Send,
         BehaviorAddr<W>: EndpointAddress,
-        Policy: InterruptionPolicy<Job>,
-    {
+        CustomerChoice: SelectFifoCustomer<BehaviorAddr<W>, Role, Job, WorkerResult>,
+{
         let Self {
             factory,
             roles,
             config,
             lifecycle,
+            customer: _,
         } = self;
         let prepared = match prepare_initial_workers(factory, roles) {
             Ok(prepared) => prepared,
@@ -186,26 +257,16 @@ impl<Factory, Role, Source, DiagnosticRoute, Policy, Lifecycle>
             recovery,
             backlog,
             dwell,
-            interruption: _,
             shutdown: actor_drain,
             diagnostics,
         } = config;
         Ok(FifoPool {
             state: PoolState::Constructed(prepared),
-            startup,
-            recovery: recovery.into(),
-            restarts: crate::templates::restart::RestartBudget::empty(),
+            core: PoolCore::new(startup, recovery, dwell, actor_drain),
             backlog,
-            interruption: PhantomData,
-            clock: DwellClock::new(dwell),
-            actor_drain,
             diagnostics,
             lifecycle,
-            creations: behavior::CreationSequence::new(),
-            jobs: AcceptedJobSequence::new(),
-            assignments: AssignmentSequence::new(),
-            shutdowns: ShutdownSequence::new(),
-            next_restart_timer: 1,
+            customer: PhantomData,
         })
     }
 }

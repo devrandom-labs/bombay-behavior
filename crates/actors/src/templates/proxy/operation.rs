@@ -1742,13 +1742,13 @@ mod tests {
         >::new(assignment_target.clone(), &correlation, assignment);
         let mut jobs = AcceptedJobSequence::new();
         let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
+        let assigned: AssignedJob<u8, u8, RuntimeAddr> = AssignedJob::new(
             CustomerJob {
                 id: job_id,
                 admitted,
                 flow: FlowId::SHARED,
                 expires_at: None,
-                payload: 7,
+                payload: (),
                 customer: 9,
             },
             correlation,
@@ -1843,13 +1843,13 @@ mod tests {
         >::new(assignment_target.clone(), &correlation, assignment);
         let mut jobs = AcceptedJobSequence::new();
         let (job_id, admitted) = jobs.issue().expect("original customer admission");
-        let assigned: AssignedJob<u8, u8, u8, RuntimeAddr> = AssignedJob::new(
+        let assigned: AssignedJob<u8, u8, RuntimeAddr> = AssignedJob::new(
             CustomerJob {
                 id: job_id,
                 admitted,
                 flow: FlowId::SHARED,
                 expires_at: None,
-                payload: 7,
+                payload: (),
                 customer: 9,
             },
             correlation,
@@ -1900,7 +1900,7 @@ mod tests {
             assignment_admissions,
             attempts,
         } = host;
-        drop(assigned);
+        let _ = assigned;
         let interruption_was_caught = interruption.is_err();
         drop(interruption);
         assert!(interruption_was_caught);

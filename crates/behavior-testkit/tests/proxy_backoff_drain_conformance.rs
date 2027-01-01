@@ -29,8 +29,7 @@ use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
 use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedPool};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
-    RecoveryPolicy,
+    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
 };
 use behavior_actors::proxy::{
     InitialWorkerOutcome, ProxyControl, ProxyControlAdmission, ProxyDiagnostic, ProxyDrain,
@@ -2811,7 +2810,7 @@ impl WorkerSource<Bay, Packer> for Agency {
     type SourceRejection = Never;
 }
 
-type Line<Source> = FifoPool<Bay, Packer, Source, Infallible, Parcel, Packed, FailOnInterruption>;
+type Line<Source> = FifoPool<Bay, Packer, Source, Infallible, Parcel, Packed>;
 type PackerBirth = CreateChild<Quay, StopOnShutdown<Packer>>;
 
 fn hire(_: &Bay) -> Result<WorkerSubmission<Packer>, Never> {
@@ -2899,7 +2898,6 @@ impl<Source: WorkerSource<Bay, Packer>> Floor<Source> {
                 recovery,
                 backlog: BacklogCapacity::new(4),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
@@ -3322,17 +3320,7 @@ fn readiness_after_a_stop_begins_one_recovery_and_no_service() {
 
 // --- startup slots of both direct-worker pools ------------------------------------------------
 
-type Keyed = KeyedPool<
-    Bay,
-    Packer,
-    Agency,
-    fn(&u8) -> Bay,
-    Infallible,
-    u8,
-    Parcel,
-    Packed,
-    FailOnInterruption,
->;
+type Keyed = KeyedPool<Bay, Packer, Agency, fn(&u8) -> Bay, Infallible, u8, Parcel, Packed>;
 type PackersMoored = CreationsSettled<Quay, StopOnShutdown<Packer>>;
 
 /// What one pool transition asks of its host while workers start.
@@ -3421,7 +3409,6 @@ impl StartupPool for Active<Line<Agency>> {
                 recovery,
                 backlog: BacklogCapacity::new(4),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
@@ -3452,7 +3439,6 @@ impl StartupPool for Active<Keyed> {
                 backlog: BacklogCapacity::new(4),
                 bindings: BindingCapacity::new(4).expect("a positive binding capacity"),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },

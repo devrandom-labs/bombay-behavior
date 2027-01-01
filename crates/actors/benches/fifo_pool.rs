@@ -13,8 +13,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
-    PoolRecovery, SubmissionId,
+    Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, StopOnShutdown};
@@ -172,7 +172,6 @@ async fn measure() -> f64 {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

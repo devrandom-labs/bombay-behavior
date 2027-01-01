@@ -1,12 +1,14 @@
 //! Complete construction inputs and rejection for an ordered supervisor roster.
 
 use core::convert::Infallible;
+use core::marker::PhantomData;
 
 use behavior::{
     Behavior, BehaviorAddr, CreationSequence, EndpointAddress, EstablishedRecipient, Never,
 };
 
 use super::{FailureReaction, FixedRoster, FixedSupervisor, Recovery, SupervisorRecovery};
+use crate::EstablishedReplies;
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::StableProxy;
@@ -78,11 +80,19 @@ impl DeferredRecovery for Never {}
 ///
 /// `Factory` supplies the initial workers: the worker function given to
 /// [`new`], or the worker source given to [`deferred`].
-pub struct FixedBuilder<Factory, Role, Source, DiagnosticRoute, LifecycleRoute> {
+pub struct FixedBuilder<
+    Factory,
+    Role,
+    Source,
+    DiagnosticRoute,
+    LifecycleRoute = Infallible,
+    Replies = EstablishedReplies,
+> {
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute>,
     lifecycle: Option<LifecycleRoute>,
+    replies: PhantomData<fn() -> Replies>,
 }
 
 /// Complete construction custody returned when one worker cannot be prepared.
@@ -112,7 +122,7 @@ pub fn new<Factory, Role, Source, DiagnosticRoute, Preparation>(
     factory: Factory,
     roles: OrderedRoles<Role>,
     config: Config<Source, DiagnosticRoute>,
-) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible>
+) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible, EstablishedReplies>
 where
     Factory: FnMut(&Role) -> Preparation,
 {
@@ -121,6 +131,7 @@ where
         roles,
         config,
         lifecycle: None,
+        replies: PhantomData,
     }
 }
 
@@ -152,7 +163,7 @@ pub fn deferred<Source, Role, Recurrent, DiagnosticRoute>(
     source: Source,
     roles: OrderedRoles<Role>,
     config: Config<Recurrent, DiagnosticRoute>,
-) -> FixedBuilder<Source, Role, Recurrent, DiagnosticRoute, Infallible>
+) -> FixedBuilder<Source, Role, Recurrent, DiagnosticRoute, Infallible, EstablishedReplies>
 where
     Recurrent: DeferredRecovery,
 {
@@ -161,30 +172,46 @@ where
         roles,
         config,
         lifecycle: None,
+        replies: PhantomData,
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute>
-    FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible>
+impl<Factory, Role, Source, DiagnosticRoute, Replies>
+    FixedBuilder<Factory, Role, Source, DiagnosticRoute, Infallible, Replies>
 {
     /// Publish lifecycle events through one typed route.
     #[must_use]
     pub fn publish_lifecycle<Route>(
         self,
         route: Route,
-    ) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Route> {
+    ) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, Route, Replies> {
         FixedBuilder {
             factory: self.factory,
             roles: self.roles,
             config: self.config,
             lifecycle: Some(route),
+            replies: PhantomData,
         }
     }
 }
 
-impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
-    FixedBuilder<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
+impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, Replies>
+    FixedBuilder<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, Replies>
 {
+    /// Select the [`ReplyChannel`](crate::ReplyChannel) used for read-only management replies.
+    #[must_use]
+    pub fn with_replies<NextReplies>(
+        self,
+    ) -> FixedBuilder<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, NextReplies> {
+        FixedBuilder {
+            factory: self.factory,
+            roles: self.roles,
+            config: self.config,
+            lifecycle: self.lifecycle,
+            replies: PhantomData,
+        }
+    }
+
     /// Prepare every initial worker in declaration order or return all custody.
     /// The factory returns `WorkerSubmission` directly when preparation cannot
     /// fail, or `Result<WorkerSubmission, Rejection>` for an actual refusal.
@@ -192,7 +219,7 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
     pub fn build<Worker, Preparation>(
         self,
     ) -> Result<
-        FixedSupervisor<Role, Worker, Source, DiagnosticRoute, LifecycleRoute>,
+        FixedSupervisor<Role, Worker, Source, DiagnosticRoute, LifecycleRoute, Replies>,
         FixedConstructionRejected<
             Factory,
             Role,
@@ -218,6 +245,7 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
             roles,
             config,
             lifecycle,
+            replies,
         } = self;
         let prepared = match prepare_initial_workers(factory, roles) {
             Ok(prepared) => prepared,
@@ -245,6 +273,7 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
             actor_drain,
             diagnostics,
             lifecycle,
+            replies,
         })
     }
 
@@ -254,7 +283,7 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
     #[must_use]
     pub fn build_deferred<Worker>(
         self,
-    ) -> FixedSupervisor<Role, Worker, Factory, DiagnosticRoute, LifecycleRoute>
+    ) -> FixedSupervisor<Role, Worker, Factory, DiagnosticRoute, LifecycleRoute, Replies>
     where
         Factory: WorkerSource<Role, Worker>,
         Source: DeferredRecovery,
@@ -273,6 +302,7 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute>
             actor_drain: self.config.shutdown,
             diagnostics: self.config.diagnostics,
             lifecycle: self.lifecycle,
+            replies: self.replies,
         }
     }
 }

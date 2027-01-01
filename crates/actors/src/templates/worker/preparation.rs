@@ -11,7 +11,7 @@ use crate::templates::roster::RoleName;
 
 use super::{PreparedWorker, WorkerProvenance, WorkerSubmission};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in super::super) struct PreparationTicket {
     provenance: WorkerProvenance,
 }
@@ -43,6 +43,12 @@ pub(in super::super) enum WorkerPreparationExpectation {
 impl WorkerPreparationExpectation {
     pub(in super::super) const fn issued(ticket: PreparationTicket) -> Self {
         Self::Issued(ticket)
+    }
+
+    pub(in super::super) const fn ticket(&self) -> PreparationTicket {
+        match self {
+            Self::Issued(ticket) | Self::Started(ticket) => *ticket,
+        }
     }
 
     pub(in super::super) fn accept_start(
@@ -378,6 +384,24 @@ where
     }
 }
 
+pub(in super::super) fn preparation_start_ticket<Source, Role, Worker, Context>(
+    result: &ActionItemResult<PrepareWorkers<Source, Role, Worker, Context>>,
+) -> PreparationTicket
+where
+    Source: WorkerSource<Role, Worker>,
+    Role: Send + Sync,
+    Worker: Behavior + Send,
+    Context: Send,
+{
+    match result {
+        SettledItem::Attempted(ItemSettlement::Accepted(started)) => started.ticket,
+        SettledItem::Attempted(ItemSettlement::Rejected { item, .. })
+        | SettledItem::Attempted(ItemSettlement::Blocked { item, .. })
+        | SettledItem::Attempted(ItemSettlement::Corrupt { item, .. })
+        | SettledItem::Unattempted(item) => item.ticket,
+    }
+}
+
 pub(in super::super) fn preparation_start_accepts<Source, Role, Worker, Context>(
     result: &ActionItemResult<PrepareWorkers<Source, Role, Worker, Context>>,
     expected: &PreparationTicket,
@@ -582,6 +606,10 @@ where
         >,
     ) {
         (self.ticket, self.outcome)
+    }
+
+    pub(in super::super) const fn ticket(&self) -> PreparationTicket {
+        self.ticket
     }
 
     pub(in super::super) fn accepts(&self, expected: &PreparationTicket) -> bool {

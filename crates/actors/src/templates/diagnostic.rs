@@ -7,10 +7,6 @@ use behavior::{
     LogicalDeliveryReason, Never, NoReturnToEmitter, OwnedItem, Protocol, Recipient,
 };
 
-mod sealed {
-    pub trait DiagnosticRoute<Diagnostic> {}
-}
-
 /// One-attempt diagnostic delivery or route-free terminal custody.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticDisposition<Route> {
@@ -49,18 +45,18 @@ impl DiagnosticDisposition<Infallible> {
     }
 }
 
-/// Static rejection vocabulary selected by one diagnostic route family.
-pub trait DiagnosticRoute<Diagnostic>: sealed::DiagnosticRoute<Diagnostic> + Send + Sized {
+/// Unsealed static rejection and logical-destination vocabulary selected by one
+/// diagnostic route family.
+///
+/// Runtimes may implement this trait for local diagnostic sinks (with
+/// `Rejection = Never` and `LogicalProtocols = NoBirthProtocols`) so
+/// non-terminating diagnostics settle directly through [`DiagnosticAction::Deliver`]
+/// without forging a logical recipient.
+pub trait DiagnosticRoute<Diagnostic>: Send + Sized {
+    /// Delivery rejection returned if a routed diagnostic attempt is refused.
     type Rejection: Send;
+    /// Intentional logical destination protocols projected by this route.
     type LogicalProtocols: behavior::BirthProtocolProduct;
-}
-
-impl<P> sealed::DiagnosticRoute<P::Msg> for Recipient<P>
-where
-    P: Protocol,
-    P::Addr: Send,
-    P::Msg: Send,
-{
 }
 
 impl<P> DiagnosticRoute<P::Msg> for Recipient<P>
@@ -73,15 +69,6 @@ where
     type LogicalProtocols = behavior::BirthProtocol<P, behavior::NoBirthProtocols>;
 }
 
-impl<P> sealed::DiagnosticRoute<P::Msg> for EstablishedRecipient<P>
-where
-    P: Protocol,
-    P::Addr: EndpointAddress,
-    <P::Addr as EndpointAddress>::Established<P>: Send,
-    P::Msg: Send,
-{
-}
-
 impl<P> DiagnosticRoute<P::Msg> for EstablishedRecipient<P>
 where
     P: Protocol,
@@ -92,8 +79,6 @@ where
     type Rejection = ExactDeliveryReason;
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
-
-impl<Diagnostic> sealed::DiagnosticRoute<Diagnostic> for Infallible where Diagnostic: Send {}
 
 impl<Diagnostic> DiagnosticRoute<Diagnostic> for Infallible
 where

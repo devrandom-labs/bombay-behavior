@@ -72,19 +72,20 @@ behavior_actors::pool::router::new(
         backlog,
         bindings,
         dwell,
-        interruption,
         shutdown,
         diagnostics,
     },
 )
 ```
 
-`interruption` selects `FailOnInterruption` or `RetryOnInterruption`. Only the
-second needs a job that can be cloned, because it keeps a copy while a worker
-holds the job. The first reports `AssignedFailed`, which carries no payload.
-`dwell` optionally limits how long an accepted job may wait; a job that reaches
-the limit returns as `DwellExceeded`, also while every worker is busy. Every
-submission therefore states its `Admission`: when the caller submitted it.
+An assignment moves the job to the worker without keeping a hidden copy, so
+`KeyedPool` accepts non-`Clone` jobs and reports an interrupted active
+assignment as `AssignedFailed` without silent re-execution. `dwell` optionally
+limits how long an accepted job may wait; a job that reaches the limit returns
+as `DwellExceeded`, also while every worker is busy. Every submission therefore
+states its `Admission`: when the caller submitted it. `router::builder` and
+`KeyedPool` also accept custom unsealed `CustomerSink`, `ReplyChannel`,
+`LifecycleRoute`, and `DiagnosticRoute` capabilities.
 
 The selector implements `SelectRole<Key, Role>`. A closure does; a named type is
 useful when the selection has state or the pool's type must be written.
@@ -138,12 +139,10 @@ completion received before its delivery receipt remains attached to the
 assignment; the exact receipt releases one customer completion. When the
 receipt arrives first, the exact completion releases that outcome directly.
 Worker identity alone is insufficient: the completion authority must identify
-the retained assignment. An exact worker stop applies the configured
-interruption policy once. If retry is selected but recovery retires the role,
-the job remains an assigned obligation and is returned as
-`RolePermanentlyUnavailable`; it is never reclassified as queued. Role
-retirement extracts that role's queue and every binding in the same aggregate
-transition.
+the retained assignment. An exact worker stop fails any already-delivered active
+assignment once with `AssignedFailed` (`WorkerStopped`), without silent
+re-execution. Role retirement extracts that role's queue and every binding in
+the same aggregate transition.
 
 FIFO and KeyedPool also use one private `ForcedRetirementCause`: exhausted
 worker-shutdown identifiers, a deadline that was not scheduled with its
@@ -195,8 +194,10 @@ unlike the pools it also publishes no retirement when its own stop reaction
 applies. Without `publish_lifecycle` the route type is `Infallible`, the lane is
 `NoSends`, and the pool clones and sends nothing.
 
-`KeyedPool` has no builder, so `publish_lifecycle` is called on the pool that
-`router::new` returns, before initialization.
+`router::builder` configures `publish_lifecycle`, `with_customer`, and
+`with_replies` before building, while `router::new` constructs the default
+capability choices directly and supports `.publish_lifecycle(route)` and
+`.with_replies::<Replies>()` before initialization.
 
 A replacement that stops before it is ready does not publish `Restarted`. While
 the pool still waits for that worker's creation or initialization

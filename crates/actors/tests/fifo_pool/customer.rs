@@ -8,9 +8,9 @@ use super::direct_pool_customer::{
 };
 use super::{
     Admission, AssignedReturnReason, BacklogCapacity, ChildReport, ChildStopped, Endpoint, Exit,
-    FailOnInterruption, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, ItemSettlement,
-    MessageProtocol, Never, OrderedRoles, PoolFailureReaction, PoolRecovery, Role, RuntimeAddr,
-    SettledItem, SubmissionId, ready_search_pool,
+    FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, ItemSettlement, MessageProtocol, Never,
+    OrderedRoles, PoolFailureReaction, PoolRecovery, Role, RuntimeAddr, SettledItem, SubmissionId,
+    ready_search_pool,
 };
 
 fn fifo_customer_notice(
@@ -52,8 +52,7 @@ fn fifo_customer_notice(
                 reason: match reason {
                     AssignedReturnReason::WorkerStopped => DeskFailure::WorkerExited,
                     AssignedReturnReason::PoolShutdown => DeskFailure::PoolClosed,
-                    AssignedReturnReason::RetryPreparationRejected
-                    | AssignedReturnReason::ContradictoryAssignmentSettlement => {
+                    AssignedReturnReason::ContradictoryAssignmentSettlement => {
                         panic!("the selected scenario cannot produce this return")
                     }
                 },
@@ -75,7 +74,6 @@ async fn customer_desk_matches_every_assignment_exit_and_shutdown_order() {
         let ready = ready_search_pool(
             roles,
             BacklogCapacity::new(0),
-            FailOnInterruption,
             PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
         )
         .await;

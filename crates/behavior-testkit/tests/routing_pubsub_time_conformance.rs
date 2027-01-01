@@ -28,8 +28,8 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoEvent, FifoPool};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
-    PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
+    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolLifecycle,
+    PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
 };
 use behavior_actors::worker::{
     OrderedRoles, RestartLimit, RestartRelease, RestartReleaseError, StartupLimit,
@@ -3316,16 +3316,7 @@ impl WorkerSource<Bench, Smith> for Apprentices {
 }
 
 type ShopJournal = MessageProtocol<ShopAddr, PoolLifecycle<Bench>>;
-type Shop = FifoPool<
-    Bench,
-    Smith,
-    Apprentices,
-    Infallible,
-    u8,
-    u8,
-    FailOnInterruption,
-    Recipient<ShopJournal>,
->;
+type Shop = FifoPool<Bench, Smith, Apprentices, Infallible, u8, u8, Recipient<ShopJournal>>;
 
 /// What the pool decided about one crash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3377,7 +3368,6 @@ impl Workshop {
                 ),
                 backlog: BacklogCapacity::new(1),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },

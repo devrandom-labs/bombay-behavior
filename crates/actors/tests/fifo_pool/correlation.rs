@@ -13,8 +13,7 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
-    Admission, AssignWorker, BacklogCapacity, FailOnInterruption, PoolFailureReaction,
-    PoolRecovery, RetryOnInterruption, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission,
@@ -45,7 +44,6 @@ async fn creation_batch_requires_declared_worker_order() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -92,7 +90,6 @@ async fn creation_batch_requires_declared_worker_order() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -136,7 +133,6 @@ async fn completed_work_advances_and_wraps_worker_selection() {
     let super::ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -245,7 +241,6 @@ async fn public_fifo_values_reveal_their_domain_payloads() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -351,7 +346,6 @@ async fn delayed_recoveries_select_the_exact_role_and_timer() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        FailOnInterruption,
         PoolRecovery::permanent(
             super::SearchSource,
             RecoveryPolicy {
@@ -443,7 +437,6 @@ async fn quarantined_workers_accept_their_own_shutdown_receipts() {
     } = ready_search_pool(
         roles,
         BacklogCapacity::new(1),
-        RetryOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -518,7 +511,6 @@ async fn draining_workers_accept_receipts_for_the_exact_worker() {
     let super::ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -576,7 +568,6 @@ fn pending_creation_drain_accepts_only_the_exact_worker_stop() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -646,7 +637,6 @@ fn creation_returned_during_drain_stops_the_uninitialized_worker() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -708,7 +698,6 @@ fn rejected_creation_during_drain_reports_creation_failure_and_stops() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -753,7 +742,6 @@ fn initialization_stop_must_name_its_exact_worker() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -836,7 +824,6 @@ fn initialization_stop_during_drain_must_name_its_exact_worker() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: super::ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<core::convert::Infallible>::terminate(),
         },
@@ -902,7 +889,6 @@ async fn stop_then_shutdown_receipt_still_selects_the_exact_worker() {
     let super::ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        FailOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -957,7 +943,6 @@ async fn stopped_busy_worker_consumes_no_shutdown_identifier() {
     let super::ReadySearchPool { mut pool, workers } = ready_search_pool(
         roles,
         BacklogCapacity::new(0),
-        RetryOnInterruption,
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
     )
     .await;
@@ -1024,7 +1009,6 @@ async fn non_source_diagnostic_returns_original_shared_role_and_reason() {
             ),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

@@ -15,7 +15,7 @@ use behavior_actors::pool::router::{
     BindingReply, BindingRequestId, KeyedCommand, KeyedPool,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
+    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, Active, StopOnShutdown};
@@ -86,7 +86,6 @@ type BindingPool = Active<
         Account,
         u8,
         u16,
-        FailOnInterruption,
     >,
 >;
 type BindingReplyDelivery = EstablishedDelivery<
@@ -141,7 +140,6 @@ fn pool() -> (
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).expect("one binding is valid"),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

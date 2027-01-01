@@ -17,7 +17,7 @@ use behavior_actors::pool::router::{
 };
 use behavior_actors::pool::{
     Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion,
-    CustomerDelivery, FailOnInterruption, PoolFailureReaction, PoolRecovery, SubmissionId,
+    CustomerDelivery, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
     OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
@@ -100,7 +100,6 @@ type SearchPool = Active<
         Account,
         u8,
         u16,
-        FailOnInterruption,
     >,
 >;
 
@@ -171,7 +170,6 @@ fn ready_pool() -> (SearchPool, CreationId) {
             backlog: BacklogCapacity::new(0),
             bindings: BindingCapacity::new(1).expect("one binding is valid"),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -602,9 +600,7 @@ impl Scenario {
                     assert!(matches!(
                         reason,
                         KeyedAssignedReturnReason::PoolShutdown
-                            | KeyedAssignedReturnReason::RolePermanentlyUnavailable
                             | KeyedAssignedReturnReason::WorkerStopped
-                            | KeyedAssignedReturnReason::RetryPreparationRejected
                             | KeyedAssignedReturnReason::ContradictoryAssignmentSettlement
                     ));
                     job.get()

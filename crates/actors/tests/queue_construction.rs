@@ -21,7 +21,6 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
-    RetryOnInterruption,
 };
 use behavior_actors::worker::{
     InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease, StartupLimit,
@@ -145,7 +144,6 @@ fn initial_workers_preserve_roster_order_and_fresh_creation() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -203,7 +201,6 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(route),
         },
@@ -228,7 +225,6 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
         PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole)
     );
     assert_eq!(rejection.config.backlog, BacklogCapacity::new(4));
-    assert_eq!(rejection.config.interruption, RetryOnInterruption);
     assert_eq!(
         rejection.config.shutdown,
         ActorDrainPolicy::WaitForActorGraph
@@ -264,7 +260,6 @@ fn single_role_and_cloned_role_factory_infer_borrowed_role_without_duplicate_clo
             ),
             backlog: BacklogCapacity::new(2),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },

@@ -1,11 +1,94 @@
-//! Static construction of one concrete delivery effect.
+//! Static construction of concrete delivery and reply effects.
 
 use behavior::{
-    Delivery, EndpointAddress, EstablishedDelivery, EstablishedRecipient, Protocol, Recipient,
-    RecipientAddress, SendEffects, SourceActions,
+    Address, Delivery, EndpointAddress, EstablishedDelivery, EstablishedRecipient, MessageProtocol,
+    Protocol, Recipient, RecipientAddress, SendEffects, SourceActions,
 };
 
 pub use behavior::ReplyRoute;
+
+/// Where one command's outcome goes.
+///
+/// `settle` consumes the sink and the trait requires no `Clone`, so an affine
+/// sink answers at most once. `settle` performs nothing: it returns the effect
+/// that delivers the answer.
+///
+/// ```
+/// fn answer<Sink: behavior_actors::ReplySink<u8>>(sink: Sink) -> Sink::Sends {
+///     sink.settle(1)
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// fn answer_twice<Sink: behavior_actors::ReplySink<u8>>(sink: Sink) {
+///     drop(sink.settle(1));
+///     drop(sink.settle(2));
+/// }
+/// ```
+pub trait ReplySink<Outcome>: Sized {
+    /// The concrete effect that delivers the answer.
+    type Sends: SendEffects;
+
+    /// Consume the sink into the delivery of its one answer.
+    fn settle(self, outcome: Outcome) -> Self::Sends;
+
+    /// Retain a retryable copy before settling when the sink is multi-shot, or
+    /// return `None` when the sink is affine one-shot.
+    fn retain_for_retry(&self) -> Option<Self> {
+        None
+    }
+}
+
+impl<P: Protocol> ReplySink<P::Msg> for Recipient<P> {
+    type Sends = <Self as DeliveryRoute>::Sends;
+
+    fn settle(self, outcome: P::Msg) -> Self::Sends {
+        self.deliver(outcome)
+    }
+
+    fn retain_for_retry(&self) -> Option<Self> {
+        Some(*self)
+    }
+}
+
+impl<P: Protocol<Addr: EndpointAddress>> ReplySink<P::Msg> for EstablishedRecipient<P> {
+    type Sends = <Self as DeliveryRoute>::Sends;
+
+    fn settle(self, outcome: P::Msg) -> Self::Sends {
+        self.deliver(outcome)
+    }
+
+    fn retain_for_retry(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+}
+
+/// Unsealed family of one-reply capabilities for management and query commands
+/// in address namespace `A`.
+///
+/// Templates default to [`EstablishedReplies`] so existing actor-to-actor
+/// callers require no extra generic annotations, while runtimes may supply an
+/// affine one-shot reply channel without allocating a temporary actor address.
+pub trait ReplyChannel<A> {
+    /// One-reply sink for `Outcome`.
+    type Sink<Outcome>: ReplySink<Outcome>;
+}
+
+/// Default reply channel using [`EstablishedRecipient`] capabilities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EstablishedReplies;
+
+impl<A: EndpointAddress> ReplyChannel<A> for EstablishedReplies {
+    type Sink<Outcome> = EstablishedRecipient<MessageProtocol<A, Outcome>>;
+}
+
+/// Reply channel using logical [`Recipient`] capabilities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LogicalReplies;
+
+impl<A: Address> ReplyChannel<A> for LogicalReplies {
+    type Sink<Outcome> = Recipient<MessageProtocol<A, Outcome>>;
+}
 
 mod sealed {
     pub trait DeliveryRoute {}

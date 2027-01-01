@@ -34,15 +34,15 @@ use std::time::{Duration, Instant};
 use behavior_actors::diagnostic::{DiagnosticAccepted, DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{
-    self, FifoCancelReply, FifoCommand, FifoEvent, FifoOutcome, FifoPool, QueuedReturnReason,
+    self, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::router::{
     self, BindingCapacity, BindingExpectation, BindingRejection, BindingReply, BindingRequestId,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery,
-    FailOnInterruption, JobId, PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery, JobId,
+    PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::proxy::StableProxy;
 use behavior_actors::supervisor::directory::{
@@ -58,12 +58,12 @@ use behavior_actors::worker::{
     OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, CancelObservation, Crash, DeliveryOutcomes, EstablishedObservation,
-    EstablishedTerminationMonitor, Exit, ObservationAuthority, ObservationId, ObservationOperation,
-    ObservationRejection, ObservationRelationship, ObserveEstablished, ObserveEstablishedCreation,
-    ReplyDelivery, ScheduleAfterRejection, ScheduleAtRejection, ShutdownEstablished, ShutdownId,
-    ShutdownRejection, StopOnShutdown, TerminationMonitorError, TerminationObservation,
-    TimerGeneration, TimerId, timer,
+    Activate as _, Active, CancelObservation, ChildStopped, Crash, DeliveryOutcomes,
+    EstablishedObservation, EstablishedTerminationMonitor, Exit, ObservationAuthority,
+    ObservationId, ObservationOperation, ObservationRejection, ObservationRelationship,
+    ObserveEstablished, ObserveEstablishedCreation, ReplyDelivery, ScheduleAfterRejection,
+    ScheduleAtRejection, ShutdownEstablished, ShutdownId, ShutdownRejection, StopOnShutdown,
+    TerminationMonitorError, TerminationObservation, TimerGeneration, TimerId, timer,
 };
 use behavior_core::{
     ActionItemResult, ActionSettlement, ActionSettlements, Actions, ActiveTurn, Address,
@@ -3475,18 +3475,8 @@ enum Dock {
 
 type PorterPlan = Result<WorkerSubmission<Porter>, Never>;
 type PorterBirth = CreateChild<Port, StopOnShutdown<Porter>>;
-type Queue = FifoPool<Dock, Porter, Never, Infallible, Load, Stowed, FailOnInterruption>;
-type Exchange = KeyedPool<
-    Dock,
-    Porter,
-    Never,
-    fn(&u64) -> Dock,
-    Infallible,
-    u64,
-    Load,
-    Stowed,
-    FailOnInterruption,
->;
+type Queue = FifoPool<Dock, Porter, Never, Infallible, Load, Stowed>;
+type Exchange = KeyedPool<Dock, Porter, Never, fn(&u64) -> Dock, Infallible, u64, Load, Stowed>;
 type QueueCustomer = MessageProtocol<Port, FifoOutcome<Dock, Load, Stowed>>;
 type KeyedCustomer = MessageProtocol<Port, KeyedOutcome<u64, Dock, Load, Stowed>>;
 type Bindings = BindingReply<Port, u64, Dock>;
@@ -3579,7 +3569,6 @@ fn vacant_queue(roles: OrderedRoles<Dock>) -> (Active<Queue>, Vec<PorterBirth>) 
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -3786,25 +3775,19 @@ fn answer<P: Protocol<Addr = Port>>(
     delivery.message
 }
 
-// --- FIFO cancellation ---------------------------------------------------------------------
+// --- FIFO interruption & shutdown custody --------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Shift {
-    Cancel(usize),
-    /// Cancel a job of another queue that has the same ordinal.
-    CancelForeign(usize),
     /// The one worker finishes what it holds and takes the next load.
     Finish,
+    /// The active worker exits mid-turn without silent re-execution.
+    WorkerStop,
+    /// Pool shutdown closes admission and drains remaining custody.
+    Shutdown,
 }
 
-const SHIFTS: [Shift; 6] = [
-    Shift::Cancel(0),
-    Shift::Cancel(1),
-    Shift::Cancel(2),
-    Shift::CancelForeign(0),
-    Shift::CancelForeign(2),
-    Shift::Finish,
-];
+const SHIFTS: [Shift; 3] = [Shift::Finish, Shift::WorkerStop, Shift::Shutdown];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fortune {
@@ -3813,11 +3796,24 @@ enum Fortune {
     Gone,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum YardGate {
+    Open,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PorterPresence {
+    Active,
+    Departed,
+}
+
 struct Yard {
     pool: Active<Queue>,
     worker: CreationId,
     jobs: Vec<JobId>,
     held: Option<Assignment<Load>>,
+    gate: YardGate,
 }
 
 impl Yard {
@@ -3832,6 +3828,7 @@ impl Yard {
             worker,
             jobs: Vec::new(),
             held: None,
+            gate: YardGate::Open,
         };
         for load in 0..3 {
             let acted = yard
@@ -3846,7 +3843,6 @@ impl Yard {
                     ),
                 )
                 .unwrap_or_else(|_| panic!("the queue accepts a load"));
-            assert!(acted.sends.cancel_replies.is_empty());
             let EstablishedDelivery { to, message } = only(acted.sends.customer_outcomes);
             assert_eq!(to, exact(load));
             let (submission, job) = message
@@ -3870,32 +3866,71 @@ impl Yard {
         }
     }
 
-    fn cancel(&mut self, job: JobId, serial: u64) -> (FifoCancelReply, Vec<(Port, Load)>) {
-        let recipient = exact(40 + serial);
+    fn stop_worker(
+        &mut self,
+    ) -> (
+        Vec<(Port, JobId, AssignedReturnReason)>,
+        Vec<(Port, JobId, Load, QueuedReturnReason)>,
+    ) {
+        self.held = None;
         let acted = self
             .pool
-            .receive(Port(1), FifoCommand::cancel(job, recipient.clone()))
-            .unwrap_or_else(|_| panic!("cancellation always has a reply"));
+            .on(ChildStopped::new(
+                self.worker,
+                Ok(Exit::Normal),
+                Instant::now(),
+            ))
+            .unwrap_or_else(|_| panic!("worker stop settles"));
         assert!(acted.sends.worker_assignments.is_empty());
-        assert!(acted.sends.diagnostics.is_empty());
-        assert_eq!(acted.become_, Step::Continue);
-        let reply = answer(only(acted.sends.cancel_replies), &recipient);
-        let returned = acted
-            .sends
-            .customer_outcomes
-            .into_iter()
-            .map(|EstablishedDelivery { to, message }| {
-                let (_, load, reason) = message
-                    .into_returned_queued()
-                    .unwrap_or_else(|_| panic!("a cancelled load goes back to its customer"));
-                assert_eq!(reason, QueuedReturnReason::Cancelled);
-                (to.address(), load)
-            })
-            .collect();
-        (reply, returned)
+        let mut failed = Vec::new();
+        let mut returned = Vec::new();
+        for EstablishedDelivery { to, message } in acted.sends.customer_outcomes {
+            match message.into_assigned_failed() {
+                Ok((job, reason)) => failed.push((to.address(), job, reason)),
+                Err(other) => {
+                    let (job, load, reason) = other
+                        .into_returned_queued()
+                        .unwrap_or_else(|_| panic!("unassigned loads return queued"));
+                    returned.push((to.address(), job, load, reason));
+                }
+            }
+        }
+        (failed, returned)
+    }
+
+    fn shutdown(
+        &mut self,
+    ) -> (
+        Vec<(Port, JobId, AssignedReturnReason)>,
+        Vec<(Port, JobId, Load, QueuedReturnReason)>,
+    ) {
+        self.gate = YardGate::Closed;
+        self.held = None;
+        let acted = self
+            .pool
+            .receive(Port(1), FifoCommand::shutdown())
+            .unwrap_or_else(|_| panic!("pool shutdown settles"));
+        assert!(acted.sends.worker_assignments.is_empty());
+        let mut failed = Vec::new();
+        let mut returned = Vec::new();
+        for EstablishedDelivery { to, message } in acted.sends.customer_outcomes {
+            match message.into_assigned_failed() {
+                Ok((job, reason)) => failed.push((to.address(), job, reason)),
+                Err(other) => {
+                    let (job, load, reason) = other
+                        .into_returned_queued()
+                        .unwrap_or_else(|_| panic!("waiting loads return queued on shutdown"));
+                    returned.push((to.address(), job, load, reason));
+                }
+            }
+        }
+        (failed, returned)
     }
 
     fn finish(&mut self) -> Option<u64> {
+        if self.gate == YardGate::Closed {
+            return None;
+        }
         let work = self.held.take()?;
         let load = work.payload().0;
         let acted = finish!(self.pool, FifoEvent, (self.worker, work));
@@ -3911,10 +3946,11 @@ impl Yard {
     }
 }
 
-/// Each sequence of four cancellations and completions. Each load ends exactly once, either with
-/// its customer or with a worker, and each cancellation has exactly one reply.
+/// Each sequence of four completions, worker stops, and shutdowns. Per-pool job
+/// correlations carry distinct provenance, held work fails once without silent
+/// re-execution, and waiting work returns once to its exact customer.
 #[test]
-fn fifo_cancellation_answers_once_and_ends_each_load_once() {
+fn fifo_interruption_and_shutdown_conserve_every_load_once() {
     let strangers = Yard::open();
     let sequences = SHIFTS.iter().flat_map(|first| {
         SHIFTS.iter().flat_map(move |second| {
@@ -3927,11 +3963,20 @@ fn fifo_cancellation_answers_once_and_ends_each_load_once() {
     });
     for sequence in sequences {
         let mut yard = Yard::open();
+        for load in 0..3 {
+            assert_eq!(strangers.jobs[load].get(), yard.jobs[load].get());
+            assert_ne!(strangers.jobs[load], yard.jobs[load]);
+        }
         let mut fortunes = [Fortune::Held, Fortune::Waiting, Fortune::Waiting];
+        let mut porter = PorterPresence::Active;
         let finish = |yard: &mut Yard, fortunes: &mut [Fortune; 3]| {
-            let held = fortunes
-                .iter()
-                .position(|fortune| *fortune == Fortune::Held);
+            let held = (yard.gate == YardGate::Open)
+                .then(|| {
+                    fortunes
+                        .iter()
+                        .position(|fortune| *fortune == Fortune::Held)
+                })
+                .flatten();
             let finished = yard.finish();
             assert_eq!(finished, held.map(|load| load as u64), "{sequence:?}");
             if let Some(load) = held {
@@ -3942,34 +3987,83 @@ fn fifo_cancellation_answers_once_and_ends_each_load_once() {
             }
             finished
         };
-        for (serial, shift) in (0..).zip(sequence) {
+        for shift in sequence {
             match shift {
                 Shift::Finish => {
                     finish(&mut yard, &mut fortunes);
                 }
-                Shift::CancelForeign(load) => {
-                    let job = strangers.jobs[load].clone();
-                    assert_eq!(job.get(), yard.jobs[load].get());
-                    let (reply, returned) = yard.cancel(job.clone(), serial);
-                    assert_eq!(reply, FifoCancelReply::Unknown { job }, "{sequence:?}");
-                    assert_eq!(returned, [], "{sequence:?}");
+                Shift::WorkerStop => {
+                    let (failed, returned) = yard.stop_worker();
+                    if porter == PorterPresence::Active && yard.gate == YardGate::Open {
+                        porter = PorterPresence::Departed;
+                        let expected_failed: Vec<_> = fortunes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, fortune)| **fortune == Fortune::Held)
+                            .map(|(load, _)| {
+                                (
+                                    Port(berth(load as u64).port),
+                                    yard.jobs[load].clone(),
+                                    AssignedReturnReason::WorkerStopped,
+                                )
+                            })
+                            .collect();
+                        let expected_returned: Vec<_> = fortunes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, fortune)| **fortune == Fortune::Waiting)
+                            .map(|(load, _)| {
+                                (
+                                    Port(berth(load as u64).port),
+                                    yard.jobs[load].clone(),
+                                    Load(load as u64),
+                                    QueuedReturnReason::NoRecoverableWorkers,
+                                )
+                            })
+                            .collect();
+                        assert_eq!(failed, expected_failed, "{sequence:?}");
+                        assert_eq!(returned, expected_returned, "{sequence:?}");
+                        fortunes = [Fortune::Gone; 3];
+                    } else {
+                        assert_eq!(failed, [], "{sequence:?}");
+                        assert_eq!(returned, [], "{sequence:?}");
+                    }
                 }
-                Shift::Cancel(load) => {
-                    let job = yard.jobs[load].clone();
-                    let (reply, returned) = yard.cancel(job.clone(), serial);
-                    let customer = Port(berth(load as u64).port);
-                    let (expected, owed) = match fortunes[load] {
-                        Fortune::Waiting => (
-                            FifoCancelReply::Removed { job },
-                            vec![(customer, Load(load as u64))],
-                        ),
-                        Fortune::Held => (FifoCancelReply::AlreadyAssigned { job }, vec![]),
-                        Fortune::Gone => (FifoCancelReply::Stale { job }, vec![]),
-                    };
-                    assert_eq!(reply, expected, "{sequence:?}");
-                    assert_eq!(returned, owed, "{sequence:?}");
-                    if fortunes[load] == Fortune::Waiting {
-                        fortunes[load] = Fortune::Gone;
+                Shift::Shutdown => {
+                    let previous_gate = yard.gate;
+                    let (failed, returned) = yard.shutdown();
+                    if previous_gate == YardGate::Open {
+                        let expected_failed: Vec<_> = fortunes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, fortune)| **fortune == Fortune::Held)
+                            .map(|(load, _)| {
+                                (
+                                    Port(berth(load as u64).port),
+                                    yard.jobs[load].clone(),
+                                    AssignedReturnReason::PoolShutdown,
+                                )
+                            })
+                            .collect();
+                        let expected_returned: Vec<_> = fortunes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, fortune)| **fortune == Fortune::Waiting)
+                            .map(|(load, _)| {
+                                (
+                                    Port(berth(load as u64).port),
+                                    yard.jobs[load].clone(),
+                                    Load(load as u64),
+                                    QueuedReturnReason::PoolShutdown,
+                                )
+                            })
+                            .collect();
+                        assert_eq!(failed, expected_failed, "{sequence:?}");
+                        assert_eq!(returned, expected_returned, "{sequence:?}");
+                        fortunes = [Fortune::Gone; 3];
+                    } else {
+                        assert_eq!(failed, [], "{sequence:?}");
+                        assert_eq!(returned, [], "{sequence:?}");
                     }
                 }
             }
@@ -4093,7 +4187,6 @@ fn open_exchange() -> (Active<Exchange>, BTreeMap<Dock, CreationId>) {
             backlog: BacklogCapacity::new(64),
             dwell: None,
             bindings: BindingCapacity::new(BINDINGS).expect("two bindings"),
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },

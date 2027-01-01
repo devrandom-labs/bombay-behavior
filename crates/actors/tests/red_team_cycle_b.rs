@@ -29,7 +29,7 @@ use behavior::{
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{
-    Config as FifoConfig, FifoCommand, FifoEvent, FifoOutcome, FifoPool, QueuedReturnReason,
+    AssignedReturnReason, Config as FifoConfig, FifoCommand, FifoEvent, FifoOutcome, FifoPool,
     new as fifo_new,
 };
 use behavior_actors::pool::router::{
@@ -39,8 +39,8 @@ use behavior_actors::pool::router::{
 };
 use behavior_actors::pool::{
     Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery,
-    FailOnInterruption, PoolFailureReaction, PoolLifecycle, PoolRecovery, QueueDwell,
-    RecoveryPolicy as PoolRecoveryPolicy, RetryOnInterruption, SubmissionId,
+    PoolFailureReaction, PoolLifecycle, PoolRecovery, QueueDwell,
+    RecoveryPolicy as PoolRecoveryPolicy, SubmissionId,
 };
 use behavior_actors::proxy::{
     ProxyControl, ProxyControlAdmission, ProxyInputReceipt, ProxyOperation, ProxyOutcome,
@@ -1711,17 +1711,10 @@ fn settle_typed_assignment(
 }
 
 #[test]
-fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initial_queue_dwell() {
-    type RetryPool = FifoPool<
-        StageRole,
-        PoolSimWorker,
-        PoolSimWorkshop,
-        Infallible,
-        u64,
-        u64,
-        RetryOnInterruption,
-    >;
-    type RetryEvent = FifoEvent<
+fn red_witness_trap_f2_25_fifo_pool_interruption_fails_once_without_silent_reexecution() {
+    type InterruptionPool =
+        FifoPool<StageRole, PoolSimWorker, PoolSimWorkshop, Infallible, u64, u64>;
+    type InterruptionEvent = FifoEvent<
         StageRole,
         PoolSimWorker,
         u64,
@@ -1745,7 +1738,6 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
             recovery: PoolRecovery::permanent(PoolSimWorkshop, recovery_policy),
             backlog: BacklogCapacity::new(4),
             dwell: Some(QueueDwell::new(Duration::from_millis(50)).expect("50ms dwell")),
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1754,13 +1746,13 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
     .unwrap_or_else(|_| panic!("fifo pool builds"));
 
     let initialized = pool_def.initialize().expect("fifo pool initializes");
-    let mut pool: Active<RetryPool> = initialized.behavior;
+    let mut pool: Active<InterruptionPool> = initialized.behavior;
     let mut worker_by_addr: BTreeMap<SimAddr, CreationId> = BTreeMap::new();
     let mut assigned_jobs: Vec<(SimAddr, Assignment<u64>)> = Vec::new();
     let mut customer_outcomes: Vec<FifoOutcome<StageRole, u64, u64>> = Vec::new();
     let mut next_addr = 1_200_u64;
 
-    let drain_fifo = |pool: &mut Active<RetryPool>,
+    let drain_fifo = |pool: &mut Active<InterruptionPool>,
                       worker_by_addr: &mut BTreeMap<SimAddr, CreationId>,
                       assigned_jobs: &mut Vec<(SimAddr, Assignment<u64>)>,
                       customer_outcomes: &mut Vec<FifoOutcome<StageRole, u64, u64>>,
@@ -1768,11 +1760,11 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
                       initial_actions: Actions<
         SimAddr,
         Never,
-        <RetryPool as Behavior>::Sends,
+        <InterruptionPool as Behavior>::Sends,
         Births<StopOnShutdown<PoolSimWorker>>,
     >,
                       _stamp: Instant| {
-        let mut queue: VecDeque<RetryEvent> = VecDeque::new();
+        let mut queue: VecDeque<InterruptionEvent> = VecDeque::new();
         let mut current = Some(initial_actions);
         loop {
             let actions = match current.take() {
@@ -1879,9 +1871,9 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
         .get(&first_worker_addr)
         .expect("assigned worker known");
 
-    // 2. Worker 1 runs for 100ms (past the 50ms initial queue dwell) and crashes!
-    //    Idle Worker 2 is immediately available; RetryOnInterruption must retry the job
-    //    on Worker 2 instead of discarding it as QueuedReturnReason::DwellExceeded!
+    // 2. Worker 1 runs for 100ms and crashes!
+    //    Authoritative fail-on-interruption reports AssignedFailed(WorkerStopped) once
+    //    and never silently re-executes the job on idle Worker 2.
     let crash_at = origin + Duration::from_millis(100);
     let crash_actions = pool
         .transition(FifoEvent::WorkerStopped(ChildStopped::new(
@@ -1900,19 +1892,15 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
         crash_at,
     );
 
-    let mut dwell_discarded_count = 0_usize;
+    let mut assigned_failed_count = 0_usize;
     for outcome in customer_outcomes {
-        if let Ok((_job_id, _payload, QueuedReturnReason::DwellExceeded)) =
-            outcome.into_returned_queued()
-        {
-            dwell_discarded_count += 1;
+        if let Ok((_job_id, AssignedReturnReason::WorkerStopped)) = outcome.into_assigned_failed() {
+            assigned_failed_count += 1;
         }
     }
     let retried_count = assigned_jobs.len();
-    assert!(
-        dwell_discarded_count == 0 && retried_count == 1,
-        "[TRAP-F2-25] RetryOnInterruption carried stale initial queue-dwell expires_at and discarded retried job as DwellExceeded instead of assigning to idle Worker 2: dwell_discarded={dwell_discarded_count}, retried={retried_count}"
-    );
+    assert_eq!(assigned_failed_count, 1);
+    assert_eq!(retried_count, 0);
 }
 
 // ============================================================================
@@ -2083,7 +2071,6 @@ fn keyed_pool_startup_limit_never_exceeds_configured_maximum() {
         bindings: BindingCapacity::new(4)
             .expect("4")
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
-        interruption: FailOnInterruption,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         diagnostics: DiagnosticDisposition::terminate(),
     };
@@ -2392,7 +2379,6 @@ proptest! {
             u16,
             AffinePayload,
             u64,
-            FailOnInterruption,
             Recipient<MessageProtocol<SimAddr, PoolLifecycle<usize>>>,
         >;
         type ModelEvent = KeyedEvent<
@@ -2420,7 +2406,6 @@ proptest! {
             bindings: BindingCapacity::new(3)
                 .expect("3 bindings")
                 .with_retention(KeyRetentionPolicy::EvictIdleLru),
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         };
@@ -4334,12 +4319,12 @@ fn loop2_circuit_breaker_late_completions_after_lease_expiry_and_never_admitted_
 }
 
 #[test]
-fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ordering() {
-    // KeyedPool RetryOnInterruption + QueueDwell non-monotonic renewed deadline ordering!
+fn loop2_keyed_pool_queue_dwell_non_monotonic_deadline_ordering() {
+    // KeyedPool QueueDwell non-monotonic deadline ordering when out-of-order timestamps arrive!
     fn select_only_zero(_key: &u16) -> usize {
         0
     }
-    type RetryKeyedPool = KeyedPool<
+    type DwellKeyedPool = KeyedPool<
         usize,
         PoolSimWorker,
         PoolSimWorkshop,
@@ -4348,9 +4333,8 @@ fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ord
         u16,
         u64,
         u64,
-        RetryOnInterruption,
     >;
-    type RetryKeyedEvent = KeyedEvent<
+    type DwellKeyedEvent = KeyedEvent<
         usize,
         PoolSimWorker,
         u16,
@@ -4377,26 +4361,25 @@ fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ord
             backlog: BacklogCapacity::new(4),
             dwell: Some(QueueDwell::new(Duration::from_millis(50)).expect("50ms")),
             bindings: BindingCapacity::new(4).expect("4"),
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
     .ok()
-    .expect("keyed retry pool builds");
+    .expect("keyed dwell pool builds");
 
-    let keyed_init = keyed_def.initialize().expect("keyed retry pool init");
-    let mut kpool: Active<RetryKeyedPool> = keyed_init.behavior;
+    let keyed_init = keyed_def.initialize().expect("keyed dwell pool init");
+    let mut kpool: Active<DwellKeyedPool> = keyed_init.behavior;
     let mut k_workers: BTreeMap<SimAddr, CreationId> = BTreeMap::new();
     let mut k_timers: BTreeMap<u64, (TimerId, TimerGeneration, Instant)> = BTreeMap::new();
     let mut k_outcomes: Vec<KeyedOutcome<u16, usize, u64, u64>> = Vec::new();
     let mut k_next_addr = 3_100_u64;
 
-    let drain_kpool = |kpool: &mut Active<RetryKeyedPool>,
+    let drain_kpool = |kpool: &mut Active<DwellKeyedPool>,
                        initial: Actions<
         SimAddr,
         Never,
-        <RetryKeyedPool as Behavior>::Sends,
+        <DwellKeyedPool as Behavior>::Sends,
         Births<StopOnShutdown<PoolSimWorker>>,
     >,
                        stamp: Instant,
@@ -4404,7 +4387,7 @@ fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ord
                        k_timers: &mut BTreeMap<u64, (TimerId, TimerGeneration, Instant)>,
                        k_outcomes: &mut Vec<KeyedOutcome<u16, usize, u64, u64>>,
                        k_next_addr: &mut u64| {
-        let mut queue: VecDeque<RetryKeyedEvent> = VecDeque::new();
+        let mut queue: VecDeque<DwellKeyedEvent> = VecDeque::new();
         let mut current = Some(initial);
         loop {
             let actions = match current.take() {
@@ -4492,26 +4475,48 @@ fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ord
         &mut k_outcomes,
         &mut k_next_addr,
     );
-    let sole_worker_id = *k_workers.values().next().expect("sole worker");
+    let _sole_worker_id = *k_workers.values().next().expect("sole worker");
     let k_cust_to = ReplyRoute::logical(logical_to::<KeyedOutcome<u16, usize, u64, u64>>(970));
 
-    // Job 1 at t0 -> assigned immediately; Job 2 at t0+10ms -> queued (expires t0+60ms).
-    let j1_act = kpool
+    // Occupy sole worker at t0; queue Job 1 stamped t0+30ms (expires t0+80ms),
+    // then queue Job 2 stamped t0+10ms (expires t0+60ms < Job 1's t0+80ms!).
+    let j0_act = kpool
         .receive(
             SimAddr(1),
             KeyedCommand::submit(
                 SubmissionId::new(1),
+                0,
+                100_u64,
+                k_cust_to.clone(),
+                Admission::at(t0),
+            ),
+        )
+        .expect("submit j0");
+    drain_kpool(
+        &mut kpool,
+        j0_act,
+        t0,
+        &mut k_workers,
+        &mut k_timers,
+        &mut k_outcomes,
+        &mut k_next_addr,
+    );
+    let j1_act = kpool
+        .receive(
+            SimAddr(1),
+            KeyedCommand::submit(
+                SubmissionId::new(2),
                 1,
                 111_u64,
                 k_cust_to.clone(),
-                Admission::at(t0),
+                Admission::at(t0 + Duration::from_millis(30)),
             ),
         )
         .expect("submit j1");
     drain_kpool(
         &mut kpool,
         j1_act,
-        t0,
+        t0 + Duration::from_millis(30),
         &mut k_workers,
         &mut k_timers,
         &mut k_outcomes,
@@ -4521,7 +4526,7 @@ fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ord
         .receive(
             SimAddr(1),
             KeyedCommand::submit(
-                SubmissionId::new(2),
+                SubmissionId::new(3),
                 2,
                 222_u64,
                 k_cust_to,
@@ -4532,33 +4537,13 @@ fn loop2_keyed_pool_retry_on_interruption_queue_dwell_non_monotonic_deadline_ord
     drain_kpool(
         &mut kpool,
         j2_act,
-        t0 + Duration::from_millis(10),
-        &mut k_workers,
-        &mut k_timers,
-        &mut k_outcomes,
-        &mut k_next_addr,
-    );
-    k_outcomes.clear();
-
-    // Sole worker crashes at t0+30ms (entering 5s restart delay) -> Job 1 is requeued at front
-    // with renewed deadline t0+80ms (> Job 2's t0+60ms!).
-    let crash_act = kpool
-        .transition(KeyedEvent::WorkerStopped(ChildStopped::new(
-            sole_worker_id,
-            Err(Crash::Panicked),
-            t0 + Duration::from_millis(30),
-        )))
-        .expect("sole worker crash");
-    drain_kpool(
-        &mut kpool,
-        crash_act,
         t0 + Duration::from_millis(30),
         &mut k_workers,
         &mut k_timers,
         &mut k_outcomes,
         &mut k_next_addr,
     );
-    assert!(k_outcomes.is_empty());
+    k_outcomes.clear();
 
     // At t0+60ms -> Job 2 (payload 222) MUST expire first, leaving Job 1 waiting until t0+80ms!
     let due_60 = k_timers

@@ -1,7 +1,6 @@
 //! Accepted customer custody and exact worker-assignment reunion.
 
 use core::num::NonZeroU64;
-use std::sync::Arc;
 use std::time::Instant;
 
 use behavior::{
@@ -10,7 +9,7 @@ use behavior::{
     ItemSettlement, Never, Protocol, RecipientAddress, ReportToParent, SettledItem, SourceAction,
 };
 
-use super::{FlowId, InterruptionPolicy, Queued, QueuedWork};
+use super::{FlowId, PoolProvenance, Queued, QueuedWork};
 use crate::worker::WorkerAttempt;
 
 /// Customer-authored correlation echoed by the admission outcome.
@@ -41,17 +40,18 @@ impl SubmissionId {
 /// ```compile_fail,E0599
 /// let _ = behavior_actors::pool::JobId::new(1);
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct JobId {
     ordinal: NonZeroU64,
-    pool: Arc<()>,
+    pool: PoolProvenance,
 }
 
 impl JobId {
-    fn issued(ordinal: NonZeroU64, pool: Arc<()>) -> Self {
+    const fn issued(ordinal: NonZeroU64, pool: PoolProvenance) -> Self {
         Self { ordinal, pool }
     }
 
+    #[cfg(test)]
     pub(in crate::templates) const fn ordinal(&self) -> NonZeroU64 {
         self.ordinal
     }
@@ -67,21 +67,6 @@ impl JobId {
 impl core::fmt::Debug for JobId {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.debug_tuple("JobId").field(&self.ordinal).finish()
-    }
-}
-
-impl PartialEq for JobId {
-    fn eq(&self, other: &Self) -> bool {
-        self.ordinal == other.ordinal && Arc::ptr_eq(&self.pool, &other.pool)
-    }
-}
-
-impl Eq for JobId {}
-
-impl core::hash::Hash for JobId {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.ordinal.hash(state);
-        Arc::as_ptr(&self.pool).hash(state);
     }
 }
 
@@ -195,9 +180,10 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(in crate::templates) struct AdmissionOrdinal(NonZeroU64);
 
+#[cfg(test)]
 impl AdmissionOrdinal {
     pub(in crate::templates) const fn from_job(job: &JobId) -> Self {
         Self(job.ordinal())
@@ -207,43 +193,24 @@ impl AdmissionOrdinal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct AssignmentId(NonZeroU64);
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub(in crate::templates) struct AcceptedJobSequence {
-    pool: Arc<()>,
+    pool: PoolProvenance,
     next: Option<NonZeroU64>,
 }
-
-impl PartialEq for AcceptedJobSequence {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pool, &other.pool) && self.next == other.next
-    }
-}
-
-impl Eq for AcceptedJobSequence {}
 
 impl AcceptedJobSequence {
     pub(in crate::templates) fn new() -> Self {
         Self {
-            pool: Arc::new(()),
+            pool: PoolProvenance::issue(),
             next: Some(NonZeroU64::MIN),
-        }
-    }
-
-    pub(in crate::templates) fn compare(&self, job: &JobId) -> CorrelationMatch {
-        if Arc::ptr_eq(&self.pool, &job.pool) {
-            CorrelationMatch::Exact
-        } else {
-            CorrelationMatch::Foreign
         }
     }
 
     pub(in crate::templates) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
         let value = self.next?;
         self.next = value.checked_add(1);
-        Some((
-            JobId::issued(value, Arc::clone(&self.pool)),
-            AdmissionOrdinal(value),
-        ))
+        Some((JobId::issued(value, self.pool), AdmissionOrdinal(value)))
     }
 }
 
@@ -285,36 +252,34 @@ impl AssignmentSequence {
         let Some(assignment) = self.issue() else {
             return Err(payload);
         };
-        let token = Arc::new(());
+        let provenance = PoolProvenance::issue();
         let correlation = CompletionCorrelation {
             assignment,
             worker: worker.clone(),
-            token: Arc::clone(&token),
+            provenance,
         };
         let authority = CompletionAuthority {
             assignment,
             worker: worker.clone(),
-            token,
+            provenance,
         };
         Ok((correlation, Assignment::issued(payload, authority)))
     }
 
-    /// Move a customer's job into one assignment for `worker`. The customer's
-    /// obligation stays with the pool, beside what `Policy` retains.
+    /// Move a customer's job into one assignment for `worker`.
+    ///
+    /// The worker holds the sole copy of the job payload while the customer's
+    /// obligation stays with the pool.
     ///
     /// # Errors
     ///
     /// Returns the whole job once every assignment identity is issued.
-    pub(in crate::templates) fn assign_customer<Policy, Job, Customer>(
+    pub(in crate::templates) fn assign_customer<Job, Customer>(
         &mut self,
         worker: &WorkerAttempt,
         customer: CustomerJob<Job, Customer>,
-    ) -> Result<CustomerAssignment<Policy::Retained, Job, Customer>, CustomerJob<Job, Customer>>
-    where
-        Policy: InterruptionPolicy<Job>,
-    {
-        let retained = Policy::retain(&customer.payload);
-        let (customer, payload) = customer.exchange(retained);
+    ) -> Result<CustomerAssignment<Job, Customer>, CustomerJob<Job, Customer>> {
+        let (customer, payload) = customer.exchange(());
         match self.assign(worker, payload) {
             Ok((correlation, assignment)) => Ok(CustomerAssignment {
                 customer,
@@ -329,14 +294,14 @@ impl AssignmentSequence {
 pub(in crate::templates) struct CompletionAuthority {
     assignment: AssignmentId,
     worker: WorkerAttempt,
-    token: Arc<()>,
+    provenance: PoolProvenance,
 }
 
 #[derive(Clone)]
 pub(in crate::templates) struct CompletionCorrelation {
     assignment: AssignmentId,
     worker: WorkerAttempt,
-    token: Arc<()>,
+    provenance: PoolProvenance,
 }
 
 impl CompletionCorrelation {
@@ -344,7 +309,7 @@ impl CompletionCorrelation {
         match (
             self.assignment == authority.assignment,
             self.worker == authority.worker,
-            Arc::ptr_eq(&self.token, &authority.token),
+            self.provenance == authority.provenance,
         ) {
             (true, true, true) => CorrelationMatch::Exact,
             _ => CorrelationMatch::Foreign,
@@ -369,6 +334,10 @@ impl AssignmentReceipt {
             assignment: correlation.assignment,
             worker: correlation.worker.clone(),
         }
+    }
+
+    pub(in crate::templates) const fn worker(&self) -> &WorkerAttempt {
+        &self.worker
     }
 
     fn compare(&self, correlation: &CompletionCorrelation) -> CorrelationMatch {
@@ -696,18 +665,6 @@ impl<Job, Customer> CustomerJob<Job, Customer> {
         }
     }
 
-    /// Queue the job again after its worker stopped, to wait until `expires_at`.
-    pub(in crate::templates) fn retried<Other>(
-        self,
-        payload: Other,
-        expires_at: Option<Instant>,
-    ) -> CustomerJob<Other, Customer> {
-        CustomerJob {
-            expires_at,
-            ..self.exchange(payload).0
-        }
-    }
-
     /// Put `payload` in place of the held one and return the latter.
     pub(in crate::templates) fn exchange<Other>(
         self,
@@ -746,8 +703,8 @@ impl<Job, Customer> QueuedWork for CustomerJob<Job, Customer> {
 }
 
 /// One job on its way to a worker, split between the worker and the pool.
-pub(in crate::templates) struct CustomerAssignment<Retained, Job, Customer> {
-    pub(in crate::templates) customer: CustomerJob<Retained, Customer>,
+pub(in crate::templates) struct CustomerAssignment<Job, Customer> {
+    pub(in crate::templates) customer: CustomerJob<(), Customer>,
     pub(in crate::templates) correlation: CompletionCorrelation,
     pub(in crate::templates) assignment: Assignment<Job>,
 }
@@ -768,48 +725,48 @@ where
     },
 }
 
-pub(in crate::templates) struct AssignmentShutdown<Retained, Customer, WorkerResult, A>
+pub(in crate::templates) struct AssignmentShutdown<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    pub(in crate::templates) customer: CustomerJob<Retained, Customer>,
+    pub(in crate::templates) customer: CustomerJob<(), Customer>,
     pub(in crate::templates) stopped: Option<crate::ChildStopped<A>>,
     pub(in crate::templates) completion: Option<ChildReport<Completion<WorkerResult>>>,
 }
 
-pub(in crate::templates) struct AssignedJob<Retained, Customer, WorkerResult, A>
+pub(in crate::templates) struct AssignedJob<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    pub(in crate::templates) customer: CustomerJob<Retained, Customer>,
+    pub(in crate::templates) customer: CustomerJob<(), Customer>,
     correlation: CompletionCorrelation,
     delivery: AssignmentDelivery<WorkerResult, A>,
 }
 
-pub(in crate::templates) enum AssignmentReceiptOutcome<Retained, Customer, WorkerResult, A>
+pub(in crate::templates) enum AssignmentReceiptOutcome<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    AwaitingCompletion(AssignedJob<Retained, Customer, WorkerResult, A>),
+    AwaitingCompletion(AssignedJob<Customer, WorkerResult, A>),
     JobCompleted {
-        customer: CustomerJob<Retained, Customer>,
+        customer: CustomerJob<(), Customer>,
         result: WorkerResult,
         stopped: Option<crate::ChildStopped<A>>,
     },
     JobInterrupted {
-        customer: CustomerJob<Retained, Customer>,
+        customer: CustomerJob<(), Customer>,
         stopped: crate::ChildStopped<A>,
         late_completion: Option<ChildReport<Completion<WorkerResult>>>,
     },
 }
 
-pub(in crate::templates) enum WorkerCompletionOutcome<Retained, Customer, WorkerResult, A>
+pub(in crate::templates) enum WorkerCompletionOutcome<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    AwaitingReceipt(AssignedJob<Retained, Customer, WorkerResult, A>),
+    AwaitingReceipt(AssignedJob<Customer, WorkerResult, A>),
     JobCompleted {
-        customer: CustomerJob<Retained, Customer>,
+        customer: CustomerJob<(), Customer>,
         result: WorkerResult,
         stopped: Option<crate::ChildStopped<A>>,
     },
@@ -830,24 +787,24 @@ where
     },
 }
 
-pub(in crate::templates) enum WorkerExitOutcome<Retained, Customer, WorkerResult, A>
+pub(in crate::templates) enum WorkerExitOutcome<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    AwaitingReceipt(AssignedJob<Retained, Customer, WorkerResult, A>),
+    AwaitingReceipt(AssignedJob<Customer, WorkerResult, A>),
     JobInterrupted {
-        customer: CustomerJob<Retained, Customer>,
+        customer: CustomerJob<(), Customer>,
         stopped: crate::ChildStopped<A>,
         late_completion: Option<ChildReport<Completion<WorkerResult>>>,
     },
 }
 
-impl<Retained, Customer, WorkerResult, A> AssignedJob<Retained, Customer, WorkerResult, A>
+impl<Customer, WorkerResult, A> AssignedJob<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
     pub(in crate::templates) fn new(
-        customer: CustomerJob<Retained, Customer>,
+        customer: CustomerJob<(), Customer>,
         correlation: CompletionCorrelation,
     ) -> Self {
         Self {
@@ -857,6 +814,7 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(in crate::templates) fn compare_receipt(
         &self,
         receipt: &AssignmentReceipt,
@@ -864,16 +822,7 @@ where
         receipt.compare(&self.correlation)
     }
 
-    pub(in crate::templates) fn compare_completion(
-        &self,
-        completion: &ChildReport<Completion<WorkerResult>>,
-    ) -> CorrelationMatch {
-        self.correlation.compare(completion.report.authority())
-    }
-
-    pub(in crate::templates) fn shutdown(
-        self,
-    ) -> AssignmentShutdown<Retained, Customer, WorkerResult, A> {
+    pub(in crate::templates) fn shutdown(self) -> AssignmentShutdown<Customer, WorkerResult, A> {
         let Self {
             customer,
             correlation: _,
@@ -909,10 +858,8 @@ where
     pub(in crate::templates) fn accept_receipt(
         self,
         receipt: AssignmentReceipt,
-    ) -> Result<
-        AssignmentReceiptOutcome<Retained, Customer, WorkerResult, A>,
-        (Self, AssignmentReceipt),
-    > {
+    ) -> Result<AssignmentReceiptOutcome<Customer, WorkerResult, A>, (Self, AssignmentReceipt)>
+    {
         if let CorrelationMatch::Foreign = receipt.compare(&self.correlation) {
             return Err((self, receipt));
         }
@@ -1012,7 +959,7 @@ where
         self,
         completion: ChildReport<Completion<WorkerResult>>,
     ) -> Result<
-        WorkerCompletionOutcome<Retained, Customer, WorkerResult, A>,
+        WorkerCompletionOutcome<Customer, WorkerResult, A>,
         (Self, ChildReport<Completion<WorkerResult>>),
     > {
         match self.correlation.compare(completion.report.authority()) {
@@ -1072,10 +1019,7 @@ where
     pub(in crate::templates) fn accept_worker_exit(
         self,
         stopped: crate::ChildStopped<A>,
-    ) -> Result<
-        WorkerExitOutcome<Retained, Customer, WorkerResult, A>,
-        (Self, crate::ChildStopped<A>),
-    > {
+    ) -> Result<WorkerExitOutcome<Customer, WorkerResult, A>, (Self, crate::ChildStopped<A>)> {
         if stopped.child != self.correlation.worker.creation() {
             return Err((self, stopped));
         }
@@ -1146,7 +1090,6 @@ where
 mod tests {
     use core::future::Future;
     use std::collections::VecDeque;
-    use std::sync::Arc;
     use std::time::Instant;
 
     use behavior::{
@@ -1161,7 +1104,7 @@ mod tests {
         CompletionAuthority, CorrelationMatch, CustomerAssignment, CustomerJob,
         WorkerCompletionOutcome, WorkerExitOutcome,
     };
-    use crate::pool::{FailOnInterruption, FlowId, RetryOnInterruption};
+    use crate::pool::FlowId;
     use crate::worker::WorkerAttempt;
     use crate::{ChildStopped, Crash};
 
@@ -1177,7 +1120,7 @@ mod tests {
         ChildReport::new(worker.creation(), report, Instant::now())
     }
 
-    fn customer<Retained>(payload: Retained) -> CustomerJob<Retained, u8> {
+    fn customer<Held>(payload: Held) -> CustomerJob<Held, u8> {
         let mut jobs = AcceptedJobSequence::new();
         let (id, admitted) = jobs
             .issue()
@@ -1348,7 +1291,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("test assignment correlation is available"));
         let receipt = AssignmentReceipt::issued(&correlation);
         let completion = reported(&worker, execution.complete(21).into_inner());
-        let assigned: AssignedJob<_, _, _, MailAddr> = AssignedJob::new(customer(7), correlation);
+        let assigned: AssignedJob<_, _, MailAddr> = AssignedJob::new(customer(()), correlation);
 
         let waiting = assigned
             .accept_completion(completion)
@@ -1367,7 +1310,7 @@ mod tests {
         else {
             panic!("accepted delivery releases the retained completion")
         };
-        assert_eq!(customer.payload, 7);
+        assert_eq!(customer.customer, 9);
         assert_eq!(result, 21);
         assert_eq!(stopped, None);
     }
@@ -1381,8 +1324,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("test assignment correlation is available"));
         let receipt = AssignmentReceipt::issued(&correlation);
         let stop = ChildStopped::new(worker.creation(), Err(Crash::Failed), Instant::now());
-        let assigned: AssignedJob<u8, u8, u8, MailAddr> =
-            AssignedJob::new(customer(7), correlation);
+        let assigned: AssignedJob<u8, u8, MailAddr> = AssignedJob::new(customer(()), correlation);
 
         let waiting = assigned
             .accept_worker_exit(stop)
@@ -1401,7 +1343,7 @@ mod tests {
         else {
             panic!("accepted delivery releases the retained stop")
         };
-        assert_eq!(customer.payload, 7);
+        assert_eq!(customer.customer, 9);
         assert_eq!(stopped.child, worker.creation());
         match late_completion {
             None => {}
@@ -1416,8 +1358,7 @@ mod tests {
         let (correlation, execution) = assignments
             .assign(&worker, 7)
             .unwrap_or_else(|_| panic!("test assignment correlation is available"));
-        let assigned: AssignedJob<(), u8, u8, MailAddr> =
-            AssignedJob::new(customer(()), correlation);
+        let assigned: AssignedJob<u8, u8, MailAddr> = AssignedJob::new(customer(()), correlation);
 
         let returned = assigned
             .accept_rejection(execution)
@@ -1440,8 +1381,7 @@ mod tests {
         let (_, foreign) = assignments
             .assign(&worker, 11)
             .unwrap_or_else(|_| panic!("second assignment correlation is available"));
-        let assigned: AssignedJob<u8, u8, u8, MailAddr> =
-            AssignedJob::new(customer(7), correlation);
+        let assigned: AssignedJob<u8, u8, MailAddr> = AssignedJob::new(customer(()), correlation);
 
         let (assigned, foreign) = match assigned.accept_rejection(foreign) {
             Err(returned) => returned,
@@ -1469,12 +1409,11 @@ mod tests {
             CompletionAuthority {
                 assignment: correlation.assignment,
                 worker: correlation.worker.clone(),
-                token: Arc::clone(&correlation.token),
+                provenance: correlation.provenance,
             },
         );
         let completion = reported(&worker, execution.complete(21).into_inner());
-        let assigned: AssignedJob<(), u8, u8, MailAddr> =
-            AssignedJob::new(customer(()), correlation);
+        let assigned: AssignedJob<u8, u8, MailAddr> = AssignedJob::new(customer(()), correlation);
         let waiting = assigned
             .accept_completion(completion)
             .unwrap_or_else(|_| panic!("exact completion is admitted"));
@@ -1504,45 +1443,27 @@ mod tests {
     struct SoleCopy(Box<str>);
 
     #[test]
-    fn a_worker_holds_the_only_copy_under_the_fail_policy() {
+    fn a_worker_holds_the_only_copy() {
         let mut assignments = AssignmentSequence::new();
         let CustomerAssignment {
             customer,
             correlation: _,
             assignment,
         } = assignments
-            .assign_customer::<FailOnInterruption, _, _>(
-                &worker(),
-                customer(SoleCopy(Box::from("job"))),
-            )
+            .assign_customer(&worker(), customer(SoleCopy(Box::from("job"))))
             .unwrap_or_else(|_| panic!("test assignment correlation is available"));
         let CustomerJob { payload: (), .. } = customer;
         assert_eq!(assignment.payload(), &SoleCopy(Box::from("job")));
     }
 
     #[test]
-    fn the_retry_policy_keeps_an_equal_copy() {
-        let mut assignments = AssignmentSequence::new();
-        let assigned = assignments
-            .assign_customer::<RetryOnInterruption, _, _>(&worker(), customer(7_u8))
-            .unwrap_or_else(|_| panic!("test assignment correlation is available"));
-        assert_eq!(assigned.customer.payload, 7);
-        assert_eq!(assigned.assignment.payload(), &7);
-    }
-
-    #[test]
     fn ids_exhausted_returns_the_job() {
         let mut assignments = AssignmentSequence::with_one_remaining();
-        assert!(
-            assignments
-                .assign_customer::<FailOnInterruption, _, _>(&worker(), customer(1_u8))
-                .is_ok()
-        );
+        let first = assignments.assign_customer(&worker(), customer(1_u8));
+        assert!(first.is_ok());
         let customer = customer(SoleCopy(Box::from("job")));
         let id = customer.id.clone();
-        let Err(returned) =
-            assignments.assign_customer::<FailOnInterruption, _, _>(&worker(), customer)
-        else {
+        let Err(returned) = assignments.assign_customer(&worker(), customer) else {
             panic!("no assignment identity remains")
         };
         assert_eq!(returned.id, id);

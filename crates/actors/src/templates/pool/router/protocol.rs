@@ -3,16 +3,18 @@
 use std::time::Instant;
 
 use behavior::{
-    Address, Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient, InterpreterFault,
-    MessageProtocol, Protocol,
+    Address, Behavior, BehaviorAddr, EndpointAddress, InterpreterFault, MessageProtocol, Protocol,
+    ReplyRoute,
 };
 
-use crate::{ChildStopped, EstablishedShutdownResolved, ReplyRoute};
+use crate::{
+    ChildStopped, EstablishedReplies, EstablishedShutdownResolved, ReplyChannel, ReplySink,
+};
 
 use super::{BindingEvidence, BindingExpectation, BindingRequestId};
 use crate::pool::{Admission, JobId, SubmissionId};
 use crate::templates::pool::worker::{
-    CurrentWorker, PendingWorkerReplacement, WorkerPreparationError, WorkerReplacementError,
+    CurrentWorker, SlotDiagnostic, WorkerPreparationError, WorkerReplacementError,
 };
 use crate::templates::roster::RoleName;
 use crate::worker::{PrepareWorkers, WorkerAttempt, WorkerCreationRejection, WorkerSource};
@@ -26,50 +28,60 @@ pub(super) enum BindingChange<Role> {
 ///
 /// Applications construct this value through [`super::KeyedCommand`] so binding
 /// management has one canonical command spelling.
-pub struct BindingCommand<A, Key, Role>
+pub struct BindingCommand<A, Key, Role, Replies = EstablishedReplies>
 where
     A: Address + EndpointAddress,
+    Replies: ReplyChannel<A>,
 {
     request: BindingRequestId,
     key: Key,
     expected: BindingExpectation,
     change: BindingChange<Role>,
-    reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+    reply: Option<Box<Replies::Sink<BindingReply<A, Key, Role, Replies>>>>,
 }
 
-impl<A, Key, Role> BindingCommand<A, Key, Role>
+impl<A, Key, Role, Replies> BindingCommand<A, Key, Role, Replies>
 where
     A: Address + EndpointAddress,
+    Replies: ReplyChannel<A>,
 {
-    pub(super) const fn rebalance(
+    pub(super) fn rebalance(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
         target: Role,
-        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+        reply: Replies::Sink<BindingReply<A, Key, Role, Replies>>,
     ) -> Self {
         Self {
             request,
             key,
             expected,
             change: BindingChange::Rebalance(target),
-            reply,
+            reply: Some(Box::new(reply)),
         }
     }
 
-    pub(super) const fn unbind(
+    pub(super) fn unbind(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
-        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+        reply: Replies::Sink<BindingReply<A, Key, Role, Replies>>,
     ) -> Self {
         Self {
             request,
             key,
             expected,
             change: BindingChange::Unbind,
-            reply,
+            reply: Some(Box::new(reply)),
         }
+    }
+
+    /// Attach a fresh reply capability before retrying a returned command over
+    /// an affine one-shot [`ReplyChannel`].
+    #[must_use]
+    pub fn with_reply(mut self, reply: Replies::Sink<BindingReply<A, Key, Role, Replies>>) -> Self {
+        self.reply = Some(Box::new(reply));
+        self
     }
 
     /// Borrow the caller-authored correlation.
@@ -90,10 +102,20 @@ where
         &self.expected
     }
 
-    pub(super) const fn reply(
-        &self,
-    ) -> &EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>> {
-        &self.reply
+    pub(super) const fn has_reply(&self) -> bool {
+        self.reply.is_some()
+    }
+
+    pub(super) fn into_reply(self) -> Option<Replies::Sink<BindingReply<A, Key, Role, Replies>>> {
+        self.reply.map(|reply| *reply)
+    }
+
+    pub(super) fn take_reply_retaining_retry(
+        &mut self,
+    ) -> Option<Replies::Sink<BindingReply<A, Key, Role, Replies>>> {
+        let reply = *self.reply.take()?;
+        self.reply = reply.retain_for_retry().map(Box::new);
+        Some(reply)
     }
 
     pub(super) const fn change(&self) -> &BindingChange<Role> {
@@ -122,9 +144,10 @@ pub enum BindingRejection {
 }
 
 /// Complete result of one binding management command.
-pub enum BindingReply<A, Key, Role>
+pub enum BindingReply<A, Key, Role, Replies = EstablishedReplies>
 where
     A: Address + EndpointAddress,
+    Replies: ReplyChannel<A>,
 {
     /// An absent key was bound to the requested role.
     Bound {
@@ -161,12 +184,12 @@ where
     /// The command expected absence and the key was already absent.
     AlreadyUnbound {
         /// Complete unchanged command for retry or inspection.
-        command: BindingCommand<A, Key, Role>,
+        command: BindingCommand<A, Key, Role, Replies>,
     },
     /// The command was rejected without changing the table.
     Rejected {
         /// Complete unchanged command for retry or inspection.
-        command: BindingCommand<A, Key, Role>,
+        command: BindingCommand<A, Key, Role, Replies>,
         /// Exact rejection reason.
         reason: BindingRejection,
     },
@@ -218,12 +241,8 @@ pub enum KeyedQueuedReturnReason {
 pub enum KeyedAssignedReturnReason {
     /// Global pool shutdown extracted the assignment.
     PoolShutdown,
-    /// Its admitted role became permanently unavailable.
-    RolePermanentlyUnavailable,
-    /// The exact direct worker stopped and policy selected failure.
+    /// The exact direct worker stopped before completing the job.
     WorkerStopped,
-    /// Retry could not reserve fresh assignment authority.
-    RetryPreparationRejected,
     /// Delivery settlement contradicted an already received completion.
     ContradictoryAssignmentSettlement,
 }
@@ -272,9 +291,6 @@ pub enum KeyedOutcome<Key, Role, Job, WorkerResult> {
     },
     /// Accepted assigned work ended without completion, and its payload was
     /// lost with the worker that held it.
-    ///
-    /// A pool that fails interrupted jobs keeps no copy of a job that a worker
-    /// holds. The worker may have performed any part of the job.
     AssignedFailed {
         /// Pool-issued accepted-job correlation.
         job: JobId,
@@ -296,32 +312,44 @@ pub enum KeyedOutcome<Key, Role, Job, WorkerResult> {
     },
 }
 
-pub(super) enum KeyedRequest<A, Key, Role, Job, WorkerResult>
+pub(super) enum KeyedRequest<A, Key, Role, Customer, Job, Replies>
 where
     A: Address + EndpointAddress,
+    Replies: ReplyChannel<A>,
 {
     Submit {
         submission: SubmissionId,
         key: Key,
         payload: Job,
-        customer: ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>,
+        customer: Customer,
         admission: Admission,
     },
-    Binding(BindingCommand<A, Key, Role>),
+    Binding(BindingCommand<A, Key, Role, Replies>),
     Shutdown,
 }
 
 /// One application command accepted by a keyed pool.
-pub struct KeyedCommand<A, Key, Role, Job, WorkerResult>
-where
+pub struct KeyedCommand<
+    A,
+    Key,
+    Role,
+    Job,
+    WorkerResult,
+    Customer = ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>,
+    Replies = EstablishedReplies,
+> where
     A: Address + EndpointAddress,
+    Replies: ReplyChannel<A>,
 {
-    request: KeyedRequest<A, Key, Role, Job, WorkerResult>,
+    request: KeyedRequest<A, Key, Role, Customer, Job, Replies>,
+    worker_result: core::marker::PhantomData<fn() -> WorkerResult>,
 }
 
-impl<A, Key, Role, Job, WorkerResult> KeyedCommand<A, Key, Role, Job, WorkerResult>
+impl<A, Key, Role, Job, WorkerResult, Customer, Replies>
+    KeyedCommand<A, Key, Role, Job, WorkerResult, Customer, Replies>
 where
     A: Address + EndpointAddress,
+    Replies: ReplyChannel<A>,
 {
     /// Submit one affinity key, payload, correlation, and customer capability.
     ///
@@ -336,7 +364,7 @@ where
         admission: Admission,
     ) -> Self
     where
-        Route: Into<ReplyRoute<MessageProtocol<A, KeyedOutcome<Key, Role, Job, WorkerResult>>>>,
+        Route: Into<Customer>,
     {
         Self {
             request: KeyedRequest::Submit {
@@ -346,43 +374,47 @@ where
                 customer: customer.into(),
                 admission,
             },
+            worker_result: core::marker::PhantomData,
         }
     }
 
     /// Request generation-exact affinity for an absent or retained key.
     #[must_use]
-    pub const fn rebalance(
+    pub fn rebalance(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
         target: Role,
-        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+        reply: Replies::Sink<BindingReply<A, Key, Role, Replies>>,
     ) -> Self {
         Self {
             request: KeyedRequest::Binding(BindingCommand::rebalance(
                 request, key, expected, target, reply,
             )),
+            worker_result: core::marker::PhantomData,
         }
     }
 
     /// Remove one exact retained binding or report that absence was current.
     #[must_use]
-    pub const fn unbind(
+    pub fn unbind(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
-        reply: EstablishedRecipient<MessageProtocol<A, BindingReply<A, Key, Role>>>,
+        reply: Replies::Sink<BindingReply<A, Key, Role, Replies>>,
     ) -> Self {
         Self {
             request: KeyedRequest::Binding(BindingCommand::unbind(request, key, expected, reply)),
+            worker_result: core::marker::PhantomData,
         }
     }
 
     /// Retry a complete binding command returned by an earlier reply.
     #[must_use]
-    pub const fn binding(command: BindingCommand<A, Key, Role>) -> Self {
+    pub const fn binding(command: BindingCommand<A, Key, Role, Replies>) -> Self {
         Self {
             request: KeyedRequest::Binding(command),
+            worker_result: core::marker::PhantomData,
         }
     }
 
@@ -391,6 +423,7 @@ where
     pub const fn shutdown() -> Self {
         Self {
             request: KeyedRequest::Shutdown,
+            worker_result: core::marker::PhantomData,
         }
     }
 
@@ -410,20 +443,33 @@ where
         }
     }
 
-    pub(super) fn into_request(self) -> KeyedRequest<A, Key, Role, Job, WorkerResult> {
+    pub(super) fn into_request(self) -> KeyedRequest<A, Key, Role, Customer, Job, Replies> {
         self.request
     }
 
     pub(super) const fn from_request(
-        request: KeyedRequest<A, Key, Role, Job, WorkerResult>,
+        request: KeyedRequest<A, Key, Role, Customer, Job, Replies>,
     ) -> Self {
-        Self { request }
+        Self {
+            request,
+            worker_result: core::marker::PhantomData,
+        }
     }
 }
 
 #[expect(dead_code, reason = "transferred intact to diagnostic custody")]
-pub(super) enum KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult>
-where
+pub(super) enum KeyedDiagnosticCause<
+    Role,
+    W,
+    Source,
+    Key,
+    Job,
+    WorkerResult,
+    Customer = ReplyRoute<
+        MessageProtocol<BehaviorAddr<W>, KeyedOutcome<Key, Role, Job, WorkerResult>>,
+    >,
+    Replies = EstablishedReplies,
+> where
     Role: Send + Sync,
     W: Behavior + Send,
     W::Protocol: Protocol<Msg = super::Assignment<Job>>,
@@ -431,6 +477,7 @@ where
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
+    Replies: ReplyChannel<BehaviorAddr<W>>,
 {
     BindingRemoved {
         key: Key,
@@ -459,10 +506,6 @@ where
         role: RoleName<Role>,
         shutdown: EstablishedShutdownResolved<W::Protocol>,
     },
-    WorkerReplacementCancelled {
-        role: RoleName<Role>,
-        replacement: PendingWorkerReplacement<W>,
-    },
     WorkerPreparationFailed {
         role: RoleName<Role>,
         previous: WorkerAttempt,
@@ -487,12 +530,15 @@ where
             WorkerResult,
             behavior::ActionItemResult<PrepareWorkers<Source, Role, W>>,
             crate::worker::WorkerPreparation<Source, Role, W>,
+            Customer,
+            Replies,
         >,
     ),
 }
 
-/// Complete keyed-pool input or precise aggregate failure selected for diagnostics.
-pub struct KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>
+impl<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>
+    From<SlotDiagnostic<Role, W, Source, WorkerResult>>
+    for KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>
 where
     Role: Send + Sync,
     W: Behavior + Send,
@@ -501,17 +547,116 @@ where
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
+    Replies: ReplyChannel<BehaviorAddr<W>>,
+{
+    fn from(diagnostic: SlotDiagnostic<Role, W, Source, WorkerResult>) -> Self {
+        match diagnostic {
+            SlotDiagnostic::WorkerCreationRejected {
+                role,
+                rejection,
+                stopped,
+            } => Self::WorkerCreationRejected {
+                role,
+                rejection,
+                stopped,
+            },
+            SlotDiagnostic::StoppedWorkerEstablished {
+                role,
+                worker,
+                stopped,
+            } => Self::StoppedWorkerEstablished {
+                role,
+                worker,
+                stopped,
+            },
+            SlotDiagnostic::UnmatchedWorkerReturn {
+                id,
+                kind,
+                rejection,
+            } => Self::UnmatchedWorkerReturn {
+                id,
+                kind,
+                rejection,
+            },
+            SlotDiagnostic::WorkersReturned(workers) => {
+                Self::Unexpected(super::KeyedEvent::WorkerCreationsSettled(workers))
+            }
+            SlotDiagnostic::AssignmentCorrupt { role, fault } => {
+                Self::AssignmentCorrupt { role, fault }
+            }
+            SlotDiagnostic::WorkerShutdownRejected { role, shutdown } => {
+                Self::WorkerShutdownRejected { role, shutdown }
+            }
+            SlotDiagnostic::WorkerPreparationFailed {
+                role,
+                previous,
+                stopped,
+                returned_source,
+                error,
+            } => Self::WorkerPreparationFailed {
+                role,
+                previous,
+                stopped,
+                returned_source,
+                error,
+            },
+            SlotDiagnostic::WorkerReplacementFailed {
+                role,
+                previous,
+                stopped,
+                submission,
+                returned_source,
+                error,
+            } => Self::WorkerReplacementFailed {
+                role,
+                previous,
+                stopped,
+                submission,
+                returned_source,
+                error,
+            },
+            SlotDiagnostic::UnexpectedInitialization(report) => {
+                Self::Unexpected(super::KeyedEvent::WorkerInitialization(report))
+            }
+            SlotDiagnostic::UnexpectedCompletion(completion) => {
+                Self::Unexpected(super::KeyedEvent::WorkerCompleted(completion))
+            }
+        }
+    }
+}
+
+/// Complete keyed-pool input or precise aggregate failure selected for diagnostics.
+pub struct KeyedDiagnostic<
+    Role,
+    W,
+    Source,
+    Key,
+    Job,
+    WorkerResult,
+    Customer = ReplyRoute<
+        MessageProtocol<BehaviorAddr<W>, KeyedOutcome<Key, Role, Job, WorkerResult>>,
+    >,
+    Replies = EstablishedReplies,
+> where
+    Role: Send + Sync,
+    W: Behavior + Send,
+    W::Protocol: Protocol<Msg = super::Assignment<Job>>,
+    Source: WorkerSource<Role, W>,
+    BehaviorAddr<W>: EndpointAddress,
+    <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
+    Job: Send,
+    Replies: ReplyChannel<BehaviorAddr<W>>,
 {
     #[allow(
         dead_code,
         reason = "Bombay's diagnostic custodian receives the complete opaque cause"
     )]
-    cause: KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult>,
+    cause: KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>,
 }
 
-impl<Role, W, Source, Key, Job, WorkerResult>
-    From<KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult>>
-    for KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>
+impl<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>
+    From<KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>>
+    for KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>
 where
     Role: Send + Sync,
     W: Behavior + Send,
@@ -520,14 +665,17 @@ where
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
+    Replies: ReplyChannel<BehaviorAddr<W>>,
 {
-    fn from(cause: KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult>) -> Self {
+    fn from(
+        cause: KeyedDiagnosticCause<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>,
+    ) -> Self {
         Self { cause }
     }
 }
 
-impl<Role, W, Source, Key, Job, WorkerResult> core::fmt::Debug
-    for KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult>
+impl<Role, W, Source, Key, Job, WorkerResult, Customer, Replies> core::fmt::Debug
+    for KeyedDiagnostic<Role, W, Source, Key, Job, WorkerResult, Customer, Replies>
 where
     Role: Send + Sync,
     W: Behavior + Send,
@@ -536,6 +684,7 @@ where
     BehaviorAddr<W>: EndpointAddress,
     <BehaviorAddr<W> as EndpointAddress>::Established<W::Protocol>: Send,
     Job: Send,
+    Replies: ReplyChannel<BehaviorAddr<W>>,
 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -548,17 +697,18 @@ where
 mod live_startup_correlation {
     use super::super::binding::{BindingCapacity, BindingTable};
     use super::super::requests::KeyedRequests;
-    use super::super::role::RoleCell;
     use super::super::{KeyedEvent, KeyedOperating, KeyedPool, KeyedPoolState};
     use super::{KeyedDiagnostic, KeyedDiagnosticCause};
     use crate::lifecycle::ActorDrainPolicy;
-    use crate::pool::{BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery};
+    use crate::pool::{BacklogCapacity, PoolFailureReaction, PoolRecovery};
     use crate::templates::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
     use crate::templates::pool::worker::startup_pool_correlation::{
         StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
     };
-    use crate::templates::pool::worker::{CurrentWorker, Member, MemberState, Worker, WorkerPhase};
-    use crate::templates::pool::{DwellClock, ShutdownSequence};
+    use crate::templates::pool::worker::{
+        CurrentWorker, Member, MemberState, PoolCore, Worker, WorkerPhase, WorkerSlots,
+    };
+    use crate::templates::pool::{DwellClock, FairQueue, ShutdownSequence};
     use crate::templates::restart::RecoveryCount;
     use crate::templates::restart::RestartBudget;
     use crate::templates::roster::RoleName;
@@ -603,38 +753,33 @@ mod live_startup_correlation {
             }),
         };
         let binding_capacity = BindingCapacity::new(2).expect("two real binding slots");
-        let pool: KeyedPool<
-            u64,
-            StartupWorker,
-            Never,
-            fn(&u64) -> u64,
-            Infallible,
-            u64,
-            u8,
-            u16,
-            FailOnInterruption,
-        > = KeyedPool {
-            state: KeyedPoolState::Operating(KeyedOperating {
-                roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
-                bindings: BindingTable::new(binding_capacity),
-            }),
-            selector: role_for_key,
-            startup: StartupLimit::new(1).expect("one actual startup slot"),
-            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-            restarts: RestartBudget::empty(),
-            backlog: BacklogCapacity::new(2),
-            binding_capacity,
-            interruption: PhantomData,
-            clock: DwellClock::new(None),
-            actor_drain: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
-            lifecycle: None,
-            creations: CreationSequence::new(),
-            jobs: AcceptedJobSequence::new(),
-            assignments: AssignmentSequence::new(),
-            shutdowns: ShutdownSequence::new(),
-            next_restart_timer: 1,
-        };
+        let pool: KeyedPool<u64, StartupWorker, Never, fn(&u64) -> u64, Infallible, u64, u8, u16> =
+            KeyedPool {
+                state: KeyedPoolState::Operating(KeyedOperating {
+                    slots: WorkerSlots::from_members(vec![member]),
+                    queues: vec![FairQueue::new(BacklogCapacity::new(2))],
+                    bindings: BindingTable::new(binding_capacity),
+                }),
+                selector: role_for_key,
+                core: PoolCore {
+                    startup: StartupLimit::new(1).expect("one actual startup slot"),
+                    recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole)
+                        .into(),
+                    restarts: RestartBudget::empty(),
+                    clock: DwellClock::new(None),
+                    actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                    creations: CreationSequence::new(),
+                    jobs: AcceptedJobSequence::new(),
+                    assignments: AssignmentSequence::new(),
+                    shutdowns: ShutdownSequence::new(),
+                    next_restart_timer: 1,
+                },
+                backlog: BacklogCapacity::new(2),
+                binding_capacity,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                channels: PhantomData,
+            };
         let mut pool = Active { behavior: pool };
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
@@ -689,10 +834,10 @@ mod live_startup_correlation {
             let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                 panic!("foreign initialization must not retire the original pool")
             };
-            assert_eq!(operating.roles.len(), 1);
-            assert_eq!(operating.roles[0].queue.len(), 0);
+            assert_eq!(operating.slots.len(), 1);
+            assert_eq!(operating.queues[0].len(), 0);
             assert!(operating.bindings.binding(&7_u64).is_none());
-            let member = &operating.roles[0].member;
+            let member = operating.slots.slot(0);
             let role = member.role.clone().into_role();
             assert!(Arc::ptr_eq(&role, &expected_role));
             assert_eq!(*role, 23);
@@ -741,38 +886,33 @@ mod live_startup_correlation {
             }),
         };
         let binding_capacity = BindingCapacity::new(2).expect("two real binding slots");
-        let pool: KeyedPool<
-            u64,
-            StartupWorker,
-            Never,
-            fn(&u64) -> u64,
-            Infallible,
-            u64,
-            u8,
-            u16,
-            FailOnInterruption,
-        > = KeyedPool {
-            state: KeyedPoolState::Operating(KeyedOperating {
-                roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
-                bindings: BindingTable::new(binding_capacity),
-            }),
-            selector: role_for_key,
-            startup: StartupLimit::new(1).expect("one actual startup slot"),
-            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-            restarts: RestartBudget::empty(),
-            backlog: BacklogCapacity::new(2),
-            binding_capacity,
-            interruption: PhantomData,
-            clock: DwellClock::new(None),
-            actor_drain: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
-            lifecycle: None,
-            creations: CreationSequence::new(),
-            jobs: AcceptedJobSequence::new(),
-            assignments: AssignmentSequence::new(),
-            shutdowns: ShutdownSequence::new(),
-            next_restart_timer: 1,
-        };
+        let pool: KeyedPool<u64, StartupWorker, Never, fn(&u64) -> u64, Infallible, u64, u8, u16> =
+            KeyedPool {
+                state: KeyedPoolState::Operating(KeyedOperating {
+                    slots: WorkerSlots::from_members(vec![member]),
+                    queues: vec![FairQueue::new(BacklogCapacity::new(2))],
+                    bindings: BindingTable::new(binding_capacity),
+                }),
+                selector: role_for_key,
+                core: PoolCore {
+                    startup: StartupLimit::new(1).expect("one actual startup slot"),
+                    recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole)
+                        .into(),
+                    restarts: RestartBudget::empty(),
+                    clock: DwellClock::new(None),
+                    actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                    creations: CreationSequence::new(),
+                    jobs: AcceptedJobSequence::new(),
+                    assignments: AssignmentSequence::new(),
+                    shutdowns: ShutdownSequence::new(),
+                    next_restart_timer: 1,
+                },
+                backlog: BacklogCapacity::new(2),
+                binding_capacity,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                channels: PhantomData,
+            };
         let mut pool = Active { behavior: pool };
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
@@ -827,10 +967,10 @@ mod live_startup_correlation {
             let KeyedPoolState::Operating(operating) = &pool.definition().state else {
                 panic!("foreign initialization must not retire the original pool")
             };
-            assert_eq!(operating.roles.len(), 1);
-            assert_eq!(operating.roles[0].queue.len(), 0);
+            assert_eq!(operating.slots.len(), 1);
+            assert_eq!(operating.queues[0].len(), 0);
             assert!(operating.bindings.binding(&7_u64).is_none());
-            let member = &operating.roles[0].member;
+            let member = operating.slots.slot(0);
             let role = member.role.clone().into_role();
             assert!(Arc::ptr_eq(&role, &expected_role));
             assert_eq!(*role, 23);
@@ -880,38 +1020,33 @@ mod live_startup_correlation {
             }),
         };
         let binding_capacity = BindingCapacity::new(2).expect("two real binding slots");
-        let pool: KeyedPool<
-            u64,
-            StartupWorker,
-            Never,
-            fn(&u64) -> u64,
-            Infallible,
-            u64,
-            u8,
-            u16,
-            FailOnInterruption,
-        > = KeyedPool {
-            state: KeyedPoolState::Operating(KeyedOperating {
-                roles: vec![RoleCell::new(member, BacklogCapacity::new(2))],
-                bindings: BindingTable::new(binding_capacity),
-            }),
-            selector: role_for_key,
-            startup: StartupLimit::new(1).expect("one actual startup slot"),
-            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole).into(),
-            restarts: RestartBudget::empty(),
-            backlog: BacklogCapacity::new(2),
-            binding_capacity,
-            interruption: PhantomData,
-            clock: DwellClock::new(None),
-            actor_drain: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
-            lifecycle: None,
-            creations: CreationSequence::new(),
-            jobs: AcceptedJobSequence::new(),
-            assignments: AssignmentSequence::new(),
-            shutdowns: ShutdownSequence::new(),
-            next_restart_timer: 1,
-        };
+        let pool: KeyedPool<u64, StartupWorker, Never, fn(&u64) -> u64, Infallible, u64, u8, u16> =
+            KeyedPool {
+                state: KeyedPoolState::Operating(KeyedOperating {
+                    slots: WorkerSlots::from_members(vec![member]),
+                    queues: vec![FairQueue::new(BacklogCapacity::new(2))],
+                    bindings: BindingTable::new(binding_capacity),
+                }),
+                selector: role_for_key,
+                core: PoolCore {
+                    startup: StartupLimit::new(1).expect("one actual startup slot"),
+                    recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole)
+                        .into(),
+                    restarts: RestartBudget::empty(),
+                    clock: DwellClock::new(None),
+                    actor_drain: ActorDrainPolicy::WaitForActorGraph,
+                    creations: CreationSequence::new(),
+                    jobs: AcceptedJobSequence::new(),
+                    assignments: AssignmentSequence::new(),
+                    shutdowns: ShutdownSequence::new(),
+                    next_restart_timer: 1,
+                },
+                backlog: BacklogCapacity::new(2),
+                binding_capacity,
+                diagnostics: DiagnosticDisposition::terminate(),
+                lifecycle: None,
+                channels: PhantomData,
+            };
         let mut pool = Active { behavior: pool };
 
         let actions = pool
@@ -952,10 +1087,10 @@ mod live_startup_correlation {
         let KeyedPoolState::Operating(operating) = &pool.definition().state else {
             panic!("original initialization leaves the pool operating")
         };
-        assert_eq!(operating.roles.len(), 1);
-        assert_eq!(operating.roles[0].queue.len(), 0);
+        assert_eq!(operating.slots.len(), 1);
+        assert_eq!(operating.queues[0].len(), 0);
         assert!(operating.bindings.binding(&7_u64).is_none());
-        let member = &operating.roles[0].member;
+        let member = operating.slots.slot(0);
         let actual_role = member.role.clone().into_role();
         assert!(Arc::ptr_eq(&actual_role, &expected_role));
         assert_eq!(*actual_role, 23);

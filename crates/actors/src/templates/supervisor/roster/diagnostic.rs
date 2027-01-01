@@ -8,8 +8,8 @@ use behavior::{
 };
 
 use crate::{
-    ChildStopped, ProxyOperation, ProxyOutcome, ProxyPhase, ScheduleAfter, ScheduleAfterRejection,
-    StableProxy, WorkerSubmission,
+    ChildStopped, EstablishedReplies, ProxyOperation, ProxyOutcome, ProxyPhase, ReplyChannel,
+    ScheduleAfter, ScheduleAfterRejection, StableProxy, WorkerSubmission,
 };
 
 use behavior::ChildInputReason;
@@ -21,7 +21,7 @@ use crate::worker::PreparedWorker;
 use crate::worker::WorkerSource;
 
 /// One operational diagnostic emitted by a fixed supervisor.
-pub enum FixedDiagnostic<Role, Worker, Source>
+pub enum FixedDiagnostic<Role, Worker, Source, Replies = EstablishedReplies>
 where
     Role: Send + Sync,
     Worker: Behavior + Send,
@@ -29,6 +29,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     EstablishedRecipient<Worker::Protocol>: Send,
+    Replies: ReplyChannel<BehaviorAddr<Worker>>,
 {
     /// The exact initial StableProxy operation could not make its worker ready.
     ProxyOutcomeFailed(ProxyOutcomeFailure<Role, Worker>),
@@ -53,6 +54,7 @@ where
             Worker,
             ActionItemResult<RosterPreparation<Source, Role, Worker>>,
             WorkerPreparation<Source, Role, Worker>,
+            Replies,
         >,
     },
 }

@@ -7,7 +7,7 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue;
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
+    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
@@ -75,7 +75,6 @@ fn canonical_fifo_worker_and_constructor_need_no_structural_types() {
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
             dwell: None,
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },

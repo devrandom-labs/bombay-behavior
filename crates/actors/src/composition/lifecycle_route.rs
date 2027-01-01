@@ -9,22 +9,18 @@ use behavior::{
 
 use super::DeliveryRoute;
 
-mod sealed {
-    pub trait LifecycleRoute<Message, A> {}
-}
-
-/// Static lifecycle delivery product selected by the configured capability.
+/// Unsealed static lifecycle delivery product selected by a configured capability.
 ///
 /// [`Infallible`] is the unconfigured choice: it has no value to deliver
-/// through and its lane is [`NoSends`].
-#[doc(hidden)]
-pub trait LifecycleRoute<Message, A>: sealed::LifecycleRoute<Message, A> + Sized {
+/// through and its lane is [`NoSends`]. Downstream runtimes may implement this
+/// trait directly for local observation sinks returning [`behavior::InterpreterRequests`].
+pub trait LifecycleRoute<Message, A>: Sized {
+    /// Concrete send effect produced when one lifecycle message is published.
     type Sends: SendEffects;
 
+    /// Consume one route clone and stage publication of `message`.
     fn publish(self, message: Message) -> Self::Sends;
 }
-
-impl<Message, A> sealed::LifecycleRoute<Message, A> for Infallible {}
 
 impl<Message, A> LifecycleRoute<Message, A> for Infallible {
     type Sends = NoSends;
@@ -34,19 +30,12 @@ impl<Message, A> LifecycleRoute<Message, A> for Infallible {
     }
 }
 
-impl<P: Protocol> sealed::LifecycleRoute<P::Msg, P::Addr> for Recipient<P> {}
-
 impl<P: Protocol> LifecycleRoute<P::Msg, P::Addr> for Recipient<P> {
     type Sends = Vec<Delivery<P>>;
 
     fn publish(self, message: P::Msg) -> Self::Sends {
         DeliveryRoute::deliver(self, message)
     }
-}
-
-impl<P: Protocol<Addr: EndpointAddress>> sealed::LifecycleRoute<P::Msg, P::Addr>
-    for EstablishedRecipient<P>
-{
 }
 
 impl<P: Protocol<Addr: EndpointAddress>> LifecycleRoute<P::Msg, P::Addr>
@@ -56,6 +45,20 @@ impl<P: Protocol<Addr: EndpointAddress>> LifecycleRoute<P::Msg, P::Addr>
 
     fn publish(self, message: P::Msg) -> Self::Sends {
         DeliveryRoute::deliver(self, message)
+    }
+}
+
+impl<Message, A, Route> LifecycleRoute<Message, A> for Option<Route>
+where
+    Route: LifecycleRoute<Message, A>,
+{
+    type Sends = Route::Sends;
+
+    fn publish(self, message: Message) -> Self::Sends {
+        match self {
+            Some(route) => route.publish(message),
+            None => SendEffects::empty(),
+        }
     }
 }
 
