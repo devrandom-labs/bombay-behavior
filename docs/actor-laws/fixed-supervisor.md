@@ -238,7 +238,7 @@ DeferredDefinition = {
 }
 
 DeferredStartup =
-    CreatingInitialProxies { members: CreatingDormantProxy | CreatingDormantProxyAfterExit }
+    CreatingInitialProxies { members: CreatingProxy | CreatingProxyAfterExit }
   | PreparingInitialWorkers { expected, members: DormantProxy | Retired }
 ```
 
@@ -307,19 +307,15 @@ Member =
     CreatingProxy {
         role,
         reservation: ProxyReservation,
-        initial: OperationInput,
+        initial: Option<OperationInput>,
     }
 
   | CreatingProxyAfterExit {
         role,
         reservation: ProxyReservation,
-        initial: OperationInput,
+        initial: Option<OperationInput>,
         exit,
     }
-
-  | CreatingDormantProxy { role, reservation: ProxyReservation }
-
-  | CreatingDormantProxyAfterExit { role, reservation: ProxyReservation, exit }
 
   | DormantProxy { role, proxy: ProxyIncarnation }
 
@@ -863,8 +859,6 @@ not five separately stored Rust alternatives.
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `CreatingProxy` | PB | PE | F- | F- | F- | F- | F- |
 | `CreatingProxyAfterExit` | PB | F- | F- | F- | F- | F- | F- |
-| `CreatingDormantProxy` | PB | PE | F- | F- | F- | F- | F- |
-| `CreatingDormantProxyAfterExit` | PB | F- | F- | F- | F- | F- | F- |
 | `DormantProxy` | F- | PE | F- | F- | F- | F- | PR |
 | `Starting` | F- | PE | IS | PR | F- | F- | PR |
 | `Starting(InitialInputRejected)` | F- | PE | F- | F- | F- | F- | PR |
@@ -1054,11 +1048,15 @@ from the pre-transition fleet snapshot:
 13. commit the membership partition, prepared ownership, exact correlations,
     budget charge, and resulting actions in one transition.
 
-Steps 1–5 are pure local preparation. Step 6 commits only the pending
-preparation phase and its action. Steps 8–13 occur only after the exact batch
-settlement succeeds. Failure changes no peer, emits no replacement, and charges
-no budget. The trigger's authoritative stop has still occurred;
-the configured failure reaction applies to that exact now-empty role.
+Steps 1–5 are pure local preparation. When selection cannot admit a stop because
+a required peer is retired or an overlapping normal stop conflicts, the stopped
+role stays `Empty` behind its live proxy, no peer or budget changes, and the
+complete stop report is returned as an operational diagnostic without applying
+`FailureReaction`. Step 6 commits only the pending preparation phase and its
+action. Steps 8–13 occur only after the exact batch settlement succeeds. A
+preparation, restart-admission, or timer-schedule failure after Step 6 changes
+no peer, emits no replacement, charges no budget, and applies the configured
+failure reaction to that triggering role.
 
 Every selected replacement receives one new affine operation pair before the
 recovery commits. A pair cannot equal another live or retired pair. The

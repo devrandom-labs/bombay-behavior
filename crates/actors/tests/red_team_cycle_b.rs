@@ -2996,7 +2996,7 @@ proptest! {
                     match model_parts.remove(&partition) {
                         Some(ModelPart::InFlight { token, mut waiting }) => {
                             let acted = batcher
-                                .receive(SimAddr(1), BatcherMessage::Done { partition, token })
+                                .receive(SimAddr(1), BatcherMessage::Done { token })
                                 .expect("done accepted");
                             let emitted = acted.sends.batches.into_items();
                             if let Some(expected_next) = waiting.pop_front() {
@@ -3127,7 +3127,7 @@ proptest! {
             }
             while let Some(ModelPart::InFlight { token, mut waiting }) = model_parts.remove(&p) {
                 let acted = batcher
-                    .receive(SimAddr(1), BatcherMessage::Done { partition: p, token })
+                    .receive(SimAddr(1), BatcherMessage::Done { token })
                     .expect("final done");
                 let emitted = acted.sends.batches.into_items();
                 if let Some(_next) = waiting.pop_front() {

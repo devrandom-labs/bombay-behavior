@@ -3,28 +3,33 @@
 mod member;
 
 use core::ops::ControlFlow;
+use std::collections::HashMap;
 
 use behavior::{
     ActionItemResult, Behavior, BehaviorAddr, ChildReport, CreationId, CreationSettlement,
-    CreationsSettled, EndpointAddress, EstablishedRecipient, ItemSettlement, SettledItem, Step,
+    CreationsSettled, EndpointAddress, EstablishedRecipient, Step,
 };
+use foldhash::fast::RandomState;
 
 use crate::templates::roster::RoleName;
 use crate::templates::worker::WorkerPreparationExpectation;
 use crate::worker::WorkerSource;
 use crate::{
     ChildStopped, ProxyInputResult, ProxyOperation, ProxyOutcome, ScheduleAfter, StableProxy,
+    TimerId,
 };
 
-use super::member::RosterOwner;
+use super::super::proxy_input_creation;
+use super::member::{OwnerTable, RosterOwner};
 use super::protocol::{MemberStatus, UnavailablePhase};
 use super::proxy::{
     FixedRoster, ProxyCustody, ProxyStartingMember, ProxyStoppingMember, proxy_settlement_identity,
     resolve_proxy_creation,
 };
 use super::recovery::{
-    PreparedParticipant, RecoveryBatch, RecoveryMember, RecoveryRetirement, RecoveryRosterOwner,
-    RestartReleaseState, UnissuedReplacements,
+    PreparationStartResolution, PreparedParticipant, RecoveryBatch, RecoveryMember,
+    RecoveryRetirement, RecoveryRosterOwner, RestartReleaseState, UnissuedReplacements,
+    resolve_preparation_start,
 };
 use super::role::RosterPosition;
 use super::{ActorDrainPolicy, RosterPreparation};
@@ -39,8 +44,10 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     members: Vec<FixedShutdownMember<Role, Worker>>,
+    by_creation: HashMap<CreationId, usize, RandomState>,
     unrouted_proxies: Option<CreationsSettled<BehaviorAddr<Worker>, StableProxy<Worker>>>,
     cancelled_recoveries: Vec<CancelledRecovery>,
+    by_timer: HashMap<TimerId, usize, RandomState>,
     /// The one source request still outstanding when shutdown began.
     preparation: Option<WorkerPreparationExpectation>,
     deadline: ShutdownDeadline,
@@ -86,6 +93,16 @@ pub(super) enum CancelledRecovery {
 }
 
 impl CancelledRecovery {
+    const fn timer_id(&self) -> Option<TimerId> {
+        match self {
+            Self::Awaiting(timer) | Self::Waiting(timer) => Some(timer.id),
+            Self::Returned {
+                timer: Some(timer), ..
+            } => Some(timer.id),
+            Self::Returned { timer: None, .. } | Self::Elapsed => None,
+        }
+    }
+
     fn accept_schedule(
         self,
         input: ActionItemResult<ScheduleAfter>,
@@ -189,7 +206,7 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(super) fn begin_with_unissued_replacements(
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         replacements: UnissuedReplacements<Role, Worker>,
         actor_drain: ActorDrainPolicy,
     ) -> (
@@ -209,18 +226,27 @@ where
             shutdown.members.push(member);
         }
         shutdown.members.sort_by_key(FixedShutdownMember::position);
+        shutdown.rebuild_creation_index();
         operations.sort_by_key(|(position, _)| *position);
         (shutdown, operations, schedule)
     }
 
+    fn rebuild_creation_index(&mut self) {
+        self.by_creation.clear();
+        for (index, member) in self.members.iter().enumerate() {
+            if let Some(creation) = member.creation_id() {
+                self.by_creation.insert(creation, index);
+            }
+        }
+    }
+
     pub(super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
-        self.members
-            .iter()
-            .find_map(|member| member.live_proxy_role(child))
+        let &index = self.by_creation.get(&child)?;
+        self.members[index].live_proxy_role()
     }
 
     pub(super) fn begin(
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         mut preparation: Option<WorkerPreparationExpectation>,
         actor_drain: ActorDrainPolicy,
     ) -> (
@@ -232,7 +258,7 @@ where
         let mut members = Vec::new();
         let mut live = Vec::new();
         let mut cancelled_recoveries = Vec::new();
-        for owner in owners {
+        for owner in owners.into_vec() {
             match owner {
                 RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) => {
                     let (expected, participants) = recovery.into_shutdown();
@@ -246,34 +272,25 @@ where
                 }
                 RosterOwner::Starting(ProxyStartingMember::CreatingProxy {
                     role,
-                    witness,
-                    operation,
-                    exit,
-                }) => members.push(FixedShutdownMember::AwaitingProxyBirth {
-                    role,
-                    creation: operation.creation(),
-                    ownership: FixedProxyOwnership::InitialInputCancelled { witness, operation },
-                    exit,
-                }),
-                RosterOwner::Starting(ProxyStartingMember::CreatingDormantProxy {
-                    role,
                     creation,
+                    submission,
                     exit,
                 }) => members.push(FixedShutdownMember::AwaitingProxyBirth {
                     role,
                     creation,
-                    ownership: FixedProxyOwnership::Unavailable,
+                    ownership: match submission {
+                        Some(submission) => FixedProxyOwnership::Prepared(submission),
+                        None => FixedProxyOwnership::Unavailable,
+                    },
                     exit,
                 }),
                 RosterOwner::Starting(ProxyStartingMember::ProxyBirthRejected {
                     role,
-                    witness,
-                    operation,
-                    settlement,
+                    submission,
                 }) => members.push(FixedShutdownMember::AbsentProxy {
                     role,
-                    ownership: FixedProxyOwnership::InitialInputCancelled { witness, operation },
-                    settlement: Some(settlement),
+                    ownership: FixedProxyOwnership::Prepared(submission),
+                    settlement: None,
                     exit: None,
                 }),
                 RosterOwner::Unrecovered(member) => members.push(member.into_shutdown()),
@@ -308,18 +325,23 @@ where
         }
         members.sort_by_key(FixedShutdownMember::position);
         operations.sort_by_key(|(position, _)| *position);
+        let by_timer = cancelled_recoveries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, recovery)| recovery.timer_id().map(|timer| (timer, index)))
+            .collect();
         let (deadline, schedule) = ShutdownDeadline::begin(actor_drain);
-        (
-            Self {
-                members,
-                unrouted_proxies: None,
-                cancelled_recoveries,
-                preparation,
-                deadline,
-            },
-            operations,
-            schedule,
-        )
+        let mut shutdown = Self {
+            members,
+            by_creation: HashMap::default(),
+            unrouted_proxies: None,
+            cancelled_recoveries,
+            by_timer,
+            preparation,
+            deadline,
+        };
+        shutdown.rebuild_creation_index();
+        (shutdown, operations, schedule)
     }
 
     pub(super) fn into_step(
@@ -350,110 +372,79 @@ where
     }
 
     pub(super) fn accept_schedule(
-        self,
+        mut self,
         input: ActionItemResult<ScheduleAfter>,
     ) -> Result<Self, (Self, ActionItemResult<ScheduleAfter>)> {
-        let Self {
-            members,
-            unrouted_proxies,
-            cancelled_recoveries,
-            preparation,
-            mut deadline,
-        } = self;
-        let mut remaining_recoveries = cancelled_recoveries.into_iter();
-        let mut cancelled_recoveries = Vec::with_capacity(remaining_recoveries.len());
-        let mut input = input;
-        while let Some(recovery) = remaining_recoveries.next() {
-            match recovery.accept_schedule(input) {
-                Ok(recovery) => {
-                    cancelled_recoveries.push(recovery);
-                    cancelled_recoveries.extend(remaining_recoveries);
-                    return Ok(Self {
-                        members,
-                        unrouted_proxies,
-                        cancelled_recoveries,
-                        preparation,
-                        deadline,
-                    });
-                }
-                Err((recovery, returned)) => {
-                    cancelled_recoveries.push(recovery);
-                    input = returned;
+        let timer_id = ScheduleKey::result_id(&input);
+        let input = match self.by_timer.get(&timer_id).copied() {
+            Some(index) => {
+                let current = self.cancelled_recoveries.swap_remove(index);
+                match current.accept_schedule(input) {
+                    Ok(next) => {
+                        self.cancelled_recoveries.push(next);
+                        let last = self
+                            .cancelled_recoveries
+                            .len()
+                            .checked_sub(1)
+                            .expect("pushed recovery is present");
+                        self.cancelled_recoveries.swap(index, last);
+                        return Ok(self);
+                    }
+                    Err((unchanged, returned)) => {
+                        self.cancelled_recoveries.push(unchanged);
+                        let last = self
+                            .cancelled_recoveries
+                            .len()
+                            .checked_sub(1)
+                            .expect("pushed recovery is present");
+                        self.cancelled_recoveries.swap(index, last);
+                        returned
+                    }
                 }
             }
-        }
-        match deadline.accept_schedule(input) {
-            Ok(()) => Ok(Self {
-                members,
-                unrouted_proxies,
-                cancelled_recoveries,
-                preparation,
-                deadline,
-            }),
-            Err(input) => Err((
-                Self {
-                    members,
-                    unrouted_proxies,
-                    cancelled_recoveries,
-                    preparation,
-                    deadline,
-                },
-                input,
-            )),
+            None => input,
+        };
+        match self.deadline.accept_schedule(input) {
+            Ok(()) => Ok(self),
+            Err(input) => Err((self, input)),
         }
     }
 
     pub(super) fn accept_elapsed(
-        self,
+        mut self,
         elapsed: crate::TimerElapsed,
     ) -> Result<Self, (Self, crate::TimerElapsed)> {
-        let Self {
-            members,
-            unrouted_proxies,
-            cancelled_recoveries,
-            preparation,
-            mut deadline,
-        } = self;
-        let mut remaining_recoveries = cancelled_recoveries.into_iter();
-        let mut cancelled_recoveries = Vec::with_capacity(remaining_recoveries.len());
-        let mut elapsed = elapsed;
-        while let Some(recovery) = remaining_recoveries.next() {
-            match recovery.accept_elapsed(elapsed) {
-                Ok(recovery) => {
-                    cancelled_recoveries.push(recovery);
-                    cancelled_recoveries.extend(remaining_recoveries);
-                    return Ok(Self {
-                        members,
-                        unrouted_proxies,
-                        cancelled_recoveries,
-                        preparation,
-                        deadline,
-                    });
-                }
-                Err((recovery, returned)) => {
-                    cancelled_recoveries.push(recovery);
-                    elapsed = returned;
+        let elapsed = match self.by_timer.get(&elapsed.id).copied() {
+            Some(index) => {
+                let current = self.cancelled_recoveries.swap_remove(index);
+                match current.accept_elapsed(elapsed) {
+                    Ok(next) => {
+                        self.cancelled_recoveries.push(next);
+                        let last = self
+                            .cancelled_recoveries
+                            .len()
+                            .checked_sub(1)
+                            .expect("pushed recovery is present");
+                        self.cancelled_recoveries.swap(index, last);
+                        return Ok(self);
+                    }
+                    Err((unchanged, returned)) => {
+                        self.cancelled_recoveries.push(unchanged);
+                        let last = self
+                            .cancelled_recoveries
+                            .len()
+                            .checked_sub(1)
+                            .expect("pushed recovery is present");
+                        self.cancelled_recoveries.swap(index, last);
+                        returned
+                    }
                 }
             }
-        }
-        match deadline.accept_elapsed(elapsed) {
-            Ok(()) => Ok(Self {
-                members,
-                unrouted_proxies,
-                cancelled_recoveries,
-                preparation,
-                deadline,
-            }),
-            Err(elapsed) => Err((
-                Self {
-                    members,
-                    unrouted_proxies,
-                    cancelled_recoveries,
-                    preparation,
-                    deadline,
-                },
-                elapsed,
-            )),
+            None => elapsed,
+        };
+        match self.deadline.accept_elapsed(elapsed) {
+            Ok(()) => Ok(self),
+            Err(elapsed) => Err((self, elapsed)),
         }
     }
 
@@ -479,33 +470,29 @@ where
         EstablishedRecipient<Worker::Protocol>: Send,
         Worker: Send,
     {
-        let Some(expected) = self
-            .preparation
-            .take_if(|expected| expected.accepts_issued(&result))
-        else {
+        let Some(expected) = self.preparation.take() else {
             return Err((self, result));
         };
-        match result {
-            SettledItem::Attempted(ItemSettlement::Accepted(started)) => {
-                match expected.accept_start(&started) {
-                    Ok(expected) => {
-                        self.preparation = Some(expected);
-                        Ok(ControlFlow::Continue(self))
-                    }
-                    Err(expected) => {
-                        self.preparation = Some(expected);
-                        Err((
-                            self,
-                            SettledItem::Attempted(ItemSettlement::Accepted(started)),
-                        ))
-                    }
-                }
+        match resolve_preparation_start(expected, result) {
+            PreparationStartResolution::Started(expected) => {
+                self.preparation = Some(expected);
+                Ok(ControlFlow::Continue(self))
             }
-            result @ (SettledItem::Attempted(ItemSettlement::Corrupt { .. })
-            | SettledItem::Unattempted(_)) => Ok(ControlFlow::Break((self, result))),
-            SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => match reason {},
-            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
-                match prerequisite {}
+            PreparationStartResolution::Unstarted { request, fault } => {
+                let returned = match fault {
+                    Some(fault) => {
+                        behavior::SettledItem::Attempted(behavior::ItemSettlement::Corrupt {
+                            item: request,
+                            fault,
+                        })
+                    }
+                    None => behavior::SettledItem::Unattempted(request),
+                };
+                Ok(ControlFlow::Break((self, returned)))
+            }
+            PreparationStartResolution::Unrelated { expected, input } => {
+                self.preparation = Some(expected);
+                Err((self, input))
             }
         }
     }
@@ -542,8 +529,10 @@ where
     > {
         let Self {
             members,
+            by_creation,
             unrouted_proxies,
             cancelled_recoveries,
+            by_timer,
             preparation,
             deadline,
         } = self;
@@ -551,8 +540,10 @@ where
             return Err((
                 Self {
                     members,
+                    by_creation,
                     unrouted_proxies,
                     cancelled_recoveries,
+                    by_timer,
                     preparation,
                     deadline,
                 },
@@ -581,8 +572,10 @@ where
                 return Err((
                     Self {
                         members,
+                        by_creation,
                         unrouted_proxies: None,
                         cancelled_recoveries,
+                        by_timer,
                         preparation,
                         deadline,
                     },
@@ -618,8 +611,10 @@ where
         Ok((
             Self {
                 members,
+                by_creation,
                 unrouted_proxies,
                 cancelled_recoveries,
+                by_timer,
                 preparation,
                 deadline,
             },
@@ -627,73 +622,55 @@ where
         ))
     }
 
+    fn update_member_in_place<E>(
+        &mut self,
+        index: usize,
+        transition: impl FnOnce(
+            FixedShutdownMember<Role, Worker>,
+        ) -> Result<
+            FixedShutdownMember<Role, Worker>,
+            (FixedShutdownMember<Role, Worker>, E),
+        >,
+    ) -> Result<(), E> {
+        let current = self.members.swap_remove(index);
+        let (next, result) = match transition(current) {
+            Ok(next) => (next, Ok(())),
+            Err((unchanged, error)) => (unchanged, Err(error)),
+        };
+        self.members.push(next);
+        let last = self
+            .members
+            .len()
+            .checked_sub(1)
+            .expect("pushed member is present");
+        self.members.swap(index, last);
+        result
+    }
+
     pub(super) fn accept_operation(
-        self,
+        mut self,
         settlement: ProxyInputResult<behavior::Here, Worker>,
     ) -> Result<Self, (Self, ProxyInputResult<behavior::Here, Worker>)> {
-        let Self {
-            members,
-            unrouted_proxies,
-            cancelled_recoveries,
-            preparation,
-            deadline,
-        } = self;
-        let mut remaining_members = members.into_iter();
-        let mut members = Vec::with_capacity(remaining_members.len());
-        let mut settlement = settlement;
-        while let Some(member) = remaining_members.next() {
-            match member.accept_operation(settlement) {
-                Ok(member) => {
-                    members.push(member);
-                    members.extend(remaining_members);
-                    return Ok(Self {
-                        members,
-                        unrouted_proxies,
-                        cancelled_recoveries,
-                        preparation,
-                        deadline,
-                    });
-                }
-                Err((member, returned)) => {
-                    members.push(member);
-                    settlement = returned;
-                }
-            }
+        let child = proxy_input_creation(&settlement);
+        let Some(&index) = self.by_creation.get(&child) else {
+            return Err((self, settlement));
+        };
+        match self.update_member_in_place(index, |member| member.accept_operation(settlement)) {
+            Ok(()) => Ok(self),
+            Err(settlement) => Err((self, settlement)),
         }
-        Err((
-            Self {
-                members,
-                unrouted_proxies,
-                cancelled_recoveries,
-                preparation,
-                deadline,
-            },
-            settlement,
-        ))
     }
 
     pub(super) fn accept_outcome(
         mut self,
         report: ChildReport<ProxyOutcome<Worker>>,
     ) -> Result<Self, (Self, ChildReport<ProxyOutcome<Worker>>)> {
-        let declaration = match self
-            .members
-            .iter()
-            .position(|member| member.owns_outcome_source(report.child))
-        {
-            Some(declaration) => declaration,
-            None => return Err((self, report)),
+        let Some(&index) = self.by_creation.get(&report.child) else {
+            return Err((self, report));
         };
-        let member = self.members.remove(declaration);
-        match member.accept_outcome(report) {
-            Ok(member) => {
-                self.members.insert(declaration, member);
-                Ok(self)
-            }
-            Err((member, report)) => {
-                self.members.insert(declaration, member);
-                Err((self, report))
-            }
+        match self.update_member_in_place(index, |member| member.accept_outcome(report)) {
+            Ok(()) => Ok(self),
+            Err(report) => Err((self, report)),
         }
     }
 
@@ -701,24 +678,12 @@ where
         mut self,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Result<Self, (Self, ChildStopped<BehaviorAddr<Worker>>)> {
-        let declaration = match self
-            .members
-            .iter()
-            .position(|member| member.accepts_stop(&stopped))
-        {
-            Some(declaration) => declaration,
-            None => return Err((self, stopped)),
+        let Some(&index) = self.by_creation.get(&stopped.child) else {
+            return Err((self, stopped));
         };
-        let member = self.members.remove(declaration);
-        match member.accept_stop(stopped) {
-            Ok(member) => {
-                self.members.insert(declaration, member);
-                Ok(self)
-            }
-            Err((member, stopped)) => {
-                self.members.insert(declaration, member);
-                Err((self, stopped))
-            }
+        match self.update_member_in_place(index, |member| member.accept_stop(stopped)) {
+            Ok(()) => Ok(self),
+            Err(stopped) => Err((self, stopped)),
         }
     }
 }

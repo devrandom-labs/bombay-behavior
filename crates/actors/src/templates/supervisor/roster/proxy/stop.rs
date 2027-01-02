@@ -114,11 +114,12 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    pub(in super::super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
-        match &self.stopped {
-            None if child == self.creation => Some(self.role.name()),
-            None | Some(_) => None,
-        }
+    pub(in super::super) const fn creation(&self) -> CreationId {
+        self.creation
+    }
+
+    pub(in super::super) fn live_proxy_role(&self) -> Option<RoleName<Role>> {
+        self.stopped.is_none().then(|| self.role.name())
     }
 
     pub(in super::super) fn position(&self) -> RosterPosition {
@@ -221,17 +222,6 @@ where
                 settlement,
             )),
         }
-    }
-
-    pub(in super::super) fn accepts_stop(
-        &self,
-        stopped: &ChildStopped<BehaviorAddr<Worker>>,
-    ) -> bool {
-        self.accepts_child(stopped.child)
-    }
-
-    pub(in super::super) fn accepts_child(&self, child: CreationId) -> bool {
-        self.creation == child
     }
 
     pub(in super::super) fn accept_stop(
@@ -339,6 +329,10 @@ where
         }
     }
 
+    pub(in super::super) const fn creation(&self) -> CreationId {
+        self.stopped.child
+    }
+
     pub(in super::super) fn role_name(&self) -> RoleName<Role> {
         self.role.name()
     }
@@ -353,10 +347,6 @@ where
 
     pub(in super::super) fn crashed(&self) -> bool {
         self.stopped.outcome.is_err()
-    }
-
-    pub(in super::super) fn accepts_child(&self, child: CreationId) -> bool {
-        self.stopped.child == child
     }
 }
 
@@ -377,61 +367,82 @@ where
         else {
             return None;
         };
-        let live = owners.iter().enumerate().find_map(|(declaration, owner)| {
-            let role = owner.live_proxy_role(stopped.child)?;
-            Some((declaration, role))
+        let index = owners.index_of_creation(stopped.child)?;
+        let mut split_retired = None;
+        let exit = owners.modify_in_place(index, |owner| match owner {
+            RosterOwner::Starting(mut member) => match member.live_proxy_role() {
+                None => {
+                    let early = member.retain_early_exit(stopped);
+                    (RosterOwner::Starting(member), early)
+                }
+                Some(role) => match member {
+                    ProxyStartingMember::InitialInputRejected {
+                        role: member_role,
+                        prepared,
+                        ..
+                    } => (
+                        RosterOwner::retired(RetiredProxyMember::departed_with_prepared(
+                            member_role,
+                            stopped,
+                            prepared,
+                        )),
+                        Some(ProxyExit::Retired(role)),
+                    ),
+                    member => match RosterOwner::Starting(member).into_custody() {
+                        Ok(custody) => {
+                            (custody.retire(stopped), Some(ProxyExit::Unrequested(role)))
+                        }
+                        Err(owner) => (owner, None),
+                    },
+                },
+            },
+            RosterOwner::Stopping(member) => match member.live_proxy_role() {
+                None => (RosterOwner::Stopping(member), None),
+                Some(role) => match member.accept_stop(stopped) {
+                    Ok(ControlFlow::Continue(member)) => {
+                        (RosterOwner::Stopping(member), Some(ProxyExit::Retained))
+                    }
+                    Ok(ControlFlow::Break(retired)) => (
+                        RosterOwner::retired(retired),
+                        Some(ProxyExit::Retired(role)),
+                    ),
+                    Err((member, _)) => (RosterOwner::Stopping(member), None),
+                },
+            },
+            RosterOwner::Unrecovered(member) => match member.live_proxy_role() {
+                None => (RosterOwner::Unrecovered(member), None),
+                Some(role) => match member.accept_stop(stopped) {
+                    Ok(ControlFlow::Continue(member)) => {
+                        (RosterOwner::Unrecovered(member), Some(ProxyExit::Retained))
+                    }
+                    Ok(ControlFlow::Break(retired)) => (
+                        RosterOwner::retired(retired),
+                        Some(ProxyExit::Retired(role)),
+                    ),
+                    Err((member, _)) => (RosterOwner::Unrecovered(member), None),
+                },
+            },
+            RosterOwner::Recovery(mut recovery) => match recovery.live_proxy_role(stopped.child) {
+                None => (RosterOwner::Recovery(recovery), None),
+                Some(role) => {
+                    let exit = recovery.release_participant(stopped.child).map(|custody| {
+                        split_retired = Some(custody.retire(stopped));
+                        ProxyExit::Unrequested(role)
+                    });
+                    (RosterOwner::Recovery(recovery), exit)
+                }
+            },
+            owner => match owner.live_proxy_role(stopped.child) {
+                None => (owner, None),
+                Some(role) => match owner.into_custody() {
+                    Ok(custody) => (custody.retire(stopped), Some(ProxyExit::Unrequested(role))),
+                    Err(owner) => (owner, None),
+                },
+            },
         });
-        let Some((declaration, role)) = live else {
-            return owners.iter_mut().find_map(|owner| match owner {
-                RosterOwner::Starting(member) => member.retain_early_exit(stopped),
-                _ => None,
-            });
-        };
-        let (owner, exit) = match owners.remove(declaration) {
-            RosterOwner::Stopping(member) => match member.accept_stop(stopped) {
-                Ok(ControlFlow::Continue(member)) => {
-                    (RosterOwner::Stopping(member), Some(ProxyExit::Retained))
-                }
-                Ok(ControlFlow::Break(retired)) => (
-                    RosterOwner::retired(retired),
-                    Some(ProxyExit::Retired(role)),
-                ),
-                Err((member, _)) => (RosterOwner::Stopping(member), None),
-            },
-            RosterOwner::Unrecovered(member) => match member.accept_stop(stopped) {
-                Ok(ControlFlow::Continue(member)) => {
-                    (RosterOwner::Unrecovered(member), Some(ProxyExit::Retained))
-                }
-                Ok(ControlFlow::Break(retired)) => (
-                    RosterOwner::retired(retired),
-                    Some(ProxyExit::Retired(role)),
-                ),
-                Err((member, _)) => (RosterOwner::Unrecovered(member), None),
-            },
-            RosterOwner::Starting(ProxyStartingMember::InitialInputRejected {
-                role: member_role,
-                prepared,
-                ..
-            }) => (
-                RosterOwner::retired(RetiredProxyMember::departed_with_prepared(
-                    member_role,
-                    stopped,
-                    prepared,
-                )),
-                Some(ProxyExit::Retired(role)),
-            ),
-            RosterOwner::Recovery(mut recovery) => {
-                let departed = recovery.release_participant(stopped.child);
-                owners.insert(declaration, RosterOwner::Recovery(recovery));
-                let custody = departed?;
-                (custody.retire(stopped), Some(ProxyExit::Unrequested(role)))
-            }
-            owner => match owner.into_custody() {
-                Ok(custody) => (custody.retire(stopped), Some(ProxyExit::Unrequested(role))),
-                Err(owner) => (owner, None),
-            },
-        };
-        owners.insert(declaration, owner);
+        if let Some(retired) = split_retired {
+            owners.push(retired);
+        }
         exit
     }
 }

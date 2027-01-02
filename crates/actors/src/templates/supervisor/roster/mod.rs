@@ -43,7 +43,7 @@ use crate::templates::worker::{
     PrepareWorkers, StopKind, WorkerPreparation, WorkerPreparationExpectation, WorkerSource,
 };
 pub use diagnostic::{
-    FixedDiagnostic, ProxyInputFailure, ProxyOutcomeFailure, RecoveryDenied,
+    FixedDiagnostic, ProxyCreationFailure, ProxyInputFailure, ProxyOutcomeFailure, RecoveryDenied,
     RestartScheduleFailure, WorkerPreparationFailure, WorkerPreparationFailureReason,
     WorkerUnavailable, WorkerUnavailableParts,
 };
@@ -54,7 +54,7 @@ pub use protocol::{CapabilityResult, FixedCommand, FixedSnapshot, MemberStatus, 
 pub use requests::FixedSupervisorRequests;
 pub use restart::RecoveryDenialReason;
 
-use member::{OnlineMember, RosterOwner};
+use member::{OnlineMember, OwnerTable, RosterOwner};
 use proxy::{FixedRoster, InitialProxyDecision, ProxyExit, start_prepared_workers};
 use recovery::{
     AcceptedWorkerStop, InitialPreparation, PeerConflict, PreparationAcceptance,
@@ -105,7 +105,8 @@ impl Strategy {
 /// selected peer whose own recovery was admitted but not yet issued joins the
 /// new recovery instead, and its replacement is prepared and admitted again. A
 /// normal stop waits only for the source under [`Strategy::OneForOne`]; any
-/// other overlap returns the exact stop as a diagnostic.
+/// other overlap leaves its role empty and returns the exact stop as a
+/// diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryPolicy {
     /// Select the ordered roles that participate in a recovery.
@@ -351,12 +352,7 @@ where
     fn authorize_waiting(&mut self, mut roster: FixedRoster<Role, Worker>) -> BehaviorActed<Self> {
         let mut sends = <Self as Behavior>::Sends::empty();
         while let FixedRoster::Operating(owners) = &mut roster {
-            let mut returned = Vec::new();
-            owners.retain_mut(|owner| match owner {
-                RosterOwner::Recovery(recovery) => recovery.return_failed_startups(&mut returned),
-                _ => true,
-            });
-            owners.append(&mut returned);
+            owners.release_failed_recovery_startups();
             match FixedRoster::take_initial_outcome(owners) {
                 Some(InitialProxyDecision::Ready(member, None)) => {
                     if let Some(route) = self.lifecycle.clone() {
@@ -506,52 +502,89 @@ where
         }
     }
 
+    fn finish_failure_termination(
+        &mut self,
+        roster: FixedRoster<Role, Worker>,
+        operations: impl IntoIterator<Item = ProxyOperation<behavior::Here, Worker>>,
+        lifecycle: LifecycleRoute::Sends,
+        diagnostics: InterpreterRequests<
+            DiagnosticAction<DiagnosticRoute, FixedDiagnostic<Role, Worker, Source, Replies>>,
+        >,
+    ) -> BehaviorActed<Self> {
+        self.roster = roster;
+        let mut proxy_operations = SourceActions::empty();
+        for operation in operations {
+            proxy_operations.send(operation);
+        }
+        let mut requests = FixedSupervisorRequests::empty();
+        requests.proxy_operations = proxy_operations;
+        requests.lifecycle = lifecycle;
+        requests.diagnostics = diagnostics;
+        Ok(Actions::new(
+            requests,
+            Creations::empty(),
+            Step::Stop(behavior::Stopped),
+        ))
+    }
+
+    fn finish_failure_shutdown(
+        &mut self,
+        shutdown: FixedShutdown<Role, Worker>,
+        operations: impl IntoIterator<Item = ProxyOperation<behavior::Here, Worker>>,
+        schedule: Option<ScheduleAfter>,
+        lifecycle: LifecycleRoute::Sends,
+        diagnostics: InterpreterRequests<
+            DiagnosticAction<DiagnosticRoute, FixedDiagnostic<Role, Worker, Source, Replies>>,
+        >,
+    ) -> BehaviorActed<Self> {
+        self.roster = FixedRoster::ShuttingDown(shutdown);
+        let mut proxy_operations = SourceActions::empty();
+        for operation in operations {
+            proxy_operations.send(operation);
+        }
+        let mut restart_schedules = SourceActions::empty();
+        if let Some(schedule) = schedule {
+            restart_schedules.send(schedule);
+        }
+        let mut requests = FixedSupervisorRequests::empty();
+        requests.proxy_operations = proxy_operations;
+        requests.restart_schedules = restart_schedules;
+        requests.lifecycle = lifecycle;
+        requests.diagnostics = diagnostics;
+        Ok(Actions::send(requests))
+    }
+
     fn apply_recovery_failure(
         &mut self,
         failed: RecoveryFailure<Role, Worker>,
         diagnostic: FixedDiagnostic<Role, Worker, Source, Replies>,
     ) -> BehaviorActed<Self> {
+        let diagnostics = InterpreterRequests::one(self.diagnostics.action(diagnostic));
         match (&self.diagnostics, self.failure_reaction) {
-            (DiagnosticDisposition::Terminate, _) => {
-                self.roster = failed.terminate();
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.diagnostics =
-                    InterpreterRequests::one(DiagnosticAction::terminal(diagnostic));
-                Ok(Actions::new(
-                    requests,
-                    Creations::empty(),
-                    Step::Stop(behavior::Stopped),
-                ))
-            }
+            (DiagnosticDisposition::Terminate, _) => self.finish_failure_termination(
+                failed.terminate(),
+                None,
+                LifecycleRoute::Sends::empty(),
+                diagnostics,
+            ),
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 let (roster, operation) = failed.retire_member();
                 let mut actions = self.authorize_waiting(roster)?;
                 if let Some(operation) = operation {
                     actions.sends.proxy_operations.send(operation);
                 }
-                actions.sends.diagnostics.append(InterpreterRequests::one(
-                    self.diagnostics.action(diagnostic),
-                ));
+                actions.sends.diagnostics.append(diagnostics);
                 Ok(actions)
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
                 let (shutdown, operations, schedule) = failed.stop_supervisor(self.actor_drain);
-                self.roster = FixedRoster::ShuttingDown(shutdown);
-                let mut proxy_operations = SourceActions::empty();
-                for operation in operations {
-                    proxy_operations.send(operation);
-                }
-                let mut restart_schedules = SourceActions::empty();
-                match schedule {
-                    Some(schedule) => restart_schedules.send(schedule),
-                    None => {}
-                }
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.restart_schedules = restart_schedules;
-                requests.diagnostics =
-                    InterpreterRequests::one(self.diagnostics.action(diagnostic));
-                Ok(Actions::send(requests))
+                self.finish_failure_shutdown(
+                    shutdown,
+                    operations,
+                    schedule,
+                    LifecycleRoute::Sends::empty(),
+                    diagnostics,
+                )
             }
         }
     }
@@ -619,8 +652,8 @@ where
             },
             roster => {
                 let exits = roster.early_exits();
-                let mut next = match roster.accept_births(proxies) {
-                    Ok(next) => next,
+                let (mut next, refused) = match roster.accept_births(proxies) {
+                    Ok(accepted) => accepted,
                     Err((next, rejection)) => {
                         self.roster = next;
                         return Err(rejection);
@@ -628,21 +661,35 @@ where
                 };
                 // A proxy that stopped before its birth settled leaves in this
                 // same transition, so no later request can name it.
-                let mut lost = Vec::new();
-                for stopped in &exits {
+                let mut lost: Vec<(RosterPosition, RoleName<Role>)> = refused
+                    .iter()
+                    .map(|(position, failure)| (*position, failure.role_name()))
+                    .collect();
+                for (position, stopped) in &exits {
                     if let Some(ProxyExit::Unrequested(role)) = next.accept_proxy_stop(*stopped) {
-                        lost.push(role);
+                        lost.push((*position, role));
                     }
                 }
-                self.accept_lost_proxies(next, lost, exits)
+                lost.sort_by_key(|(position, _)| *position);
+                let lost = lost.into_iter().map(|(_, role)| role).collect();
+                let mut diagnosed = Vec::with_capacity(refused.len() + exits.len());
+                for (_, failure) in refused {
+                    diagnosed.push(
+                        self.diagnostics
+                            .action(FixedDiagnostic::ProxyCreationRejected(failure)),
+                    );
+                }
+                for (_, stopped) in exits {
+                    diagnosed.push(self.diagnostics.action(FixedDiagnostic::UnexpectedInput {
+                        input: FixedSupervisorEvent::ProxyStopped(stopped),
+                    }));
+                }
+                self.accept_birth_diagnostics(next, lost, InterpreterRequests::new(diagnosed))
             }
         }
     }
 
-    fn prepare_initial_workers(
-        &mut self,
-        owners: Vec<RosterOwner<Role, Worker>>,
-    ) -> BehaviorActed<Self> {
+    fn prepare_initial_workers(&mut self, owners: OwnerTable<Role, Worker>) -> BehaviorActed<Self> {
         let established =
             EstablishedRoster::from_live_proxies(owners.iter().flat_map(RosterOwner::live_proxies));
         let mut roles = established.role_names();
@@ -692,6 +739,17 @@ where
                 })
                 .collect(),
         );
+        self.accept_birth_diagnostics(roster, lost, diagnosed)
+    }
+
+    fn accept_birth_diagnostics(
+        &mut self,
+        roster: FixedRoster<Role, Worker>,
+        lost: Vec<RoleName<Role>>,
+        diagnosed: InterpreterRequests<
+            DiagnosticAction<DiagnosticRoute, FixedDiagnostic<Role, Worker, Source, Replies>>,
+        >,
+    ) -> BehaviorActed<Self> {
         let mut actions = match (&self.diagnostics, self.failure_reaction) {
             (DiagnosticDisposition::Terminate, _) if !diagnosed.is_empty() => {
                 self.roster = roster;
@@ -907,7 +965,7 @@ where
 
     fn accept_replacement_completion(
         &mut self,
-        mut owners: Vec<RosterOwner<Role, Worker>>,
+        mut owners: OwnerTable<Role, Worker>,
         completed: ReplacementCompletion<Role, Worker>,
     ) -> BehaviorActed<Self> {
         match completed {
@@ -1020,7 +1078,7 @@ where
 
     fn apply_replacement_failure(
         &mut self,
-        mut owners: Vec<RosterOwner<Role, Worker>>,
+        mut owners: OwnerTable<Role, Worker>,
         previous: OnlineMember<Role, Worker>,
         stopped: Option<crate::ChildStopped<BehaviorAddr<Worker>>>,
         recovery: RecoveryTicket,
@@ -1054,34 +1112,23 @@ where
             }
         };
         owners.push(RosterOwner::Unrecovered(member));
+        let diagnostics = InterpreterRequests::one(self.diagnostics.action(diagnostic));
         match (&self.diagnostics, self.failure_reaction) {
-            (DiagnosticDisposition::Terminate, _) => {
-                self.roster = FixedRoster::Terminating {
+            (DiagnosticDisposition::Terminate, _) => self.finish_failure_termination(
+                FixedRoster::Terminating {
                     owners,
                     unissued: None,
-                };
-                let mut proxy_operations = SourceActions::empty();
-                proxy_operations.send(operation);
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.lifecycle = lifecycle;
-                requests.diagnostics =
-                    InterpreterRequests::one(DiagnosticAction::terminal(diagnostic));
-                Ok(Actions::new(
-                    requests,
-                    Creations::empty(),
-                    Step::Stop(behavior::Stopped),
-                ))
-            }
+                },
+                [operation],
+                lifecycle,
+                diagnostics,
+            ),
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 self.roster = FixedRoster::Operating(owners);
-                let mut proxy_operations = SourceActions::empty();
-                proxy_operations.send(operation);
                 let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
+                requests.proxy_operations = SourceActions::sending(operation);
                 requests.lifecycle = lifecycle;
-                requests.diagnostics =
-                    InterpreterRequests::one(self.diagnostics.action(diagnostic));
+                requests.diagnostics = diagnostics;
                 Ok(Actions::send(requests))
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
@@ -1089,23 +1136,13 @@ where
                     FixedShutdown::begin(owners, None, self.actor_drain);
                 operations.push((position, operation));
                 operations.sort_by_key(|(position, _)| *position);
-                self.roster = FixedRoster::ShuttingDown(shutdown);
-                let mut proxy_operations = SourceActions::empty();
-                for (_, operation) in operations {
-                    proxy_operations.send(operation);
-                }
-                let mut restart_schedules = SourceActions::empty();
-                match schedule {
-                    Some(schedule) => restart_schedules.send(schedule),
-                    None => {}
-                }
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.restart_schedules = restart_schedules;
-                requests.lifecycle = lifecycle;
-                requests.diagnostics =
-                    InterpreterRequests::one(self.diagnostics.action(diagnostic));
-                Ok(Actions::send(requests))
+                self.finish_failure_shutdown(
+                    shutdown,
+                    operations.into_iter().map(|(_, operation)| operation),
+                    schedule,
+                    lifecycle,
+                    diagnostics,
+                )
             }
         }
     }
@@ -1174,18 +1211,13 @@ where
                 }
                 Err((stopped, preparation, conflict)) => {
                     self.recovery = preparation.restore();
-                    match (stopped.kind(), conflict, publication) {
-                        (StopKind::Abnormal, PeerConflict::Replacing, _) => {
+                    match (stopped.kind(), conflict) {
+                        (StopKind::Abnormal, PeerConflict::Replacing) => {
                             self.roster = stopped.await_recovery();
                             Ok(Actions::cont())
                         }
-                        (StopKind::Abnormal, PeerConflict::Unrecoverable, _)
-                        | (StopKind::Normal, _, ReadinessPublication::Pending) => {
-                            self.return_worker_stop(stopped.reject())
-                        }
-                        (StopKind::Normal, _, ReadinessPublication::Published) => {
-                            self.return_worker_stop(stopped.decline())
-                        }
+                        (StopKind::Abnormal, PeerConflict::Unrecoverable)
+                        | (StopKind::Normal, _) => self.return_worker_stop(stopped.reject()),
                     }
                 }
             },
@@ -1239,16 +1271,16 @@ where
                 let (roster, source, failure) = failed.terminate();
                 self.recovery
                     .hold_source(WorkerSourceCustody::Available(source));
-                self.roster = roster;
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.diagnostics = InterpreterRequests::one(DiagnosticAction::terminal(
-                    FixedDiagnostic::WorkerPreparationFailed(failure),
-                ));
-                Ok(Actions::new(
-                    requests,
-                    Creations::empty(),
-                    Step::Stop(behavior::Stopped),
-                ))
+                let diagnostics = InterpreterRequests::one(
+                    self.diagnostics
+                        .action(FixedDiagnostic::WorkerPreparationFailed(failure)),
+                );
+                self.finish_failure_termination(
+                    roster,
+                    None,
+                    LifecycleRoute::Sends::empty(),
+                    diagnostics,
+                )
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 let (roster, source, failure, operations) = failed.retire_member();
@@ -1269,24 +1301,17 @@ where
                     failed.stop_supervisor(self.actor_drain);
                 self.recovery
                     .hold_source(WorkerSourceCustody::Available(source));
-                self.roster = FixedRoster::ShuttingDown(shutdown);
-                let mut proxy_operations = SourceActions::empty();
-                for operation in operations {
-                    proxy_operations.send(operation);
-                }
-                let mut restart_schedules = SourceActions::empty();
-                match schedule {
-                    Some(schedule) => restart_schedules.send(schedule),
-                    None => {}
-                }
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.restart_schedules = restart_schedules;
-                requests.diagnostics = InterpreterRequests::one(
+                let diagnostics = InterpreterRequests::one(
                     self.diagnostics
                         .action(FixedDiagnostic::WorkerPreparationFailed(failure)),
                 );
-                Ok(Actions::send(requests))
+                self.finish_failure_shutdown(
+                    shutdown,
+                    operations,
+                    schedule,
+                    LifecycleRoute::Sends::empty(),
+                    diagnostics,
+                )
             }
         }
     }
@@ -1393,10 +1418,9 @@ where
         match roster.accept_preparation_return(returned) {
             Ok(PreparationAcceptance::Prepared {
                 owners,
-                position,
                 prepared,
                 source,
-            }) => match awaiting.decide_prepared(owners, position, prepared, source) {
+            }) => match awaiting.decide_prepared(owners, prepared, source) {
                 PreparedRecoveryDecision::Admitted {
                     roster,
                     recovery,
@@ -1427,7 +1451,7 @@ where
 
     fn accept_initial_input_rejected(
         &mut self,
-        mut owners: Vec<RosterOwner<Role, Worker>>,
+        mut owners: OwnerTable<Role, Worker>,
         role: role::MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker>>,
@@ -1478,19 +1502,15 @@ where
             }
         }
         match (&self.diagnostics, self.failure_reaction) {
-            (DiagnosticDisposition::Terminate, _) => {
-                self.roster = FixedRoster::Terminating {
+            (DiagnosticDisposition::Terminate, _) => self.finish_failure_termination(
+                FixedRoster::Terminating {
                     owners,
                     unissued: None,
-                };
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.diagnostics = diagnostics;
-                Ok(Actions::new(
-                    requests,
-                    Creations::empty(),
-                    Step::Stop(behavior::Stopped),
-                ))
-            }
+                },
+                None,
+                LifecycleRoute::Sends::empty(),
+                diagnostics,
+            ),
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 self.roster = FixedRoster::Operating(owners);
                 let mut requests = FixedSupervisorRequests::empty();
@@ -1514,7 +1534,7 @@ where
 
     fn accept_initial_failure(
         &mut self,
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         role: RoleName<Role>,
         report: behavior::ChildReport<crate::proxy::ProxyOutcome<Worker>>,
     ) -> BehaviorActed<Self> {
@@ -1525,20 +1545,18 @@ where
         } = report;
         match (&self.diagnostics, self.failure_reaction) {
             (DiagnosticDisposition::Terminate, _) => {
-                self.roster = FixedRoster::Terminating {
-                    owners,
-                    unissued: None,
-                };
-                let diagnostic =
-                    FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome));
-                let mut requests = FixedSupervisorRequests::empty();
-                requests.diagnostics =
-                    InterpreterRequests::one(DiagnosticAction::terminal(diagnostic));
-                Ok(Actions::new(
-                    requests,
-                    Creations::empty(),
-                    Step::Stop(behavior::Stopped),
-                ))
+                let diagnostics = InterpreterRequests::one(self.diagnostics.action(
+                    FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome)),
+                ));
+                self.finish_failure_termination(
+                    FixedRoster::Terminating {
+                        owners,
+                        unissued: None,
+                    },
+                    None,
+                    LifecycleRoute::Sends::empty(),
+                    diagnostics,
+                )
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::RetireMember) => {
                 let roster = FixedRoster::Operating(owners);
@@ -1552,14 +1570,11 @@ where
                     }
                 };
                 self.roster = roster;
-                let diagnostic =
-                    FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome));
-                let mut proxy_operations = SourceActions::empty();
-                proxy_operations.send(shutdown);
                 let mut requests = FixedSupervisorRequests::empty();
-                requests.proxy_operations = proxy_operations;
-                requests.diagnostics =
-                    InterpreterRequests::one(self.diagnostics.action(diagnostic));
+                requests.proxy_operations = SourceActions::sending(shutdown);
+                requests.diagnostics = InterpreterRequests::one(self.diagnostics.action(
+                    FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome)),
+                ));
                 Ok(Actions::send(requests))
             }
             (DiagnosticDisposition::DeliverTo(_), FailureReaction::StopSupervisor) => {
@@ -1573,11 +1588,10 @@ where
                         });
                     }
                 };
-                let diagnostic =
-                    FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome));
                 let mut actions = acted?;
-                actions.sends.diagnostics =
-                    InterpreterRequests::one(self.diagnostics.action(diagnostic));
+                actions.sends.diagnostics = InterpreterRequests::one(self.diagnostics.action(
+                    FixedDiagnostic::ProxyOutcomeFailed(ProxyOutcomeFailure::new(role, outcome)),
+                ));
                 Ok(actions)
             }
         }
@@ -1824,5 +1838,30 @@ where
             acted => acted,
         };
         self.recover_waiting(acted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Strategy;
+    use super::role::RosterPosition;
+
+    #[test]
+    fn strategy_peer_selection_respects_trigger_position_order() {
+        let p0 = RosterPosition::new(0);
+        let p1 = RosterPosition::new(1);
+        let p2 = RosterPosition::new(2);
+
+        assert!(!Strategy::OneForOne.recovers_peer(p1, p0));
+        assert!(!Strategy::OneForOne.recovers_peer(p1, p1));
+        assert!(!Strategy::OneForOne.recovers_peer(p1, p2));
+
+        assert!(Strategy::OneForAll.recovers_peer(p1, p0));
+        assert!(Strategy::OneForAll.recovers_peer(p1, p1));
+        assert!(Strategy::OneForAll.recovers_peer(p1, p2));
+
+        assert!(!Strategy::RestForOne.recovers_peer(p1, p0));
+        assert!(!Strategy::RestForOne.recovers_peer(p1, p1));
+        assert!(Strategy::RestForOne.recovers_peer(p1, p2));
     }
 }

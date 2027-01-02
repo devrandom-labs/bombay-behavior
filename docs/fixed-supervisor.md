@@ -119,9 +119,10 @@ limits later coordinated recovery:
 | `RestForOne` | A trigger declared after the retired role still recovers. An earlier trigger is refused. |
 | `OneForAll` | Every recovery is refused. |
 
-A refused recovery leaves the stopped role unchanged. The exact worker stop
-returns as a diagnostic and the source stays available. Choose `StopSupervisor`
-when a coordinated roster must not continue without one of its roles.
+A refused recovery leaves the stopped role empty behind its live proxy. The
+exact worker stop returns as a diagnostic and the source stays available. Choose
+`StopSupervisor` when a coordinated roster must not continue without one of its
+roles.
 
 ## Roster ownership
 
@@ -143,8 +144,17 @@ membership tables or before/after history.
 
 Initialization emits one fresh `StableProxy` creation and one observation
 request for every declared role. Creation results are accepted only for the
-expected creation ID and kind. A rejected creation leaves that role without a
-proxy; a foreign or stale result is returned unchanged.
+expected creation ID and kind. A foreign or stale result is returned unchanged,
+and a batch-level creation rejection returns
+`FixedSupervisorError::ProxyCreationRejected`. In an eager roster, an
+individually rejected proxy creation emits `FixedDiagnostic::ProxyCreationRejected`
+and applies the configured diagnostic disposition and `FailureReaction`:
+`RetireMember` marks that role `Retired` (emitting `MemberRetired` when
+lifecycle publication is configured) while the remaining roles authorize and
+start, `StopSupervisor` begins orderly supervisor shutdown, and `Terminate`
+stops with terminal diagnostic custody. In a deferred roster, preparation
+requires every proxy, so any rejected proxy returns the complete batch in
+`FixedSupervisorError::ProxyCreationRejected`.
 
 `StartupLimit` limits unresolved proxy operations, not actor count. The
 supervisor authorizes waiting roles in declaration order while capacity exists.
@@ -176,8 +186,10 @@ Normal or abnormal classification is derived from the exact owned worker stop
 at this decision. The accepted stop does not retain a second classification
 that could disagree with the terminal outcome.
 
-Selection is all-or-nothing. If a required role cannot participate, the
-unchanged roster is restored and the configured topology response is applied.
+Selection is all-or-nothing. If a required role cannot participate, no peer is
+selected: an abnormal stop whose peer is still being replaced waits, while an
+unrecoverable peer conflict or overlapping normal stop leaves the stopped role
+empty and returns the exact worker stop as a diagnostic.
 Disjoint recoveries may coexist, but their role sets may not overlap.
 
 One accepted selection moves the sole `WorkerSource` into one `PrepareWorkers`
@@ -270,9 +282,9 @@ capacity even while an earlier predecessor stop remains outstanding.
 - `DeliverTo` attempts one typed diagnostic delivery; or
 - `Terminate` transfers the diagnostic with the stopped behavior.
 
-`FixedDiagnostic` distinguishes startup failure, proxy-input rejection, worker
-preparation failure, restart denial, restart scheduling failure, unavailable
-service work, and unexpected typed input. Unexpected input retains the complete
+`FixedDiagnostic` distinguishes proxy-creation rejection, startup failure,
+proxy-input rejection, worker preparation failure, restart denial, restart
+scheduling failure, unavailable service work, and unexpected typed input. Unexpected input retains the complete
 input while the unchanged supervisor retains every expected correlation.
 Terminal startup failure likewise leaves every unrelated roster member inside
 the stopped supervisor; only Bombay's generic retirement transfer may move that

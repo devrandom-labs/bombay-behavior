@@ -1,8 +1,33 @@
 //! Address with exact endpoints, shared by this crate's unit tests.
 
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use behavior::{Address, Behavior, EndpointAddress, EstablishedRecipient, Protocol};
+
+static NEXT_ENDPOINT_PROVENANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Zero-allocation unforgeable provenance token of one exact test endpoint.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EndpointProvenance(NonZeroU64);
+
+impl EndpointProvenance {
+    fn issue() -> Self {
+        // Memory ordering: `Relaxed` RMW is sufficient because `EndpointProvenance`
+        // publishes no dependent shared state; it requires only global uniqueness
+        // of each issued `NonZeroU64` provenance token across threads.
+        let issued = NEXT_ENDPOINT_PROVENANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("endpoint provenance counter exhausted"));
+        let Some(provenance) = NonZeroU64::new(issued) else {
+            panic!("endpoint provenance counter wrapped to zero");
+        };
+        Self(provenance)
+    }
+}
 
 /// Address of one actor in a unit test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,12 +41,12 @@ impl Address for RuntimeAddr {
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     address: RuntimeAddr,
-    mailbox: Arc<()>,
+    mailbox: Arc<EndpointProvenance>,
 }
 
 impl PartialEq for Endpoint {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.mailbox, &other.mailbox)
+        *self.mailbox == *other.mailbox
     }
 }
 
@@ -71,11 +96,11 @@ impl EndpointAddress for RuntimeAddr {
 /// Issue one exact recipient and a probe of its mailbox.
 ///
 /// The probe upgrades exactly while some clone of the recipient exists.
-pub fn exact<P>(address: u64) -> (EstablishedRecipient<P>, Weak<()>)
+pub fn exact<P>(address: u64) -> (EstablishedRecipient<P>, Weak<EndpointProvenance>)
 where
     P: Protocol<Addr = RuntimeAddr>,
 {
-    let mailbox = Arc::new(());
+    let mailbox = Arc::new(EndpointProvenance::issue());
     let probe = Arc::downgrade(&mailbox);
     let recipient = EstablishedRecipient::issued(Endpoint {
         address: RuntimeAddr(address),

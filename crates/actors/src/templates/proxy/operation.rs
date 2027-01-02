@@ -79,6 +79,12 @@ where
     Unsettled(ProxyInputResult<behavior::Here, Worker>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::templates) enum InitialProxyProgress {
+    Pending,
+    Settled,
+}
+
 pub(in crate::templates) enum SettledInitialProxy<Worker>
 where
     Worker: Behavior,
@@ -296,6 +302,14 @@ where
             return Some(report);
         }
         None
+    }
+
+    pub(in crate::templates) const fn progress(&self) -> InitialProxyProgress {
+        match (&self.admission, &self.initial) {
+            (InitialProxyAdmission::Accepted(_), InitialProxyOutcome::Received(_))
+            | (InitialProxyAdmission::Rejected { .. }, _) => InitialProxyProgress::Settled,
+            _ => InitialProxyProgress::Pending,
+        }
     }
 
     pub(in crate::templates) fn take_settled(self) -> Result<SettledInitialProxy<Worker>, Self> {

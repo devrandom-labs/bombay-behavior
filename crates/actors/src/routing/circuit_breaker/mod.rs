@@ -14,7 +14,7 @@ use behavior::{
 };
 use thiserror::Error;
 
-use crate::{DeliveryRoute, ScheduleAfter, TimedEvent, TimerElapsed, TimerGeneration, TimerId};
+use crate::{CustomerSink, ScheduleAfter, TimedEvent, TimerElapsed, TimerGeneration, TimerId};
 
 pub use partitioned::{PartitionedBreakerMessage, PartitionedCircuitBreaker};
 
@@ -304,36 +304,36 @@ impl BreakerPolicy {
     ) -> BreakerActions<A, Route::Sends>
     where
         A: Address,
-        Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
+        Route: CustomerSink<BreakerOutcome>,
     {
-        match scheduled {
-            ScheduledTimer::None => Actions::send(BreakerSends {
-                replies: reply_to.deliver(outcome),
-                schedules: InterpreterRequests::empty(),
-                attempt_leases: InterpreterRequests::empty(),
-            }),
-            ScheduledTimer::AttemptLease { timer_id, attempt } => Actions::send(BreakerSends {
-                replies: reply_to.deliver(outcome),
-                schedules: InterpreterRequests::empty(),
-                attempt_leases: InterpreterRequests::one(ScheduleAfter::new(
+        let replies = reply_to.deliver(outcome);
+        let (schedules, attempt_leases) = match scheduled {
+            ScheduledTimer::None => (InterpreterRequests::empty(), InterpreterRequests::empty()),
+            ScheduledTimer::AttemptLease { timer_id, attempt } => (
+                InterpreterRequests::empty(),
+                InterpreterRequests::one(ScheduleAfter::new(
                     timer_id,
                     BreakerSequence::lease_of(attempt),
                     self.attempt_lease,
                 )),
-            }),
+            ),
             ScheduledTimer::OpenReset {
                 timer_id,
                 generation,
-            } => Actions::send(BreakerSends {
-                replies: reply_to.deliver(outcome),
-                schedules: InterpreterRequests::one(ScheduleAfter::new(
+            } => (
+                InterpreterRequests::one(ScheduleAfter::new(
                     timer_id,
                     generation,
                     self.reset_after,
                 )),
-                attempt_leases: InterpreterRequests::empty(),
-            }),
-        }
+                InterpreterRequests::empty(),
+            ),
+        };
+        Actions::send(BreakerSends {
+            replies,
+            schedules,
+            attempt_leases,
+        })
     }
 }
 
@@ -864,11 +864,7 @@ impl<Route> CircuitState<Route> {
 /// returned as [`BreakerError::UnexpectedCompletion`]. Stale or mismatched
 /// `(TimerId, TimerGeneration)` evidence is consumed without changing state. No
 /// transition panics.
-pub struct CircuitBreaker<A, Route>
-where
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
-{
+pub struct CircuitBreaker<A, Route> {
     policy: BreakerPolicy,
     timers: BreakerTimers,
     sequence: BreakerSequence,
@@ -876,11 +872,7 @@ where
     marker: core::marker::PhantomData<fn() -> A>,
 }
 
-impl<A, Route> CircuitBreaker<A, Route>
-where
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>> + Clone,
-{
+impl<A, Route> CircuitBreaker<A, Route> {
     /// Construct a closed circuit breaker directly from a validated [`BreakerPolicy`].
     #[must_use]
     pub const fn from_policy(policy: BreakerPolicy, timer_id: TimerId) -> Self {
@@ -985,7 +977,13 @@ where
     pub fn draining_flights(&self) -> usize {
         self.circuit.draining_flights()
     }
+}
 
+impl<A, Route> CircuitBreaker<A, Route>
+where
+    A: Address,
+    Route: CustomerSink<BreakerOutcome>,
+{
     fn admit(&mut self, reply_to: Route) -> BreakerActions<A, Route::Sends> {
         let (outcome, scheduled) = self.circuit.admit(
             &self.policy,
@@ -1034,11 +1032,7 @@ where
     }
 }
 
-impl<A, Route> BehaviorBase for CircuitBreaker<A, Route>
-where
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
-{
+impl<A, Route> BehaviorBase for CircuitBreaker<A, Route> {
     type Base = Self;
     fn base(&self) -> &Self {
         self
@@ -1048,7 +1042,6 @@ where
 impl<A, Route> behavior::Protocol for CircuitBreaker<A, Route>
 where
     A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
 {
     type Addr = A;
     type Msg = BreakerMessage<Route>;
@@ -1057,7 +1050,7 @@ where
 impl<A, Route> Behavior for CircuitBreaker<A, Route>
 where
     A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>> + Clone,
+    Route: CustomerSink<BreakerOutcome>,
     Route::Sends: behavior::SendsFor<BreakerEvent<A, Route>>,
 {
     type Protocol = Self;

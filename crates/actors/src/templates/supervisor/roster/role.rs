@@ -10,10 +10,13 @@ impl RosterPosition {
     pub(super) const fn new(position: usize) -> Self {
         Self(position)
     }
+
+    pub(super) const fn index(self) -> usize {
+        self.0
+    }
 }
 
 pub(super) struct MemberRole<Role> {
-    position: RosterPosition,
     name: RoleName<Role>,
     recoveries: RecoveryCount,
 }
@@ -21,8 +24,7 @@ pub(super) struct MemberRole<Role> {
 impl<Role> MemberRole<Role> {
     pub(super) fn declared(position: RosterPosition, role: Role) -> Self {
         Self {
-            position,
-            name: RoleName::new(role),
+            name: RoleName::indexed(position.index(), role),
             recoveries: RecoveryCount::new(),
         }
     }
@@ -32,7 +34,7 @@ impl<Role> MemberRole<Role> {
     }
 
     pub(super) const fn position(&self) -> RosterPosition {
-        self.position
+        RosterPosition::new(self.name.slot())
     }
 
     pub(super) fn name(&self) -> RoleName<Role> {

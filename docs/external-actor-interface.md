@@ -157,9 +157,9 @@ rather than silently adopting dead letters or dropping the message.
 ## Behavior Actors support
 
 The catalogue audit classified every stored or received recipient by semantic
-role. All arbitrary customer/reply destinations are now parameterized by the
-sealed `DeliveryRoute` construction, which projects `Protocol` and `Sends`, instead of being hard-coded as
-`Recipient<Reply>`:
+role. Actor-bound target routes that correlate runtime delivery settlement and
+peer observation use the sealed `DeliveryRoute` (and `SettledDeliveryRoute`)
+construction, which projects `Protocol` and `Sends`:
 
 | Route capability | Produced effect |
 |---|---|
@@ -167,8 +167,15 @@ sealed `DeliveryRoute` construction, which projects `Protocol` and `Sends`, inst
 | `EstablishedRecipient<P>` | `EstablishedDelivery<P>` |
 
 `DeliveryRoute` projects the protocol and concrete sends product from the route
-itself. Stateful templates such as dynamic supervision therefore cannot pair a
-retained route with an unrelated nominal reply protocol.
+itself.
+
+Customer, management, and reply destinations on `Batcher`, `CircuitBreaker`,
+`PartitionedCircuitBreaker`, pools (`FifoPool`, `KeyedPool`), supervisors
+(`FixedSupervisor`, `DynamicSupervisor`), and `PubSub` use the unsealed
+`ReplySink`, `ReplyChannel`, and `CustomerSink` traits (and `LifecycleRoute`
+for lifecycle streams). `Recipient<P>`, `EstablishedRecipient<P>`,
+`DiscardOutcome`, and custom interpreter-request sinks implement those traits
+without requiring a temporary actor address.
 
 Creator-local child communication is not a transferable `DeliveryRoute`.
 Behavior retains a creator-issued `CreationId`; Bombay privately maps that ID

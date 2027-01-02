@@ -281,11 +281,11 @@ const FIRING_ORDERS: [[DeskInput; 4]; 12] = [
 ];
 
 async fn compare_sequence(sequence: &[DeskInput]) {
-    let role_owner = Arc::new(());
+    let role_owner = Arc::new(0_u8);
     let roles = OrderedRoles::new(Arc::clone(&role_owner), [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
+        |_: &Arc<u8>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),

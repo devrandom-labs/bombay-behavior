@@ -30,7 +30,7 @@ pub use effects::ProxyEffects;
 pub(crate) use operation::ProxyOperationId;
 pub(crate) use operation::ProxyOperationWitness;
 pub(in crate::templates) use operation::{
-    InitialProxyReport, PendingProxyInput, SettledInitialProxy,
+    InitialProxyProgress, InitialProxyReport, PendingProxyInput, SettledInitialProxy,
 };
 pub use operation::{ProxyControlAdmission, ProxyInputReceipt, ProxyInputResult, ProxyOperation};
 use protocol::{InitialOwner, ProxyCommand, ProxyEvent};

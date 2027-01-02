@@ -69,8 +69,8 @@ pub mod time;
 
 pub use activation::{Activate, Active, Initialized};
 pub use composition::{
-    DeliveryRoute, EstablishedReplies, LifecycleRoute, LogicalReplies, ReplyChannel, ReplyDelivery,
-    ReplyRoute, ReplySink,
+    DeliveryRoute, DiscardOutcome, EstablishedReplies, LifecycleRoute, LogicalReplies,
+    ReplyChannel, ReplyDelivery, ReplyRoute, ReplySink,
 };
 pub use diagnostic::{
     DiagnosticAccepted, DiagnosticAction, DiagnosticDisposition, DiagnosticRoute,

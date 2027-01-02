@@ -5,8 +5,8 @@ use behavior::{
 };
 use behavior_actors::pool::queue::FifoError;
 use behavior_actors::{
-    Batcher, BatcherMessage, BreakerMessage, BreakerOutcome, CircuitBreaker,
-    PartitionedBreakerMessage, PartitionedCircuitBreaker, PubSub, PubSubMessage,
+    Batcher, BatcherMessage, BreakerMessage, CircuitBreaker, PartitionedBreakerMessage,
+    PartitionedCircuitBreaker, PubSub, PubSubMessage,
 };
 
 struct Key;
@@ -51,9 +51,8 @@ type Subscriber = MessageProtocol<ExactAddr, behavior_actors::Publication<Key, P
 type PubSubProtocol = PubSub<Key, Subscriber, Subscription>;
 type BatchSink = Recipient<MessageProtocol<ExactAddr, behavior_actors::Batch<Key, Value>>>;
 type BatcherProtocol = Batcher<Key, Value, BatchSink, Subscription>;
-type BreakerReply = Recipient<MessageProtocol<MailAddr, BreakerOutcome>>;
-type CircuitBreakerProtocol = CircuitBreaker<MailAddr, BreakerReply>;
-type PartitionedBreakerProtocol = PartitionedCircuitBreaker<Key, MailAddr, BreakerReply>;
+type CircuitBreakerProtocol = CircuitBreaker<MailAddr, Subscription>;
+type PartitionedBreakerProtocol = PartitionedCircuitBreaker<Key, MailAddr, Subscription>;
 
 fn accepts_base<B: BehaviorBase<Base = B>>() {}
 
@@ -69,8 +68,8 @@ fn protocol_identity_does_not_require_transition_or_construction_bounds() {
         PubSubMessage<Key, Publication, Subscriber, Subscription>,
     >();
     accepts_message_at::<ExactAddr, BatcherProtocol, BatcherMessage<Key, Value, Subscription>>();
-    accepts_message::<CircuitBreakerProtocol, BreakerMessage<BreakerReply>>();
-    accepts_message::<PartitionedBreakerProtocol, PartitionedBreakerMessage<Key, BreakerReply>>();
+    accepts_message::<CircuitBreakerProtocol, BreakerMessage<Subscription>>();
+    accepts_message::<PartitionedBreakerProtocol, PartitionedBreakerMessage<Key, Subscription>>();
 }
 
 #[test]

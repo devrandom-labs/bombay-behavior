@@ -2243,9 +2243,112 @@ fn a_coordinated_recovery_that_needs_a_retired_role_returns_the_exact_stop() {
         assert_eq!(child, proxies[0]);
         assert_eq!(worker, members[0].worker);
         let current = status(&mut supervisor);
-        assert_eq!(current, before);
+        let mut expected = before;
+        expected[0] = Phase::Unavailable(UnavailablePhase::Empty);
+        assert_eq!(current, expected);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn worker_stop_reports_require_matching_child_creation_across_all_roster_phases() {
+    let (mut supervisor, request, proxies, _drops) = preparing(config(
+        Recovery::permanent(InitialSource, policy(Strategy::OneForAll)),
+        THREE,
+        FailureReaction::RetireMember,
+        deliver(),
+    ));
+    let initial = prepare(&mut supervisor, request);
+    let members = online(&mut supervisor, initial);
+    let wrong_child = proxies[2];
+    assert_ne!(wrong_child, members[0].worker.creation());
+    assert_ne!(wrong_child, members[1].worker.creation());
+
+    // 1. Online member rejects a `WorkerStopped` whose `stopped.child` mismatches `worker.creation()`.
+    let before_online = status(&mut supervisor);
+    let rejected_online = supervisor
+        .on(ChildReport::new(
+            members[0].proxy,
+            Outcome::WorkerStopped {
+                worker: members[0].worker.clone(),
+                stopped: ChildStopped::new(wrong_child, Ok(Exit::Normal), Instant::now()),
+            },
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("mismatched child stop on online member is diagnosed"));
+    assert!(rejected_online.sends.worker_preparations.is_empty());
+    let returned_online = unexpected(delivered(rejected_online));
+    assert!(matches!(returned_online, Event::ProxyReported(_)));
+    let after_online = status(&mut supervisor);
+    assert_eq!(after_online, before_online);
+
+    // 2. Preparing recovery rejects a `WorkerStopped` on a selected online peer when `stopped.child` mismatches.
+    let recovery_request = recover(
+        &mut supervisor,
+        worker_stopped(&members[0], Ok(Exit::Normal)),
+    );
+    let rejected_preparing = supervisor
+        .on(ChildReport::new(
+            members[1].proxy,
+            Outcome::WorkerStopped {
+                worker: members[1].worker.clone(),
+                stopped: ChildStopped::new(wrong_child, Ok(Exit::Normal), Instant::now()),
+            },
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("mismatched child stop during preparation is diagnosed"));
+    let returned_preparing = unexpected(delivered(rejected_preparing));
+    assert!(matches!(returned_preparing, Event::ProxyReported(_)));
+
+    // 3. Admitted replacing member rejects a predecessor `WorkerStopped` when `stopped.child` mismatches.
+    let starting = start(&mut supervisor, recovery_request);
+    let (prepared, _) = prepare_all(starting);
+    let admitted = supervisor
+        .on(prepared)
+        .unwrap_or_else(|_| panic!("recovery admitted"));
+    assert_eq!(admitted.sends.proxy_operations.len(), THREE);
+    let rejected_replacing = supervisor
+        .on(ChildReport::new(
+            members[1].proxy,
+            Outcome::WorkerStopped {
+                worker: members[1].worker.clone(),
+                stopped: ChildStopped::new(wrong_child, Ok(Exit::Normal), Instant::now()),
+            },
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("mismatched child stop during replacement is diagnosed"));
+    let returned_replacing = unexpected(delivered(rejected_replacing));
+    assert!(matches!(returned_replacing, Event::ProxyReported(_)));
+
+    // 4. Shutting-down ready member rejects a `WorkerStopped` when `stopped.child` mismatches, and accepts the exact one.
+    let (mut closing, close_req, close_proxies, _) = preparing(config(
+        Recovery::temporary(),
+        THREE,
+        FailureReaction::RetireMember,
+        deliver(),
+    ));
+    let close_initial = prepare(&mut closing, close_req);
+    let close_members = online(&mut closing, close_initial);
+    let _shut = shutdown(&mut closing);
+    let wrong_close_child = close_proxies[2];
+    assert_ne!(wrong_close_child, close_members[0].worker.creation());
+    let rejected_shutdown = closing
+        .on(ChildReport::new(
+            close_members[0].proxy,
+            Outcome::WorkerStopped {
+                worker: close_members[0].worker.clone(),
+                stopped: ChildStopped::new(wrong_close_child, Ok(Exit::Normal), Instant::now()),
+            },
+            Instant::now(),
+        ))
+        .unwrap_or_else(|_| panic!("mismatched child stop during shutdown is diagnosed"));
+    let returned_shutdown = unexpected(delivered(rejected_shutdown));
+    assert!(matches!(returned_shutdown, Event::ProxyReported(_)));
+
+    let accepted_shutdown = closing
+        .on(worker_stopped(&close_members[0], Ok(Exit::Normal)))
+        .unwrap_or_else(|_| panic!("exact child stop during shutdown is accepted"));
+    assert!(accepted_shutdown.sends.diagnostics.is_empty());
 }
 
 #[test]
@@ -3216,26 +3319,50 @@ fn an_eager_roster_starts_no_worker_in_a_proxy_that_already_stopped() {
 
 #[test]
 fn an_exit_of_a_proxy_that_was_never_established_is_diagnosed_once() {
-    for failure in [
-        FailureReaction::RetireMember,
-        FailureReaction::StopSupervisor,
-    ] {
-        let (mut supervisor, births) = eager(failure);
-        let proxies = ids(&births);
-        exit_before_birth(&mut supervisor, &proxies, &[1]);
-        let mut committed = supervisor
-            .on(settle_with_one_rejection(births, 1))
-            .unwrap_or_else(|_| panic!("an eager roster keeps its rejected birth"));
-        assert!(committed.sends.lifecycle.is_empty());
-        assert!(matches!(committed.become_, Step::Continue));
-        let started = replies(take_operations(&mut committed));
-        assert!(matches!(
-            started.as_slice(),
-            [(proxy, DormantReply::CreatesWorker(_))] if *proxy == proxies[0]
-        ));
-        let exits = diagnosed_exits(committed);
-        assert_eq!(exits, [proxies[1]]);
+    let (mut supervisor, births) = eager(FailureReaction::RetireMember);
+    let proxies = ids(&births);
+    exit_before_birth(&mut supervisor, &proxies, &[1]);
+    let mut committed = supervisor
+        .on(settle_with_one_rejection(births, 1))
+        .unwrap_or_else(|_| panic!("an eager roster keeps its rejected birth"));
+    assert_eq!(retired_roles(&committed.sends.lifecycle), [&Shop::Catalog]);
+    assert!(matches!(committed.become_, Step::Continue));
+    let started = replies(take_operations(&mut committed));
+    assert!(matches!(
+        started.as_slice(),
+        [(proxy, DormantReply::CreatesWorker(_))] if *proxy == proxies[0]
+    ));
+    let diagnostics = committed.sends.diagnostics.into_requests();
+    assert_eq!(diagnostics.len(), 2);
+    match &diagnostics[0] {
+        DiagnosticAction::Deliver {
+            diagnostic: FixedDiagnostic::ProxyCreationRejected(failure),
+            ..
+        } => assert_eq!(failure.role(), &Shop::Catalog),
+        _ => panic!("the rejected birth is diagnosed once"),
     }
+    match &diagnostics[1] {
+        DiagnosticAction::Deliver {
+            diagnostic:
+                FixedDiagnostic::UnexpectedInput {
+                    input: Event::ProxyStopped(stopped),
+                },
+            ..
+        } => assert_eq!(stopped.child, proxies[1]),
+        _ => panic!("the early exit is diagnosed once"),
+    }
+
+    let (mut supervisor, births) = eager(FailureReaction::StopSupervisor);
+    let proxies = ids(&births);
+    exit_before_birth(&mut supervisor, &proxies, &[1]);
+    let mut committed = supervisor
+        .on(settle_with_one_rejection(births, 1))
+        .unwrap_or_else(|_| panic!("an eager roster drains its surviving proxies"));
+    assert!(committed.sends.lifecycle.is_empty());
+    let retiring = take_operations(&mut committed);
+    let diagnostics = committed.sends.diagnostics.into_requests();
+    assert_eq!(diagnostics.len(), 2);
+    assert_retires(&mut supervisor, retiring, &[proxies[0], proxies[2]]);
 }
 
 #[test]

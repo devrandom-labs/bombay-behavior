@@ -323,7 +323,8 @@ fn exercise(inputs: &[u8]) {
                         }
                         _ => panic!("the diagnostic must retain the complete timer input"),
                     },
-                    FixedDiagnostic::ProxyOutcomeFailed(_)
+                    FixedDiagnostic::ProxyCreationRejected(_)
+                    | FixedDiagnostic::ProxyOutcomeFailed(_)
                     | FixedDiagnostic::ProxyInputRejected(_)
                     | FixedDiagnostic::WorkerPreparationFailed(_)
                     | FixedDiagnostic::RecoveryDenied(_)

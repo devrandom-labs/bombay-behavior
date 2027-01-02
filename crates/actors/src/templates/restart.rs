@@ -433,7 +433,10 @@ impl RestartRelease {
         })
     }
 
-    /// Increase delay linearly from a positive initial value up to a maximum.
+    /// Increase delay linearly from a positive initial value, capped at a maximum.
+    ///
+    /// Arithmetic overflow of `initial * ordinal` denies the recovery with
+    /// [`RestartReleaseFailure::DurationOverflow`] rather than clamping to `maximum`.
     pub fn linear(initial: Duration, maximum: Duration) -> Result<Self, RestartReleaseError> {
         let (initial, maximum) = Self::growth(initial, maximum)?;
         Ok(Self {
@@ -459,7 +462,10 @@ impl RestartRelease {
                 multiply(initial, ordinal.get().into())?.min(maximum)
             }
             RestartReleaseSchedule::Exponential { initial, maximum } => {
-                let shift = ordinal.get() - 1;
+                let shift = ordinal
+                    .get()
+                    .checked_sub(1)
+                    .expect("recovery ordinal is positive");
                 1_u128
                     .checked_shl(shift)
                     .and_then(|factor| multiply(initial, factor).ok())

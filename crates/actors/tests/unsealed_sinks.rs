@@ -39,8 +39,11 @@ use behavior_actors::worker::{
     WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, ChildStopped, Crash, Exit, LifecycleRoute, LogicalReplies, ReplyChannel,
-    ReplySink, StopOnShutdown,
+    Activate as _, Batch, BatchLimits, Batcher, BatcherLifecycle, BatcherMessage, BatcherOutcome,
+    BatcherRejection, BreakerAttempt, BreakerMessage, BreakerOutcome, BreakerRejection,
+    ChildStopped, CircuitBreaker, Crash, DiscardOutcome, Exit, FlushCause, LifecycleRoute,
+    LogicalReplies, PartitionedBreakerMessage, PartitionedCircuitBreaker, ReplyChannel, ReplySink,
+    StopOnShutdown, TimerElapsed, TimerId,
 };
 
 use installed_control::InstalledControl;
@@ -1536,4 +1539,388 @@ fn dynamic_and_fixed_supervisors_accept_affine_replies_and_unsealed_lifecycle_an
         role: &SearchRole::Primary,
     };
     let _ = FixedLifecycle::<SearchRole, SearchWorker>::event;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecordedBreakerSink(u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecordedBreakerOutcome {
+    call: u64,
+    outcome: BreakerOutcome,
+}
+
+impl InterpreterRequest for RecordedBreakerOutcome {
+    type ReturnToEmitter = NoReturnToEmitter;
+    type LogicalProtocols = NoBirthProtocols;
+}
+
+impl OwnedItem for RecordedBreakerOutcome {
+    type Accepted = ();
+    type Rejection = Never;
+    type Prerequisite = Never;
+}
+
+impl CustomerSink<BreakerOutcome> for RecordedBreakerSink {
+    type Sends = InterpreterRequests<RecordedBreakerOutcome>;
+
+    fn deliver(self, outcome: BreakerOutcome) -> Self::Sends {
+        InterpreterRequests::one(RecordedBreakerOutcome {
+            call: self.0,
+            outcome,
+        })
+    }
+}
+
+#[test]
+fn batcher_accepts_affine_reply_sink_and_token_only_done_plus_discard_outcome() {
+    type Downstream = MessageProtocol<RuntimeAddr, Batch<u8, u32>>;
+    type AffineBatcher = Batcher<
+        u8,
+        u32,
+        Recipient<Downstream>,
+        AffineReply<BatcherOutcome<u32>>,
+        VitalLifecycleSink,
+    >;
+
+    let limits = BatchLimits {
+        max_items: core::num::NonZeroUsize::new(2).unwrap_or_else(|| panic!("2 items")),
+        max_pending: core::num::NonZeroUsize::MIN,
+        max_partitions: core::num::NonZeroUsize::new(2).unwrap_or_else(|| panic!("2 partitions")),
+        linger: None,
+    };
+
+    let mut batcher: behavior_actors::Active<AffineBatcher> =
+        Batcher::new(limits, Recipient::global(RuntimeAddr(70)))
+            .publish_lifecycle(VitalLifecycleSink(91))
+            .initialize()
+            .unwrap_or_else(|never| match never {})
+            .behavior;
+
+    // 1. First item flushes immediately; affine `!Clone` reply settles once with ticket 501.
+    let first_add = batcher
+        .receive(
+            RuntimeAddr(1),
+            BatcherMessage::Add {
+                partition: 3,
+                item: 10,
+                reply_to: AffineReply::issue(501),
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    let first_outcomes = first_add.sends.outcomes.into_requests();
+    assert_eq!(
+        first_outcomes,
+        vec![RecordedReply {
+            ticket: 501,
+            outcome: BatcherOutcome::Accepted,
+        }]
+    );
+    let first_batch = first_add
+        .sends
+        .batches
+        .into_items()
+        .pop()
+        .unwrap_or_else(|| panic!("first batch emitted"))
+        .message;
+    assert_eq!(first_batch.partition, 3);
+    assert_eq!(first_batch.items, vec![10]);
+    assert_eq!(first_batch.cause, FlushCause::Idle);
+
+    // 2. Second item queues behind in-flight batch; third item rejects with PartitionFull via AffineReply.
+    let second_add = batcher
+        .receive(
+            RuntimeAddr(1),
+            BatcherMessage::Add {
+                partition: 3,
+                item: 20,
+                reply_to: AffineReply::issue(502),
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    let second_outcomes = second_add.sends.outcomes.into_requests();
+    assert_eq!(
+        second_outcomes,
+        vec![RecordedReply {
+            ticket: 502,
+            outcome: BatcherOutcome::Accepted,
+        }]
+    );
+    assert!(second_add.sends.batches.is_empty());
+
+    let third_add = batcher
+        .receive(
+            RuntimeAddr(1),
+            BatcherMessage::Add {
+                partition: 3,
+                item: 30,
+                reply_to: AffineReply::issue(503),
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    let third_outcomes = third_add.sends.outcomes.into_requests();
+    assert_eq!(
+        third_outcomes,
+        vec![RecordedReply {
+            ticket: 503,
+            outcome: BatcherOutcome::Rejected {
+                item: 30,
+                reason: BatcherRejection::PartitionFull,
+            },
+        }]
+    );
+
+    // 3. Token-only `Done { token }` correlates partition 3 internally and flushes [20]!
+    let completed = batcher
+        .receive(
+            RuntimeAddr(70),
+            BatcherMessage::Done {
+                token: first_batch.token,
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    assert!(completed.sends.lifecycle.is_empty());
+    let second_batch = completed
+        .sends
+        .batches
+        .into_items()
+        .pop()
+        .unwrap_or_else(|| panic!("waiting batch flushed"))
+        .message;
+    assert_eq!(second_batch.partition, 3);
+    assert_eq!(second_batch.items, vec![20]);
+    assert_eq!(second_batch.cause, FlushCause::Completed);
+
+    // 4. Replaying `Done { token: first_batch.token }` emits `StaleDone` without releasing `second_batch`!
+    let replayed = batcher
+        .receive(
+            RuntimeAddr(70),
+            BatcherMessage::Done {
+                token: first_batch.token,
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    assert!(replayed.sends.batches.is_empty());
+    let replayed_lifecycle = replayed.sends.lifecycle.into_requests();
+    assert_eq!(
+        replayed_lifecycle,
+        vec![RecordedLifecycle {
+            channel: 91,
+            notice: BatcherLifecycle::StaleDone {
+                token: first_batch.token,
+            },
+        }]
+    );
+    assert_eq!(batcher.definition().partitions(), 1);
+
+    let finished = batcher
+        .receive(
+            RuntimeAddr(70),
+            BatcherMessage::Done {
+                token: second_batch.token,
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    assert!(finished.sends.batches.is_empty());
+    assert!(finished.sends.lifecycle.is_empty());
+    assert_eq!(batcher.definition().partitions(), 0);
+
+    // 5. `DiscardOutcome` also works as a zero-cost `ReplySink` for `Batcher`!
+    assert_eq!(
+        <DiscardOutcome as ReplySink<BatcherOutcome<u32>>>::retain_for_retry(&DiscardOutcome),
+        None
+    );
+    let mut silent_batcher = Batcher::<u8, u32, Recipient<Downstream>, DiscardOutcome>::new(
+        limits,
+        Recipient::global(RuntimeAddr(71)),
+    )
+    .initialize()
+    .unwrap_or_else(|never| match never {})
+    .behavior;
+    let silent_add = silent_batcher
+        .receive(
+            RuntimeAddr(1),
+            BatcherMessage::Add {
+                partition: 1,
+                item: 99,
+                reply_to: DiscardOutcome,
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    let behavior::NoSends = silent_add.sends.outcomes;
+    assert_eq!(silent_add.sends.batches.len(), 1);
+}
+
+#[test]
+fn circuit_breakers_accept_custom_customer_sink_and_zero_cost_discard_outcome() {
+    trait Same<T> {}
+    impl<T> Same<T> for T {}
+    fn exact<Actual: Same<Expected>, Expected>() {}
+
+    type CustomBreaker = CircuitBreaker<RuntimeAddr, RecordedBreakerSink>;
+    type SilentBreaker = CircuitBreaker<RuntimeAddr, DiscardOutcome>;
+    type CustomPartitioned = PartitionedCircuitBreaker<u16, RuntimeAddr, RecordedBreakerSink>;
+    type SilentPartitioned = PartitionedCircuitBreaker<u16, RuntimeAddr, DiscardOutcome>;
+
+    exact::<
+        <<CustomBreaker as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        NoBirthProtocols,
+    >();
+    exact::<
+        <<SilentBreaker as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        NoBirthProtocols,
+    >();
+    exact::<
+        <<CustomPartitioned as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        NoBirthProtocols,
+    >();
+    exact::<
+        <<SilentPartitioned as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+        NoBirthProtocols,
+    >();
+
+    // 1. Single-circuit `CircuitBreaker` with custom `RecordedBreakerSink`
+    let mut breaker = CustomBreaker::new(
+        core::num::NonZeroU32::MIN,
+        Duration::from_secs(2),
+        TimerId(10),
+    )
+    .unwrap_or_else(|error| panic!("valid breaker: {error}"))
+    .initialize()
+    .unwrap_or_else(|error| panic!("breaker init: {error}"))
+    .behavior;
+
+    let admitted = breaker
+        .receive(
+            RuntimeAddr(1),
+            BreakerMessage::Admit {
+                reply_to: RecordedBreakerSink(601),
+            },
+        )
+        .unwrap_or_else(|error| panic!("admit: {error}"));
+    let admitted_replies = admitted.sends.replies.into_requests();
+    assert_eq!(
+        admitted_replies,
+        vec![RecordedBreakerOutcome {
+            call: 601,
+            outcome: BreakerOutcome::Admitted {
+                attempt: BreakerAttempt(0),
+            },
+        }]
+    );
+
+    let busy = breaker
+        .receive(
+            RuntimeAddr(1),
+            BreakerMessage::Admit {
+                reply_to: RecordedBreakerSink(602),
+            },
+        )
+        .unwrap_or_else(|error| panic!("busy reject: {error}"));
+    let busy_replies = busy.sends.replies.into_requests();
+    assert_eq!(
+        busy_replies,
+        vec![RecordedBreakerOutcome {
+            call: 602,
+            outcome: BreakerOutcome::Rejected(BreakerRejection::Busy),
+        }]
+    );
+
+    let failed = breaker
+        .receive(
+            RuntimeAddr(1),
+            BreakerMessage::Failed {
+                attempt: BreakerAttempt(0),
+            },
+        )
+        .unwrap_or_else(|error| panic!("failed: {error}"));
+    let reset = failed.sends.schedules.as_slice()[0];
+    let failed_replies = failed.sends.replies.into_requests();
+    assert_eq!(
+        failed_replies,
+        vec![RecordedBreakerOutcome {
+            call: 601,
+            outcome: BreakerOutcome::Opened {
+                attempt: BreakerAttempt(0),
+                generation: reset.generation,
+            },
+        }]
+    );
+
+    // 2. `PartitionedCircuitBreaker` with custom `RecordedBreakerSink` AND `DiscardOutcome`!
+    let mut partitioned = CustomPartitioned::new(
+        core::num::NonZeroU32::MIN,
+        Duration::from_secs(2),
+        core::num::NonZeroUsize::new(2).unwrap_or_else(|| panic!("2 partitions")),
+        TimerId(20),
+    )
+    .unwrap_or_else(|error| panic!("valid partitioned: {error}"))
+    .initialize()
+    .unwrap_or_else(|error| panic!("partitioned init: {error}"))
+    .behavior;
+
+    let part_admit = partitioned
+        .receive(
+            RuntimeAddr(1),
+            PartitionedBreakerMessage::Admit {
+                partition: 7,
+                reply_to: RecordedBreakerSink(701),
+            },
+        )
+        .unwrap_or_else(|error| panic!("part admit: {error}"));
+    let part_admit_replies = part_admit.sends.replies.into_requests();
+    assert_eq!(
+        part_admit_replies,
+        vec![RecordedBreakerOutcome {
+            call: 701,
+            outcome: BreakerOutcome::Admitted {
+                attempt: BreakerAttempt(0),
+            },
+        }]
+    );
+    let part_ok = partitioned
+        .receive(
+            RuntimeAddr(1),
+            PartitionedBreakerMessage::Succeeded {
+                attempt: BreakerAttempt(0),
+            },
+        )
+        .unwrap_or_else(|error| panic!("part succeed: {error}"));
+    let part_ok_replies = part_ok.sends.replies.into_requests();
+    assert_eq!(
+        part_ok_replies,
+        vec![RecordedBreakerOutcome {
+            call: 701,
+            outcome: BreakerOutcome::Succeeded {
+                attempt: BreakerAttempt(0),
+            },
+        }]
+    );
+
+    let mut silent_partitioned = SilentPartitioned::new(
+        core::num::NonZeroU32::MIN,
+        Duration::from_secs(2),
+        core::num::NonZeroUsize::MIN,
+        TimerId(30),
+    )
+    .unwrap_or_else(|error| panic!("silent partitioned: {error}"))
+    .initialize()
+    .unwrap_or_else(|error| panic!("silent init: {error}"))
+    .behavior;
+    let silent_admit = silent_partitioned
+        .receive(
+            RuntimeAddr(1),
+            PartitionedBreakerMessage::Admit {
+                partition: 1,
+                reply_to: DiscardOutcome::default(),
+            },
+        )
+        .unwrap_or_else(|error| panic!("silent admit: {error}"));
+    let behavior::NoSends = silent_admit.sends.replies;
+    let lease = silent_admit.sends.attempt_leases.as_slice()[0];
+    let silent_expired = silent_partitioned
+        .on_path(TimerElapsed::new(lease.id, lease.generation))
+        .unwrap_or_else(|error| panic!("silent lease expire: {error}"));
+    let behavior::NoSends = silent_expired.sends.replies;
+    assert_eq!(silent_expired.sends.schedules.len(), 1);
 }

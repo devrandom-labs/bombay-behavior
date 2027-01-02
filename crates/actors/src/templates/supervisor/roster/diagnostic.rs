@@ -16,6 +16,7 @@ use behavior::ChildInputReason;
 
 use super::restart::RecoveryDenialReason;
 use super::{FixedSupervisorEvent, RosterPreparation, WorkerPreparation};
+use crate::templates::proxy_creation::StableProxyCreationSettlement;
 use crate::templates::roster::RoleName;
 use crate::worker::PreparedWorker;
 use crate::worker::WorkerSource;
@@ -31,6 +32,8 @@ where
     EstablishedRecipient<Worker::Protocol>: Send,
     Replies: ReplyChannel<BehaviorAddr<Worker>>,
 {
+    /// An initial StableProxy creation for one eager role was rejected.
+    ProxyCreationRejected(ProxyCreationFailure<Role, Worker>),
     /// The exact initial StableProxy operation could not make its worker ready.
     ProxyOutcomeFailed(ProxyOutcomeFailure<Role, Worker>),
     /// An exact initial or replacement input was rejected and returned complete.
@@ -191,6 +194,47 @@ where
     #[must_use]
     pub const fn reason(&self) -> ChildInputReason {
         self.reason
+    }
+}
+
+/// Complete rejected StableProxy creation emitted by an eager fixed supervisor.
+pub struct ProxyCreationFailure<Role, Worker>
+where
+    Worker: Behavior,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+{
+    role: RoleName<Role>,
+    creation: StableProxyCreationSettlement<Worker>,
+}
+
+impl<Role, Worker> ProxyCreationFailure<Role, Worker>
+where
+    Worker: Behavior,
+    BehaviorAddr<Worker>: EndpointAddress,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+{
+    pub(super) const fn new(
+        role: RoleName<Role>,
+        creation: StableProxyCreationSettlement<Worker>,
+    ) -> Self {
+        Self { role, creation }
+    }
+
+    pub(super) fn role_name(&self) -> RoleName<Role> {
+        self.role.clone()
+    }
+
+    /// Inspect the semantic role whose StableProxy creation was rejected.
+    #[must_use]
+    pub fn role(&self) -> &Role {
+        self.role.role()
+    }
+
+    /// Inspect the complete rejected StableProxy creation settlement.
+    #[must_use]
+    pub const fn creation(&self) -> &StableProxyCreationSettlement<Worker> {
+        &self.creation
     }
 }
 

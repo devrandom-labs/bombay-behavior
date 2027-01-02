@@ -1610,11 +1610,8 @@ impl Dock {
         ))
     }
 
-    fn done(&mut self, partition: u8, token: BatchToken) -> Shipment {
-        self.turn(UserEvent::user(
-            DOWNSTREAM,
-            BatcherMessage::Done { partition, token },
-        ))
+    fn done(&mut self, token: BatchToken) -> Shipment {
+        self.turn(UserEvent::user(DOWNSTREAM, BatcherMessage::Done { token }))
     }
 
     fn elapse(&mut self, id: TimerId, generation: TimerGeneration) -> Shipment {
@@ -1733,7 +1730,7 @@ struct Manifest {
     outcomes: Vec<BatcherOutcome<u32>>,
     abandoned: Vec<(u8, u64, usize)>,
     undelivered: Vec<Cargo>,
-    stale: Vec<(u8, u64)>,
+    stale: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1837,12 +1834,17 @@ impl BatchLedger {
         Some(size)
     }
 
-    fn done(&mut self, partition: u8, token: u64, manifest: &mut Manifest) {
-        if self
-            .land(partition, token, FlushCause::Completed, manifest)
+    fn done(&mut self, token: u64, manifest: &mut Manifest) {
+        let partition = self.lanes.iter().find_map(|(&partition, lane)| {
+            lane.flying
+                .filter(|(flying, _)| *flying == token)
+                .map(|_| partition)
+        });
+        if partition
+            .and_then(|partition| self.land(partition, token, FlushCause::Completed, manifest))
             .is_none()
         {
-            manifest.stale.push((partition, token));
+            manifest.stale.push(token);
         }
     }
 
@@ -1901,10 +1903,9 @@ enum DockStep {
     Done {
         pick: usize,
     },
-    /// Name any batch ever sent, in any partition.
+    /// Name an already-ended batch.
     Spoof {
         pick: usize,
-        partition: u8,
     },
     Refuse {
         pick: usize,
@@ -1935,8 +1936,7 @@ fn dock_step() -> impl Strategy<Value = DockStep> {
         5 => (0_u64..7).prop_map(|milliseconds| DockStep::Wait { milliseconds }),
         5 => Just(DockStep::Receive),
         6 => any::<usize>().prop_map(|pick| DockStep::Done { pick }),
-        2 => (any::<usize>(), 0_u8..5)
-            .prop_map(|(pick, partition)| DockStep::Spoof { pick, partition }),
+        2 => any::<usize>().prop_map(|pick| DockStep::Spoof { pick }),
         2 => (any::<usize>(), refusal)
             .prop_map(|(pick, refusal)| DockStep::Refuse { pick, refusal }),
         1 => Just(DockStep::Stop),
@@ -2017,8 +2017,8 @@ impl Harbour {
                     items: batch.items,
                     cause: batch.cause,
                 }),
-                BatcherLifecycle::StaleDone { partition, token } => {
-                    emitted.stale.push((partition, token.get()));
+                BatcherLifecycle::StaleDone { token } => {
+                    emitted.stale.push(token.get());
                 }
             }
         }
@@ -2096,17 +2096,27 @@ impl Harbour {
                 if flying.is_empty() {
                     return;
                 }
-                let (partition, token) = flying[pick % flying.len()];
-                self.ledger.done(partition, token.get(), &mut manifest);
-                self.dock.done(partition, token)
+                let (_, token) = flying[pick % flying.len()];
+                self.ledger.done(token.get(), &mut manifest);
+                self.dock.done(token)
             }
-            DockStep::Spoof { pick, partition } => {
-                if self.sent.is_empty() {
+            DockStep::Spoof { pick } => {
+                let retired: Vec<_> = self
+                    .sent
+                    .iter()
+                    .map(|delivery| delivery.message.token)
+                    .filter(|token| {
+                        !self.ledger.lanes.values().any(|lane| {
+                            lane.flying.is_some_and(|(flying, _)| flying == token.get())
+                        })
+                    })
+                    .collect();
+                if retired.is_empty() {
                     return;
                 }
-                let token = self.sent[pick % self.sent.len()].message.token;
-                self.ledger.done(partition, token.get(), &mut manifest);
-                self.dock.done(partition, token)
+                let token = retired[pick % retired.len()];
+                self.ledger.done(token.get(), &mut manifest);
+                self.dock.done(token)
             }
             DockStep::Refuse { pick, refusal } => {
                 let Some(delivery) = take_any(&mut self.sent, pick) else {
@@ -2243,26 +2253,29 @@ fn completions_for_another_partition_or_an_old_batch_release_nothing() {
     let first = only(dock.add(0, 1).batches).message.token;
     let other = only(dock.add(1, 2).batches).message.token;
     drop(dock.add(0, 3));
-    for (partition, token) in [(0, other), (1, first), (7, first)] {
-        let spoofed = dock.done(partition, token);
-        assert_eq!(spoofed.cargo(), []);
-        assert_eq!(
-            spoofed.lifecycle,
-            [BatcherLifecycle::StaleDone { partition, token }]
-        );
+    drop(dock.add(1, 4));
+    let other_next = dock.done(other);
+    assert_eq!(other_next.cargo()[0].items, [4]);
+    let mut foreign = Dock::new(1, 4, 2, None);
+    for _ in 0..6 {
+        let issued = only(foreign.add(0, 1).batches).message.token;
+        drop(foreign.done(issued));
     }
-    let next = dock.done(0, first);
+    let unknown = only(foreign.add(0, 1).batches).message.token;
+    for token in [other, unknown] {
+        let spoofed = dock.done(token);
+        assert_eq!(spoofed.cargo(), []);
+        assert_eq!(spoofed.lifecycle, [BatcherLifecycle::StaleDone { token }]);
+    }
+    let next = dock.done(first);
     assert_eq!(next.cargo()[0].items, [3]);
     assert_eq!(next.cargo()[0].cause, FlushCause::Completed);
     // The same completion again must not release the batch that followed it.
-    let repeated = dock.done(0, first);
+    let repeated = dock.done(first);
     assert_eq!(repeated.cargo(), []);
     assert_eq!(
         repeated.lifecycle,
-        [BatcherLifecycle::StaleDone {
-            partition: 0,
-            token: first
-        }]
+        [BatcherLifecycle::StaleDone { token: first }]
     );
     assert_eq!(dock.partitions(), 2);
 }

@@ -203,6 +203,19 @@ application router remains responsible for command admission and destination
 selection. This composition makes both protocols and both rejection laws visible
 to Rust.
 
+### Micro-batching with `Batcher` and failure isolation with `CircuitBreaker`
+
+`Batcher<Part, Item, TargetRoute, ReplyRoute>` groups items per partition with
+at most one batch in flight per partition. `BatcherMessage::Add` settles its
+outcome through any unsealed `ReplySink<BatcherOutcome<Item>>`, and
+`BatcherMessage::Done { token }` releases the finished batch by its unforgeable
+`BatchToken` without requiring the downstream to echo `Part`.
+
+`CircuitBreaker<A, Route>` and `PartitionedCircuitBreaker<Part, A, Route>`
+deliver both admission and terminal outcomes through any unsealed
+`CustomerSink<BreakerOutcome>`, including `Recipient`, `EstablishedRecipient`,
+`ReplyRoute`, custom interpreter request sinks, and zero-cost `DiscardOutcome`.
+
 ### Keyed fan-out with `PubSub`
 
 `PubSub<K, Sub, Sink>` owns keyed topics and per-topic membership. A topic

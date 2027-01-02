@@ -17,7 +17,7 @@ use super::{
     BreakerPolicy, BreakerRejection, BreakerReport, BreakerSends, BreakerSequence, BreakerTimers,
     CircuitState, IdleEvictionTier, OpenResetMatch, ScheduledTimer,
 };
-use crate::{DeliveryRoute, ScheduleAfter, TimedEvent, TimerElapsed, TimerGeneration, TimerId};
+use crate::{CustomerSink, ScheduleAfter, TimedEvent, TimerElapsed, TimerGeneration, TimerId};
 
 /// Closed user-command protocol for [`PartitionedCircuitBreaker`].
 pub enum PartitionedBreakerMessage<Part, Route> {
@@ -88,11 +88,7 @@ type PartitionedBreakerEvent<Part, A, Route> =
 /// failure counting, reset ordering, and three-tier idle partition eviction are
 /// deliberate Bombay policy; timer scheduling and expiration delivery belong to
 /// the runtime interpreter. No transition panics.
-pub struct PartitionedCircuitBreaker<Part, A, Route>
-where
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
-{
+pub struct PartitionedCircuitBreaker<Part, A, Route> {
     policy: BreakerPolicy,
     max_partitions: NonZeroUsize,
     timers: BreakerTimers,
@@ -103,11 +99,7 @@ where
     marker: core::marker::PhantomData<fn() -> A>,
 }
 
-impl<Part, A, Route> PartitionedCircuitBreaker<Part, A, Route>
-where
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
-{
+impl<Part, A, Route> PartitionedCircuitBreaker<Part, A, Route> {
     /// Construct an empty partitioned breaker directly from a validated [`BreakerPolicy`].
     #[must_use]
     pub fn from_policy(
@@ -227,8 +219,6 @@ where
 impl<Part, A, Route> PartitionedCircuitBreaker<Part, A, Route>
 where
     Part: Eq + Hash,
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
 {
     /// Borrow the active circuit epoch's phase of `partition` without
     /// disturbing LRU order.
@@ -246,7 +236,7 @@ impl<Part, A, Route> PartitionedCircuitBreaker<Part, A, Route>
 where
     Part: Clone + Eq + Hash,
     A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>> + Clone,
+    Route: CustomerSink<BreakerOutcome>,
 {
     fn evict_idle_lru(&mut self) -> Option<Part> {
         let mut tier_two_fallback: Option<Part> = None;
@@ -350,13 +340,12 @@ where
 
     fn elapse(&mut self, elapsed: TimerElapsed) -> BreakerActions<A, Route::Sends> {
         if let Some(attempt) = BreakerSequence::attempt_of_lease(elapsed.generation) {
-            let matches_lease = self.active_attempts.get(&attempt).is_some_and(|partition| {
+            if !self.active_attempts.get(&attempt).is_some_and(|partition| {
                 self.partitions
                     .peek(partition)
                     .and_then(|circuit| circuit.lease_timer_of(attempt))
                     == Some(elapsed.id)
-            });
-            if !matches_lease {
+            }) {
                 return Actions::cont();
             }
             if let Some(partition) = self.active_attempts.remove(&attempt)
@@ -391,11 +380,7 @@ where
     }
 }
 
-impl<Part, A, Route> BehaviorBase for PartitionedCircuitBreaker<Part, A, Route>
-where
-    A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
-{
+impl<Part, A, Route> BehaviorBase for PartitionedCircuitBreaker<Part, A, Route> {
     type Base = Self;
     fn base(&self) -> &Self {
         self
@@ -405,7 +390,6 @@ where
 impl<Part, A, Route> behavior::Protocol for PartitionedCircuitBreaker<Part, A, Route>
 where
     A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>>,
 {
     type Addr = A;
     type Msg = PartitionedBreakerMessage<Part, Route>;
@@ -415,7 +399,7 @@ impl<Part, A, Route> Behavior for PartitionedCircuitBreaker<Part, A, Route>
 where
     Part: Clone + Eq + Hash,
     A: Address,
-    Route: DeliveryRoute<Protocol: behavior::Protocol<Addr = A, Msg = BreakerOutcome>> + Clone,
+    Route: CustomerSink<BreakerOutcome>,
     Route::Sends: behavior::SendsFor<PartitionedBreakerEvent<Part, A, Route>>,
 {
     type Protocol = Self;

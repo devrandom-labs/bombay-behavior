@@ -550,15 +550,15 @@ async fn draining_search_restart_schedule() -> (
 }
 
 fn pending_creation_with_deadline(
-    role_owner: Arc<()>,
+    role_owner: Arc<u8>,
 ) -> (
-    Active<FifoPool<Arc<()>, SearchWorker, Never, Infallible, u8, u16>>,
+    Active<FifoPool<Arc<u8>, SearchWorker, Never, Infallible, u8, u16>>,
     ScheduleAfter,
 ) {
     let roles = OrderedRoles::new(role_owner, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
+        |_: &Arc<u8>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
@@ -1319,11 +1319,11 @@ async fn drain_deadline_cannot_consume_a_worker_restart_schedule() {
 
 #[tokio::test]
 async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
-    let role_owner = Arc::new(());
+    let role_owner = Arc::new(0_u8);
     let roles = OrderedRoles::new(Arc::clone(&role_owner), [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
     let pool = queue::new(
-        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
+        |_: &Arc<u8>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         queue::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
@@ -1388,7 +1388,7 @@ async fn orderly_retirement_releases_role_history_before_the_pool_is_dropped() {
 
 #[test]
 fn rejected_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
-    let role_owner = Arc::new(());
+    let role_owner = Arc::new(0_u8);
     let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&role_owner));
 
     let retired = pool
@@ -1410,7 +1410,7 @@ fn rejected_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
 
 #[test]
 fn elapsed_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
-    let role_owner = Arc::new(());
+    let role_owner = Arc::new(0_u8);
     let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&role_owner));
     let scheduled = TimerScheduled {
         id: deadline.id,
@@ -1437,7 +1437,7 @@ fn elapsed_drain_deadline_keeps_pending_creation_until_the_pool_is_dropped() {
 
 #[test]
 fn corrupt_and_unattempted_drain_deadlines_keep_pending_creation() {
-    let corrupt_owner = Arc::new(());
+    let corrupt_owner = Arc::new(0_u8);
     let (mut corrupt_pool, corrupt_deadline) =
         pending_creation_with_deadline(Arc::clone(&corrupt_owner));
     let corrupt = corrupt_pool
@@ -1455,7 +1455,7 @@ fn corrupt_and_unattempted_drain_deadlines_keep_pending_creation() {
     drop(corrupt_pool);
     assert_eq!(Arc::strong_count(&corrupt_owner), 1);
 
-    let skipped_owner = Arc::new(());
+    let skipped_owner = Arc::new(0_u8);
     let (mut skipped_pool, skipped_deadline) =
         pending_creation_with_deadline(Arc::clone(&skipped_owner));
     let skipped = skipped_pool
@@ -1473,7 +1473,7 @@ fn corrupt_and_unattempted_drain_deadlines_keep_pending_creation() {
 
 #[test]
 fn drain_deadline_requires_exact_schedule_and_elapsed_once() {
-    let role_owner = Arc::new(());
+    let role_owner = Arc::new(0_u8);
     let (mut pool, deadline) = pending_creation_with_deadline(Arc::clone(&role_owner));
     let foreign_id = TimerId(deadline.id.0 + 1);
 

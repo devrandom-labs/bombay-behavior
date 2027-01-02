@@ -8,25 +8,25 @@ use std::collections::VecDeque;
 use std::ops::ControlFlow;
 
 use behavior::{
-    ActionItemResult, Behavior, BehaviorAddr, ChildReport, CreationId, EndpointAddress,
-    EstablishedRecipient, InterpreterFault, ItemSettlement, SettledItem,
+    ActionItemResult, Behavior, BehaviorAddr, ChildInputReason, ChildReport, CreationId,
+    EndpointAddress, EstablishedRecipient, InterpreterFault, ItemSettlement, OwnedItem,
+    SettledItem,
 };
 
 use crate::templates::proxy::PendingProxyInput;
 use crate::templates::roster::RoleName;
 use crate::templates::worker::{
     PreparationTicket, StopKind, WorkerPreparationExpectation, WorkerPreparationOutcome,
-    WorkerPreparationStarted,
 };
 use crate::worker::{PrepareWorkers, PreparedWorker, WorkerSource};
 use crate::{
     ChildStopped, ProxyInputResult, ProxyOperation, ProxyOperationId, ReplacementOutcome,
-    ScheduleAfter, ScheduleAfterRejection, StableProxy, TimerElapsed, WorkerAttempt,
+    ScheduleAfter, ScheduleAfterRejection, StableProxy, TimerElapsed, TimerId, WorkerAttempt,
 };
-use behavior::ChildInputReason;
 
+use super::super::proxy_input_creation;
 use super::diagnostic::{RecoveryDenied, RestartScheduleFailure, WorkerPreparationFailure};
-use super::member::{LiveProxy, OnlineMember, RosterOwner};
+use super::member::{LiveProxy, OnlineMember, OwnerTable, RosterOwner};
 use super::protocol::{MemberStatus, UnavailablePhase};
 use super::proxy::{
     FixedRoster, ProxyCustody, ProxyStartingMember, ProxyStoppingMember, RetiredProxyMember,
@@ -121,6 +121,59 @@ pub(super) struct AwaitingWorkerSource {
     correlations: RecoveryCorrelations,
 }
 
+pub(super) enum PreparationStartResolution<Request: OwnedItem> {
+    Started(WorkerPreparationExpectation),
+    Unstarted {
+        request: Request,
+        fault: Option<InterpreterFault>,
+    },
+    Unrelated {
+        expected: WorkerPreparationExpectation,
+        input: ActionItemResult<Request>,
+    },
+}
+
+pub(super) fn resolve_preparation_start<Source, Role, Worker>(
+    expected: WorkerPreparationExpectation,
+    input: ActionItemResult<RosterPreparation<Source, Role, Worker>>,
+) -> PreparationStartResolution<RosterPreparation<Source, Role, Worker>>
+where
+    Source: WorkerSource<Role, Worker>,
+    Role: Send + Sync,
+    Worker: Behavior + Send,
+    BehaviorAddr<Worker>: EndpointAddress,
+    EstablishedRecipient<Worker::Protocol>: Send,
+{
+    if !expected.accepts_issued(&input) {
+        return PreparationStartResolution::Unrelated { expected, input };
+    }
+    match input {
+        SettledItem::Attempted(ItemSettlement::Accepted(started)) => {
+            match expected.accept_start(&started) {
+                Ok(expected) => PreparationStartResolution::Started(expected),
+                Err(expected) => PreparationStartResolution::Unrelated {
+                    expected,
+                    input: SettledItem::Attempted(ItemSettlement::Accepted(started)),
+                },
+            }
+        }
+        SettledItem::Attempted(ItemSettlement::Corrupt { item, fault }) => {
+            PreparationStartResolution::Unstarted {
+                request: item,
+                fault: Some(fault),
+            }
+        }
+        SettledItem::Unattempted(item) => PreparationStartResolution::Unstarted {
+            request: item,
+            fault: None,
+        },
+        SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => match reason {},
+        SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
+            match prerequisite {}
+        }
+    }
+}
+
 pub(super) enum PreparationAcceptance<Role, Worker, Source>
 where
     Source: WorkerSource<Role, Worker>,
@@ -129,8 +182,7 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Prepared {
-        owners: Vec<RosterOwner<Role, Worker>>,
-        position: usize,
+        owners: OwnerTable<Role, Worker>,
         prepared: PreparedRecovery<Role, Worker>,
         source: Source,
     },
@@ -145,7 +197,7 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Prepared {
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         prepared: Vec<PreparedWorker<RoleName<Role>, Worker>>,
         source: Source,
     },
@@ -159,7 +211,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    owners: Vec<RosterOwner<Role, Worker>>,
+    owners: OwnerTable<Role, Worker>,
     /// The stopped worker behind a recovery. Initial preparation has none, and
     /// neither has a recovery whose triggering proxy already stopped.
     trigger: Option<StoppedMember<Role, Worker>>,
@@ -346,18 +398,39 @@ impl<Source, PreparationReturn> SupervisorRecovery<Source, PreparationReturn> {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;
+    use core::ops::ControlFlow;
     use std::collections::VecDeque;
+    use std::time::Instant;
 
-    use crate::templates::pool::worker::startup_pool_correlation::StartupWorker;
+    use behavior::{CreationSequence, EstablishedActor, ItemSettlement, SettledItem};
 
+    use crate::templates::pool::worker::startup_pool_correlation::{
+        StartupEndpoint, StartupWorker,
+    };
+    use crate::templates::proxy::PendingProxyInput;
     use crate::templates::roster::RoleName;
+    use crate::templates::schedule::ScheduleKey;
+    use crate::templates::supervisor::roster::member::{OnlineMember, OwnerTable, RosterOwner};
+    use crate::templates::supervisor::roster::proxy::{FixedRoster, ProxyStartingMember};
+    use crate::templates::supervisor::roster::role::{MemberRole, RosterPosition};
+    use crate::templates::worker::{PrepareWorkers, WorkerPreparationExpectation};
+    use crate::worker::WorkerSource;
+    use crate::{
+        ChildStopped, Exit, ProxyOperation, StableProxy, TimerGeneration, TimerId, TimerScheduled,
+        WorkerAttempt, WorkerSubmission,
+    };
 
     use super::{
-        RecoveryBatch, RecoveryRosterOwner, RecoveryTicket, RestartReleaseState,
-        WorkerSourceCustody,
+        PreparingRecovery, RecoveryBatch, RecoveryMember, RecoveryParticipant, RecoveryRosterOwner,
+        RecoveryScheduleAdmission, RecoveryTicket, ReplacementResponse, RestartReleaseState,
+        StoppedMember, WorkerReplacement, WorkerSourceCustody,
     };
 
     struct Workshop;
+    impl WorkerSource<&'static str, StartupWorker> for Workshop {
+        type WorkerRejection = ();
+        type SourceRejection = ();
+    }
     struct CompletePreparationReturn;
 
     #[test]
@@ -372,6 +445,177 @@ mod tests {
         let retained = recovery.return_failed_startups(&mut returned);
         assert!(!retained);
         assert_eq!(returned.len(), 0);
+        assert!(recovery.needs_startup_sweep());
+    }
+
+    #[test]
+    fn recovery_participant_and_owner_queries_preserve_positions_sweeps_and_multi_member_batches() {
+        let mut creations = CreationSequence::default();
+        let c0 = creations.issue().expect("c0");
+        let c1 = creations.issue().expect("c1");
+        let c2 = creations.issue().expect("c2");
+        let c99 = creations.issue().expect("c99");
+
+        let proxy0 = EstablishedActor::<StableProxy<StartupWorker>>::issued(StartupEndpoint(10));
+        let proxy1 = EstablishedActor::<StableProxy<StartupWorker>>::issued(StartupEndpoint(11));
+        let proxy2 = EstablishedActor::<StableProxy<StartupWorker>>::issued(StartupEndpoint(12));
+
+        let (witness0, op0) =
+            ProxyOperation::<behavior::Here, _>::initial(c0, WorkerSubmission::new(StartupWorker));
+        let pending_ok = PendingProxyInput::new(witness0);
+        let selected_ok = RecoveryParticipant::select(
+            RosterOwner::<&str, StartupWorker>::starting(ProxyStartingMember::Initial {
+                role: MemberRole::declared(RosterPosition::new(0), "alpha"),
+                creation: c0,
+                proxy: proxy0.clone(),
+                pending: pending_ok,
+                prepared: None,
+            }),
+        );
+        let Ok(initial_peer) = selected_ok else {
+            panic!("unrejected initial proxy is selectable");
+        };
+
+        let (witness_rej, op_rej) =
+            ProxyOperation::initial(c0, WorkerSubmission::new(StartupWorker));
+        let mut pending_rej = PendingProxyInput::new(witness_rej);
+        let Ok(None) = pending_rej.admit(SettledItem::Unattempted(op_rej)) else {
+            panic!("rejects initial op");
+        };
+        drop(op0);
+        let selected_rej = RecoveryParticipant::select(
+            RosterOwner::<&str, StartupWorker>::starting(ProxyStartingMember::Initial {
+                role: MemberRole::declared(RosterPosition::new(0), "alpha"),
+                creation: c0,
+                proxy: proxy0,
+                pending: pending_rej,
+                prepared: None,
+            }),
+        );
+        assert!(selected_rej.is_err());
+
+        let trigger = StoppedMember {
+            role: MemberRole::declared(RosterPosition::new(1), "beta"),
+            creation: c1,
+            proxy: proxy1.clone(),
+            worker: WorkerAttempt::issued(c1),
+            stopped: ChildStopped::new(c1, Ok(Exit::Normal), Instant::now()),
+        };
+        let online_peer = RecoveryParticipant::Online(OnlineMember {
+            role: MemberRole::declared(RosterPosition::new(2), "gamma"),
+            creation: c2,
+            proxy: proxy2.clone(),
+            worker: WorkerAttempt::issued(c2),
+        });
+
+        let (ticket, _prep_req) =
+            PrepareWorkers::with_context(Workshop, RoleName::new("beta"), Vec::new(), ());
+        let preparing =
+            RecoveryRosterOwner::<&'static str, StartupWorker>::Preparing(PreparingRecovery {
+                expected: WorkerPreparationExpectation::issued(ticket),
+                before_trigger: vec![initial_peer],
+                trigger_role: RoleName::indexed(1, "beta"),
+                trigger: Some(trigger),
+                after_trigger: vec![online_peer],
+            });
+        assert!(!preparing.needs_startup_sweep());
+        assert_eq!(
+            preparing.first_roster_position(),
+            Some(RosterPosition::new(0))
+        );
+        assert_eq!(
+            preparing.last_roster_position(),
+            Some(RosterPosition::new(2))
+        );
+        assert_eq!(
+            preparing.live_proxy_role(c0).map(|r| *r.role()),
+            Some("alpha")
+        );
+        assert_eq!(
+            preparing.live_proxy_role(c1).map(|r| *r.role()),
+            Some("beta")
+        );
+        assert_eq!(
+            preparing.live_proxy_role(c2).map(|r| *r.role()),
+            Some("gamma")
+        );
+        assert!(preparing.live_proxy_role(c99).is_none());
+
+        // Schedule generation check on `RecoveryBatch::accept_schedule`:
+        let key = ScheduleKey::new(TimerId(5), TimerGeneration(7));
+        let batch = RecoveryBatch::<&str, StartupWorker> {
+            ticket: RecoveryTicket(NonZeroU64::MIN),
+            trigger: RoleName::indexed(1, "beta"),
+            release: RestartReleaseState::Scheduling { timer: key },
+            members: VecDeque::new(),
+        };
+        let wrong_gen = SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
+            id: TimerId(5),
+            generation: TimerGeneration(8),
+        }));
+        let RecoveryScheduleAdmission::Unrelated {
+            recovery: batch, ..
+        } = batch.accept_schedule(wrong_gen)
+        else {
+            panic!("wrong generation must be rejected as Unrelated");
+        };
+        let right_gen = SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
+            id: TimerId(5),
+            generation: TimerGeneration(7),
+        }));
+        let RecoveryScheduleAdmission::Waiting(waiting_batch) = batch.accept_schedule(right_gen)
+        else {
+            panic!("matching schedule key arms Waiting");
+        };
+        assert_eq!(waiting_batch.timer_id(), Some(TimerId(5)));
+
+        // Multi-member `accept_replacement_operation` keeps remaining members when one breaks:
+        let (rep_w1, rep_op1) =
+            ProxyOperation::replacement(c1, WorkerSubmission::new(StartupWorker));
+        let (rep_w2, _rep_op2) = ProxyOperation::<behavior::Here, _>::replacement(
+            c2,
+            WorkerSubmission::new(StartupWorker),
+        );
+        let multi = RecoveryRosterOwner::<&str, StartupWorker>::Admitted(RecoveryBatch {
+            ticket: RecoveryTicket(NonZeroU64::MIN),
+            trigger: RoleName::indexed(1, "beta"),
+            release: RestartReleaseState::Ready,
+            members: VecDeque::from([
+                RecoveryMember::Replacing {
+                    role: MemberRole::declared(RosterPosition::new(1), "beta"),
+                    creation: c1,
+                    proxy: proxy1,
+                    replacement: WorkerReplacement {
+                        previous: WorkerAttempt::issued(c1),
+                        stopped: None,
+                        response: ReplacementResponse::InputPending(rep_w1),
+                    },
+                },
+                RecoveryMember::Replacing {
+                    role: MemberRole::declared(RosterPosition::new(2), "gamma"),
+                    creation: c2,
+                    proxy: proxy2,
+                    replacement: WorkerReplacement {
+                        previous: WorkerAttempt::issued(c2),
+                        stopped: None,
+                        response: ReplacementResponse::InputPending(rep_w2),
+                    },
+                },
+            ]),
+        });
+        assert!(!multi.needs_startup_sweep());
+        let roster =
+            FixedRoster::Operating(OwnerTable::from_vec(vec![RosterOwner::Recovery(multi)]));
+        let Ok(ControlFlow::Break((remaining_owners, _completed))) = roster
+            .accept_replacement_operation(SettledItem::Attempted(ItemSettlement::Rejected {
+                item: rep_op1,
+                reason: behavior::ChildInputReason::ClosedControlLane,
+            }))
+        else {
+            panic!("rejected replacement operation breaks with InputRejected");
+        };
+        assert_eq!(remaining_owners.index_of_creation(c1), None);
+        assert_eq!(remaining_owners.index_of_creation(c2), Some(0));
     }
 
     #[test]
@@ -448,109 +692,84 @@ where
     {
         let mut owners = match self {
             Self::Operating(owners) => owners,
-            Self::PreparingInitialWorkers { expected, owners }
-                if expected.accepts_issued(&input) =>
-            {
-                return match input {
-                    SettledItem::Attempted(ItemSettlement::Accepted(started)) => {
-                        match expected.accept_start(&started) {
-                            Ok(expected) => {
-                                Ok(ControlFlow::Continue(Self::PreparingInitialWorkers {
-                                    expected,
-                                    owners,
-                                }))
-                            }
-                            Err(expected) => Err((
-                                Self::PreparingInitialWorkers { expected, owners },
-                                SettledItem::Attempted(ItemSettlement::Accepted(started)),
-                            )),
-                        }
-                    }
-                    SettledItem::Attempted(ItemSettlement::Corrupt { item, fault }) => {
-                        Ok(ControlFlow::Break(FailedPreparation::unstarted(
+            Self::PreparingInitialWorkers { expected, owners } => {
+                return match resolve_preparation_start(expected, input) {
+                    PreparationStartResolution::Started(expected) => {
+                        Ok(ControlFlow::Continue(Self::PreparingInitialWorkers {
+                            expected,
                             owners,
-                            None,
-                            None,
-                            item,
-                            Some(fault),
+                        }))
+                    }
+                    PreparationStartResolution::Unstarted { request, fault } => {
+                        Ok(ControlFlow::Break(FailedPreparation::unstarted(
+                            owners, None, None, request, fault,
                         )))
                     }
-                    SettledItem::Unattempted(item) => Ok(ControlFlow::Break(
-                        FailedPreparation::unstarted(owners, None, None, item, None),
-                    )),
-                    SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => {
-                        match reason {}
-                    }
-                    SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
-                        match prerequisite {}
+                    PreparationStartResolution::Unrelated { expected, input } => {
+                        Err((Self::PreparingInitialWorkers { expected, owners }, input))
                     }
                 };
             }
             roster => return Err((roster, input)),
         };
-        let Some(position) = owners.iter().position(|owner| {
-            matches!(
-                owner,
-                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery))
-                    if recovery.accepts_start(&input)
-            )
-        }) else {
+        let Some(index) = owners.preparing_index() else {
             return Err((Self::Operating(owners), input));
         };
-        let owner = owners.remove(position);
-        let RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) = owner else {
-            owners.insert(position, owner);
-            return Err((Self::Operating(owners), input));
+        let RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) =
+            owners.remove_at(index)
+        else {
+            unreachable!("preparing_index points to Preparing recovery")
         };
-        match input {
-            SettledItem::Attempted(ItemSettlement::Accepted(started)) => {
-                match recovery.accept_start(started) {
-                    Ok(recovery) => {
-                        owners.insert(
-                            position,
-                            RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
-                        );
-                        Ok(ControlFlow::Continue(Self::Operating(owners)))
-                    }
-                    Err((recovery, started)) => {
-                        owners.insert(
-                            position,
-                            RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
-                        );
-                        Err((
-                            Self::Operating(owners),
-                            SettledItem::Attempted(ItemSettlement::Accepted(started)),
-                        ))
-                    }
+        let PreparingRecovery {
+            expected,
+            before_trigger,
+            trigger_role,
+            trigger,
+            after_trigger,
+        } = recovery;
+        let ticket = expected.ticket();
+        match resolve_preparation_start(expected, input) {
+            PreparationStartResolution::Started(expected) => {
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
+                    PreparingRecovery {
+                        expected,
+                        before_trigger,
+                        trigger_role,
+                        trigger,
+                        after_trigger,
+                    },
+                )));
+                Ok(ControlFlow::Continue(Self::Operating(owners)))
+            }
+            PreparationStartResolution::Unstarted { request, fault } => {
+                let (restored_peers, trigger_role, stopped_trigger) = PreparingRecovery {
+                    expected: WorkerPreparationExpectation::issued(ticket),
+                    before_trigger,
+                    trigger_role,
+                    trigger,
+                    after_trigger,
                 }
-            }
-            SettledItem::Attempted(ItemSettlement::Corrupt { item, fault }) => {
-                let (restored_peers, trigger_role, stopped_trigger) =
-                    recovery.restore_peers_after_preparation_failure();
+                .restore_peers_after_preparation_failure();
                 owners.extend(restored_peers);
                 Ok(ControlFlow::Break(FailedPreparation::unstarted(
                     owners,
                     Some(trigger_role),
                     stopped_trigger,
-                    item,
-                    Some(fault),
+                    request,
+                    fault,
                 )))
             }
-            SettledItem::Unattempted(item) => {
-                let (restored_peers, trigger_role, stopped_trigger) =
-                    recovery.restore_peers_after_preparation_failure();
-                owners.extend(restored_peers);
-                Ok(ControlFlow::Break(FailedPreparation::unstarted(
-                    owners,
-                    Some(trigger_role),
-                    stopped_trigger,
-                    item,
-                    None,
-                )))
-            }
-            SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => match reason {},
-            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
-                match prerequisite {}
+            PreparationStartResolution::Unrelated { expected, input } => {
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
+                    PreparingRecovery {
+                        expected,
+                        before_trigger,
+                        trigger_role,
+                        trigger,
+                        after_trigger,
+                    },
+                )));
+                Err((Self::Operating(owners), input))
             }
         }
     }
@@ -571,24 +790,18 @@ where
         };
         // The one affine source admits at most one preparing recovery, which
         // checks the exact return itself.
-        let Some(position) = owners.iter().position(|owner| {
-            matches!(
-                owner,
-                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(_))
-            )
-        }) else {
+        let Some(index) = owners.preparing_index() else {
             return Err((Self::Operating(owners), returned));
         };
-        let owner = owners.remove(position);
-        let RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) = owner else {
-            owners.insert(position, owner);
-            return Err((Self::Operating(owners), returned));
+        let RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)) =
+            owners.remove_at(index)
+        else {
+            unreachable!("preparing_index points to Preparing recovery")
         };
         match recovery.accept(returned) {
             RecoveryPreparationDecision::Prepared { recovery, source } => {
                 Ok(PreparationAcceptance::Prepared {
                     owners,
-                    position,
                     prepared: recovery,
                     source,
                 })
@@ -611,19 +824,47 @@ where
                 recovery,
                 preparation,
             } => {
-                owners.insert(
-                    position,
-                    RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
-                );
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
+                    recovery,
+                )));
                 Err((Self::Operating(owners), preparation))
             }
         }
     }
 }
 
+fn preparation_rejection_failure<Role, Worker, WorkerRejection, SourceRejection>(
+    trigger_override: Option<RoleName<Role>>,
+    failed_role: RoleName<Role>,
+    rejection: Result<
+        (
+            Vec<PreparedWorker<RoleName<Role>, Worker>>,
+            WorkerRejection,
+            Vec<RoleName<Role>>,
+        ),
+        (SourceRejection, Vec<RoleName<Role>>),
+    >,
+) -> WorkerPreparationFailure<Role, Worker, WorkerRejection, SourceRejection> {
+    let trigger = trigger_override.unwrap_or_else(|| failed_role.clone());
+    match rejection {
+        Ok((prepared, reason, remaining)) => WorkerPreparationFailure::worker_rejected(
+            trigger,
+            prepared,
+            failed_role,
+            reason,
+            remaining,
+        ),
+        Err((reason, remaining)) => WorkerPreparationFailure::source_rejected(
+            trigger,
+            reason,
+            selected_roles(failed_role, remaining),
+        ),
+    }
+}
+
 /// Join the first complete source return with its dormant roster.
 pub(super) fn accept_initial_preparation<Source, Role, Worker>(
-    owners: Vec<RosterOwner<Role, Worker>>,
+    owners: OwnerTable<Role, Worker>,
     returned: super::WorkerPreparation<Source, Role, Worker>,
 ) -> InitialPreparation<Role, Worker, Source>
 where
@@ -648,13 +889,7 @@ where
             remaining,
         } => (
             source,
-            WorkerPreparationFailure::worker_rejected(
-                failed_role.clone(),
-                prepared,
-                failed_role,
-                reason,
-                remaining,
-            ),
+            preparation_rejection_failure(None, failed_role, Ok((prepared, reason, remaining))),
         ),
         WorkerPreparationOutcome::SourceRejected {
             source,
@@ -663,11 +898,7 @@ where
             remaining,
         } => (
             source,
-            WorkerPreparationFailure::source_rejected(
-                failed_role.clone(),
-                reason,
-                selected_roles(failed_role, remaining),
-            ),
+            preparation_rejection_failure(None, failed_role, Err((reason, remaining))),
         ),
     };
     InitialPreparation::Failed(FailedPreparation {
@@ -694,7 +925,7 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn unstarted(
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         trigger_role: Option<RoleName<Role>>,
         trigger: Option<StoppedMember<Role, Worker>>,
         request: RosterPreparation<Source, Role, Worker>,
@@ -717,7 +948,7 @@ where
     fn into_owners(
         self,
     ) -> (
-        Vec<RosterOwner<Role, Worker>>,
+        OwnerTable<Role, Worker>,
         Source,
         WorkerPreparationFailure<Role, Worker, Source::WorkerRejection, Source::SourceRejection>,
     ) {
@@ -810,12 +1041,16 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(super) const fn creation(&self) -> CreationId {
+        self.proxy.creation()
+    }
+
     pub(super) fn role(&self) -> &Role {
         self.proxy.role()
     }
 
-    pub(super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
-        self.proxy.live_proxy_role(child)
+    pub(super) fn live_proxy_role(&self) -> Option<RoleName<Role>> {
+        self.proxy.live_proxy_role()
     }
 
     pub(super) fn position(&self) -> RosterPosition {
@@ -1051,6 +1286,14 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(super) const fn creation(&self) -> CreationId {
+        match self {
+            Self::Stopped(member) => member.creation,
+            Self::Initial { creation, .. } => *creation,
+            Self::Online(member) => member.creation,
+        }
+    }
+
     fn proxy(&self) -> LiveProxy<'_, Role, Worker> {
         match self {
             Self::Stopped(member) => (&member.role, &member.proxy),
@@ -1131,7 +1374,10 @@ where
                     worker: reported,
                     stopped,
                 },
-            ) if creation == report.child && worker == reported => {
+            ) if creation == report.child
+                && worker == reported
+                && stopped.child == worker.creation() =>
+            {
                 Ok(Self::Stopped(StoppedMember {
                     role,
                     creation,
@@ -1279,7 +1525,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    owners: Vec<RosterOwner<Role, Worker>>,
+    owners: OwnerTable<Role, Worker>,
     replacements: UnissuedReplacements<Role, Worker>,
 }
 
@@ -1628,6 +1874,13 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(super) const fn creation(&self) -> CreationId {
+        match self {
+            Self::Waiting { member, .. } => member.creation(),
+            Self::Replacing { creation, .. } => *creation,
+        }
+    }
+
     fn proxy(&self) -> LiveProxy<'_, Role, Worker> {
         match self {
             Self::Waiting { member, .. } => member.proxy(),
@@ -1814,7 +2067,7 @@ where
                     replacement,
                 },
                 crate::ProxyOutcome::Replacement { outcome },
-            ) if creation == report.child => match replacement.accept_outcome(outcome) {
+            ) => match replacement.accept_outcome(outcome) {
                 Ok(replacement) => Ok(Self::replacement_progress(
                     role,
                     creation,
@@ -1844,30 +2097,28 @@ where
                     replacement,
                 },
                 crate::ProxyOutcome::WorkerStopped { worker, stopped },
-            ) if creation == report.child => {
-                match replacement.accept_worker_stop(worker, stopped) {
-                    Ok(replacement) => Ok(Self::replacement_progress(
+            ) => match replacement.accept_worker_stop(worker, stopped) {
+                Ok(replacement) => Ok(Self::replacement_progress(
+                    role,
+                    creation,
+                    proxy,
+                    replacement,
+                    recovery,
+                )),
+                Err((replacement, worker, stopped)) => Err((
+                    Self::Replacing {
                         role,
                         creation,
                         proxy,
                         replacement,
-                        recovery,
-                    )),
-                    Err((replacement, worker, stopped)) => Err((
-                        Self::Replacing {
-                            role,
-                            creation,
-                            proxy,
-                            replacement,
-                        },
-                        ChildReport::new(
-                            report.child,
-                            crate::ProxyOutcome::WorkerStopped { worker, stopped },
-                            report.at,
-                        ),
-                    )),
-                }
-            }
+                    },
+                    ChildReport::new(
+                        report.child,
+                        crate::ProxyOutcome::WorkerStopped { worker, stopped },
+                        report.at,
+                    ),
+                )),
+            },
             (member, outcome) => Err((member, ChildReport::new(report.child, outcome, report.at))),
         }
     }
@@ -2047,16 +2298,17 @@ where
             stopped,
             response,
         } = self;
-        let matches_previous = matches!(
-            &outcome,
-            ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
-                | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
-                | ReplacementOutcome::RetainedByProxy { replaces, .. }
-                | ReplacementOutcome::Resolved { replaces, .. }
-                if replaces == &previous
-        );
         match response {
-            ReplacementResponse::OutcomePending(operation) if matches_previous => {
+            ReplacementResponse::OutcomePending(operation)
+                if matches!(
+                    &outcome,
+                    ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
+                        | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
+                        | ReplacementOutcome::RetainedByProxy { replaces, .. }
+                        | ReplacementOutcome::Resolved { replaces, .. }
+                        if replaces == &previous
+                ) =>
+            {
                 drop(operation);
                 Ok(Self {
                     previous,
@@ -2064,11 +2316,22 @@ where
                     response: ReplacementResponse::OutcomeReturned(outcome),
                 })
             }
-            ReplacementResponse::InputPending(witness) if matches_previous => Ok(Self {
-                previous,
-                stopped,
-                response: ReplacementResponse::EarlyOutcome { witness, outcome },
-            }),
+            ReplacementResponse::InputPending(witness)
+                if matches!(
+                    &outcome,
+                    ReplacementOutcome::WorkerAttemptsExhausted { replaces, .. }
+                        | ReplacementOutcome::CancelledBeforeBirth { replaces, .. }
+                        | ReplacementOutcome::RetainedByProxy { replaces, .. }
+                        | ReplacementOutcome::Resolved { replaces, .. }
+                        if replaces == &previous
+                ) =>
+            {
+                Ok(Self {
+                    previous,
+                    stopped,
+                    response: ReplacementResponse::EarlyOutcome { witness, outcome },
+                })
+            }
             other => Err((
                 Self {
                     previous,
@@ -2091,7 +2354,7 @@ where
             response,
         } = self;
         match stopped {
-            None if worker == previous => Ok(Self {
+            None if worker == previous && stopped_worker.child == previous.creation() => Ok(Self {
                 previous,
                 stopped: Some(stopped_worker),
                 response,
@@ -2172,6 +2435,15 @@ where
             .iter()
             .map(RecoveryMember::authorization_count)
             .sum()
+    }
+
+    pub(super) const fn timer_id(&self) -> Option<TimerId> {
+        match self.release {
+            RestartReleaseState::Scheduling { timer } | RestartReleaseState::Waiting { timer } => {
+                Some(timer.id)
+            }
+            RestartReleaseState::Ready => None,
+        }
     }
 
     /// A restart timer outlives its last participant until Bombay settles it.
@@ -2260,47 +2532,56 @@ where
             release,
             mut members,
         } = self;
-        let mut examined = VecDeque::new();
-        let mut settlement = settlement;
-        while let Some(member) = members.pop_front() {
-            match member.accept_replacement_operation(ticket, settlement) {
-                Ok(ControlFlow::Continue(member)) => {
-                    examined.push_back(member);
-                    examined.append(&mut members);
-                    return Ok(ControlFlow::Continue(Self {
+        let target_child = proxy_input_creation(&settlement);
+        let Some(index) = members
+            .iter()
+            .position(|member| member.creation() == target_child)
+        else {
+            return Err((
+                Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                },
+                settlement,
+            ));
+        };
+        let member = members
+            .remove(index)
+            .expect("indexed recovery member is present");
+        match member.accept_replacement_operation(ticket, settlement) {
+            Ok(ControlFlow::Continue(member)) => {
+                members.insert(index, member);
+                Ok(ControlFlow::Continue(Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                }))
+            }
+            Ok(ControlFlow::Break(completed)) => Ok(ControlFlow::Break((
+                Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                },
+                completed,
+            ))),
+            Err((member, returned)) => {
+                members.insert(index, member);
+                Err((
+                    Self {
                         ticket,
                         trigger,
                         release,
-                        members: examined,
-                    }));
-                }
-                Ok(ControlFlow::Break(completed)) => {
-                    examined.append(&mut members);
-                    return Ok(ControlFlow::Break((
-                        Self {
-                            ticket,
-                            trigger,
-                            release,
-                            members: examined,
-                        },
-                        completed,
-                    )));
-                }
-                Err((member, returned)) => {
-                    examined.push_back(member);
-                    settlement = returned;
-                }
+                        members,
+                    },
+                    returned,
+                ))
             }
         }
-        Err((
-            Self {
-                ticket,
-                trigger,
-                release,
-                members: examined,
-            },
-            settlement,
-        ))
     }
 
     fn accept_recovery_report(
@@ -2316,47 +2597,55 @@ where
             release,
             mut members,
         } = self;
-        let mut examined = VecDeque::new();
-        let mut report = report;
-        while let Some(member) = members.pop_front() {
-            match member.accept_recovery_report(ticket, report) {
-                Ok(ControlFlow::Continue(member)) => {
-                    examined.push_back(member);
-                    examined.append(&mut members);
-                    return Ok(ControlFlow::Continue(Self {
+        let Some(index) = members
+            .iter()
+            .position(|member| member.creation() == report.child)
+        else {
+            return Err((
+                Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                },
+                report,
+            ));
+        };
+        let member = members
+            .remove(index)
+            .expect("indexed recovery member is present");
+        match member.accept_recovery_report(ticket, report) {
+            Ok(ControlFlow::Continue(member)) => {
+                members.insert(index, member);
+                Ok(ControlFlow::Continue(Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                }))
+            }
+            Ok(ControlFlow::Break(completed)) => Ok(ControlFlow::Break((
+                Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                },
+                completed,
+            ))),
+            Err((member, returned)) => {
+                members.insert(index, member);
+                Err((
+                    Self {
                         ticket,
                         trigger,
                         release,
-                        members: examined,
-                    }));
-                }
-                Ok(ControlFlow::Break(completed)) => {
-                    examined.append(&mut members);
-                    return Ok(ControlFlow::Break((
-                        Self {
-                            ticket,
-                            trigger,
-                            release,
-                            members: examined,
-                        },
-                        completed,
-                    )));
-                }
-                Err((member, returned)) => {
-                    examined.push_back(member);
-                    report = returned;
-                }
+                        members,
+                    },
+                    returned,
+                ))
             }
         }
-        Err((
-            Self {
-                ticket,
-                trigger,
-                release,
-                members: examined,
-            },
-            report,
-        ))
     }
 
     fn accept_schedule(
@@ -2369,15 +2658,36 @@ where
             release,
             members,
         } = self;
-        match (release, input) {
+        let RestartReleaseState::Scheduling { timer } = release else {
+            return RecoveryScheduleAdmission::Unrelated {
+                recovery: Self {
+                    ticket,
+                    trigger,
+                    release,
+                    members,
+                },
+                input,
+            };
+        };
+        let Ok(input) = timer.admit_result(input) else {
+            return RecoveryScheduleAdmission::Unrelated {
+                recovery: Self {
+                    ticket,
+                    trigger,
+                    release: RestartReleaseState::Scheduling { timer },
+                    members,
+                },
+                input,
+            };
+        };
+        match input {
             // Without participants, an unarmed timer leaves nothing to recover.
-            (
-                RestartReleaseState::Scheduling { timer },
-                SettledItem::Attempted(
-                    ItemSettlement::Rejected { item, .. } | ItemSettlement::Corrupt { item, .. },
-                )
-                | SettledItem::Unattempted(item),
-            ) if members.is_empty() && timer == ScheduleKey::new(item.id, item.generation) => {
+            SettledItem::Attempted(
+                ItemSettlement::Rejected { .. } | ItemSettlement::Corrupt { .. },
+            )
+            | SettledItem::Unattempted(_)
+                if members.is_empty() =>
+            {
                 RecoveryScheduleAdmission::Waiting(Self {
                     ticket,
                     trigger,
@@ -2385,10 +2695,7 @@ where
                     members,
                 })
             }
-            (
-                RestartReleaseState::Scheduling { timer },
-                SettledItem::Attempted(ItemSettlement::Accepted(scheduled)),
-            ) if timer.id == scheduled.id && timer.generation == scheduled.generation => {
+            SettledItem::Attempted(ItemSettlement::Accepted(_)) => {
                 RecoveryScheduleAdmission::Waiting(Self {
                     ticket,
                     trigger,
@@ -2396,10 +2703,7 @@ where
                     members,
                 })
             }
-            (
-                release @ RestartReleaseState::Scheduling { timer },
-                SettledItem::Attempted(ItemSettlement::Rejected { item, reason }),
-            ) if timer.id == item.id && timer.generation == item.generation => {
+            SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) => {
                 let mut peers = match into_prepared_members(members) {
                     Ok(peers) => peers,
                     Err(members) => {
@@ -2407,7 +2711,7 @@ where
                             recovery: Self {
                                 ticket,
                                 trigger,
-                                release,
+                                release: RestartReleaseState::Scheduling { timer },
                                 members,
                             },
                             input: SettledItem::Attempted(ItemSettlement::Rejected {
@@ -2418,8 +2722,9 @@ where
                     }
                 };
                 let declaration = peers
-                    .iter()
-                    .position(|peer| peer.member.name().names_same_role(&trigger));
+                    .binary_search_by_key(&trigger.slot(), |peer| peer.member.position().index())
+                    .ok()
+                    .filter(|&index| peers[index].member.name().names_same_role(&trigger));
                 let custody = declaration.map(|declaration| {
                     let PreparedParticipant { member, submission } = peers.remove(declaration);
                     member.into_custody(Some(submission))
@@ -2434,11 +2739,11 @@ where
                     reason,
                 }
             }
-            (release, input) => RecoveryScheduleAdmission::Unrelated {
+            input => RecoveryScheduleAdmission::Unrelated {
                 recovery: Self {
                     ticket,
                     trigger,
-                    release,
+                    release: RestartReleaseState::Scheduling { timer },
                     members,
                 },
                 input,
@@ -2454,16 +2759,23 @@ where
             members,
         } = self;
         match release {
-            RestartReleaseState::Waiting { timer }
-                if timer.id == elapsed.id && timer.generation == elapsed.generation =>
-            {
-                Ok(Self {
+            RestartReleaseState::Waiting { timer } => match timer.admit_elapsed(elapsed) {
+                Ok(_elapsed) => Ok(Self {
                     ticket,
                     trigger,
                     release: RestartReleaseState::Ready,
                     members,
-                })
-            }
+                }),
+                Err(elapsed) => Err((
+                    Self {
+                        ticket,
+                        trigger,
+                        release: RestartReleaseState::Waiting { timer },
+                        members,
+                    },
+                    elapsed,
+                )),
+            },
             release => Err((
                 Self {
                     ticket,
@@ -2483,6 +2795,50 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(super) fn for_each_creation(&self, mut visit: impl FnMut(CreationId)) {
+        match self {
+            Self::Preparing(recovery) => {
+                for member in &recovery.before_trigger {
+                    visit(member.creation());
+                }
+                if let Some(trigger) = &recovery.trigger {
+                    visit(trigger.creation);
+                }
+                for member in &recovery.after_trigger {
+                    visit(member.creation());
+                }
+            }
+            Self::Admitted(recovery) => {
+                for member in &recovery.members {
+                    visit(member.creation());
+                }
+            }
+        }
+    }
+
+    pub(super) const fn timer_id(&self) -> Option<TimerId> {
+        match self {
+            Self::Preparing(_) => None,
+            Self::Admitted(recovery) => recovery.timer_id(),
+        }
+    }
+
+    pub(super) fn needs_startup_sweep(&self) -> bool {
+        match self {
+            Self::Preparing(recovery) => recovery
+                .before_trigger
+                .iter()
+                .chain(&recovery.after_trigger)
+                .any(RecoveryParticipant::initial_failed),
+            Self::Admitted(recovery) => {
+                recovery.is_finished()
+                    || recovery.members.iter().any(|member| {
+                        matches!(member, RecoveryMember::Waiting { member, .. } if member.initial_failed())
+                    })
+            }
+        }
+    }
+
     pub(super) fn append_status(
         &self,
         members: &mut Vec<(RosterPosition, MemberStatus<Worker::Protocol>)>,
@@ -2767,7 +3123,7 @@ where
     ) -> Result<
         ControlFlow<
             (
-                Vec<RosterOwner<Role, Worker>>,
+                OwnerTable<Role, Worker>,
                 ReplacementCompletion<Role, Worker>,
             ),
             Self,
@@ -2777,42 +3133,43 @@ where
         let Self::Operating(mut owners) = self else {
             return Err((self, settlement));
         };
-        let mut settlement = settlement;
-        for declaration in 0..owners.len() {
-            let owner = owners.remove(declaration);
-            match owner {
-                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
-                    match recovery.accept_replacement_operation(settlement) {
-                        Ok(ControlFlow::Continue(recovery)) => {
-                            owners.insert(
-                                declaration,
-                                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                            );
-                            return Ok(ControlFlow::Continue(Self::Operating(owners)));
-                        }
-                        Ok(ControlFlow::Break((recovery, completed))) => {
-                            match recovery.members.front() {
-                                Some(_) => owners.insert(
-                                    declaration,
-                                    RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                                ),
-                                None => {}
-                            }
-                            return Ok(ControlFlow::Break((owners, completed)));
-                        }
-                        Err((recovery, returned)) => {
-                            owners.insert(
-                                declaration,
-                                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                            );
-                            settlement = returned;
-                        }
-                    }
+        let child = proxy_input_creation(&settlement);
+        let Some(index) = owners.index_of_creation(child) else {
+            return Err((Self::Operating(owners), settlement));
+        };
+        if !matches!(
+            owners.get(index),
+            Some(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(_)))
+        ) {
+            return Err((Self::Operating(owners), settlement));
+        }
+        let RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) =
+            owners.remove_at(index)
+        else {
+            unreachable!("indexed owner is Admitted recovery")
+        };
+        match recovery.accept_replacement_operation(settlement) {
+            Ok(ControlFlow::Continue(recovery)) => {
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                    recovery,
+                )));
+                Ok(ControlFlow::Continue(Self::Operating(owners)))
+            }
+            Ok(ControlFlow::Break((recovery, completed))) => {
+                if !recovery.members.is_empty() {
+                    owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                        recovery,
+                    )));
                 }
-                owner => owners.insert(declaration, owner),
+                Ok(ControlFlow::Break((owners, completed)))
+            }
+            Err((recovery, returned)) => {
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                    recovery,
+                )));
+                Err((Self::Operating(owners), returned))
             }
         }
-        Err((Self::Operating(owners), settlement))
     }
 
     pub(super) fn accept_recovery_report(
@@ -2821,7 +3178,7 @@ where
     ) -> Result<
         ControlFlow<
             (
-                Vec<RosterOwner<Role, Worker>>,
+                OwnerTable<Role, Worker>,
                 ReplacementCompletion<Role, Worker>,
             ),
             Self,
@@ -2831,53 +3188,62 @@ where
         let Self::Operating(mut owners) = self else {
             return Err((self, report));
         };
-        let mut report = report;
-        for declaration in 0..owners.len() {
-            let owner = owners.remove(declaration);
-            match owner {
-                RosterOwner::Recovery(RecoveryRosterOwner::Preparing(mut recovery)) => {
-                    let accepted = recovery.accept_worker_stop(report);
-                    owners.insert(
-                        declaration,
-                        RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
-                    );
-                    match accepted {
-                        Ok(()) => return Ok(ControlFlow::Continue(Self::Operating(owners))),
-                        Err(returned) => report = returned,
+        let Some(index) = owners.index_of_creation(report.child) else {
+            return Err((Self::Operating(owners), report));
+        };
+        match owners.get(index) {
+            Some(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(_))) => {
+                match owners.try_modify_in_place(index, |owner| {
+                    let RosterOwner::Recovery(RecoveryRosterOwner::Preparing(mut recovery)) = owner
+                    else {
+                        unreachable!("indexed owner is Preparing recovery")
+                    };
+                    match recovery.accept_worker_stop(report) {
+                        Ok(()) => Ok((
+                            RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
+                            (),
+                        )),
+                        Err(returned) => Err((
+                            RosterOwner::Recovery(RecoveryRosterOwner::Preparing(recovery)),
+                            returned,
+                        )),
                     }
+                }) {
+                    Ok(()) => Ok(ControlFlow::Continue(Self::Operating(owners))),
+                    Err(returned) => Err((Self::Operating(owners), returned)),
                 }
-                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
-                    match recovery.accept_recovery_report(report) {
-                        Ok(ControlFlow::Continue(recovery)) => {
-                            owners.insert(
-                                declaration,
-                                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                            );
-                            return Ok(ControlFlow::Continue(Self::Operating(owners)));
-                        }
-                        Ok(ControlFlow::Break((recovery, completed))) => {
-                            match recovery.members.front() {
-                                Some(_) => owners.insert(
-                                    declaration,
-                                    RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                                ),
-                                None => {}
-                            }
-                            return Ok(ControlFlow::Break((owners, completed)));
-                        }
-                        Err((recovery, returned)) => {
-                            owners.insert(
-                                declaration,
-                                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                            );
-                            report = returned;
-                        }
-                    }
-                }
-                owner => owners.insert(declaration, owner),
             }
+            Some(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(_))) => {
+                let RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) =
+                    owners.remove_at(index)
+                else {
+                    unreachable!("indexed owner is Admitted recovery")
+                };
+                match recovery.accept_recovery_report(report) {
+                    Ok(ControlFlow::Continue(recovery)) => {
+                        owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                            recovery,
+                        )));
+                        Ok(ControlFlow::Continue(Self::Operating(owners)))
+                    }
+                    Ok(ControlFlow::Break((recovery, completed))) => {
+                        if !recovery.members.is_empty() {
+                            owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                                recovery,
+                            )));
+                        }
+                        Ok(ControlFlow::Break((owners, completed)))
+                    }
+                    Err((recovery, returned)) => {
+                        owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                            recovery,
+                        )));
+                        Err((Self::Operating(owners), returned))
+                    }
+                }
+            }
+            _ => Err((Self::Operating(owners), report)),
         }
-        Err((Self::Operating(owners), report))
     }
 
     pub(super) fn accept_restart_schedule(
@@ -2890,53 +3256,51 @@ where
                 input,
             };
         };
-        let mut input = input;
-        for declaration in 0..owners.len() {
-            let owner = owners.remove(declaration);
-            match owner {
-                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) => {
-                    match recovery.accept_schedule(input) {
-                        RecoveryScheduleAdmission::Waiting(recovery) => {
-                            owners.insert(
-                                declaration,
-                                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                            );
-                            return RestartScheduleAdmission::Waiting(Self::Operating(owners));
-                        }
-                        RecoveryScheduleAdmission::Rejected {
-                            trigger,
-                            replacements,
-                            request,
-                            reason,
-                        } => {
-                            return RestartScheduleAdmission::Rejected(RejectedRestartSchedule {
-                                failed: RecoveryFailure {
-                                    owners,
-                                    replacements,
-                                },
-                                trigger,
-                                request,
-                                reason,
-                            });
-                        }
-                        RecoveryScheduleAdmission::Unrelated {
-                            recovery,
-                            input: returned,
-                        } => {
-                            owners.insert(
-                                declaration,
-                                RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                            );
-                            input = returned;
-                        }
-                    }
-                }
-                owner => owners.insert(declaration, owner),
+        let timer_id = ScheduleKey::result_id(&input);
+        let Some(index) = owners.index_of_timer(timer_id) else {
+            return RestartScheduleAdmission::Unrelated {
+                roster: Self::Operating(owners),
+                input,
+            };
+        };
+        let RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)) =
+            owners.remove_at(index)
+        else {
+            unreachable!("timer index tracks only Admitted recoveries")
+        };
+        match recovery.accept_schedule(input) {
+            RecoveryScheduleAdmission::Waiting(recovery) => {
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                    recovery,
+                )));
+                RestartScheduleAdmission::Waiting(Self::Operating(owners))
             }
-        }
-        RestartScheduleAdmission::Unrelated {
-            roster: Self::Operating(owners),
-            input,
+            RecoveryScheduleAdmission::Rejected {
+                trigger,
+                replacements,
+                request,
+                reason,
+            } => RestartScheduleAdmission::Rejected(RejectedRestartSchedule {
+                failed: RecoveryFailure {
+                    owners,
+                    replacements,
+                },
+                trigger,
+                request,
+                reason,
+            }),
+            RecoveryScheduleAdmission::Unrelated {
+                recovery,
+                input: returned,
+            } => {
+                owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                    recovery,
+                )));
+                RestartScheduleAdmission::Unrelated {
+                    roster: Self::Operating(owners),
+                    input: returned,
+                }
+            }
         }
     }
 
@@ -2947,24 +3311,19 @@ where
         let Self::Operating(mut owners) = self else {
             return Err((self, elapsed));
         };
-        let mut elapsed = elapsed;
-        for declaration in 0..owners.len() {
-            let owner = owners.remove(declaration);
-            match owner {
-                RosterOwner::Recovery(recovery) => match recovery.accept_elapsed(elapsed) {
-                    Ok(recovery) => {
-                        owners.insert(declaration, RosterOwner::Recovery(recovery));
-                        return Ok(Self::Operating(owners));
-                    }
-                    Err((recovery, returned)) => {
-                        owners.insert(declaration, RosterOwner::Recovery(recovery));
-                        elapsed = returned;
-                    }
-                },
-                owner => owners.insert(declaration, owner),
-            }
+        let Some(index) = owners.index_of_timer(elapsed.id) else {
+            return Err((Self::Operating(owners), elapsed));
+        };
+        match owners.try_modify_in_place(index, |owner| match owner {
+            RosterOwner::Recovery(recovery) => match recovery.accept_elapsed(elapsed) {
+                Ok(recovery) => Ok((RosterOwner::Recovery(recovery), ())),
+                Err((recovery, returned)) => Err((RosterOwner::Recovery(recovery), returned)),
+            },
+            owner => Err((owner, elapsed)),
+        }) {
+            Ok(()) => Ok(Self::Operating(owners)),
+            Err(returned) => Err((Self::Operating(owners), returned)),
         }
-        Err((Self::Operating(owners), elapsed))
     }
 }
 
@@ -3047,19 +3406,20 @@ where
         &mut self,
         report: ChildReport<crate::ProxyOutcome<Worker>>,
     ) -> Result<(), ChildReport<crate::ProxyOutcome<Worker>>> {
-        let mut report = report;
         for peers in [&mut self.before_trigger, &mut self.after_trigger] {
-            for position in 0..peers.len() {
-                match peers.remove(position).accept_worker_stop(report) {
-                    Ok(stopped) => {
-                        peers.insert(position, stopped);
-                        return Ok(());
-                    }
-                    Err((peer, returned)) => {
-                        peers.insert(position, peer);
-                        report = returned;
-                    }
-                }
+            if let Some(index) = peers
+                .iter()
+                .position(|peer| peer.creation() == report.child)
+            {
+                let peer = peers.swap_remove(index);
+                let (next, result) = match peer.accept_worker_stop(report) {
+                    Ok(stopped) => (stopped, Ok(())),
+                    Err((peer, returned)) => (peer, Err(returned)),
+                };
+                peers.push(next);
+                let last = peers.len().checked_sub(1).expect("pushed peer is present");
+                peers.swap(index, last);
+                return result;
             }
         }
         Err(report)
@@ -3117,29 +3477,6 @@ where
             .chain(self.after_trigger)
             .map(|participant| participant.into_custody(None));
         (self.expected, participants)
-    }
-
-    fn accepts_start<Source>(
-        &self,
-        input: &ActionItemResult<RosterPreparation<Source, Role, Worker>>,
-    ) -> bool
-    where
-        Source: WorkerSource<Role, Worker>,
-        Role: Send + Sync,
-        EstablishedRecipient<Worker::Protocol>: Send,
-        Worker: Send,
-    {
-        self.expected.accepts_issued(input)
-    }
-
-    fn accept_start(
-        self,
-        started: WorkerPreparationStarted,
-    ) -> Result<Self, (Self, WorkerPreparationStarted)> {
-        match self.expected.accept_start(&started) {
-            Ok(expected) => Ok(Self { expected, ..self }),
-            Err(expected) => Err((Self { expected, ..self }, started)),
-        }
     }
 
     fn accept<Source>(
@@ -3223,12 +3560,10 @@ where
                     restored_peers,
                     stopped_trigger,
                     source,
-                    diagnostic: WorkerPreparationFailure::worker_rejected(
-                        trigger_role,
-                        prepared,
+                    diagnostic: preparation_rejection_failure(
+                        Some(trigger_role),
                         failed_role,
-                        reason,
-                        remaining,
+                        Ok((prepared, reason, remaining)),
                     ),
                 }
             }
@@ -3244,10 +3579,10 @@ where
                     restored_peers,
                     stopped_trigger,
                     source,
-                    diagnostic: WorkerPreparationFailure::source_rejected(
-                        trigger_role,
-                        reason,
-                        selected_roles(failed_role, remaining),
+                    diagnostic: preparation_rejection_failure(
+                        Some(trigger_role),
+                        failed_role,
+                        Err((reason, remaining)),
                     ),
                 }
             }
@@ -3280,8 +3615,7 @@ where
 impl AwaitingWorkerSource {
     pub(super) fn decide_prepared<Role, Worker, Source, PreparationReturn>(
         self,
-        mut owners: Vec<RosterOwner<Role, Worker>>,
-        position: usize,
+        mut owners: OwnerTable<Role, Worker>,
         mut prepared: PreparedRecovery<Role, Worker>,
         source: Source,
     ) -> PreparedRecoveryDecision<Role, Worker, Source, PreparationReturn>
@@ -3329,10 +3663,9 @@ impl AwaitingWorkerSource {
                         } = proposed_correlations.accept();
                         let budget = proposal.accept();
                         let recovery = prepared.admit(ticket, timer);
-                        owners.insert(
-                            position,
-                            RosterOwner::Recovery(RecoveryRosterOwner::Admitted(recovery)),
-                        );
+                        owners.push(RosterOwner::Recovery(RecoveryRosterOwner::Admitted(
+                            recovery,
+                        )));
                         PreparedRecoveryDecision::Admitted {
                             roster: FixedRoster::Operating(owners),
                             recovery: available_recovery(settings, source, budget, correlations),
@@ -3370,7 +3703,7 @@ impl AwaitingWorkerSource {
 }
 
 fn deny_prepared_recovery<Role, Worker>(
-    owners: Vec<RosterOwner<Role, Worker>>,
+    owners: OwnerTable<Role, Worker>,
     rejected: PreparedRecovery<Role, Worker>,
     reason: RecoveryDenialReason,
 ) -> (RecoveryFailure<Role, Worker>, RecoveryDenied<Role, Worker>)

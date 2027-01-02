@@ -54,6 +54,7 @@ mod batcher;
 mod circuit_breaker;
 mod rate_limiter;
 
+pub use crate::composition::DiscardOutcome;
 pub use batcher::{
     Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle, BatcherMessage,
     BatcherOutcome, BatcherRejection, BatcherSends, FlushCause,

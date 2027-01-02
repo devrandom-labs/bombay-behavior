@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use behavior::{Behavior, BehaviorAddr, ChildReport, CreationId, CreationKind, EndpointAddress};
 
-use crate::templates::proxy::{PendingProxyInput, ProxyOperationWitness};
+use crate::templates::proxy::PendingProxyInput;
 use crate::templates::roster::RoleName;
 use crate::{
     ChildStopped, ProxyInputResult, ProxyOperation, ProxyOutcome, StableProxy, WorkerAttempt,
@@ -58,11 +58,6 @@ where
         worker: WorkerAttempt,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
         prepared: Option<crate::WorkerSubmission<Worker>>,
-    },
-    #[expect(dead_code, reason = "retained until supervisor retirement")]
-    InitialInputCancelled {
-        witness: ProxyOperationWitness,
-        operation: ProxyOperation<behavior::Here, Worker>,
     },
     Initial {
         pending: PendingProxyInput<Worker>,
@@ -117,17 +112,32 @@ where
         (role == expected).then_some(phase)
     }
 
-    pub(in super::super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
+    pub(in super::super) fn live_proxy_role(&self) -> Option<RoleName<Role>> {
         match self {
             Self::Proxy {
                 proxy: ControlFlow::Continue(proxy),
                 ..
-            } => proxy.live_proxy_role(child),
+            } => proxy.live_proxy_role(),
             Self::Proxy {
                 proxy: ControlFlow::Break(_),
                 ..
             } => None,
             Self::AwaitingProxyBirth { .. } | Self::AbsentProxy { .. } => None,
+        }
+    }
+
+    pub(in super::super) fn creation_id(&self) -> Option<CreationId> {
+        match self {
+            Self::AwaitingProxyBirth { creation, .. } => Some(*creation),
+            Self::Proxy {
+                proxy: ControlFlow::Continue(proxy),
+                ..
+            } => Some(proxy.creation()),
+            Self::Proxy {
+                proxy: ControlFlow::Break(proxy),
+                ..
+            } => Some(proxy.creation()),
+            Self::AbsentProxy { .. } => None,
         }
     }
 
@@ -289,20 +299,6 @@ where
         }
     }
 
-    pub(in super::super) fn owns_outcome_source(&self, child: CreationId) -> bool {
-        match self {
-            Self::Proxy {
-                proxy: ControlFlow::Continue(proxy),
-                ..
-            } => proxy.accepts_child(child),
-            Self::Proxy {
-                proxy: ControlFlow::Break(proxy),
-                ..
-            } => proxy.accepts_child(child),
-            Self::AwaitingProxyBirth { .. } | Self::AbsentProxy { .. } => false,
-        }
-    }
-
     pub(in super::super) fn accept_outcome(
         self,
         report: ChildReport<ProxyOutcome<Worker>>,
@@ -318,26 +314,6 @@ where
                 }
             }
             member => Err((member, report)),
-        }
-    }
-
-    pub(in super::super) fn accepts_stop(
-        &self,
-        stopped: &ChildStopped<BehaviorAddr<Worker>>,
-    ) -> bool {
-        match self {
-            Self::AwaitingProxyBirth {
-                creation,
-                exit: None,
-                ..
-            } => *creation == stopped.child,
-            Self::Proxy {
-                proxy: ControlFlow::Continue(proxy),
-                ..
-            } => proxy.accepts_stop(stopped),
-            Self::AwaitingProxyBirth { .. } | Self::Proxy { .. } | Self::AbsentProxy { .. } => {
-                false
-            }
         }
     }
 
@@ -459,11 +435,13 @@ where
                     worker: reported,
                     stopped,
                 },
-            ) if reported == worker => Ok(Self::WorkerStopped {
-                worker,
-                stopped: Some(stopped),
-                prepared,
-            }),
+            ) if reported == worker && stopped.child == worker.creation() => {
+                Ok(Self::WorkerStopped {
+                    worker,
+                    stopped: Some(stopped),
+                    prepared,
+                })
+            }
             (ownership, outcome) => Err((ownership, outcome)),
         }
     }

@@ -2,11 +2,14 @@
 
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use behavior::{Behavior, BehaviorAddr, CreationSequence, EndpointAddress};
 
-use super::{DynamicSupervisor, EntryCapacity, SupervisorAvailability, UnexpectedExit};
+use super::{
+    DirectoryProvenance, DynamicSupervisor, EntryCapacity, ServiceDirectory,
+    SupervisorAvailability, UnexpectedExit,
+};
 use crate::EstablishedReplies;
 use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
@@ -56,7 +59,8 @@ where
         diagnostics,
     } = config;
     DynamicSupervisor {
-        services: BTreeMap::new(),
+        services: ServiceDirectory::new(),
+        provenance: DirectoryProvenance::issue(),
         entries,
         startup,
         generations: Some(NonZeroU64::MIN),
@@ -64,7 +68,7 @@ where
         creations: CreationSequence::new(),
         unexpected_exit,
         availability: SupervisorAvailability::Accepting(actor_drain),
-        early_exits: Vec::new(),
+        early_exits: HashMap::default(),
         lifecycle,
         diagnostics,
         replies: PhantomData,
@@ -85,6 +89,7 @@ where
     ) -> DynamicSupervisor<Key, Worker, LifecycleRoute, DiagnosticRoute, NextReplies> {
         DynamicSupervisor {
             services: self.services,
+            provenance: self.provenance,
             entries: self.entries,
             startup: self.startup,
             generations: self.generations,

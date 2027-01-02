@@ -11,9 +11,9 @@ use behavior::{
 
 use crate::templates::roster::RoleName;
 use crate::templates::worker::WorkerPreparationExpectation;
-use crate::{ObserveChild, ProxyOperation, ReplyChannel, StableProxy};
+use crate::{ObserveChild, ReplyChannel, StableProxy};
 
-use super::member::RosterOwner;
+use super::member::{OwnerTable, RosterOwner};
 use super::protocol::{CapabilityResult, FixedSnapshot, UnavailablePhase};
 use super::recovery::UnissuedReplacements;
 use super::role::{MemberRole, RosterPosition};
@@ -36,16 +36,16 @@ where
 {
     New(Vec<PreparedWorker<Role, Worker>>),
     Deferred(Vec<Role>),
-    CreatingInitialProxies(Vec<RosterOwner<Role, Worker>>),
+    CreatingInitialProxies(OwnerTable<Role, Worker>),
     PreparingInitialWorkers {
         expected: WorkerPreparationExpectation,
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
     },
-    Operating(Vec<RosterOwner<Role, Worker>>),
+    Operating(OwnerTable<Role, Worker>),
     ShuttingDown(FixedShutdown<Role, Worker>),
     Terminating {
         #[expect(dead_code, reason = "retained by the stopped supervisor")]
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         #[expect(dead_code, reason = "retained by the stopped supervisor")]
         unissued: Option<UnissuedReplacements<Role, Worker>>,
     },
@@ -64,7 +64,7 @@ where
             Self::Operating(owners)
             | Self::CreatingInitialProxies(owners)
             | Self::PreparingInitialWorkers { owners, .. } => {
-                for owner in owners {
+                for owner in owners.iter() {
                     owner.append_status(&mut members);
                 }
             }
@@ -110,7 +110,8 @@ where
             Self::Operating(owners)
             | Self::CreatingInitialProxies(owners)
             | Self::PreparingInitialWorkers { owners, .. } => {
-                owners.iter().find_map(|owner| owner.live_proxy_role(child))
+                let index = owners.index_of_creation(child)?;
+                owners.get(index)?.live_proxy_role(child)
             }
             Self::ShuttingDown(shutdown) => shutdown.live_proxy_role(child),
             Self::New(_) | Self::Deferred(_) | Self::Terminating { .. } | Self::Stopped => None,
@@ -162,33 +163,32 @@ where
         );
         let positions = (0..count).map(RosterPosition::new).zip(ids);
         let next = match self {
-            Self::New(members) => Self::Operating(
+            Self::New(members) => Self::Operating(OwnerTable::from_vec(
                 positions
                     .zip(members)
                     .map(|((position, creation), member)| {
-                        let (witness, operation) =
-                            ProxyOperation::initial(creation, member.submission);
                         RosterOwner::starting(ProxyStartingMember::CreatingProxy {
                             role: MemberRole::declared(position, member.role),
-                            witness,
-                            operation,
+                            creation,
+                            submission: Some(member.submission),
                             exit: None,
                         })
                     })
                     .collect(),
-            ),
-            Self::Deferred(roles) => Self::CreatingInitialProxies(
+            )),
+            Self::Deferred(roles) => Self::CreatingInitialProxies(OwnerTable::from_vec(
                 positions
                     .zip(roles)
                     .map(|((position, creation), role)| {
-                        RosterOwner::starting(ProxyStartingMember::CreatingDormantProxy {
+                        RosterOwner::starting(ProxyStartingMember::CreatingProxy {
                             role: MemberRole::declared(position, role),
                             creation,
+                            submission: None,
                             exit: None,
                         })
                     })
                     .collect(),
-            ),
+            )),
             roster => roster,
         };
         Ok((next, observations, proxies))

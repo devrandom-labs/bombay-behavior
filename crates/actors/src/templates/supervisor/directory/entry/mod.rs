@@ -90,6 +90,31 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
+    pub(super) const fn occupies_startup(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForProxyInput { .. }
+                | Self::WaitingForProxyOutcome { .. }
+                | Self::ReplacementAwaitingReceipt { .. }
+                | Self::ReplacementAwaitingOutcome { .. }
+                | Self::Retiring(ProxyRetirement {
+                    work: RetiringWork::Transferred {
+                        input: ProxyInputCustody::AwaitingSettlement(_)
+                            | ProxyInputCustody::AwaitingOutcome(_),
+                        ..
+                    },
+                    ..
+                })
+        )
+    }
+
+    pub(super) const fn awaits_startup_slot(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForStartup { .. } | Self::ReplacementQueued { .. }
+        )
+    }
+
     pub(super) fn status(&self) -> DynamicStatus<Worker::Protocol> {
         match self {
             Self::CreatingProxy { .. } => DynamicStatus::CreatingProxy,

@@ -1,8 +1,33 @@
 //! Commands and immediate replies for one dynamic supervisor.
 
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use behavior::{Behavior, BehaviorAddr, EndpointAddress, Protocol};
 
 use crate::{EstablishedReplies, ReplyChannel, WorkerSubmission};
+
+static NEXT_DIRECTORY_PROVENANCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DirectoryProvenance(NonZeroU64);
+
+impl DirectoryProvenance {
+    pub(super) fn issue() -> Self {
+        // Memory ordering: `Relaxed` RMW is sufficient because `DirectoryProvenance`
+        // publishes no dependent shared state; it requires only global uniqueness
+        // of each issued `NonZeroU64` provenance token across threads.
+        let issued = NEXT_DIRECTORY_PROVENANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("directory provenance counter exhausted"));
+        let Some(provenance) = NonZeroU64::new(issued) else {
+            panic!("directory provenance counter wrapped to zero");
+        };
+        Self(provenance)
+    }
+}
 
 /// Affine authority to cancel one accepted start or replacement.
 ///
@@ -18,24 +43,34 @@ use crate::{EstablishedReplies, ReplyChannel, WorkerSubmission};
 /// ```compile_fail,E0451
 /// let _authority = behavior_actors::supervisor::directory::CancelAuthority {
 ///     key: "search",
+///     provenance: todo!(),
 ///     operation: 1,
 /// };
 /// ```
 #[must_use = "cancellation authority must be used or deliberately retained"]
 pub struct CancelAuthority<Key> {
     key: Key,
+    provenance: DirectoryProvenance,
     operation: u64,
 }
 
 impl<Key> CancelAuthority<Key> {
-    pub(super) const fn issued(key: Key, operation: u64) -> Self {
-        Self { key, operation }
+    pub(super) const fn issued(key: Key, provenance: DirectoryProvenance, operation: u64) -> Self {
+        Self {
+            key,
+            provenance,
+            operation,
+        }
     }
 
     /// Inspect the application key governed by this authority.
     #[must_use]
     pub const fn key(&self) -> &Key {
         &self.key
+    }
+
+    pub(super) const fn provenance(&self) -> DirectoryProvenance {
+        self.provenance
     }
 
     pub(super) const fn operation(&self) -> u64 {
@@ -215,13 +250,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::CancelAuthority;
+    use super::{CancelAuthority, DirectoryProvenance};
 
     #[expect(
         dead_code,
         reason = "compile-only proof of one cancellation operation correlation"
     )]
     fn cancellation_authority_names_key_and_operation() {
-        let _authority = CancelAuthority::issued("search", 1);
+        let _authority = CancelAuthority::issued("search", DirectoryProvenance::issue(), 1);
     }
 }

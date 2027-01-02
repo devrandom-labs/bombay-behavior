@@ -201,7 +201,8 @@ where
         DiagnosticAction::Deliver { route, .. } => match route {},
         DiagnosticAction::Terminal {
             diagnostic:
-                FixedDiagnostic::ProxyOutcomeFailed(_)
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::ProxyOutcomeFailed(_)
                 | FixedDiagnostic::ProxyInputRejected(_)
                 | FixedDiagnostic::WorkerPreparationFailed(_)
                 | FixedDiagnostic::RecoveryDenied(_)
@@ -1020,18 +1021,22 @@ fn proxy_birth_batch_requires_each_roles_creation_and_birth_kind() {
     assert_eq!(returned[2].1, CreationKind::Birth);
 }
 
-/// Workers prepared before construction need no complete proxy roster.
+/// Workers prepared before construction need no complete proxy roster when the
+/// supervisor retires only the failed member.
 #[test]
 fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
+    let diagnostic_route = EstablishedRecipient::<
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, Never>>,
+    >::issued(Endpoint(500));
     let initialized = roster::new(
         initial_worker,
         roles(),
         roster::Config {
             startup: StartupLimit::new(3).expect("three proxies may start together"),
             recovery: Recovery::temporary(),
-            failure: FailureReaction::StopSupervisor,
+            failure: FailureReaction::RetireMember,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
+            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_route),
         },
     )
     .build()
@@ -1041,7 +1046,8 @@ fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
     let mut fixed = initialized.behavior;
     let mut births: Vec<_> = initialized.actions.creates.into_iter().collect();
     let refused = births.remove(2);
-    let refused_route = refused.id().get();
+    let refused_id = refused.id();
+    let refused_route = refused_id.get();
     let survivors: Vec<_> = births.iter().map(CreateChild::id).collect();
     let CreationSettlement::Settled(committed) =
         commit_proxy_births(births.into_iter().collect(), 501).into_settlement()
@@ -1067,6 +1073,24 @@ fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
         .map(|operation| operation.creation())
         .collect();
     assert_eq!(started, survivors);
+    let diagnostics = committed.sends.diagnostics.into_requests();
+    assert_eq!(diagnostics.len(), 1);
+    match &diagnostics[0] {
+        DiagnosticAction::Deliver {
+            diagnostic: FixedDiagnostic::ProxyCreationRejected(failure),
+            ..
+        } => {
+            assert_eq!(failure.role(), &SearchRole::Spellcheck);
+            match failure.creation() {
+                SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) => {
+                    assert_eq!(item.id(), refused_id);
+                    assert_eq!(*reason, CreationRejection::EnvironmentFailed);
+                }
+                _ => panic!("expected rejected creation settlement"),
+            }
+        }
+        _ => panic!("expected routed ProxyCreationRejected diagnostic"),
+    }
 }
 
 #[test]
@@ -1829,7 +1853,9 @@ fn exact_non_ready_proxy_report_transfers_one_terminal_diagnostic_and_stops() {
         } => panic!("an initial proxy failure cannot become an input rejection"),
         behavior_actors::diagnostic::DiagnosticAction::Terminal {
             diagnostic:
-                FixedDiagnostic::WorkerUnavailable(_) | FixedDiagnostic::UnexpectedInput { .. },
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::WorkerUnavailable(_)
+                | FixedDiagnostic::UnexpectedInput { .. },
         } => panic!("an initial proxy failure cannot become an unavailable command"),
     }
 }
@@ -2161,7 +2187,9 @@ async fn routed_non_ready_report_delivers_diagnostic_and_retires_after_proxy_exi
         } => panic!("an initial proxy failure cannot become an input rejection"),
         behavior_actors::diagnostic::DiagnosticAction::Deliver {
             diagnostic:
-                FixedDiagnostic::WorkerUnavailable(_) | FixedDiagnostic::UnexpectedInput { .. },
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::WorkerUnavailable(_)
+                | FixedDiagnostic::UnexpectedInput { .. },
             ..
         } => panic!("an initial proxy failure cannot become an unavailable command"),
     }
@@ -7413,7 +7441,8 @@ async fn failed_replacement_outcome_enters_terminal_custody_complete() {
         }
         behavior_actors::diagnostic::DiagnosticAction::Terminal {
             diagnostic:
-                FixedDiagnostic::ProxyInputRejected(_)
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::ProxyInputRejected(_)
                 | FixedDiagnostic::WorkerPreparationFailed(_)
                 | FixedDiagnostic::RecoveryDenied(_)
                 | FixedDiagnostic::RestartScheduleFailed(_)
@@ -7454,7 +7483,8 @@ async fn rejected_replacement_input_enters_terminal_custody_complete() {
         }
         behavior_actors::diagnostic::DiagnosticAction::Terminal {
             diagnostic:
-                FixedDiagnostic::ProxyOutcomeFailed(_)
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::ProxyOutcomeFailed(_)
                 | FixedDiagnostic::WorkerPreparationFailed(_)
                 | FixedDiagnostic::RecoveryDenied(_)
                 | FixedDiagnostic::RestartScheduleFailed(_)
@@ -9250,7 +9280,9 @@ async fn routed_preparation_failure_retires_only_the_failed_member() {
         } => panic!("a preparation rejection cannot become an input rejection"),
         behavior_actors::diagnostic::DiagnosticAction::Deliver {
             diagnostic:
-                FixedDiagnostic::WorkerUnavailable(_) | FixedDiagnostic::UnexpectedInput { .. },
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::WorkerUnavailable(_)
+                | FixedDiagnostic::UnexpectedInput { .. },
             ..
         } => panic!("a preparation rejection cannot become an unavailable command"),
     }
@@ -9657,7 +9689,9 @@ async fn routed_preparation_failure_stops_the_complete_supervisor() {
         } => panic!("a preparation failure cannot become an input rejection"),
         behavior_actors::diagnostic::DiagnosticAction::Deliver {
             diagnostic:
-                FixedDiagnostic::WorkerUnavailable(_) | FixedDiagnostic::UnexpectedInput { .. },
+                FixedDiagnostic::ProxyCreationRejected(_)
+                | FixedDiagnostic::WorkerUnavailable(_)
+                | FixedDiagnostic::UnexpectedInput { .. },
             ..
         } => panic!("a preparation failure cannot become an unavailable command"),
     }
@@ -10713,4 +10747,107 @@ fn shutdown_settles_startup_after_proxy_panic_without_a_report() {
     assert!(matches!(stopped.become_, Step::Stop(_)));
     assert!(stopped.sends.proxy_operations.is_empty());
     assert!(stopped.sends.diagnostics.is_empty());
+}
+
+#[test]
+fn refused_eager_proxy_birth_with_early_exit_reports_both_diagnostics_and_retires_once() {
+    let diagnostic_route = EstablishedRecipient::<
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, Never>>,
+    >::issued(Endpoint(941));
+    let lifecycle_route = EstablishedRecipient::<
+        MessageProtocol<RuntimeAddr, FixedLifecycle<SearchRole, SearchWorker>>,
+    >::issued(Endpoint(942));
+    let roles = OrderedRoles::new(SearchRole::Search, [SearchRole::Index])
+        .expect("declared roles are distinct");
+    let initialized = roster::new(
+        |role: &SearchRole| WorkerSubmission::new(SearchWorker(*role)),
+        roles,
+        roster::Config {
+            startup: StartupLimit::new(2).expect("startup capacity is positive"),
+            recovery: Recovery::temporary(),
+            failure: FailureReaction::RetireMember,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_route.clone()),
+        },
+    )
+    .publish_lifecycle(lifecycle_route.clone())
+    .build()
+    .unwrap_or_else(|_| panic!("initial workers prepare"))
+    .initialize()
+    .unwrap_or_else(|_| panic!("initialization issues proxy creations"));
+    let mut fixed = initialized.behavior;
+    let [first_birth, second_birth]: [_; 2] = initialized
+        .actions
+        .creates
+        .into_iter()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| panic!("two proxy creations are issued"));
+    let first_id = first_birth.id();
+    let early_stop = ChildStopped::new(first_id, Err(Crash::Panicked), Instant::now());
+    let retained = fixed
+        .on(early_stop)
+        .unwrap_or_else(|_| panic!("early exit before birth settlement is retained"));
+    assert!(retained.sends.diagnostics.is_empty());
+    assert!(retained.sends.lifecycle.is_empty());
+
+    let (second_id, second_proxy, second_kind) = second_birth.into_parts();
+    drop(second_proxy);
+    let settled = fixed
+        .on(CreationsSettled::new(CreationSettlement::Settled(
+            [
+                SettledItem::Unattempted(RoutedCreation::new(first_birth, 944)),
+                SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(behavior::CommittedChild::new(
+                        second_id,
+                        second_kind,
+                        EstablishedActor::issued(installed_control::InstalledControl::new(
+                            Endpoint(943),
+                        )),
+                    )),
+                )),
+            ]
+            .into_iter()
+            .collect(),
+        )))
+        .unwrap_or_else(|_| panic!("partial eager proxy birth settles"));
+    assert!(matches!(settled.become_, Step::Continue));
+    assert_eq!(settled.sends.proxy_operations.len(), 1);
+    assert_eq!(settled.sends.lifecycle.len(), 1);
+    match settled.sends.lifecycle[0].message.event() {
+        FixedLifecycleEvent::MemberRetired { role } => assert_eq!(role, &SearchRole::Search),
+        _ => panic!("expected MemberRetired for Search"),
+    }
+
+    let diagnostics = settled.sends.diagnostics.into_requests();
+    assert_eq!(diagnostics.len(), 2);
+    match &diagnostics[0] {
+        DiagnosticAction::Deliver {
+            route,
+            diagnostic: FixedDiagnostic::ProxyCreationRejected(failure),
+        } => {
+            assert_eq!(route, &diagnostic_route);
+            assert_eq!(failure.role(), &SearchRole::Search);
+            match failure.creation() {
+                SettledItem::Unattempted(unattempted) => assert_eq!(unattempted.id(), first_id),
+                SettledItem::Attempted(_) => {
+                    panic!("expected unattempted creation settlement")
+                }
+            }
+        }
+        _ => panic!("first diagnostic must be ProxyCreationRejected"),
+    }
+    match &diagnostics[1] {
+        DiagnosticAction::Deliver {
+            route,
+            diagnostic:
+                FixedDiagnostic::UnexpectedInput {
+                    input: FixedSupervisorEvent::ProxyStopped(stopped),
+                },
+        } => {
+            assert_eq!(route, &diagnostic_route);
+            assert_eq!(*stopped, early_stop);
+        }
+        _ => panic!("second diagnostic must retain the early ProxyStopped exit"),
+    }
 }

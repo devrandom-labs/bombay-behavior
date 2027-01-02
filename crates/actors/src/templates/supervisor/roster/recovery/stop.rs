@@ -9,7 +9,7 @@ use crate::templates::worker::{StopKind, stop_kind};
 use crate::worker::WorkerSource;
 use crate::{ChildStopped, ProxyOutcome, StableProxy, WorkerAttempt};
 
-use super::super::member::{OnlineMember, RosterOwner};
+use super::super::member::{OnlineMember, OwnerTable, RosterOwner};
 use super::super::proxy::{FixedRoster, ProxyStartingMember};
 use super::super::role::{MemberRole, RosterPosition};
 use super::super::{EstablishedRoster, RosterPreparation, Strategy};
@@ -99,10 +99,6 @@ where
     pub(in super::super) fn role(&self) -> &Role {
         self.role.role()
     }
-
-    pub(in super::super) fn live_proxy_role(&self, child: CreationId) -> Option<RoleName<Role>> {
-        (self.creation == child).then(|| self.role.name())
-    }
 }
 
 pub(in super::super) struct AcceptedWorkerStop<Role, Worker>
@@ -111,7 +107,7 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    owners: Vec<RosterOwner<Role, Worker>>,
+    owners: OwnerTable<Role, Worker>,
     member: StoppedMember<Role, Worker>,
 }
 
@@ -148,10 +144,6 @@ where
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    fn owns_online_proxy(&self, child: CreationId) -> bool {
-        matches!(self, Self::Online(member) if member.creation == child)
-    }
-
     fn conflict(&self, strategy: Strategy, trigger: RosterPosition) -> Option<PeerConflict> {
         if let Self::Recovery(RecoveryRosterOwner::Admitted(recovery)) = self {
             return recovery.conflict(strategy, trigger);
@@ -190,61 +182,51 @@ where
                 report,
             };
         };
-        let declaration = match owners
-            .iter()
-            .position(|owner| owner.owns_online_proxy(report.child))
-        {
-            Some(declaration) => declaration,
-            None => {
-                return WorkerStopDecision::Rejected {
-                    roster: Self::Operating(owners),
-                    report,
-                };
-            }
+        let Some(index) = owners.index_of_creation(report.child) else {
+            return WorkerStopDecision::Rejected {
+                roster: Self::Operating(owners),
+                report,
+            };
         };
-        let owner = owners.remove(declaration);
+        if !matches!(owners.get(index), Some(RosterOwner::Online(member)) if member.creation == report.child)
+        {
+            return WorkerStopDecision::Rejected {
+                roster: Self::Operating(owners),
+                report,
+            };
+        }
         let RosterOwner::Online(OnlineMember {
             role,
             creation,
             proxy,
             worker,
-        }) = owner
+        }) = owners.remove_at(index)
         else {
-            owners.insert(declaration, owner);
-            return WorkerStopDecision::Rejected {
-                roster: Self::Operating(owners),
-                report,
-            };
+            unreachable!("the indexed owner is online")
         };
         let ProxyOutcome::WorkerStopped {
             worker: reported_worker,
             stopped,
         } = report.report
         else {
-            owners.insert(
-                declaration,
-                RosterOwner::Online(OnlineMember {
-                    role,
-                    creation,
-                    proxy,
-                    worker,
-                }),
-            );
+            owners.push(RosterOwner::Online(OnlineMember {
+                role,
+                creation,
+                proxy,
+                worker,
+            }));
             return WorkerStopDecision::Rejected {
                 roster: Self::Operating(owners),
                 report,
             };
         };
-        if reported_worker != worker {
-            owners.insert(
-                declaration,
-                RosterOwner::Online(OnlineMember {
-                    role,
-                    creation,
-                    proxy,
-                    worker,
-                }),
-            );
+        if reported_worker != worker || stopped.child != worker.creation() {
+            owners.push(RosterOwner::Online(OnlineMember {
+                role,
+                creation,
+                proxy,
+                worker,
+            }));
             return WorkerStopDecision::Rejected {
                 roster: Self::Operating(owners),
                 report: ChildReport::new(
@@ -272,7 +254,7 @@ where
 
 /// The strongest conflict among the peers that a stop at `trigger` selects.
 fn peer_conflict<Role, Worker>(
-    owners: &[RosterOwner<Role, Worker>],
+    owners: &OwnerTable<Role, Worker>,
     strategy: Strategy,
     trigger: RosterPosition,
 ) -> Option<PeerConflict>
@@ -326,10 +308,10 @@ where
         let Some((_, _, declaration)) = next else {
             return Err(Self::Operating(owners));
         };
-        match owners.remove(declaration) {
+        match owners.remove_at(declaration) {
             RosterOwner::AwaitingRecovery(member) => Ok(AcceptedWorkerStop { owners, member }),
             owner => {
-                owners.insert(declaration, owner);
+                owners.push(owner);
                 Err(Self::Operating(owners))
             }
         }
@@ -343,7 +325,7 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     pub(in super::super) fn new(
-        owners: Vec<RosterOwner<Role, Worker>>,
+        owners: OwnerTable<Role, Worker>,
         OnlineMember {
             role,
             creation,
@@ -407,31 +389,6 @@ where
         (FixedRoster::Operating(owners), report)
     }
 
-    /// Return the exact stop and the unchanged roster it was reported to.
-    pub(in super::super) fn decline(
-        self,
-    ) -> (FixedRoster<Role, Worker>, ChildReport<ProxyOutcome<Worker>>) {
-        let Self {
-            mut owners,
-            member:
-                StoppedMember {
-                    role,
-                    creation,
-                    proxy,
-                    worker,
-                    stopped,
-                },
-        } = self;
-        let report = stop_report(creation, worker.clone(), stopped);
-        owners.push(RosterOwner::Online(OnlineMember {
-            role,
-            creation,
-            proxy,
-            worker,
-        }));
-        (FixedRoster::Operating(owners), report)
-    }
-
     /// Prepare one recovery of this role and every peer its strategy selects.
     ///
     /// # Errors
@@ -459,13 +416,14 @@ where
         if let Some(conflict) = peer_conflict(&self.owners, strategy, trigger) {
             return Err((self, preparation, conflict));
         }
-        let Self { mut owners, member } = self;
+        let Self { owners, member } = self;
         let established = EstablishedRoster::from_live_proxies(
             owners
                 .iter()
                 .flat_map(RosterOwner::live_proxies)
                 .chain([(&member.role, &member.proxy)]),
         );
+        let mut owners = owners.into_vec();
         owners.sort_by_key(RosterOwner::last_roster_position);
         let mut unselected = Vec::with_capacity(owners.len());
         let mut peers = Vec::new();
@@ -506,7 +464,11 @@ where
         unselected.push(RosterOwner::Recovery(RecoveryRosterOwner::Preparing(
             selected,
         )));
-        Ok((recovery, FixedRoster::Operating(unselected), request))
+        Ok((
+            recovery,
+            FixedRoster::Operating(OwnerTable::from_vec(unselected)),
+            request,
+        ))
     }
 }
 
@@ -525,6 +487,35 @@ where
 
 #[cfg(test)]
 mod compile_contract {
+    use std::time::Instant;
+
+    use behavior::{CreationSequence, EstablishedActor, SettledItem};
+
+    use crate::templates::pool::worker::startup_pool_correlation::{
+        StartupEndpoint, StartupWorker,
+    };
+    use crate::templates::proxy::PendingProxyInput;
+    use crate::templates::restart::{RestartLimit, RestartRelease};
+    use crate::templates::supervisor::roster::member::{OnlineMember, OwnerTable, RosterOwner};
+    use crate::templates::supervisor::roster::proxy::ProxyStartingMember;
+    use crate::templates::supervisor::roster::recovery::{
+        RecoveryChoice, SupervisorRecovery, WorkerPreparationRetirement,
+    };
+    use crate::templates::supervisor::roster::role::{MemberRole, RosterPosition};
+    use crate::templates::supervisor::roster::{Recovery, RecoveryPolicy, Strategy};
+    use crate::templates::worker::StopKind;
+    use crate::worker::WorkerSource;
+    use crate::{ChildStopped, ProxyOperation, StableProxy, WorkerAttempt, WorkerSubmission};
+
+    use super::{AcceptedWorkerStop, PeerConflict};
+
+    struct TestSource;
+
+    impl WorkerSource<&'static str, StartupWorker> for TestSource {
+        type WorkerRejection = ();
+        type SourceRejection = ();
+    }
+
     #[expect(
         dead_code,
         reason = "compile-only proof that the exact stop owns its classification"
@@ -541,5 +532,91 @@ mod compile_contract {
             owners: _,
             member: _,
         } = accepted;
+    }
+
+    #[test]
+    fn conflict_detects_rejected_initial_proxy_and_begin_recovery_orders_trigger_before_equal_slot_peer()
+     {
+        let mut creations = CreationSequence::default();
+        let c0 = creations.issue().expect("c0");
+        let c1 = creations.issue().expect("c1");
+        let c2 = creations.issue().expect("c2");
+
+        let proxy0 = EstablishedActor::<StableProxy<StartupWorker>>::issued(StartupEndpoint(20));
+        let (w_ok, op_ok) =
+            ProxyOperation::<behavior::Here, _>::initial(c0, WorkerSubmission::new(StartupWorker));
+        let pending_ok = PendingProxyInput::new(w_ok);
+        drop(op_ok);
+        let owner_ok = RosterOwner::<&str, StartupWorker>::starting(ProxyStartingMember::Initial {
+            role: MemberRole::declared(RosterPosition::new(2), "gamma"),
+            creation: c0,
+            proxy: proxy0.clone(),
+            pending: pending_ok,
+            prepared: None,
+        });
+        assert!(
+            owner_ok
+                .conflict(Strategy::OneForAll, RosterPosition::new(1))
+                .is_none()
+        );
+
+        let (w_rej, op_rej) = ProxyOperation::initial(c0, WorkerSubmission::new(StartupWorker));
+        let mut pending_rej = PendingProxyInput::new(w_rej);
+        let Ok(None) = pending_rej.admit(SettledItem::Unattempted(op_rej)) else {
+            panic!("rejects");
+        };
+        let owner_rej =
+            RosterOwner::<&str, StartupWorker>::starting(ProxyStartingMember::Initial {
+                role: MemberRole::declared(RosterPosition::new(2), "gamma"),
+                creation: c0,
+                proxy: proxy0,
+                pending: pending_rej,
+                prepared: None,
+            });
+        assert!(matches!(
+            owner_rej.conflict(Strategy::OneForAll, RosterPosition::new(1)),
+            Some(PeerConflict::Unrecoverable)
+        ));
+
+        // Peer at position 1 alongside trigger at position 1 must partition after trigger (`<`, not `<=`),
+        // so the first requested role in `PrepareWorkers` is the trigger ("trigger_role"), not "peer_role"!
+        let peer_same_pos = RosterOwner::<&str, StartupWorker>::Online(OnlineMember {
+            role: MemberRole::declared(RosterPosition::new(1), "peer_role"),
+            creation: c2,
+            proxy: EstablishedActor::<StableProxy<StartupWorker>>::issued(StartupEndpoint(22)),
+            worker: WorkerAttempt::issued(c2),
+        });
+        let accepted = AcceptedWorkerStop::new(
+            OwnerTable::from_vec(vec![peer_same_pos]),
+            OnlineMember {
+                role: MemberRole::declared(RosterPosition::new(1), "trigger_role"),
+                creation: c1,
+                proxy: EstablishedActor::<StableProxy<StartupWorker>>::issued(StartupEndpoint(21)),
+                worker: WorkerAttempt::issued(c1),
+            },
+            ChildStopped::new(c1, Err(crate::Crash::Failed), Instant::now()),
+        );
+        let sup_rec: SupervisorRecovery<
+            TestSource,
+            WorkerPreparationRetirement<TestSource, &'static str, StartupWorker>,
+        > = Recovery::permanent(
+            TestSource,
+            RecoveryPolicy {
+                strategy: Strategy::OneForAll,
+                limit: RestartLimit::DEFAULT,
+                delay: RestartRelease::immediate(),
+            },
+        )
+        .into();
+        let RecoveryChoice::Prepare(prep) = sup_rec.choose(StopKind::Abnormal) else {
+            panic!("expected Prepare");
+        };
+        let Ok((_rec, _roster, request)) = accepted.begin_recovery::<_, ()>(prep) else {
+            panic!("begin_recovery succeeds");
+        };
+        let (_src, first_role, remaining_roles) = request.into_parts();
+        assert_eq!(*first_role.role(), "trigger_role");
+        assert_eq!(remaining_roles.len(), 1);
+        assert_eq!(*remaining_roles[0].role(), "peer_role");
     }
 }

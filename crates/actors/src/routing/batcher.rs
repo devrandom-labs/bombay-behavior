@@ -4,6 +4,7 @@ use core::convert::Infallible;
 use core::hash::Hash;
 use core::marker::PhantomData;
 use core::num::{NonZeroU64, NonZeroUsize};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use behavior::{
 use foldhash::fast::RandomState;
 use hashlink::LinkedHashMap;
 
-use crate::composition::{DeliveryRoute, LifecycleRoute, SettledDeliveryRoute, publish};
+use crate::composition::{LifecycleRoute, ReplySink, SettledDeliveryRoute, publish};
 use crate::protocol::{
     ObservePeer, PeerStopped, ScheduleAfter, TimerElapsed, TimerGeneration, TimerId,
 };
@@ -64,18 +65,44 @@ impl Default for BatchLimits {
     }
 }
 
+static NEXT_BATCHER_PROVENANCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BatcherProvenance(NonZeroU64);
+
+impl BatcherProvenance {
+    fn issue() -> Self {
+        // Memory ordering: `Relaxed` RMW is sufficient because `BatcherProvenance`
+        // publishes no dependent shared state; it requires only global uniqueness
+        // of each issued `NonZeroU64` provenance token across threads.
+        let issued = NEXT_BATCHER_PROVENANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("batcher provenance counter exhausted"));
+        let Some(provenance) = NonZeroU64::new(issued) else {
+            panic!("batcher provenance counter wrapped to zero");
+        };
+        Self(provenance)
+    }
+}
+
 /// Identifies one batch of one batcher.
 ///
-/// Tokens are issued by a checked counter and never reused, so a
-/// [`BatcherMessage::Done`] can release only the batch it was issued for.
+/// Tokens carry the issuing batcher's provenance and a checked counter that is
+/// never reused, so a [`BatcherMessage::Done`] can release only the batch it
+/// was issued for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BatchToken(NonZeroU64);
+pub struct BatchToken {
+    provenance: BatcherProvenance,
+    ordinal: NonZeroU64,
+}
 
 impl BatchToken {
     /// Return the numeric correlation for logs and tests.
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0.get()
+        self.ordinal.get()
     }
 }
 
@@ -90,10 +117,8 @@ pub enum BatcherMessage<Part, Item, ReplyRoute> {
         /// Receives the one outcome.
         reply_to: ReplyRoute,
     },
-    /// The downstream finished batch `token` of `partition`.
+    /// The downstream finished batch `token`.
     Done {
-        /// Partition of the finished batch.
-        partition: Part,
         /// Token echoed from [`Batch::token`].
         token: BatchToken,
     },
@@ -151,8 +176,6 @@ pub enum BatcherLifecycle<Part, Item> {
     /// A [`BatcherMessage::Done`] named a batch that is not in flight. Nothing
     /// changed.
     StaleDone {
-        /// The named partition.
-        partition: Part,
         /// The named batch.
         token: BatchToken,
     },
@@ -457,10 +480,12 @@ impl<Part> LingerTimers<Part> {
 pub struct Batcher<Part, Item, TargetRoute, ReplyRoute, Lifecycle = Infallible> {
     limits: BatchLimits,
     downstream: Downstream<TargetRoute>,
+    provenance: BatcherProvenance,
     partitions: LinkedHashMap<Part, PartitionState<Item>, RandomState>,
+    in_flight_tokens: HashMap<BatchToken, Part, RandomState>,
     timers: LingerTimers<Part>,
-    /// `None` once every token is issued.
-    next_token: Option<BatchToken>,
+    /// `None` once every token ordinal is issued.
+    next_token: Option<NonZeroU64>,
     lifecycle: Option<Lifecycle>,
     replies: PhantomData<fn() -> ReplyRoute>,
 }
@@ -479,13 +504,15 @@ where
                 route: to,
                 observation: DownstreamObservation::Unobserved,
             },
+            provenance: BatcherProvenance::issue(),
             partitions: LinkedHashMap::default(),
+            in_flight_tokens: HashMap::default(),
             timers: LingerTimers {
                 lingering: HashMap::default(),
                 unused: Vec::new(),
                 next: Some(0),
             },
-            next_token: Some(BatchToken(NonZeroU64::MIN)),
+            next_token: Some(NonZeroU64::MIN),
             lifecycle: None,
             replies: PhantomData,
         }
@@ -503,7 +530,9 @@ where
         Batcher {
             limits: self.limits,
             downstream: self.downstream,
+            provenance: self.provenance,
             partitions: self.partitions,
+            in_flight_tokens: self.in_flight_tokens,
             timers: self.timers,
             next_token: self.next_token,
             lifecycle: Some(route),
@@ -569,13 +598,12 @@ where
                     },
                     None => item,
                 };
-                let Some(token) = self.next_token else {
+                let Some(token) = issue_token(self.provenance, &mut self.next_token) else {
                     return BatcherOutcome::Rejected {
                         item,
                         reason: BatcherRejection::TokensExhausted,
                     };
                 };
-                self.next_token = token.0.checked_add(1).map(BatchToken);
                 waiting.push_back(WaitingBatch::first(token, item));
                 BatcherOutcome::Accepted
             }
@@ -600,13 +628,12 @@ where
                 reason: BatcherRejection::TooManyPartitions,
             };
         }
-        let Some(token) = self.next_token else {
+        let Some(token) = issue_token(self.provenance, &mut self.next_token) else {
             return BatcherOutcome::Rejected {
                 item,
                 reason: BatcherRejection::TokensExhausted,
             };
         };
-        self.next_token = token.0.checked_add(1).map(BatchToken);
         let batch = WaitingBatch::first(token, item);
         let cause = if batch.count == self.limits.max_items && self.limits.linger.is_some() {
             FlushCause::Full
@@ -633,6 +660,7 @@ where
                     items: batch.count,
                     waiting: VecDeque::new(),
                 };
+                self.in_flight_tokens.insert(token, partition.clone());
                 self.downstream.send(partition.clone(), batch, cause, sends);
                 state
             }
@@ -661,6 +689,7 @@ where
                     items: batch.count,
                     waiting: VecDeque::new(),
                 };
+                self.in_flight_tokens.insert(batch.token, partition.clone());
                 self.downstream.send(partition.clone(), batch, cause, sends);
                 state
             }
@@ -694,13 +723,12 @@ where
         }
     }
 
-    /// End the in-flight batch `token` and send the partition's next batch.
+    /// End the in-flight batch `ended` and send its partition's next batch.
     ///
-    /// Return the item count of the ended batch, or `None` when `token` is not
-    /// in flight.
-    fn release<Outcomes>(
+    /// Return the owning partition and item count of the ended batch, or `None`
+    /// when `ended` is not in flight.
+    fn release_token<Outcomes>(
         &mut self,
-        partition: &Part,
         ended: BatchToken,
         cause: FlushCause,
         sends: &mut BatcherLanes<
@@ -709,30 +737,29 @@ where
             Outcomes,
             Lifecycle::Sends,
         >,
-    ) -> Option<NonZeroUsize> {
+    ) -> Option<(Part, NonZeroUsize)> {
+        let partition = self.in_flight_tokens.remove(&ended)?;
         let Some(PartitionState::InFlight {
             token,
             items,
             waiting,
-        }) = self.partitions.get_mut(partition)
+        }) = self.partitions.get_mut(&partition)
         else {
             return None;
         };
-        if *token != ended {
-            return None;
-        }
         let released = *items;
         match waiting.pop_front() {
             Some(next) => {
                 *token = next.token;
                 *items = next.count;
+                self.in_flight_tokens.insert(next.token, partition.clone());
                 self.downstream.send(partition.clone(), next, cause, sends);
             }
             None => {
-                self.partitions.remove(partition);
+                self.partitions.remove(&partition);
             }
         }
-        Some(released)
+        Some((partition, released))
     }
 
     fn accept_downstream_stop<Outcomes>(
@@ -747,14 +774,15 @@ where
         self.downstream.observation = DownstreamObservation::Unobserved;
         let held: Vec<_> = self
             .partitions
-            .iter()
-            .filter_map(|(partition, state)| match state {
-                PartitionState::InFlight { token, .. } => Some((partition.clone(), *token)),
+            .values()
+            .filter_map(|state| match state {
+                PartitionState::InFlight { token, .. } => Some(*token),
                 PartitionState::Lingering { .. } => None,
             })
             .collect();
-        for (partition, token) in held {
-            if let Some(items) = self.release(&partition, token, FlushCause::Released, sends) {
+        for token in held {
+            if let Some((partition, items)) = self.release_token(token, FlushCause::Released, sends)
+            {
                 publish(
                     self.lifecycle.as_ref(),
                     || BatcherLifecycle::Abandoned {
@@ -779,14 +807,26 @@ where
         >,
     ) {
         // `None` means the downstream's stop already released the partition.
-        let _: Option<NonZeroUsize> =
-            self.release(&batch.partition, batch.token, FlushCause::Released, sends);
+        let _: Option<(Part, NonZeroUsize)> =
+            self.release_token(batch.token, FlushCause::Released, sends);
         publish(
             self.lifecycle.as_ref(),
             || BatcherLifecycle::Undelivered { batch },
             &mut sends.lifecycle,
         );
     }
+}
+
+fn issue_token(
+    provenance: BatcherProvenance,
+    next_token: &mut Option<NonZeroU64>,
+) -> Option<BatchToken> {
+    let ordinal = (*next_token)?;
+    *next_token = ordinal.checked_add(1);
+    Some(BatchToken {
+        provenance,
+        ordinal,
+    })
 }
 
 /// Whether one more item may wait behind the in-flight batch.
@@ -832,7 +872,7 @@ where
         SettledDeliveryRoute<Protocol: Protocol<Addr = A, Msg = Batch<Part, Item>>> + Clone,
     TargetRoute::SettledSends:
         behavior::SendsFor<BatcherEvent<Part, Item, TargetRoute::Protocol, ReplyRoute>>,
-    ReplyRoute: DeliveryRoute<Protocol: Protocol<Addr = A, Msg = BatcherOutcome<Item>>>,
+    ReplyRoute: ReplySink<BatcherOutcome<Item>>,
     ReplyRoute::Sends:
         behavior::SendsFor<BatcherEvent<Part, Item, TargetRoute::Protocol, ReplyRoute>>,
     Lifecycle: LifecycleRoute<BatcherLifecycle<Part, Item>, A> + Clone,
@@ -856,16 +896,16 @@ where
                     reply_to,
                 } => {
                     let outcome = self.add(partition, item, &mut sends);
-                    sends.outcomes.append(reply_to.deliver(outcome));
+                    sends.outcomes.append(reply_to.settle(outcome));
                 }
-                BatcherMessage::Done { partition, token } => {
+                BatcherMessage::Done { token } => {
                     if self
-                        .release(&partition, token, FlushCause::Completed, &mut sends)
+                        .release_token(token, FlushCause::Completed, &mut sends)
                         .is_none()
                     {
                         publish(
                             self.lifecycle.as_ref(),
-                            || BatcherLifecycle::StaleDone { partition, token },
+                            || BatcherLifecycle::StaleDone { token },
                             &mut sends.lifecycle,
                         );
                     }
@@ -1033,8 +1073,8 @@ mod tests {
         )
     }
 
-    fn done(subject: &mut Active<Subject>, partition: u8, token: BatchToken) -> Turn {
-        turn(subject, command(BatcherMessage::Done { partition, token }))
+    fn done(subject: &mut Active<Subject>, _partition: u8, token: BatchToken) -> Turn {
+        turn(subject, command(BatcherMessage::Done { token }))
     }
 
     fn stopped(subject: &mut Active<Subject>, peer: RuntimeAddr) -> Turn {
@@ -1044,14 +1084,23 @@ mod tests {
         )
     }
 
-    fn token(value: u64) -> BatchToken {
-        BatchToken(NonZeroU64::new(value).expect("test token is positive"))
+    fn token(subject: &Active<Subject>, value: u64) -> BatchToken {
+        BatchToken {
+            provenance: subject.definition().provenance,
+            ordinal: NonZeroU64::new(value).expect("test token is positive"),
+        }
     }
 
-    fn batch(partition: u8, issued: u64, items: &[u32], cause: FlushCause) -> Batch<u8, u32> {
+    fn batch(
+        subject: &Active<Subject>,
+        partition: u8,
+        issued: u64,
+        items: &[u32],
+        cause: FlushCause,
+    ) -> Batch<u8, u32> {
         Batch {
             partition,
-            token: token(issued),
+            token: token(subject, issued),
             items: items.to_vec(),
             cause,
         }
@@ -1092,18 +1141,19 @@ mod tests {
             observed,
             Turn {
                 observed: vec![DOWNSTREAM],
-                batches: vec![batch(0, 1, &[7], FlushCause::Idle)],
+                batches: vec![batch(&subject, 0, 1, &[7], FlushCause::Idle)],
                 ..accepted()
             }
         );
-        let observed = done(&mut subject, 0, token(1));
+        let first_token = token(&subject, 1);
+        let observed = done(&mut subject, 0, first_token);
         assert_eq!(observed, Turn::default());
         assert_eq!(subject.definition().partitions(), 0);
         let observed = add(&mut subject, 0, 8);
         assert_eq!(
             observed,
             Turn {
-                batches: vec![batch(0, 2, &[8], FlushCause::Idle)],
+                batches: vec![batch(&subject, 0, 2, &[8], FlushCause::Idle)],
                 ..accepted()
             }
         );
@@ -1117,11 +1167,13 @@ mod tests {
             let observed = add(&mut subject, 0, item);
             assert_eq!(observed, accepted());
         }
-        let observed = done(&mut subject, 0, token(1));
+        let first_token = token(&subject, 1);
+        let observed = done(&mut subject, 0, first_token);
         assert_eq!(
             observed,
             Turn {
                 batches: vec![batch(
+                    &subject,
                     0,
                     2,
                     &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
@@ -1153,7 +1205,7 @@ mod tests {
             observed,
             Turn {
                 observed: vec![DOWNSTREAM],
-                batches: vec![batch(0, 1, &[1, 2, 3], FlushCause::Full)],
+                batches: vec![batch(&subject, 0, 1, &[1, 2, 3], FlushCause::Full)],
                 ..accepted()
             }
         );
@@ -1161,10 +1213,18 @@ mod tests {
             let observed = add(&mut subject, 0, item);
             assert_eq!(observed, accepted());
         }
-        let observed = done(&mut subject, 0, token(1)).batches;
-        assert_eq!(observed, [batch(0, 2, &[4, 5, 6], FlushCause::Completed)]);
-        let observed = done(&mut subject, 0, token(2)).batches;
-        assert_eq!(observed, [batch(0, 3, &[7], FlushCause::Completed)]);
+        let first_token = token(&subject, 1);
+        let observed = done(&mut subject, 0, first_token).batches;
+        assert_eq!(
+            observed,
+            [batch(&subject, 0, 2, &[4, 5, 6], FlushCause::Completed)]
+        );
+        let second_token = token(&subject, 2);
+        let observed = done(&mut subject, 0, second_token).batches;
+        assert_eq!(
+            observed,
+            [batch(&subject, 0, 3, &[7], FlushCause::Completed)]
+        );
     }
 
     #[test]
@@ -1179,7 +1239,7 @@ mod tests {
             observed,
             Turn {
                 observed: vec![DOWNSTREAM],
-                batches: vec![batch(0, 1, &[1], FlushCause::Full)],
+                batches: vec![batch(&subject, 0, 1, &[1], FlushCause::Full)],
                 ..accepted()
             }
         );
@@ -1194,7 +1254,8 @@ mod tests {
         for item in 1..=3 {
             let _: Turn = add(&mut subject, 0, item);
         }
-        let _: Turn = done(&mut subject, 0, token(1));
+        let first_token = token(&subject, 1);
+        let _: Turn = done(&mut subject, 0, first_token);
         // The name of the first timer is reused under the next generation.
         let observed = add(&mut subject, 0, 4).timers;
         assert_eq!(
@@ -1212,7 +1273,7 @@ mod tests {
         assert_eq!(
             observed,
             Turn {
-                batches: vec![batch(0, 2, &[4, 5], FlushCause::Lingered)],
+                batches: vec![batch(&subject, 0, 2, &[4, 5], FlushCause::Lingered)],
                 ..Turn::default()
             }
         );
@@ -1241,7 +1302,7 @@ mod tests {
             observed,
             Turn {
                 observed: vec![DOWNSTREAM],
-                batches: vec![batch(0, 1, &[1], FlushCause::Idle)],
+                batches: vec![batch(&subject, 0, 1, &[1], FlushCause::Idle)],
                 ..Turn::default()
             }
         );
@@ -1279,8 +1340,12 @@ mod tests {
         }
         let observed = add(&mut subject, 0, 7);
         assert_eq!(observed, rejected(7, BatcherRejection::PartitionFull));
-        let observed = done(&mut subject, 0, token(1)).batches;
-        assert_eq!(observed, [batch(0, 2, &[1, 2, 3], FlushCause::Completed)]);
+        let first_token = token(&subject, 1);
+        let observed = done(&mut subject, 0, first_token).batches;
+        assert_eq!(
+            observed,
+            [batch(&subject, 0, 2, &[1, 2, 3], FlushCause::Completed)]
+        );
         let observed = add(&mut subject, 0, 7);
         assert_eq!(observed, accepted());
     }
@@ -1293,6 +1358,7 @@ mod tests {
             assert_eq!(
                 observed,
                 [batch(
+                    &subject,
                     partition,
                     u64::from(partition) + 1,
                     &[1],
@@ -1304,31 +1370,40 @@ mod tests {
         assert_eq!(observed, rejected(1, BatcherRejection::TooManyPartitions));
         let observed = add(&mut subject, 2, 2);
         assert_eq!(observed, accepted());
-        let observed = done(&mut subject, 1, token(2));
+        let second_token = token(&subject, 2);
+        let observed = done(&mut subject, 1, second_token);
         assert_eq!(observed, Turn::default());
         assert_eq!(subject.definition().partitions(), 3);
         let observed = add(&mut subject, 4, 1).outcomes;
         assert_eq!(observed, [BatcherOutcome::Accepted]);
-        let observed = done(&mut subject, 2, token(3)).batches;
-        assert_eq!(observed, [batch(2, 5, &[2], FlushCause::Completed)]);
+        let third_token = token(&subject, 3);
+        let observed = done(&mut subject, 2, third_token).batches;
+        assert_eq!(
+            observed,
+            [batch(&subject, 2, 5, &[2], FlushCause::Completed)]
+        );
     }
 
     #[test]
     fn exhausted_tokens_return_the_item_and_strand_nothing() {
         let mut subject = Batcher::new(limits(), Recipient::global(DOWNSTREAM))
             .publish_lifecycle(Recipient::global(RuntimeAddr(3)));
-        subject.next_token = Some(BatchToken(NonZeroU64::MAX));
+        subject.next_token = Some(NonZeroU64::MAX);
         let mut subject: Active<Subject> = subject
             .initialize()
             .unwrap_or_else(|never| match never {})
             .behavior;
         let observed = add(&mut subject, 0, 1).batches;
-        assert_eq!(observed, [batch(0, u64::MAX, &[1], FlushCause::Idle)]);
+        assert_eq!(
+            observed,
+            [batch(&subject, 0, u64::MAX, &[1], FlushCause::Idle)]
+        );
         let observed = add(&mut subject, 0, 2);
         assert_eq!(observed, rejected(2, BatcherRejection::TokensExhausted));
         let observed = add(&mut subject, 1, 3);
         assert_eq!(observed, rejected(3, BatcherRejection::TokensExhausted));
-        let observed = done(&mut subject, 0, token(u64::MAX));
+        let max_token = token(&subject, u64::MAX);
+        let observed = done(&mut subject, 0, max_token);
         assert_eq!(observed, Turn::default());
         assert_eq!(subject.definition().partitions(), 0);
     }
@@ -1338,25 +1413,28 @@ mod tests {
         let mut subject = batcher(limits());
         let _: Turn = add(&mut subject, 0, 1);
         let _: Turn = add(&mut subject, 0, 2);
-        let observed = done(&mut subject, 0, token(1)).batches.len();
+        let first_token = token(&subject, 1);
+        let observed = done(&mut subject, 0, first_token).batches.len();
         assert_eq!(observed, 1);
         let observed = add(&mut subject, 0, 3);
         assert_eq!(observed, accepted());
-        for (partition, named) in [(0, 1), (1, 2)] {
-            let observed = done(&mut subject, partition, token(named));
+        for (partition, named) in [(0, 1), (1, 9)] {
+            let stale_token = token(&subject, named);
+            let observed = done(&mut subject, partition, stale_token);
             assert_eq!(
                 observed,
                 Turn {
-                    lifecycle: vec![BatcherLifecycle::StaleDone {
-                        partition,
-                        token: token(named)
-                    }],
+                    lifecycle: vec![BatcherLifecycle::StaleDone { token: stale_token }],
                     ..Turn::default()
                 }
             );
         }
-        let observed = done(&mut subject, 0, token(2)).batches;
-        assert_eq!(observed, [batch(0, 3, &[3], FlushCause::Completed)]);
+        let second_token = token(&subject, 2);
+        let observed = done(&mut subject, 0, second_token).batches;
+        assert_eq!(
+            observed,
+            [batch(&subject, 0, 3, &[3], FlushCause::Completed)]
+        );
     }
 
     #[test]
@@ -1374,16 +1452,16 @@ mod tests {
             observed,
             Turn {
                 observed: vec![DOWNSTREAM],
-                batches: vec![batch(1, 3, &[3, 4, 5], FlushCause::Released)],
+                batches: vec![batch(&subject, 1, 3, &[3, 4, 5], FlushCause::Released)],
                 lifecycle: vec![
                     BatcherLifecycle::Abandoned {
                         partition: 0,
-                        token: token(1),
+                        token: token(&subject, 1),
                         items: some(1)
                     },
                     BatcherLifecycle::Abandoned {
                         partition: 1,
-                        token: token(2),
+                        token: token(&subject, 2),
                         items: some(1)
                     },
                 ],
@@ -1396,7 +1474,7 @@ mod tests {
             Turn {
                 lifecycle: vec![BatcherLifecycle::Abandoned {
                     partition: 1,
-                    token: token(3),
+                    token: token(&subject, 3),
                     items: some(3)
                 }],
                 ..Turn::default()
@@ -1404,7 +1482,10 @@ mod tests {
         );
         for (partition, issued) in [(0, 4), (1, 5)] {
             let observed = add(&mut subject, partition, 9).batches;
-            assert_eq!(observed, [batch(partition, issued, &[9], FlushCause::Idle)]);
+            assert_eq!(
+                observed,
+                [batch(&subject, partition, issued, &[9], FlushCause::Idle)]
+            );
         }
     }
 
@@ -1431,8 +1512,8 @@ mod tests {
             for item in 2..=4 {
                 let _: Turn = add(&mut subject, 0, item);
             }
-            let refused = batch(0, 1, &[1], FlushCause::Idle);
-            let next = batch(0, 2, &[2, 3, 4], FlushCause::Released);
+            let refused = batch(&subject, 0, 1, &[1], FlushCause::Idle);
+            let next = batch(&subject, 0, 2, &[2, 3, 4], FlushCause::Released);
             let observed = turn(
                 &mut subject,
                 BatcherEvent::LogicalBatchSettled(settle(refused.clone())),
@@ -1592,10 +1673,7 @@ mod tests {
                     prop_assert_eq!(
                         &effects,
                         &Turn {
-                            lifecycle: vec![BatcherLifecycle::StaleDone {
-                                partition,
-                                token: ended
-                            }],
+                            lifecycle: vec![BatcherLifecycle::StaleDone { token: ended }],
                             ..Turn::default()
                         }
                     );
@@ -1699,5 +1777,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exhausted_linger_timers_flush_incomplete_opening_batch_as_idle() {
+        let mut raw: Subject = Batcher::new(
+            BatchLimits {
+                max_items: some(3),
+                max_pending: some(6),
+                max_partitions: some(4),
+                linger: Some(LINGER),
+            },
+            Recipient::global(DOWNSTREAM),
+        )
+        .publish_lifecycle(Recipient::global(RuntimeAddr(3)));
+        raw.timers.next = None;
+
+        let mut subject = raw
+            .initialize()
+            .unwrap_or_else(|never| match never {})
+            .behavior;
+        let first = add(&mut subject, 1, 42);
+        assert!(first.timers.is_empty());
+        assert_eq!(
+            first.batches,
+            vec![batch(&subject, 1, 1, &[42], FlushCause::Idle)]
+        );
     }
 }

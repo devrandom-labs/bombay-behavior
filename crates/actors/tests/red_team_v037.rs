@@ -4144,8 +4144,8 @@ type BatchReplyProto = MessageProtocol<SimAddr, BatcherOutcome<u64>>;
 enum BatcherOp {
     Add { partition: u16, item: u64 },
     DoneValid { partition: u16 },
-    DoneStaleWrongPartition { partition: u16 },
-    DoneStaleOldToken { partition: u16 },
+    DoneStaleLingeringToken,
+    DoneStaleOldToken,
     LingerElapsedValid { partition: u16 },
     LingerElapsedStale,
     SettleBatch { pick_newest: bool, reject: bool },
@@ -4259,8 +4259,8 @@ fn batcher_strategy() -> impl Strategy<Value = (BatchLimits, Vec<BatcherOp>)> {
     let op = prop_oneof![
         6 => (0u16..6, 1u64..100_000).prop_map(|(partition, item)| BatcherOp::Add { partition, item }),
         4 => (0u16..6).prop_map(|partition| BatcherOp::DoneValid { partition }),
-        1 => (0u16..6).prop_map(|partition| BatcherOp::DoneStaleWrongPartition { partition }),
-        1 => (0u16..6).prop_map(|partition| BatcherOp::DoneStaleOldToken { partition }),
+        1 => Just(BatcherOp::DoneStaleLingeringToken),
+        1 => Just(BatcherOp::DoneStaleOldToken),
         3 => (0u16..6).prop_map(|partition| BatcherOp::LingerElapsedValid { partition }),
         1 => Just(BatcherOp::LingerElapsedStale),
         3 => (any::<bool>(), prop::bool::weighted(0.25))
@@ -4477,13 +4477,7 @@ proptest! {
                         .and_then(|p| p.in_flight.as_ref().map(|(t, items)| (*t, items.len())))
                     {
                         let acted = batcher
-                            .receive(
-                                SimAddr(1),
-                                BatcherMessage::Done {
-                                    partition,
-                                    token: tok,
-                                },
-                            )
+                            .receive(SimAddr(1), BatcherMessage::Done { token: tok })
                             .expect("infallible");
                         prop_assert!(acted.sends.lifecycle.is_empty());
                         model.total_completed += items_len;
@@ -4516,53 +4510,74 @@ proptest! {
                         }
                     }
                 }
-                BatcherOp::DoneStaleWrongPartition { partition } => {
-                    // Use an active token from a DIFFERENT partition (or a retired token)
-                    let foreign_tok = model
+                BatcherOp::DoneStaleLingeringToken => {
+                    // A lingering partition's token is NOT in flight yet; sending Done for it must emit StaleDone!
+                    let lingering_gen = model
                         .partitions
-                        .iter()
-                        .find(|(p, state)| **p != partition && state.in_flight.is_some())
-                        .and_then(|(_, state)| state.in_flight.as_ref().map(|(t, _)| *t));
-                    if let Some(tok) = foreign_tok {
-                        let acted = batcher
-                            .receive(
-                                SimAddr(1),
-                                BatcherMessage::Done {
-                                    partition,
-                                    token: tok,
+                        .values()
+                        .find_map(|state| state.linger_timer.map(|(_, tgen)| tgen.0));
+                    if let Some(raw_tok) = lingering_gen {
+                        if raw_tok <= 32 {
+                            let mut mint = Batcher::<
+                                u16,
+                                u64,
+                                Recipient<BatchTargetProto>,
+                                Recipient<BatchReplyProto>,
+                            >::new(
+                                BatchLimits {
+                                    max_items: NonZeroUsize::MIN,
+                                    max_pending: NonZeroUsize::MIN,
+                                    max_partitions: NonZeroUsize::MIN,
+                                    linger: None,
                                 },
+                                Recipient::global(SimAddr(799)),
                             )
-                            .expect("infallible");
-                        prop_assert!(acted.sends.batches.is_empty());
-                        prop_assert_eq!(acted.sends.lifecycle.len(), 1);
-                        prop_assert_eq!(
-                            &acted.sends.lifecycle[0].message,
-                            &BatcherLifecycle::StaleDone {
-                                partition,
-                                token: tok,
+                            .initialize()
+                            .unwrap()
+                            .behavior;
+                            let mut forged = None;
+                            for _ in 0..raw_tok {
+                                let ha = mint
+                                    .receive(
+                                        SimAddr(1),
+                                        BatcherMessage::Add {
+                                            partition: 0,
+                                            item: 0,
+                                            reply_to,
+                                        },
+                                    )
+                                    .unwrap();
+                                let tok = ha.sends.batches.into_items()[0].message.token;
+                                drop(
+                                    mint.receive(SimAddr(1), BatcherMessage::Done { token: tok })
+                                        .expect("infallible"),
+                                );
+                                forged = Some(tok);
                             }
-                        );
+                            if let Some(tok) = forged {
+                                let acted = batcher
+                                    .receive(SimAddr(1), BatcherMessage::Done { token: tok })
+                                    .expect("infallible");
+                                prop_assert!(acted.sends.batches.is_empty());
+                                prop_assert_eq!(acted.sends.lifecycle.len(), 1);
+                                prop_assert_eq!(
+                                    &acted.sends.lifecycle[0].message,
+                                    &BatcherLifecycle::StaleDone { token: tok }
+                                );
+                            }
+                        }
                     }
                 }
-                BatcherOp::DoneStaleOldToken { partition } => {
+                BatcherOp::DoneStaleOldToken => {
                     if let Some(&old_tok) = model.retired_tokens.last() {
                         let acted = batcher
-                            .receive(
-                                SimAddr(1),
-                                BatcherMessage::Done {
-                                    partition,
-                                    token: old_tok,
-                                },
-                            )
+                            .receive(SimAddr(1), BatcherMessage::Done { token: old_tok })
                             .expect("infallible");
                         prop_assert!(acted.sends.batches.is_empty());
                         prop_assert_eq!(acted.sends.lifecycle.len(), 1);
                         prop_assert_eq!(
                             &acted.sends.lifecycle[0].message,
-                            &BatcherLifecycle::StaleDone {
-                                partition,
-                                token: old_tok,
-                            }
+                            &BatcherLifecycle::StaleDone { token: old_tok }
                         );
                     }
                 }
@@ -4810,13 +4825,7 @@ fn batcher_adversarial_edge_cases_and_5000_partition_churn() {
         match p % 3 {
             0 => {
                 let done = batcher
-                    .receive(
-                        SimAddr(1),
-                        BatcherMessage::Done {
-                            partition: p,
-                            token: tok,
-                        },
-                    )
+                    .receive(SimAddr(1), BatcherMessage::Done { token: tok })
                     .unwrap();
                 assert!(done.sends.lifecycle.is_empty());
             }
@@ -4923,7 +4932,6 @@ fn batcher_adversarial_edge_cases_and_5000_partition_churn() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d2.message.token,
             },
         )
@@ -6490,22 +6498,21 @@ fn batcher_established_target_no_lifecycle_and_lingering_edge_cases() {
     let p2_sched = p2_add.sends.linger_timers.into_items().pop().unwrap();
     assert!(p2_add.sends.batches.is_empty());
 
-    // Sending Done on lingering partition 2 (with partition 1's token) MUST emit StaleDone
-    // and leave partition 2's lingering item untouched!
+    // Sending Done with lingering partition 2's not-yet-in-flight token number (BatchToken(2),
+    // matching d2.message.token) MUST emit StaleDone and leave both partition 1 in flight and
+    // partition 2's lingering item untouched!
     let stale_done = b_ling
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 2,
-                token: d_p1.message.token,
+                token: d2.message.token,
             },
         )
         .unwrap();
     assert_eq!(
         stale_done.sends.lifecycle[0].message,
         BatcherLifecycle::StaleDone {
-            partition: 2,
-            token: d_p1.message.token,
+            token: d2.message.token,
         }
     );
     assert!(stale_done.sends.batches.is_empty());
@@ -6961,7 +6968,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d1.message.token,
             },
         )
@@ -7005,7 +7011,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d2.message.token,
             },
         )
@@ -7046,7 +7051,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d3.message.token,
             },
         )
@@ -7085,7 +7089,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
             .receive(
                 SimAddr(1),
                 BatcherMessage::Done {
-                    partition: p,
                     token: db.message.token,
                 },
             )
@@ -7165,13 +7168,7 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
     };
     {
         let _done = dp_batcher
-            .receive(
-                SimAddr(1),
-                BatcherMessage::Done {
-                    partition: DropCountingKey::new(7, &part_drops),
-                    token: tok_dp,
-                },
-            )
+            .receive(SimAddr(1), BatcherMessage::Done { token: tok_dp })
             .unwrap();
     }
     assert_eq!(dp_batcher.definition().partitions(), 0);

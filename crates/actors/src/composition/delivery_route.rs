@@ -2,10 +2,36 @@
 
 use behavior::{
     Address, Delivery, EndpointAddress, EstablishedDelivery, EstablishedRecipient, MessageProtocol,
-    Protocol, Recipient, RecipientAddress, SendEffects, SourceActions,
+    NoSends, Protocol, Recipient, RecipientAddress, SendEffects, SourceActions,
 };
 
+use crate::CustomerSink;
+
 pub use behavior::ReplyRoute;
+
+/// Zero-cost sink that discards an outcome and emits [`NoSends`].
+///
+/// Runtimes whose caller already holds direct correlation (for example an
+/// internal circuit-breaker admission token or fire-and-forget batch submission)
+/// pass `DiscardOutcome` without allocating an actor address or send vector.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiscardOutcome;
+
+impl<Outcome> CustomerSink<Outcome> for DiscardOutcome {
+    type Sends = NoSends;
+
+    fn deliver(self, _outcome: Outcome) -> Self::Sends {
+        NoSends
+    }
+}
+
+impl<Outcome> ReplySink<Outcome> for DiscardOutcome {
+    type Sends = NoSends;
+
+    fn settle(self, _outcome: Outcome) -> Self::Sends {
+        NoSends
+    }
+}
 
 /// Where one command's outcome goes.
 ///
@@ -43,7 +69,7 @@ impl<P: Protocol> ReplySink<P::Msg> for Recipient<P> {
     type Sends = <Self as DeliveryRoute>::Sends;
 
     fn settle(self, outcome: P::Msg) -> Self::Sends {
-        self.deliver(outcome)
+        DeliveryRoute::deliver(self, outcome)
     }
 
     fn retain_for_retry(&self) -> Option<Self> {
@@ -55,7 +81,7 @@ impl<P: Protocol<Addr: EndpointAddress>> ReplySink<P::Msg> for EstablishedRecipi
     type Sends = <Self as DeliveryRoute>::Sends;
 
     fn settle(self, outcome: P::Msg) -> Self::Sends {
-        self.deliver(outcome)
+        DeliveryRoute::deliver(self, outcome)
     }
 
     fn retain_for_retry(&self) -> Option<Self> {
