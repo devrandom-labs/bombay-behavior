@@ -10,8 +10,8 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
-use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
+use behavior_actors::pool::fifo;
+use behavior_actors::pool::fifo::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
     Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
     SubmissionId,
@@ -164,10 +164,10 @@ fn main() {
 async fn measure() -> f64 {
     let roles = OrderedRoles::new(SearchRole::Primary, core::iter::empty())
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),

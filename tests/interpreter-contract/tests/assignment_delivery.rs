@@ -11,8 +11,8 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo;
+use behavior_actors::pool::fifo::{
     FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
@@ -131,10 +131,10 @@ fn committed_worker(
 
 fn ready_pool() -> (Active<Pool>, CreationId) {
     let roles = OrderedRoles::new(Role::Worker, []).expect("one worker role");
-    let pool: Pool = queue::new(
+    let pool: Pool = fifo::new(
         prepare_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).expect("one worker may activate"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),

@@ -28,11 +28,11 @@ use behavior::{
 };
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     AssignedReturnReason, Config as FifoConfig, FifoCommand, FifoEvent, FifoOutcome, FifoPool,
     new as fifo_new,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingExpectation, BindingReply, BindingRequestId, Config as KeyedConfig,
     KeyRetentionPolicy, KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
     new as keyed_new,
@@ -46,13 +46,13 @@ use behavior_actors::proxy::{
     ProxyControl, ProxyControlAdmission, ProxyInputReceipt, ProxyOperation, ProxyOutcome,
     ProxyPhase, StableProxy,
 };
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::{
     CancellationOutcome, CancellationReceipt, Config as DynamicConfig, DynamicCommand,
     DynamicDiagnostic, DynamicLifecycle, DynamicStatus, DynamicSupervisor, DynamicSupervisorEvent,
     EntryCapacity, EntryRetirement, InterruptedWorker, QueryReply, UnexpectedExit, WorkerChange,
     WorkerChangeInterruption, new as dynamic_new,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, Config as RosterConfig, EstablishedRoster, FailureReaction, FixedCommand,
     FixedDiagnostic, FixedLifecycle, FixedLifecycleEvent, FixedSnapshot, FixedSupervisor,
     FixedSupervisorEvent, MemberStatus, Recovery, RecoveryPolicy as RosterRecoveryPolicy,

@@ -5,7 +5,7 @@
 //! Both retain the same original request, receipt, rejection and generation law.
 //! Clock observation and queue operations belong exclusively to the interpreter.
 
-use behavior::{Here, OwnedItem, SourceAction};
+use behavior::{ActionItemResult, Here, ItemSettlement, OwnedItem, SettledItem, SourceAction};
 use std::time::{Duration, Instant};
 
 mod targets {
@@ -267,6 +267,80 @@ impl TimerElapsed<Here> {
 impl<Target: TimerTarget> From<(Target, TimerGeneration)> for TimerElapsed<Target> {
     fn from((id, generation): (Target, TimerGeneration)) -> Self {
         Self { id, generation }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ScheduleKey {
+    pub(crate) id: TimerId,
+    pub(crate) generation: TimerGeneration,
+}
+
+impl ScheduleKey {
+    pub(crate) const fn new(id: TimerId, generation: TimerGeneration) -> Self {
+        Self { id, generation }
+    }
+
+    pub(crate) const fn after(self, delay: core::time::Duration) -> crate::ScheduleAfter {
+        crate::ScheduleAfter::new(self.id, self.generation, delay)
+    }
+
+    pub(crate) fn issue(next: &mut u64) -> Option<Self> {
+        let issued = *next;
+        *next = issued.checked_add(1)?;
+        Some(Self::new(TimerId(issued), TimerGeneration(0)))
+    }
+
+    pub(crate) fn admit_result(
+        self,
+        input: ActionItemResult<crate::ScheduleAfter>,
+    ) -> Result<ActionItemResult<crate::ScheduleAfter>, ActionItemResult<crate::ScheduleAfter>>
+    {
+        if self.accepts_result(&input) {
+            Ok(input)
+        } else {
+            Err(input)
+        }
+    }
+
+    pub(crate) const fn result_id(input: &ActionItemResult<crate::ScheduleAfter>) -> TimerId {
+        match input {
+            SettledItem::Attempted(ItemSettlement::Accepted(scheduled)) => scheduled.id,
+            SettledItem::Attempted(ItemSettlement::Rejected { item, .. })
+            | SettledItem::Attempted(ItemSettlement::Corrupt { item, .. })
+            | SettledItem::Unattempted(item) => item.id,
+            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
+                match *prerequisite {}
+            }
+        }
+    }
+
+    pub(crate) fn accepts_result(&self, input: &ActionItemResult<crate::ScheduleAfter>) -> bool {
+        match input {
+            SettledItem::Attempted(ItemSettlement::Accepted(scheduled)) => {
+                self.id == scheduled.id && self.generation == scheduled.generation
+            }
+            SettledItem::Attempted(ItemSettlement::Rejected { item, .. })
+            | SettledItem::Attempted(ItemSettlement::Corrupt { item, .. })
+            | SettledItem::Unattempted(item) => {
+                self.id == item.id && self.generation == item.generation
+            }
+            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
+                match *prerequisite {}
+            }
+        }
+    }
+
+    pub(crate) fn admit_elapsed(
+        self,
+        elapsed: crate::TimerElapsed,
+    ) -> Result<crate::TimerElapsed, crate::TimerElapsed> {
+        match elapsed {
+            elapsed if self.id == elapsed.id && self.generation == elapsed.generation => {
+                Ok(elapsed)
+            }
+            elapsed => Err(elapsed),
+        }
     }
 }
 

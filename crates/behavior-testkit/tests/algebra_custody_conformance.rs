@@ -33,10 +33,10 @@ use std::time::{Duration, Instant};
 
 use behavior_actors::diagnostic::{DiagnosticAccepted, DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     self, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoPool, QueuedReturnReason,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, BindingExpectation, BindingRejection, BindingReply, BindingRequestId,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
 };
@@ -45,12 +45,12 @@ use behavior_actors::pool::{
     PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::proxy::StableProxy;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::{
     self, CancelAuthority, CancellationReceipt, DynamicCommand, DynamicLifecycle, DynamicStatus,
     DynamicSupervisor, DynamicSupervisorEvent, EntryCapacity, QueryReply, ReplaceRejection,
     StartRejection, StopRejection, UnexpectedExit, WorkerChangeReceipt, WorkerChangeRejection,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedDiagnostic, FixedSnapshot,
     FixedSupervisor, FixedSupervisorEvent, MemberStatus, Recovery, UnavailablePhase,
 };
@@ -3561,10 +3561,10 @@ fn staff() -> OrderedRoles<Dock> {
 
 /// A queue whose workers are requested and not yet settled.
 fn vacant_queue(roles: OrderedRoles<Dock>) -> (Active<Queue>, Vec<PorterBirth>) {
-    let begun = queue::new(
+    let begun = fifo::new(
         hire,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(2).expect("two startups"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
@@ -4177,11 +4177,11 @@ impl BindingModel {
 }
 
 fn open_exchange() -> (Active<Exchange>, BTreeMap<Dock, CreationId>) {
-    let begun = router::new(
+    let begun = keyed::new(
         hire,
         staff(),
         dock_for as fn(&u64) -> Dock,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).expect("two startups"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(64),
@@ -4282,7 +4282,7 @@ impl Counter {
         }
     }
 
-    fn observe(&mut self, key: u64, evidence: &router::BindingEvidence<Dock>) -> Seal {
+    fn observe(&mut self, key: u64, evidence: &keyed::BindingEvidence<Dock>) -> Seal {
         let ordinal = evidence.generation().get();
         let issued = BindingExpectation::Exact(evidence.generation().clone());
         let known = self
@@ -4489,7 +4489,7 @@ impl Counter {
                 assert_eq!(payload, Load(load));
                 assert_eq!(
                     reason,
-                    router::KeyedAdmissionRejection::BindingCapacityExhausted
+                    keyed::KeyedAdmissionRejection::BindingCapacityExhausted
                 );
             }
             _ => panic!("a submission is accepted or rejected"),
@@ -4702,12 +4702,12 @@ type Receipts<Reason> = MessageProtocol<
 >;
 
 fn open_roster() -> (Active<Roster>, Vec<(CreationId, CreationKind)>) {
-    let begun = roster::new(
+    let begun = fixed::new(
         |dock: &Dock| -> Result<WorkerSubmission<Skiff>, Never> {
             Ok(WorkerSubmission::new(Skiff::carrying(*dock as u64)))
         },
         staff(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("one startup"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -4879,7 +4879,7 @@ fn a_fixed_roster_answers_each_caller_and_returns_mismatched_births() {
 }
 
 fn open_directory() -> Active<Directory> {
-    directory::new(directory::Config {
+    dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(2).expect("two entries"),
         startup: StartupLimit::new(1).expect("one startup"),
         exit: UnexpectedExit::KeepEmpty,

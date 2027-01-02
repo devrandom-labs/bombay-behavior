@@ -25,7 +25,7 @@ where
             Protocols = behavior::BirthProtocol<
                 behavior::MessageProtocol<
                     domain::RuntimeAddr,
-                    behavior_actors::pool::router::KeyedOutcome<
+                    behavior_actors::pool::keyed::KeyedOutcome<
                         domain::Account,
                         domain::SearchRole,
                         domain::SearchJob,

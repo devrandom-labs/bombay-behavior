@@ -14,10 +14,10 @@ use behavior::{
 };
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition, DiagnosticRoute};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     self, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, BindingExpectation, BindingRejection, BindingReply, BindingRequestId,
     KeyRetentionPolicy, KeyedAdmissionRejection, KeyedAssignedReturnReason, KeyedCommand,
     KeyedEvent, KeyedOutcome, KeyedQueuedReturnReason,
@@ -26,11 +26,11 @@ use behavior_actors::pool::{
     Admission, Assignment, BacklogCapacity, Completion, CustomerSink, PoolFailureReaction,
     PoolLifecycleEvent, PoolRecovery, QueueDwell, RecoveryPolicy, SubmissionId,
 };
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::{
     self, CancellationReceipt, DynamicCommand, DynamicLifecycle, DynamicStatus, EntryCapacity,
     QueryReply, UnexpectedExit,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedLifecycle, FixedLifecycleEvent,
     FixedSnapshot, MemberStatus, Recovery,
 };
@@ -352,10 +352,10 @@ fn commit_worker(
 #[test]
 fn unsealed_fifo_customer_lifecycle_and_diagnostic_sinks_project_zero_logical_protocols() {
     let roles = OrderedRoles::single(SearchRole::Primary);
-    let declared = queue::new(
+    let declared = fifo::new(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("startup 1")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -380,7 +380,7 @@ fn unsealed_fifo_customer_lifecycle_and_diagnostic_sinks_project_zero_logical_pr
     impl<T> Same<T> for T {}
     fn exact<Actual: Same<Expected>, Expected>() {}
 
-    type UnsealedFifo = behavior_actors::pool::queue::FifoPool<
+    type UnsealedFifo = behavior_actors::pool::fifo::FifoPool<
         SearchRole,
         SearchWorker,
         SearchSource,
@@ -585,10 +585,10 @@ fn default_customer_sink_deliver_rejected_delegates_to_deliver_and_option_lifecy
     );
     assert!(published_none.is_empty());
 
-    let declared = queue::new(
+    let declared = fifo::new(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::single(SearchRole::Primary),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("startup 1")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
@@ -624,10 +624,10 @@ fn default_customer_sink_deliver_rejected_delegates_to_deliver_and_option_lifecy
     );
 
     // Also exercise `CustomerSink for Recipient<P>` directly through `FifoBuilder::with_customer`.
-    let logical_declared = queue::new(
+    let logical_declared = fifo::new(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::single(SearchRole::Primary),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("startup 1")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
@@ -688,11 +688,11 @@ fn keyed_pool_affine_one_shot_and_logical_reply_channels_plus_custom_customer_si
         0 => SearchRole::Primary,
         _ => SearchRole::Replica,
     };
-    let declared = router::builder(
+    let declared = keyed::builder(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         roles,
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("startup 2")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
@@ -953,11 +953,11 @@ fn keyed_pool_affine_one_shot_and_logical_reply_channels_plus_custom_customer_si
 
     // 4. Verify LogicalReplies retains its Recipient automatically on rejection so
     //    KeyedCommand::binding(command) retries without .with_reply(...)!
-    let logical_pool = router::new(
+    let logical_pool = keyed::new(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::single(SearchRole::Primary),
         |_: &u16| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("startup 1")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
@@ -1060,12 +1060,12 @@ fn keyed_pool_sweeps_expired_dwell_at_binding_and_backlog_bounds_and_retains_slo
     // Case A: binding table at capacity (`vacancies().is_none()`) while queues still have room
     // (`backlog == 2`, only 1 queued item) AND verify retained-binding routing for BOTH slot 0
     // (`Primary`) and slot 1 (`Replica`).
-    let binding_bound_declared = router::builder(
+    let binding_bound_declared = keyed::builder(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
             .unwrap_or_else(|_| panic!("two distinct keyed roles")),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("startup 2")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
@@ -1152,12 +1152,12 @@ fn keyed_pool_sweeps_expired_dwell_at_binding_and_backlog_bounds_and_retains_slo
 
     // Drop key 3's second job by using a fresh 1-binding pool where queue room IS available (`backlog == 2`, 1 item queued)
     // so ONLY `bindings.vacancies().is_none()` triggers `is_at_a_bound()`!
-    let single_binding_declared = router::builder(
+    let single_binding_declared = keyed::builder(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
             .unwrap_or_else(|_| panic!("two distinct keyed roles")),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("startup 2")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
@@ -1225,12 +1225,12 @@ fn keyed_pool_sweeps_expired_dwell_at_binding_and_backlog_bounds_and_retains_slo
     // Case B: binding table STILL has vacancies (`bindings == 4`, only 1 bound) while Primary's
     // queue is full (`backlog == 1`, 1 item queued), so ONLY `queues.iter().any(|q| q.room().is_none())`
     // triggers `is_at_a_bound()`!
-    let queue_bound_declared = router::builder(
+    let queue_bound_declared = keyed::builder(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
             .unwrap_or_else(|_| panic!("two distinct keyed roles")),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("startup 2")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
@@ -1295,7 +1295,7 @@ fn keyed_pool_sweeps_expired_dwell_at_binding_and_backlog_bounds_and_retains_slo
 #[test]
 fn dynamic_and_fixed_supervisors_accept_affine_replies_and_unsealed_lifecycle_and_diagnostics() {
     // 1. DynamicSupervisor with AffineReplies, VitalLifecycleSink, and VitalDiagnosticSink!
-    let dynamic_declared = directory::new::<u64, SearchWorker, _, _>(directory::Config {
+    let dynamic_declared = dynamic::new::<u64, SearchWorker, _, _>(dynamic::Config {
         entries: EntryCapacity::new(4).unwrap_or_else(|_| panic!("4 entries")),
         startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("2 startups")),
         exit: UnexpectedExit::Retire,
@@ -1434,10 +1434,10 @@ fn dynamic_and_fixed_supervisors_accept_affine_replies_and_unsealed_lifecycle_an
     ));
 
     // 2. FixedSupervisor with AffineReplies, VitalLifecycleSink, and VitalDiagnosticSink!
-    let fixed_declared = roster::new(
+    let fixed_declared = fixed::new(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::single(SearchRole::Primary),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("1 startup")),
             recovery: Recovery::<Never>::temporary(),
             failure: FailureReaction::RetireMember,

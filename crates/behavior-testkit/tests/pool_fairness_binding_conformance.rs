@@ -39,11 +39,11 @@ use behavior_actors::diagnostic::{
     DiagnosticAccepted, DiagnosticAction, DiagnosticDisposition, DiagnosticRoute,
 };
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     self, AdmissionRejection, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome,
     FifoOutcomeKind, FifoPool, QueuedReturnReason,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, BindingCommand, BindingEvidence, BindingExpectation, BindingGeneration,
     BindingRejection, BindingReply, BindingRequestId, KeyRetentionPolicy, KeyedAdmissionRejection,
     KeyedAssignedReturnReason, KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
@@ -55,11 +55,11 @@ use behavior_actors::pool::{
     PoolRecovery, QueueDwell, RecoveryPolicy, SubmissionId,
 };
 use behavior_actors::proxy::StableProxy;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::{
     self, CancellationReceipt, DynamicCommand, DynamicLifecycle, DynamicSupervisor, EntryCapacity,
     UnexpectedExit,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedLifecycle, FixedLifecycleEvent,
     FixedSupervisor, Recovery,
 };
@@ -1252,10 +1252,10 @@ fn wharf(
     recovery: PoolRecovery<Shipyard>,
     drain: ActorDrainPolicy,
 ) -> (Active<Wharf>, Vec<Hiring>) {
-    let begun = queue::new(
+    let begun = fifo::new(
         |_: &Berth| WorkerSubmission::new(Stevedore),
         berths(crews),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(together)
                 .unwrap_or_else(|_| panic!("a crew is inducted at a time")),
             recovery,
@@ -2819,11 +2819,11 @@ fn exchange(
         Eviction::Refuse => KeyRetentionPolicy::RejectWhenFull,
         Eviction::OldestIdle => KeyRetentionPolicy::EvictIdleLru,
     };
-    let begun = router::builder(
+    let begun = keyed::builder(
         |_: &Berth| WorkerSubmission::new(Stevedore),
         berths(layout.berths),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(together)
                 .unwrap_or_else(|_| panic!("a crew is inducted at a time")),
             recovery,
@@ -7083,10 +7083,10 @@ impl Office for Depot {
         layout: Floorplan,
         recovery: PoolRecovery<Shipyard>,
     ) -> (Active<Self>, Outturn<Self::Sends>) {
-        let begun = queue::new(
+        let begun = fifo::new(
             |_: &Berth| WorkerSubmission::new(Stevedore),
             berths(layout.berths),
-            queue::Config {
+            fifo::Config {
                 startup: StartupLimit::new(usize::from(layout.berths))
                     .unwrap_or_else(|_| panic!("a roster has a crew")),
                 recovery,
@@ -7163,11 +7163,11 @@ impl Office for Bourse {
             2 => berth_for_two,
             _ => berth_for_three,
         };
-        let begun = router::builder(
+        let begun = keyed::builder(
             |_: &Berth| WorkerSubmission::new(Stevedore),
             berths(layout.berths),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(usize::from(layout.berths))
                     .unwrap_or_else(|_| panic!("a roster has a crew")),
                 recovery,
@@ -7836,10 +7836,10 @@ type Ferry =
 /// A wharf whose customers are named, not exact, answers each at its name.
 #[test]
 fn a_wharf_with_named_customers_answers_each_at_its_name() {
-    let begun = queue::new(
+    let begun = fifo::new(
         |_: &Berth| WorkerSubmission::new(Stevedore),
         berths(1),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("a roster has a crew")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
@@ -7898,11 +7898,11 @@ type CountingReply = BindingReply<Quay, u64, Berth>;
 #[test]
 fn a_command_returned_through_a_copyable_reply_is_answered_again_as_it_is() {
     let selector: fn(&u64) -> Berth = berth_for_two;
-    let begun = router::builder(
+    let begun = keyed::builder(
         |_: &Berth| WorkerSubmission::new(Stevedore),
         berths(2),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("a roster has a crew")),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
@@ -7952,7 +7952,7 @@ type Agency = DynamicSupervisor<u64, Stevedore, Gazette, Logbook, Slips>;
 type Feed = MessageProtocol<Quay, Publication<u8, u8>>;
 
 fn agency() -> Active<Agency> {
-    directory::new::<u64, Stevedore, _, _>(directory::Config {
+    dynamic::new::<u64, Stevedore, _, _>(dynamic::Config {
         entries: EntryCapacity::new(4).unwrap_or_else(|_| panic!("a positive directory")),
         startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("a positive startup")),
         exit: UnexpectedExit::Retire,
@@ -8077,10 +8077,10 @@ fn a_directory_reply_or_notice_is_kept_whole_wherever_its_clerk_stops() {
 type Crewlist = FixedSupervisor<Berth, Stevedore, Never, Logbook, Gazette, Slips>;
 
 fn crewlist() -> (Active<Crewlist>, CreateChild<Quay, StableProxy<Stevedore>>) {
-    let begun = roster::new(
+    let begun = fixed::new(
         |_: &Berth| WorkerSubmission::new(Stevedore),
         OrderedRoles::single(Berth(0)),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("a positive startup")),
             recovery: Recovery::<Never>::temporary(),
             failure: FailureReaction::RetireMember,

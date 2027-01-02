@@ -92,10 +92,19 @@ impl BatcherProvenance {
 /// Tokens carry the issuing batcher's provenance and a checked counter that is
 /// never reused, so a [`BatcherMessage::Done`] can release only the batch it
 /// was issued for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BatchToken {
     provenance: BatcherProvenance,
     ordinal: NonZeroU64,
+}
+
+impl core::fmt::Debug for BatchToken {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("BatchToken")
+            .field("ordinal", &self.ordinal)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BatchToken {
@@ -496,6 +505,11 @@ where
     TargetRoute: SettledDeliveryRoute<Protocol: Protocol<Msg = Batch<Part, Item>>> + Clone,
 {
     /// Construct a batcher without partitions that sends batches to `to`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the process-wide `u64` batcher provenance counter is
+    /// exhausted.
     #[must_use]
     pub fn new(limits: BatchLimits, to: TargetRoute) -> Self {
         Self {
@@ -1803,5 +1817,12 @@ mod tests {
             first.batches,
             vec![batch(&subject, 1, 1, &[42], FlushCause::Idle)]
         );
+    }
+
+    #[test]
+    fn batch_token_debug_formats_ordinal_without_leaking_provenance() {
+        let subject = batcher(limits());
+        let first = token(&subject, 7);
+        assert_eq!(format!("{first:?}"), "BatchToken { ordinal: 7, .. }");
     }
 }

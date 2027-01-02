@@ -51,21 +51,22 @@
 //! ```
 
 mod activation;
-mod inputs;
-mod retention;
-#[cfg(test)]
-mod runtime_address;
-mod templates;
-pub use templates::{ZeroCapacity, diagnostic, pool, proxy, supervisor, worker};
 pub mod composition;
+pub mod diagnostic;
 pub mod discovery;
 pub mod lifecycle;
+pub mod pool;
 mod protocol;
+pub mod proxy;
+mod retention;
 pub mod routing;
-mod shutdown;
+#[cfg(test)]
+mod runtime_address;
 mod stash;
+pub mod supervisor;
 mod termination;
 pub mod time;
+pub mod worker;
 
 pub use activation::{Activate, Active, Initialized};
 pub use composition::{
@@ -82,7 +83,8 @@ pub use discovery::{
 };
 pub use lifecycle::{
     ActorDrainPolicy, EstablishedTerminationMonitor, EstablishedTerminationReaction,
-    EstablishedTerminationTarget, TerminationMonitorError, TerminationObservation,
+    EstablishedTerminationTarget, FinalizeOnShutdown, ShutdownEvent, ShutdownReaction,
+    StopOnShutdown, TerminationMonitorError, TerminationObservation,
 };
 pub use pool::CustomerSink;
 pub use protocol::timer;
@@ -111,17 +113,16 @@ pub use routing::{
     RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy, RateTracker,
     STANDARD_ATTEMPT_LEASE,
 };
-pub use shutdown::{FinalizeOnShutdown, ShutdownEvent, ShutdownReaction, StopOnShutdown};
 pub use stash::{Stash, StashRoute, StashSends, StashStatus, StaticallyInfallible, UnlimitedStash};
-pub(crate) use supervisor::directory::{InterruptedWorker, WorkerChange};
+pub(crate) use supervisor::dynamic::{InterruptedWorker, WorkerChange};
 pub use termination::{
     Crash, Exit, ReportTerminalOutcome, RestartDenial, SupervisionFailureReason, TerminalOutcome,
 };
 pub use time::{
     Deadline, DeadlineReaction, OneShot, Periodic, ReceiveTimeout, TimedEvent, TimedReaction,
 };
-pub use worker::WorkerCreationRejection;
 pub(crate) use worker::{RestartReleaseFailure, WorkerAttempt, WorkerSubmission};
+pub use worker::{WorkerCreationRejection, ZeroCapacity};
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

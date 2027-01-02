@@ -27,7 +27,6 @@ extern crate self as behavior;
 
 mod actor;
 mod effects;
-mod next;
 mod sum;
 mod transition;
 mod user_event;
@@ -61,14 +60,13 @@ pub use effects::{
     SourceSettlementCustody, SourceSettlements, SumSends, advance_send_lane, finish_item,
     prepare_item, settle_item,
 };
-pub use next::{Never, Step, Stopped};
 pub use sum::{
     MisroutedSumEvent, SumBehavior, SumBehaviorSends, SumError, SumMessage, SumProtocol,
 };
 pub use transition::{
     ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, BehaviorBase, BehaviorLayer,
-    BehaviorMessage, InitializationTurn, MessageProtocol, Protocol, delegate_transition,
-    initialize,
+    BehaviorMessage, InitializationTurn, MessageProtocol, Never, Protocol, Step, Stopped,
+    delegate_transition, initialize,
 };
 pub use user_event::{
     ChildInputIngress, ComposedEvent, EventIngress, EventLayer, EventPath, EventPathStep, Here,

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use super::domain::{OneShotSchedule, TimerAdmission};
+use super::{OneShotSchedule, TimerAdmission};
 use crate::protocol::{OwnedScheduleAt, OwnedTimerElapsed};
 use behavior::Step;
 use behavior::{

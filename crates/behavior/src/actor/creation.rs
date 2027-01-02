@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use std::time::Instant;
 
 use super::addressing::{Address, EndpointAddress, EstablishedActor, EstablishedRecipient};
-use crate::next::Never;
+use crate::transition::Never;
 use crate::{
     Actions, Behavior, BehaviorAddr, BehaviorBase, ItemSettlement, OwnedItem, Protocol, SettledItem,
 };

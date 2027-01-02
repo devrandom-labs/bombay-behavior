@@ -4,13 +4,13 @@
 #[path = "installed_control.rs"]
 mod installed_control;
 
-use behavior_actors::pool::router;
+use behavior_actors::pool::keyed;
 use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingEvidence, BindingExpectation, BindingGeneration, BindingRejection,
     BindingReply, BindingRequestId, KeyedCommand, KeyedPool,
 };
@@ -130,11 +130,11 @@ fn pool() -> (
     BindingPool,
     Creations<behavior_core::CreateChild<RuntimeAddress, StopOnShutdown<SearchWorker>>>,
 ) {
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         OrderedRoles::new(Role::Primary, [Role::Replica]).expect("roles are unique"),
         selected_role as fn(&Account) -> Role,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).expect("two activations are valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),

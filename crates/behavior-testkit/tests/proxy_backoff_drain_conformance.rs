@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
-use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
-use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedPool};
+use behavior_actors::pool::fifo::{self, FifoCommand, FifoEvent, FifoPool};
+use behavior_actors::pool::keyed::{self, BindingCapacity, KeyedCommand, KeyedPool};
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
 };
@@ -36,8 +36,8 @@ use behavior_actors::proxy::{
     ProxyInputResult, ProxyOperation, ProxyOutcome, ProxyPhase, ReplacementOutcome, StableProxy,
     WorkerStartResult,
 };
-use behavior_actors::supervisor::directory::EntryCapacity;
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::dynamic::EntryCapacity;
+use behavior_actors::supervisor::fixed::{
     self, EstablishedRoster, FailureReaction, FixedCommand, FixedDiagnostic, FixedSupervisor,
     FixedSupervisorEvent, Recovery,
 };
@@ -2890,10 +2890,10 @@ impl<Source: WorkerSource<Bay, Packer>> Floor<Source> {
     ) -> (Self, Vec<PackerBirth>) {
         let roles = OrderedRoles::new(Bay(0), (1..bays).map(Bay))
             .unwrap_or_else(|_| panic!("distinct bays"));
-        let begun = queue::new(
+        let begun = fifo::new(
             hire,
             roles,
-            queue::Config {
+            fifo::Config {
                 startup: StartupLimit::new(startup).expect("a positive startup limit"),
                 recovery,
                 backlog: BacklogCapacity::new(4),
@@ -3401,10 +3401,10 @@ impl StartupPool for Active<Line<Agency>> {
     const NAME: &'static str = "FifoPool";
 
     fn open(count: u8, limit: usize, recovery: PoolRecovery<Agency>) -> (Self, Startup) {
-        let begun = queue::new(
+        let begun = fifo::new(
             hire,
             bays(count),
-            queue::Config {
+            fifo::Config {
                 startup: StartupLimit::new(limit).expect("a positive startup limit"),
                 recovery,
                 backlog: BacklogCapacity::new(4),
@@ -3429,11 +3429,11 @@ impl StartupPool for Active<Keyed> {
 
     fn open(count: u8, limit: usize, recovery: PoolRecovery<Agency>) -> (Self, Startup) {
         let selector: fn(&u8) -> Bay = |key| Bay(*key);
-        let begun = router::new(
+        let begun = keyed::new(
             hire,
             bays(count),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(limit).expect("a positive startup limit"),
                 recovery,
                 backlog: BacklogCapacity::new(4),
@@ -4777,10 +4777,10 @@ fn roused(turn: BehaviorActed<Crew>) -> Roused {
 }
 
 /// Every stop of a worker is recovered, together with the peers that `strategy` selects.
-fn permanently(strategy: roster::Strategy) -> Recovery<Agency> {
+fn permanently(strategy: fixed::Strategy) -> Recovery<Agency> {
     Recovery::permanent(
         Agency,
-        roster::RecoveryPolicy {
+        fixed::RecoveryPolicy {
             strategy,
             limit: RestartLimit::new(5, Duration::from_secs(10)),
             delay: RestartRelease::immediate(),
@@ -4804,14 +4804,14 @@ impl Watch {
         recovery: Recovery<Agency>,
         failure: FailureReaction,
     ) -> Self {
-        let begun = roster::new(
+        let begun = fixed::new(
             |bay: &Bay| -> Result<WorkerSubmission<Clerk>, Never> {
                 Ok(WorkerSubmission::new(Clerk {
                     serial: u64::from(bay.0),
                 }))
             },
             bays(count),
-            roster::Config {
+            fixed::Config {
                 startup: StartupLimit::new(startup).expect("a positive startup limit"),
                 recovery,
                 failure,
@@ -4899,7 +4899,7 @@ fn crew_with_a_settled_start(lane: Lane) -> (Active<Crew>, CreationId, CrewStart
     let watch = Watch::open(
         2,
         1,
-        permanently(roster::Strategy::OneForOne),
+        permanently(fixed::Strategy::OneForOne),
         FailureReaction::RetireMember,
     );
     let start = sole(watch.starts);
@@ -5043,7 +5043,7 @@ fn a_proxy_that_refused_its_first_start_retires_quietly_and_once() {
         let mut watch = Watch::open(
             3,
             1,
-            permanently(roster::Strategy::OneForOne),
+            permanently(fixed::Strategy::OneForOne),
             FailureReaction::RetireMember,
         );
         let refusal = watch.refuse_next();
@@ -5135,7 +5135,7 @@ fn a_supervisor_closes_around_a_refused_first_start_in_every_order() {
         for order in found {
             let context = format!("{reaction:?} {order:?}");
             // With two slots both starts are in flight when the first one is refused.
-            let mut watch = Watch::open(2, 2, permanently(roster::Strategy::OneForOne), reaction);
+            let mut watch = Watch::open(2, 2, permanently(fixed::Strategy::OneForOne), reaction);
             assert_eq!(watch.starts.len(), 2);
             let refusal = watch.refuse_next();
             assert_eq!(refusal.refused, [(Bay(0), watch.proxies[0])], "{context}");
@@ -5228,7 +5228,7 @@ fn refuse_a_selected_peer(ending: PeerEnding) -> (Watch, Vec<Roused>) {
     let mut watch = Watch::open(
         2,
         2,
-        permanently(roster::Strategy::OneForAll),
+        permanently(fixed::Strategy::OneForAll),
         FailureReaction::RetireMember,
     );
     let first = watch.starts.pop_front().expect("the first bay's start");
@@ -5547,7 +5547,7 @@ impl Misanswered {
         let watch = Watch::open(
             1,
             1,
-            permanently(roster::Strategy::OneForOne),
+            permanently(fixed::Strategy::OneForOne),
             FailureReaction::RetireMember,
         );
         let (_, control) = settle_at(Lane::Open, sole(watch.starts));
@@ -6084,7 +6084,7 @@ fn roused_with_returns(turn: BehaviorActed<Crew>) -> (Vec<ReturnedWorkers>, Rous
                 assert!(route == findings());
                 assert!(matches!(
                     failure.reason(),
-                    roster::WorkerPreparationFailureReason::ProxyStopped
+                    fixed::WorkerPreparationFailureReason::ProxyStopped
                 ));
                 let trigger = *failure.role();
                 let workers = failure
@@ -6161,24 +6161,24 @@ enum WorkersReturn {
 /// selected while its first start was in flight.
 #[derive(Clone, Copy, Debug)]
 struct LostPeer {
-    strategy: roster::Strategy,
+    strategy: fixed::Strategy,
     trigger: usize,
     refused: usize,
 }
 
 const LOST_PEERS: [LostPeer; 9] = [
-    lost_peer(roster::Strategy::OneForAll, 0, 1),
-    lost_peer(roster::Strategy::OneForAll, 0, 2),
-    lost_peer(roster::Strategy::OneForAll, 1, 0),
-    lost_peer(roster::Strategy::OneForAll, 1, 2),
-    lost_peer(roster::Strategy::OneForAll, 2, 0),
-    lost_peer(roster::Strategy::OneForAll, 2, 1),
-    lost_peer(roster::Strategy::RestForOne, 0, 1),
-    lost_peer(roster::Strategy::RestForOne, 0, 2),
-    lost_peer(roster::Strategy::RestForOne, 1, 2),
+    lost_peer(fixed::Strategy::OneForAll, 0, 1),
+    lost_peer(fixed::Strategy::OneForAll, 0, 2),
+    lost_peer(fixed::Strategy::OneForAll, 1, 0),
+    lost_peer(fixed::Strategy::OneForAll, 1, 2),
+    lost_peer(fixed::Strategy::OneForAll, 2, 0),
+    lost_peer(fixed::Strategy::OneForAll, 2, 1),
+    lost_peer(fixed::Strategy::RestForOne, 0, 1),
+    lost_peer(fixed::Strategy::RestForOne, 0, 2),
+    lost_peer(fixed::Strategy::RestForOne, 1, 2),
 ];
 
-const fn lost_peer(strategy: roster::Strategy, trigger: usize, refused: usize) -> LostPeer {
+const fn lost_peer(strategy: fixed::Strategy, trigger: usize, refused: usize) -> LostPeer {
     LostPeer {
         strategy,
         trigger,
@@ -6190,9 +6190,9 @@ impl LostPeer {
     /// The selected bays in declaration order, each with the worker prepared for it.
     fn prepared(self) -> Vec<(Bay, Clerk)> {
         let selected = match self.strategy {
-            roster::Strategy::OneForOne => self.trigger..self.trigger + 1,
-            roster::Strategy::OneForAll => 0..3,
-            roster::Strategy::RestForOne => self.trigger..3,
+            fixed::Strategy::OneForOne => self.trigger..self.trigger + 1,
+            fixed::Strategy::OneForAll => 0..3,
+            fixed::Strategy::RestForOne => self.trigger..3,
         };
         selected
             .map(|place| (bay(place), successor_of(bay(place))))
@@ -6532,14 +6532,14 @@ enum PeerLeaves {
 /// everything the supervisor emitted and the supervisor itself still held.
 fn prepared_workers_left(leaves: PeerLeaves) -> usize {
     let first_workers = Arc::new(AtomicUsize::new(0));
-    let begun = roster::new(
+    let begun = fixed::new(
         |_: &Bay| -> Result<WorkerSubmission<Porter>, Never> {
             Ok(Porter::prepare(&first_workers))
         },
         bays(2),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(2).expect("a positive startup limit"),
-            recovery: permanently(roster::Strategy::OneForAll),
+            recovery: permanently(fixed::Strategy::OneForAll),
             failure: FailureReaction::RetireMember,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(

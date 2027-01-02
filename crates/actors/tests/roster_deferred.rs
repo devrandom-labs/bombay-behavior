@@ -26,8 +26,8 @@ use behavior_actors::proxy::{
     InitialWorkerOutcome, ProxyControl, ProxyInputResult, ProxyOperation, ProxyOutcome, ProxyPhase,
     ReplacementOutcome, StableProxy, WorkerStartResult,
 };
-use behavior_actors::supervisor::roster;
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed;
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, DeferredRecovery, EstablishedRoster, FailureReaction, FixedCommand,
     FixedDiagnostic, FixedLifecycle, FixedLifecycleEvent, FixedSnapshot, FixedSupervisor,
     FixedSupervisorError, FixedSupervisorEvent, InitialSource, MemberStatus, Recovery,
@@ -213,8 +213,8 @@ fn config<Recurrent, Route>(
     startup: usize,
     failure: FailureReaction,
     diagnostics: DiagnosticDisposition<Route>,
-) -> roster::Config<Recurrent, Route> {
-    roster::Config {
+) -> fixed::Config<Recurrent, Route> {
+    fixed::Config {
         startup: StartupLimit::new(startup).expect("startup capacity is positive"),
         recovery,
         failure,
@@ -237,7 +237,7 @@ fn shops() -> OrderedRoles<Shop> {
 
 /// Initialize a deferred supervisor and return its uninterpreted proxy births.
 fn begin<Recurrent, Route>(
-    config: roster::Config<Recurrent, Route>,
+    config: fixed::Config<Recurrent, Route>,
 ) -> (Active<Supervisor<Route>>, ProxyBirths, Arc<AtomicUsize>)
 where
     Recurrent: DeferredRecovery,
@@ -247,7 +247,7 @@ where
     let source = Workshop {
         drops: Arc::clone(&drops),
     };
-    let initialized = roster::deferred(source, shops(), config)
+    let initialized = fixed::deferred(source, shops(), config)
         .publish_lifecycle(EstablishedRecipient::<LifecycleInbox>::issued(Endpoint(
             901,
         )))
@@ -315,7 +315,7 @@ fn commit<Route: Diagnostics>(
 
 /// Reach the phase in which the source owns the initial preparation request.
 fn preparing<Recurrent, Route>(
-    config: roster::Config<Recurrent, Route>,
+    config: fixed::Config<Recurrent, Route>,
 ) -> (
     Active<Supervisor<Route>>,
     Request,
@@ -1023,7 +1023,7 @@ fn a_lifecycle_message_without_a_command_returns_whole() {
 #[test]
 fn a_dormant_proxy_returns_its_command_as_a_diagnostic_without_a_lifecycle_route() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let initialized = roster::deferred(
+    let initialized = fixed::deferred(
         Workshop {
             drops: Arc::clone(&drops),
         },
@@ -1923,7 +1923,7 @@ fn a_drain_deadline_is_scheduled_by_every_deferred_shutdown() {
         Cause::EarlyExit,
         Cause::FailedPreparation,
     ] {
-        let (mut supervisor, births, drops) = begin(roster::Config {
+        let (mut supervisor, births, drops) = begin(fixed::Config {
             shutdown: ActorDrainPolicy::RetireActorGraphAfter { deadline },
             ..config(
                 Recovery::temporary(),
@@ -2517,7 +2517,7 @@ fn a_deferred_roster_answers_queries_before_proxies_commit() {
     let source = Workshop {
         drops: Arc::new(AtomicUsize::new(0)),
     };
-    let initialized = roster::deferred(
+    let initialized = fixed::deferred(
         source,
         OrderedRoles::single(Shop::Gateway),
         config(
@@ -3268,7 +3268,7 @@ fn eager(failure: FailureReaction) -> (Active<Supervisor<DiagnosticRecipient>>, 
     let source = Workshop {
         drops: Arc::new(AtomicUsize::new(0)),
     };
-    let initialized = roster::new(
+    let initialized = fixed::new(
         |_: &Shop| submission(&[]),
         shops(),
         config(

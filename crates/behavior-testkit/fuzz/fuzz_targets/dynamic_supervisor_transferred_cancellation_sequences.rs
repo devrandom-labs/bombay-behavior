@@ -1,14 +1,14 @@
 #![no_main]
 //! Post-transfer cancellation through every worker/shutdown/proxy arrival order.
 
-use behavior_actors::supervisor::directory;
+use behavior_actors::supervisor::dynamic;
 use std::time::Instant;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{InitialWorkerOutcome, ProxyOperation, ProxyOutcome, ProxyPhase};
-use behavior_actors::supervisor::directory::EntryCapacity;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::EntryCapacity;
+use behavior_actors::supervisor::dynamic::{
     CancellationOutcome, CancellationReceipt, DynamicCommand, DynamicDiagnostic, DynamicLifecycle,
     EntryRetirement, UnexpectedExit, WorkerChange,
 };
@@ -77,7 +77,7 @@ fuzz_target!(|input: &[u8]| {
         let diagnostics = Recipient::<
             MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
-        let initialized = directory::new(directory::Config {
+        let initialized = dynamic::new(dynamic::Config {
             entries: EntryCapacity::new(2).expect("two entries are valid"),
             startup: StartupLimit::new(1).expect("one startup is valid"),
             exit: UnexpectedExit::KeepEmpty,
@@ -320,7 +320,7 @@ fuzz_target!(|input: &[u8]| {
             .unwrap_or_else(|_| panic!("retired service query is total"));
         assert!(matches!(
             queried.sends.query_replies[0].message,
-            behavior_actors::supervisor::directory::QueryReply::Unknown { .. }
+            behavior_actors::supervisor::dynamic::QueryReply::Unknown { .. }
         ));
     }
 });

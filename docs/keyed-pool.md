@@ -3,7 +3,7 @@
 Status: `feature-complete` locally. The aggregate implementation and both bounded independent
 models are executable. Separate retained stateful targets isolate binding
 management from assignment/retirement custody. The `keyed_pool` mutation
-campaign covers every source file under `pool/router`, and `pool_worker` covers
+campaign covers every source file under `pool/keyed`, and `pool_worker` covers
 the worker and restart code both pools share. Neither has a surviving or
 timed-out candidate. Their reviewed floors in
 `mutants/actors` record the caught candidates of each
@@ -62,11 +62,11 @@ Construction keeps the factory, ordered roster and key selector separate from
 simultaneous policy choices:
 
 ```rust,ignore
-behavior_actors::pool::router::new(
+behavior_actors::pool::keyed::new(
     factory,
     roles,
     selector,
-    behavior_actors::pool::router::Config {
+    behavior_actors::pool::keyed::Config {
         startup,
         recovery,
         backlog,
@@ -83,7 +83,7 @@ An assignment moves the job to the worker without keeping a hidden copy, so
 assignment as `AssignedFailed` without silent re-execution. `dwell` optionally
 limits how long an accepted job may wait; a job that reaches the limit returns
 as `DwellExceeded`, also while every worker is busy. Every submission therefore
-states its `Admission`: when the caller submitted it. `router::builder` and
+states its `Admission`: when the caller submitted it. `keyed::builder` and
 `KeyedPool` also accept custom unsealed `CustomerSink`, `ReplyChannel`,
 `LifecycleRoute`, and `DiagnosticRoute` capabilities.
 
@@ -194,8 +194,8 @@ unlike the pools it also publishes no retirement when its own stop reaction
 applies. Without `publish_lifecycle` the route type is `Infallible`, the lane is
 `NoSends`, and the pool clones and sends nothing.
 
-`router::builder` configures `publish_lifecycle`, `with_customer`, and
-`with_replies` before building, while `router::new` constructs the default
+`keyed::builder` configures `publish_lifecycle`, `with_customer`, and
+`with_replies` before building, while `keyed::new` constructs the default
 capability choices directly and supports `.publish_lifecycle(route)` and
 `.with_replies::<Replies>()` before initialization.
 

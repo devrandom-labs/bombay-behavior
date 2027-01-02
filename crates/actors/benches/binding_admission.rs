@@ -15,7 +15,7 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, KeyRetentionPolicy, KeyedCommand, KeyedEvent, KeyedPool,
 };
 use behavior_actors::pool::{
@@ -130,12 +130,12 @@ struct Admissions {
 impl Admissions {
     async fn new(bindings: usize) -> Self {
         let selector: fn(&u64) -> SearchRole = |_| SearchRole::Primary;
-        let initialized = router::new(
+        let initialized = keyed::new(
             |_: &SearchRole| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
             OrderedRoles::new(SearchRole::Primary, [])
                 .unwrap_or_else(|_| panic!("one role is a valid roster")),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
                 recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
                 backlog: BacklogCapacity::new(0),

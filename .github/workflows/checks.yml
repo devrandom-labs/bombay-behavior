@@ -320,18 +320,18 @@ jobs:
         campaign:
           - actor_foundations
           - circuit_breaker
-          - dynamic_directory
+          - dynamic_supervisor
           - fifo_pool
-          - fixed_roster_core
-          - fixed_roster_proxy_shutdown
-          - fixed_roster_recovery
+          - fixed_supervisor_core
+          - fixed_supervisor_proxy_shutdown
+          - fixed_supervisor_recovery
           - keyed_pool
           - pool_worker
           - proxy_support
           - pub_sub
           - routing_limits
-          - template_foundations
           - time_stash_lifecycle
+          - worker_foundations
           - worker_preparation
     timeout-minutes: 270
     steps:

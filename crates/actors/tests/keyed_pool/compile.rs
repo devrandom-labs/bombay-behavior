@@ -1,11 +1,11 @@
-use behavior_actors::pool::router;
+use behavior_actors::pool::keyed;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use behavior::{EstablishedRecipient, MessageProtocol, Recipient};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingExpectation, BindingRejection, BindingReply, BindingRequestId,
     KeyedAdmissionRejection, KeyedCommand, KeyedOutcome,
 };
@@ -104,14 +104,14 @@ impl AccountDirectory {
 fn keyed_construction_and_commands_need_only_domain_types() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |account: &Account| match account.0 % 2 {
             0 => SearchRole::Primary,
             _ => SearchRole::Replica,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::<behavior::Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
@@ -463,11 +463,11 @@ fn keyed_construction_and_commands_need_only_domain_types() {
 fn rejected_submission_keeps_both_customer_capabilities() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::<behavior::Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),

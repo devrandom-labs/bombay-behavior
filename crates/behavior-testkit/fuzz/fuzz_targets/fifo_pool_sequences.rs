@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo;
+use behavior_actors::pool::fifo::{
     AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool,
     QueuedReturnReason,
 };
@@ -142,10 +142,10 @@ fn created_worker(
 }
 
 fn ready_pool() -> (SearchPool, CreationId) {
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_worker,
         OrderedRoles::new(Role::Search, core::iter::empty()).expect("one role is a valid roster"),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).expect("one startup is valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),

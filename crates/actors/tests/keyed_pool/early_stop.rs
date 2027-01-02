@@ -16,7 +16,7 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, BindingEvidence, BindingExpectation, BindingRejection, BindingReply,
     BindingRequestId, KeyedAdmissionRejection, KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
     KeyedQueuedReturnReason,
@@ -248,12 +248,12 @@ impl Desk {
             REPLICA_KEY => SearchRole::Replica,
             _ => SearchRole::Primary,
         };
-        let initialized = router::new(
+        let initialized = keyed::new(
             |_: &SearchRole| Ok::<_, behavior::Never>(WorkerSubmission::new(SearchWorker)),
             OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
                 .unwrap_or_else(|_| panic!("two distinct roles are a valid roster")),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
                 recovery,
                 backlog: BacklogCapacity::new(2),

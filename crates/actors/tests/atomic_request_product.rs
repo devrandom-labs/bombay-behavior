@@ -4,8 +4,8 @@ use behavior::{
     Behavior, BehaviorAddr, ClassifySettlement, EndpointAddress, InterpretSends, Interpretation,
     InterpretationProgress, SendEffects, SendSettlements, SettlementStatus,
 };
-use behavior_actors::supervisor::directory::DynamicSupervisorRequests;
-use behavior_actors::supervisor::roster::FixedSupervisorRequests;
+use behavior_actors::supervisor::dynamic::DynamicSupervisorRequests;
+use behavior_actors::supervisor::fixed::FixedSupervisorRequests;
 use behavior_actors::worker::{
     InitializeWorker, WorkerInitializationOutcome, WorkerInitializationReport,
 };

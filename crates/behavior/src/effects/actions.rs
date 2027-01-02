@@ -16,8 +16,8 @@ use crate::actor::{
     CreateChild, CreationRejection, Creations, DispatchBirth, NoBirths, RetirementBirths,
     RoutedCreation,
 };
-use crate::next::{Never, Step, Stopped};
 use crate::transition::{Behavior, BehaviorAddr};
+use crate::transition::{Never, Step, Stopped};
 use crate::user_event::{EventIngress, EventPath, User, UserEvent};
 
 pub type Become<Ph = Never> = Step<Ph, Stopped>;

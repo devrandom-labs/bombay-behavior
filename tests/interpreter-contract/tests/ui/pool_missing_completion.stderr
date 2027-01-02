@@ -21,7 +21,7 @@ note: required for `ClerkSends` to implement `SendInput<ReportToParent<Completio
 29 |   impl Clerk {
    |        ^^^^^
 note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Lifecycle, CustomerChoice>::build`
-  --> $BEHAVIOR_ACTORS/src/templates/pool/queue/config.rs
+  --> $BEHAVIOR_ACTORS/src/pool/fifo/config.rs
    |
    |     pub fn build<W, Preparation, Job, WorkerResult, Path>(
    |            ----- required by a bound in this associated function

@@ -4,14 +4,14 @@
 #[path = "installed_control.rs"]
 mod installed_control;
 
-use behavior_actors::pool::router;
+use behavior_actors::pool::keyed;
 use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::time::Instant;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingEvidence, BindingGeneration, KeyedAssignedReturnReason, KeyedCommand,
     KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
 };
@@ -160,11 +160,11 @@ fn created_worker(
 }
 
 fn ready_pool() -> (SearchPool, CreationId) {
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         OrderedRoles::new(Role::Search, core::iter::empty()).expect("one role is a valid roster"),
         selected_role as fn(&Account) -> Role,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).expect("one startup is valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),

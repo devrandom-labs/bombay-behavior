@@ -5,7 +5,7 @@ use std::time::Instant;
 use behavior::{
     Address, EndpointAddress, EstablishedRecipient, MessageProtocol, Protocol, Recipient,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingExpectation, BindingReply, BindingRequestId, KeyedAdmissionRejection, KeyedCommand,
     KeyedOutcome,
 };

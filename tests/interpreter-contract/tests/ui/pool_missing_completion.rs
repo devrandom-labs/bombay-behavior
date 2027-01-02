@@ -2,7 +2,7 @@ use behavior::{Actions, BehaviorActed, Delivery, Never, Protocol, Recipient};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::Assignment;
-use behavior_actors::pool::queue;
+use behavior_actors::pool::fifo;
 use behavior_actors::pool::{BacklogCapacity, PoolFailureReaction, PoolRecovery};
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
@@ -32,14 +32,14 @@ impl Clerk {
     }
 }
 fn main() {
-    let _pool = queue::new(
+    let _pool = fifo::new(
         |_: &Role| {
             WorkerSubmission::new(Clerk {
                 audits: Recipient::global(RuntimeAddr(17)),
             })
         },
         OrderedRoles::new(Role::Clerk, []).expect("one clerk"),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).expect("one clerk startup"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),

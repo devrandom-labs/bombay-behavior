@@ -1,5 +1,5 @@
 use behavior_actors::pool::RecoveryPolicy;
-use behavior_actors::pool::router;
+use behavior_actors::pool::keyed;
 use core::ops::ControlFlow;
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -15,7 +15,7 @@ use behavior::{
 };
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, KeyedAssignedReturnReason, KeyedCommand, KeyedEvent, KeyedOutcome,
     KeyedQueuedReturnReason,
 };
@@ -70,7 +70,7 @@ fn construction_rejection_returns_the_worker_roster() {
     )
     .unwrap_or_else(|_| panic!("worker roles are unique"));
 
-    let mut rejection = match router::new(
+    let mut rejection = match keyed::new(
         move |role: &WorkerRole| {
             factory_calls.borrow_mut().push(*role);
             match role {
@@ -82,7 +82,7 @@ fn construction_rejection_returns_the_worker_roster() {
         },
         roles,
         |_: &Account| WorkerRole::Search,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -199,14 +199,14 @@ fn worker_creation_settlement(
 async fn concurrent_worker_failures_claim_one_recovery_source() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |account: &Account| match account.0 % 2 {
             0 => SearchRole::Primary,
             _ => SearchRole::Replica,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -336,11 +336,11 @@ async fn concurrent_worker_failures_claim_one_recovery_source() {
 async fn nonzero_role_delayed_recovery_requires_the_exact_schedule_and_timer() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -485,11 +485,11 @@ async fn nonzero_role_delayed_recovery_requires_the_exact_schedule_and_timer() {
 async fn shutdown_cancels_a_replacement_waiting_for_its_restart_timer() {
     let roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -602,11 +602,11 @@ async fn preparation_failures_and_restart_denial_obey_the_unavailable_role_polic
                 UnavailableRolePolicy::RetireRole => PoolFailureReaction::RetireRole,
                 UnavailableRolePolicy::StopPool => PoolFailureReaction::StopPool,
             };
-            let pool = router::new(
+            let pool = keyed::new(
                 prepare_worker,
                 roles,
                 |_: &Account| SearchRole::Primary,
-                router::Config {
+                keyed::Config {
                     startup: StartupLimit::new(1)
                         .unwrap_or_else(|_| panic!("one startup is valid")),
                     recovery: PoolRecovery::permanent(
@@ -792,11 +792,11 @@ async fn preparation_failures_and_restart_denial_obey_the_unavailable_role_polic
 async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
     let roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -861,11 +861,11 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
 
     let foreign_roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let foreign_pool = router::new(
+    let foreign_pool = keyed::new(
         prepare_worker,
         foreign_roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -955,11 +955,11 @@ async fn shutdown_retains_an_inflight_worker_preparation_until_it_returns() {
 async fn rejected_restart_schedule_retires_the_role_and_returns_its_queue() {
     let roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -1095,11 +1095,11 @@ async fn rejected_restart_schedule_retires_the_role_and_returns_its_queue() {
 async fn shutdown_retains_an_inflight_restart_schedule_until_it_returns() {
     let roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -1203,14 +1203,14 @@ async fn shutdown_retains_an_inflight_restart_schedule_until_it_returns() {
 async fn ready_worker_drains_only_its_role_queue() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |account: &Account| match account.0 % 2 {
             0 => SearchRole::Primary,
             _ => SearchRole::Replica,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -1287,11 +1287,11 @@ async fn ready_worker_drains_only_its_role_queue() {
 
     let foreign_roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct foreign roles are a valid roster"));
-    let foreign_pool = router::new(
+    let foreign_pool = keyed::new(
         prepare_worker,
         foreign_roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -1615,14 +1615,14 @@ async fn ready_worker_drains_only_its_role_queue() {
 async fn shutdown_retains_a_worker_waiting_for_activation_capacity() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |account: &Account| match account.0 % 2 {
             0 => SearchRole::Primary,
             _ => SearchRole::Replica,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
@@ -1707,14 +1707,14 @@ async fn shutdown_retains_a_worker_waiting_for_activation_capacity() {
 async fn shutdown_cancels_a_worker_waiting_for_the_recovery_source() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |account: &Account| match account.0 % 2 {
             0 => SearchRole::Primary,
             _ => SearchRole::Replica,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::permanent(
                 SearchSource,
@@ -1804,14 +1804,14 @@ async fn shutdown_cancels_a_worker_waiting_for_the_recovery_source() {
 async fn shutdown_keeps_pending_workers_until_the_runtime_returns_them() {
     let roles = OrderedRoles::new(SearchRole::Primary, [SearchRole::Replica])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |account: &Account| match account.0 % 2 {
             0 => SearchRole::Primary,
             _ => SearchRole::Replica,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).unwrap_or_else(|_| panic!("two activations are valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -1895,11 +1895,11 @@ async fn shutdown_keeps_pending_workers_until_the_runtime_returns_them() {
 async fn initialization_stop_completes_the_worker_shutdown_join() {
     let roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
@@ -1959,11 +1959,11 @@ async fn initialization_stop_completes_the_worker_shutdown_join() {
 async fn initialization_ready_during_shutdown_is_diagnosed_while_drain_continues() {
     let roles = OrderedRoles::new(SearchRole::Primary, [])
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         roles,
         |_: &Account| SearchRole::Primary,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
@@ -2034,11 +2034,11 @@ async fn shutdown_retains_every_failed_worker_preparation_return() {
     for disposition in DISPOSITIONS {
         let roles = OrderedRoles::new(SearchRole::Primary, [])
             .unwrap_or_else(|_| panic!("one role is a valid roster"));
-        let pool = router::new(
+        let pool = keyed::new(
             prepare_worker,
             roles,
             |_: &Account| SearchRole::Primary,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
                 recovery: PoolRecovery::permanent(
                     FallibleSearchSource,
@@ -2151,11 +2151,11 @@ async fn shutdown_retains_every_failed_restart_schedule_return() {
     for disposition in DISPOSITIONS {
         let roles = OrderedRoles::new(SearchRole::Primary, [])
             .unwrap_or_else(|_| panic!("one role is a valid roster"));
-        let pool = router::new(
+        let pool = keyed::new(
             prepare_worker,
             roles,
             |_: &Account| SearchRole::Primary,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
                 recovery: PoolRecovery::permanent(
                     SearchSource,
@@ -2279,11 +2279,11 @@ async fn shutdown_settlement_and_worker_exit_are_order_independent() {
         for order in ORDERS {
             let roles = OrderedRoles::new(SearchRole::Primary, [])
                 .unwrap_or_else(|_| panic!("one role is a valid roster"));
-            let pool = router::new(
+            let pool = keyed::new(
                 prepare_worker,
                 roles,
                 |_: &Account| SearchRole::Primary,
-                router::Config {
+                keyed::Config {
                     startup: StartupLimit::new(1)
                         .unwrap_or_else(|_| panic!("one startup is valid")),
                     recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -2418,14 +2418,14 @@ fn forced_retirement_keeps_a_pending_worker_until_the_pool_is_dropped() {
         [],
     )
     .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = router::new(
+    let pool = keyed::new(
         |_: &HeldRole| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
         |_: &Account| HeldRole {
             tag: 1,
             drops: None,
         },
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),

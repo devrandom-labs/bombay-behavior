@@ -3,7 +3,7 @@ mod installed_control;
 use behavior::{
     Address, BehaviorBase, EndpointAddress, MailAddr, MessageProtocol, Protocol, Recipient,
 };
-use behavior_actors::pool::queue::FifoError;
+use behavior_actors::pool::fifo::FifoError;
 use behavior_actors::{
     Batcher, BatcherMessage, BreakerMessage, CircuitBreaker, PartitionedBreakerMessage,
     PartitionedCircuitBreaker, PubSub, PubSubMessage,

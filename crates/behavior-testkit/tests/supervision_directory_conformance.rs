@@ -40,13 +40,13 @@ use behavior_actors::routing::{
     BreakerPhase, BreakerPolicy, BreakerRejection, BreakerReport, CircuitBreaker, ClosedPhase,
     FlushCause, PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, DeferredRecovery, EstablishedRoster, FailureReaction, FixedCommand,
     FixedDiagnostic, FixedLifecycle, FixedLifecycleEvent, FixedSnapshot, FixedSupervisor,
     FixedSupervisorError, FixedSupervisorEvent, InitialSource, MemberStatus, Recovery,
     RecoveryDenialReason, RecoveryPolicy, UnavailablePhase, WorkerPreparationFailureReason,
 };
-use behavior_actors::supervisor::{directory, roster};
+use behavior_actors::supervisor::{dynamic, fixed};
 use behavior_actors::worker::{
     DuplicateRole, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease,
     RestartReleaseFailure, StartingWorkerPreparation, StartupLimit, WorkerAttempt,
@@ -2085,9 +2085,9 @@ struct CastHost {
 fn cast_supervisor(bill: &CastBill) -> CastSupervisor {
     let policy = RecoveryPolicy {
         strategy: match bill.reach {
-            CastReach::Alone => roster::Strategy::OneForOne,
-            CastReach::Everyone => roster::Strategy::OneForAll,
-            CastReach::Later => roster::Strategy::RestForOne,
+            CastReach::Alone => fixed::Strategy::OneForOne,
+            CastReach::Everyone => fixed::Strategy::OneForAll,
+            CastReach::Later => fixed::Strategy::RestForOne,
         },
         limit: RestartLimit::new(bill.allowance, bill.span),
         delay: match bill.pace {
@@ -2124,8 +2124,8 @@ fn cast_supervisor(bill: &CastBill) -> CastSupervisor {
 fn cast_config<Source>(
     bill: &CastBill,
     recovery: Recovery<Source>,
-) -> roster::Config<Source, Inquest> {
-    roster::Config {
+) -> fixed::Config<Source, Inquest> {
+    fixed::Config {
         startup: StartupLimit::from_non_zero(positive(bill.quota)),
         recovery,
         failure: match bill.remedy {
@@ -2144,7 +2144,7 @@ fn cast_config<Source>(
 }
 
 fn cast_eager(bill: &CastBill, recovery: Recovery<CastSource>) -> CastSupervisor {
-    roster::new(
+    fixed::new(
         |role: &CastRole| {
             WorkerSubmission::new(CastWorker {
                 badge: CastBadge {
@@ -2166,7 +2166,7 @@ fn cast_deferred<Recurrent>(bill: &CastBill, recovery: Recovery<Recurrent>) -> C
 where
     Recurrent: DeferredRecovery,
 {
-    roster::deferred(
+    fixed::deferred(
         CastSource { issued: 0 },
         cast_roles(bill.seats),
         cast_config(bill, recovery),
@@ -4295,10 +4295,9 @@ impl Behavior for LedgerWorker {
 
 type LedgerService = MessageProtocol<Plot, u64>;
 type LedgerProxy = StableProxy<LedgerWorker>;
-type LedgerSupervisor =
-    directory::DynamicSupervisor<u8, LedgerWorker, Gazette, Inquest, SlipReplies>;
-type LedgerEvent = directory::DynamicSupervisorEvent<u8, LedgerWorker, SlipReplies>;
-type LedgerCommand = directory::DynamicCommand<u8, LedgerWorker, SlipReplies>;
+type LedgerSupervisor = dynamic::DynamicSupervisor<u8, LedgerWorker, Gazette, Inquest, SlipReplies>;
+type LedgerEvent = dynamic::DynamicSupervisorEvent<u8, LedgerWorker, SlipReplies>;
+type LedgerCommand = dynamic::DynamicCommand<u8, LedgerWorker, SlipReplies>;
 type LedgerOperation = ProxyOperation<Here, LedgerWorker>;
 type LedgerDoor = EstablishedRecipient<LedgerService>;
 
@@ -4307,7 +4306,7 @@ type LedgerDoor = EstablishedRecipient<LedgerService>;
 struct LedgerTerms {
     rooms: usize,
     slots: usize,
-    policy: directory::UnexpectedExit,
+    policy: dynamic::UnexpectedExit,
     drain: ActorDrainPolicy,
 }
 
@@ -4316,7 +4315,7 @@ fn ledger_terms(rooms: usize, slots: usize) -> LedgerTerms {
     LedgerTerms {
         rooms,
         slots,
-        policy: directory::UnexpectedExit::KeepEmpty,
+        policy: dynamic::UnexpectedExit::KeepEmpty,
         drain: ActorDrainPolicy::WaitForActorGraph,
     }
 }
@@ -4421,7 +4420,7 @@ enum LedgerNotice {
         name: u8,
         era: u64,
         ticket: u64,
-        why: directory::WorkerChangeInterruption,
+        why: dynamic::WorkerChangeInterruption,
         worker: LedgerCustody,
     },
     StartInputRefused {
@@ -4464,19 +4463,19 @@ enum LedgerNotice {
         era: u64,
         hand: usize,
         rest: LedgerRest,
-        policy: directory::UnexpectedExit,
+        policy: dynamic::UnexpectedExit,
     },
     Cancelled {
         name: u8,
         era: u64,
         ticket: u64,
-        change: directory::WorkerChange,
+        change: dynamic::WorkerChange,
         worker: LedgerCustody,
     },
     Retired {
         name: u8,
         era: u64,
-        cause: directory::EntryRetirement,
+        cause: dynamic::EntryRetirement,
     },
 }
 
@@ -4597,9 +4596,9 @@ struct LedgerSeen {
     orders: Vec<u64>,
     /// Delays of the shutdown deadlines that were requested.
     timers: Vec<Duration>,
-    starts: Vec<LedgerReply<LedgerGrant<directory::StartRejection>>>,
-    replaces: Vec<LedgerReply<LedgerGrant<directory::ReplaceRejection>>>,
-    stops: Vec<Answered<Result<u8, directory::StopRejection<u8>>>>,
+    starts: Vec<LedgerReply<LedgerGrant<dynamic::StartRejection>>>,
+    replaces: Vec<LedgerReply<LedgerGrant<dynamic::ReplaceRejection>>>,
+    stops: Vec<Answered<Result<u8, dynamic::StopRejection<u8>>>>,
     queries: Vec<LedgerReply<LedgerStatus>>,
     cancels: Vec<LedgerReply<LedgerReceipt>>,
     notices: Vec<LedgerNotice>,
@@ -5142,7 +5141,7 @@ struct LedgerHost {
     stalls: Vec<LedgerStall>,
     hands: Vec<WorkerAttempt>,
     /// Every cancel authority ever granted or adopted, by grant order.
-    wallet: Vec<Option<directory::CancelAuthority<u8>>>,
+    wallet: Vec<Option<dynamic::CancelAuthority<u8>>>,
     /// The wallet slot whose authority is inside a cancellation command.
     lent: Option<usize>,
     timer: Option<ScheduleAfter>,
@@ -5155,9 +5154,9 @@ fn ledger_index(stall: u64) -> usize {
     usize::try_from(stall).expect("a short list of stalls") - 1
 }
 
-fn ledger_config(terms: LedgerTerms) -> directory::Config<Gazette, Inquest> {
-    directory::Config {
-        entries: directory::EntryCapacity::from_non_zero(positive(terms.rooms)),
+fn ledger_config(terms: LedgerTerms) -> dynamic::Config<Gazette, Inquest> {
+    dynamic::Config {
+        entries: dynamic::EntryCapacity::from_non_zero(positive(terms.rooms)),
         startup: StartupLimit::from_non_zero(positive(terms.slots)),
         exit: terms.policy,
         shutdown: terms.drain,
@@ -5168,7 +5167,7 @@ fn ledger_config(terms: LedgerTerms) -> directory::Config<Gazette, Inquest> {
 
 impl LedgerHost {
     fn open(terms: LedgerTerms) -> Self {
-        Self::raise(directory::new(ledger_config(terms)).with_replies::<SlipReplies>())
+        Self::raise(dynamic::new(ledger_config(terms)).with_replies::<SlipReplies>())
     }
 
     fn raise(supervisor: LedgerSupervisor) -> Self {
@@ -5225,7 +5224,7 @@ impl LedgerHost {
 
     fn notice(
         &self,
-        gazetted: Gazetted<directory::DynamicLifecycle<u8, LedgerWorker>>,
+        gazetted: Gazetted<dynamic::DynamicLifecycle<u8, LedgerWorker>>,
     ) -> LedgerNotice {
         assert_eq!(
             gazetted.edition, LEDGER_EDITION,
@@ -5233,7 +5232,7 @@ impl LedgerHost {
         );
         let (hands, clock) = (self.hands.as_slice(), &self.clock);
         match gazetted.notice {
-            directory::DynamicLifecycle::Started {
+            dynamic::DynamicLifecycle::Started {
                 key,
                 generation,
                 operation,
@@ -5244,7 +5243,7 @@ impl LedgerHost {
                 ticket: operation,
                 door: proxy.recipient(),
             },
-            directory::DynamicLifecycle::StartCreationRejected {
+            dynamic::DynamicLifecycle::StartCreationRejected {
                 key,
                 generation,
                 submission,
@@ -5262,7 +5261,7 @@ impl LedgerHost {
                     reason,
                 }
             }
-            directory::DynamicLifecycle::WorkerChangeInterrupted {
+            dynamic::DynamicLifecycle::WorkerChangeInterrupted {
                 key,
                 generation,
                 operation,
@@ -5274,22 +5273,22 @@ impl LedgerHost {
                 ticket: operation,
                 why: interruption,
                 worker: match worker {
-                    directory::InterruptedWorker::Submission(submission) => LedgerCustody::Kept {
+                    dynamic::InterruptedWorker::Submission(submission) => LedgerCustody::Kept {
                         badge: submission.worker().badge,
                     },
-                    directory::InterruptedWorker::ProxyInputRejected => LedgerCustody::InputRefused,
-                    directory::InterruptedWorker::ProxyReported(outcome) => {
+                    dynamic::InterruptedWorker::ProxyInputRejected => LedgerCustody::InputRefused,
+                    dynamic::InterruptedWorker::ProxyReported(outcome) => {
                         LedgerCustody::Told(ledger_tale(hands, clock, &outcome))
                     }
                 },
             },
-            directory::DynamicLifecycle::StartInputRejected { key, generation } => {
+            dynamic::DynamicLifecycle::StartInputRejected { key, generation } => {
                 LedgerNotice::StartInputRefused {
                     name: key,
                     era: generation,
                 }
             }
-            directory::DynamicLifecycle::ReplacementInputRejected {
+            dynamic::DynamicLifecycle::ReplacementInputRejected {
                 key,
                 generation,
                 operation,
@@ -5298,7 +5297,7 @@ impl LedgerHost {
                 era: generation,
                 ticket: operation,
             },
-            directory::DynamicLifecycle::StartOutcomeRejected {
+            dynamic::DynamicLifecycle::StartOutcomeRejected {
                 key,
                 generation,
                 operation,
@@ -5309,7 +5308,7 @@ impl LedgerHost {
                 ticket: operation,
                 tale: ledger_opening_tale(hands, clock, &outcome),
             },
-            directory::DynamicLifecycle::Replaced {
+            dynamic::DynamicLifecycle::Replaced {
                 key,
                 generation,
                 operation,
@@ -5320,13 +5319,13 @@ impl LedgerHost {
                 ticket: operation,
                 door: proxy.recipient(),
             },
-            directory::DynamicLifecycle::ReplacementFailed {
+            dynamic::DynamicLifecycle::ReplacementFailed {
                 key,
                 generation,
                 operation,
                 failure,
             } => match failure {
-                directory::ReplacementFailure::WorkerCreationRejected { rejection, stopped } => {
+                dynamic::ReplacementFailure::WorkerCreationRejected { rejection, stopped } => {
                     LedgerNotice::ReliefFailed {
                         name: key,
                         era: generation,
@@ -5337,7 +5336,7 @@ impl LedgerHost {
                 }
                 _ => panic!("the host fails a replacement only by refusing the worker's birth"),
             },
-            directory::DynamicLifecycle::StopFinished {
+            dynamic::DynamicLifecycle::StopFinished {
                 key,
                 generation,
                 operation,
@@ -5352,7 +5351,7 @@ impl LedgerHost {
                     Ok(stopped) => LedgerEnding::Clean(self.exit_of(&stopped)),
                     Err(failure) => {
                         let (reason, stopped) = failure.into_parts();
-                        let directory::EntryStopFailureReason::ControlRejected(reason) = reason
+                        let dynamic::EntryStopFailureReason::ControlRejected(reason) = reason
                         else {
                             panic!("the gate refuses a stop order as a rejected control only");
                         };
@@ -5363,7 +5362,7 @@ impl LedgerHost {
                     }
                 },
             },
-            directory::DynamicLifecycle::UnexpectedWorkerStopped {
+            dynamic::DynamicLifecycle::UnexpectedWorkerStopped {
                 key,
                 generation,
                 worker,
@@ -5376,10 +5375,10 @@ impl LedgerHost {
                 rest: ledger_rest(clock, &stopped),
                 policy: disposition,
             },
-            directory::DynamicLifecycle::CommandUnavailable { .. } => {
+            dynamic::DynamicLifecycle::CommandUnavailable { .. } => {
                 panic!("no service message is sent in this section")
             }
-            directory::DynamicLifecycle::OperationCancelled {
+            dynamic::DynamicLifecycle::OperationCancelled {
                 key,
                 generation,
                 operation,
@@ -5391,16 +5390,14 @@ impl LedgerHost {
                 ticket: operation,
                 change,
                 worker: match outcome {
-                    directory::CancellationOutcome::WorkerReturned => LedgerCustody::Returned,
-                    directory::CancellationOutcome::ProxyInputRejected => {
-                        LedgerCustody::InputRefused
-                    }
-                    directory::CancellationOutcome::ProxyReported { outcome } => {
+                    dynamic::CancellationOutcome::WorkerReturned => LedgerCustody::Returned,
+                    dynamic::CancellationOutcome::ProxyInputRejected => LedgerCustody::InputRefused,
+                    dynamic::CancellationOutcome::ProxyReported { outcome } => {
                         LedgerCustody::Told(ledger_tale(hands, clock, &outcome))
                     }
                 },
             },
-            directory::DynamicLifecycle::EntryRetired {
+            dynamic::DynamicLifecycle::EntryRetired {
                 key,
                 generation,
                 cause,
@@ -5414,7 +5411,7 @@ impl LedgerHost {
 
     fn finding(
         &self,
-        action: DiagnosticAction<Inquest, directory::DynamicDiagnostic<u8, LedgerWorker>>,
+        action: DiagnosticAction<Inquest, dynamic::DynamicDiagnostic<u8, LedgerWorker>>,
     ) -> LedgerFinding {
         let DiagnosticAction::Deliver { route, diagnostic } = action else {
             panic!("a delivered disposition never ends the supervisor");
@@ -5425,17 +5422,17 @@ impl LedgerHost {
             "every diagnostic goes to the configured route"
         );
         match diagnostic {
-            directory::DynamicDiagnostic::RejectedProxyOutcome { report } => {
+            dynamic::DynamicDiagnostic::RejectedProxyOutcome { report } => {
                 LedgerFinding::StrayReport {
                     stall: self.stall_of(report.child),
                     tale: ledger_tale(&self.hands, &self.clock, &report.report),
                     tick: self.clock.read(report.at),
                 }
             }
-            directory::DynamicDiagnostic::ProxyDiagnosticReported { .. } => {
+            dynamic::DynamicDiagnostic::ProxyDiagnosticReported { .. } => {
                 panic!("no proxy diagnostic is delivered in this section")
             }
-            directory::DynamicDiagnostic::ProxyInputRejected {
+            dynamic::DynamicDiagnostic::ProxyInputRejected {
                 key,
                 generation,
                 input,
@@ -5448,7 +5445,7 @@ impl LedgerHost {
                     reason,
                 }
             }
-            directory::DynamicDiagnostic::ProxyCreationRejected {
+            dynamic::DynamicDiagnostic::ProxyCreationRejected {
                 key,
                 generation,
                 creation,
@@ -5464,7 +5461,7 @@ impl LedgerHost {
                     reason,
                 }
             }
-            directory::DynamicDiagnostic::ProxyShutdownRejected {
+            dynamic::DynamicDiagnostic::ProxyShutdownRejected {
                 key,
                 generation,
                 input,
@@ -5477,7 +5474,7 @@ impl LedgerHost {
                     reason,
                 }
             }
-            directory::DynamicDiagnostic::RejectedProxyStop { stopped } => {
+            dynamic::DynamicDiagnostic::RejectedProxyStop { stopped } => {
                 LedgerFinding::StrayExit(self.exit_of(&stopped))
             }
         }
@@ -5487,8 +5484,8 @@ impl LedgerHost {
         &mut self,
         answered: Answered<
             Result<
-                directory::WorkerChangeReceipt<u8>,
-                directory::WorkerChangeRejection<u8, LedgerWorker, Reason>,
+                dynamic::WorkerChangeReceipt<u8>,
+                dynamic::WorkerChangeRejection<u8, LedgerWorker, Reason>,
             >,
         >,
     ) -> LedgerReply<LedgerGrant<Reason>> {
@@ -5519,10 +5516,10 @@ impl LedgerHost {
 
     fn receipt(
         &mut self,
-        answered: Answered<directory::CancellationReceipt<u8, LedgerWorker>>,
+        answered: Answered<dynamic::CancellationReceipt<u8, LedgerWorker>>,
     ) -> LedgerReply<LedgerReceipt> {
         let (authority, outcome) = match answered.outcome {
-            directory::CancellationReceipt::Returned {
+            dynamic::CancellationReceipt::Returned {
                 authority,
                 submission,
             } => (
@@ -5531,23 +5528,21 @@ impl LedgerHost {
                     badge: submission.worker().badge,
                 },
             ),
-            directory::CancellationReceipt::Pending { authority, phase } => {
+            dynamic::CancellationReceipt::Pending { authority, phase } => {
                 (authority, LedgerReceipt::Pending(ledger_status(phase)))
             }
-            directory::CancellationReceipt::Committed {
+            dynamic::CancellationReceipt::Committed {
                 authority,
                 resulting_phase,
             } => (
                 authority,
                 LedgerReceipt::Committed(ledger_status(resulting_phase)),
             ),
-            directory::CancellationReceipt::Cancelled { authority } => {
+            dynamic::CancellationReceipt::Cancelled { authority } => {
                 (authority, LedgerReceipt::Cancelled)
             }
-            directory::CancellationReceipt::Stale { authority } => {
-                (authority, LedgerReceipt::Stale)
-            }
-            directory::CancellationReceipt::Draining { authority } => {
+            dynamic::CancellationReceipt::Stale { authority } => (authority, LedgerReceipt::Stale),
+            dynamic::CancellationReceipt::Draining { authority } => {
                 (authority, LedgerReceipt::Draining)
             }
         };
@@ -5628,8 +5623,8 @@ impl LedgerHost {
         seen.stops = sends.stop_replies.into_requests();
         for answered in sends.query_replies.into_requests() {
             let (name, outcome) = match answered.outcome {
-                directory::QueryReply::Unknown { key } => (key, LedgerStatus::Unknown),
-                directory::QueryReply::Known { key, status } => (key, ledger_status(status)),
+                dynamic::QueryReply::Unknown { key } => (key, LedgerStatus::Unknown),
+                dynamic::QueryReply::Known { key, status } => (key, ledger_status(status)),
             };
             seen.queries.push(LedgerReply {
                 serial: answered.serial,
@@ -5723,7 +5718,7 @@ impl LedgerHost {
             .filter_map(|action| match action {
                 DiagnosticAction::Deliver {
                     diagnostic:
-                        directory::DynamicDiagnostic::RejectedProxyOutcome {
+                        dynamic::DynamicDiagnostic::RejectedProxyOutcome {
                             report:
                                 ChildReport {
                                     child,
@@ -5755,13 +5750,13 @@ impl LedgerHost {
     }
 
     /// Put an authority granted elsewhere into the wallet; returns its slot.
-    fn adopt(&mut self, authority: directory::CancelAuthority<u8>) -> usize {
+    fn adopt(&mut self, authority: dynamic::CancelAuthority<u8>) -> usize {
         self.wallet.push(Some(authority));
         self.wallet.len() - 1
     }
 
     /// Take an authority out of the wallet for good.
-    fn surrender(&mut self, slot: usize) -> directory::CancelAuthority<u8> {
+    fn surrender(&mut self, slot: usize) -> dynamic::CancelAuthority<u8> {
         self.wallet[slot]
             .take()
             .expect("the authority is in the wallet")
@@ -6146,18 +6141,18 @@ impl LedgerHost {
     }
 }
 
-fn ledger_status(status: directory::DynamicStatus<LedgerService>) -> LedgerStatus {
+fn ledger_status(status: dynamic::DynamicStatus<LedgerService>) -> LedgerStatus {
     match status {
-        directory::DynamicStatus::CreatingProxy => LedgerStatus::CreatingProxy,
-        directory::DynamicStatus::WaitingForStartup => LedgerStatus::WaitingForStartup,
-        directory::DynamicStatus::AwaitingProxy => LedgerStatus::AwaitingProxy,
-        directory::DynamicStatus::Ready { proxy } => LedgerStatus::Ready(proxy),
-        directory::DynamicStatus::Empty => LedgerStatus::Empty,
-        directory::DynamicStatus::Replacing => LedgerStatus::Replacing,
-        directory::DynamicStatus::Stopping => LedgerStatus::Stopping,
-        directory::DynamicStatus::Cancelling => LedgerStatus::Cancelling,
-        directory::DynamicStatus::Retiring => LedgerStatus::Retiring,
-        directory::DynamicStatus::Draining => LedgerStatus::Draining,
+        dynamic::DynamicStatus::CreatingProxy => LedgerStatus::CreatingProxy,
+        dynamic::DynamicStatus::WaitingForStartup => LedgerStatus::WaitingForStartup,
+        dynamic::DynamicStatus::AwaitingProxy => LedgerStatus::AwaitingProxy,
+        dynamic::DynamicStatus::Ready { proxy } => LedgerStatus::Ready(proxy),
+        dynamic::DynamicStatus::Empty => LedgerStatus::Empty,
+        dynamic::DynamicStatus::Replacing => LedgerStatus::Replacing,
+        dynamic::DynamicStatus::Stopping => LedgerStatus::Stopping,
+        dynamic::DynamicStatus::Cancelling => LedgerStatus::Cancelling,
+        dynamic::DynamicStatus::Retiring => LedgerStatus::Retiring,
+        dynamic::DynamicStatus::Draining => LedgerStatus::Draining,
     }
 }
 
@@ -6168,7 +6163,7 @@ fn ledger_status(status: directory::DynamicStatus<LedgerService>) -> LedgerStatu
 /// One accepted start or replacement whose worker has not been resolved.
 #[derive(Clone, Copy, Debug)]
 struct LedgerErrand {
-    change: directory::WorkerChange,
+    change: dynamic::WorkerChange,
     ticket: u64,
     badge: u64,
 }
@@ -6225,8 +6220,8 @@ enum LedgerClaim {
 
 #[derive(Clone, Copy, Debug)]
 enum LedgerLeave {
-    Plain(directory::EntryRetirement),
-    Handed(directory::WorkerChange),
+    Plain(dynamic::EntryRetirement),
+    Handed(dynamic::WorkerChange),
     Owed {
         errand: LedgerErrand,
         claim: LedgerClaim,
@@ -6293,7 +6288,7 @@ impl LedgerLine {
         ledger_door(ledger_deed(self.name, self.stall))
     }
 
-    fn retired(&self, cause: directory::EntryRetirement) -> LedgerNotice {
+    fn retired(&self, cause: dynamic::EntryRetirement) -> LedgerNotice {
         LedgerNotice::Retired {
             name: self.name,
             era: self.era,
@@ -6304,7 +6299,7 @@ impl LedgerLine {
     fn interrupted(
         &self,
         ticket: u64,
-        why: directory::WorkerChangeInterruption,
+        why: dynamic::WorkerChangeInterruption,
         worker: LedgerCustody,
     ) -> LedgerNotice {
         LedgerNotice::Interrupted {
@@ -6319,18 +6314,14 @@ impl LedgerLine {
     fn stopped_early(&self, start: u64, badge: u64) -> LedgerNotice {
         self.interrupted(
             start,
-            directory::WorkerChangeInterruption::ExplicitStop {
+            dynamic::WorkerChangeInterruption::ExplicitStop {
                 operation: self.ticket,
             },
             LedgerCustody::Kept { badge },
         )
     }
 
-    fn cancelled(
-        &self,
-        change: directory::WorkerChange,
-        worker: LedgerCustody,
-    ) -> Vec<LedgerNotice> {
+    fn cancelled(&self, change: dynamic::WorkerChange, worker: LedgerCustody) -> Vec<LedgerNotice> {
         vec![
             LedgerNotice::Cancelled {
                 name: self.name,
@@ -6339,7 +6330,7 @@ impl LedgerLine {
                 change,
                 worker,
             },
-            self.retired(directory::EntryRetirement::Cancellation),
+            self.retired(dynamic::EntryRetirement::Cancellation),
         ]
     }
 
@@ -6400,7 +6391,7 @@ impl LedgerLine {
         };
         let custody = match (input, exit.manner, errand.change) {
             (LedgerInput::Unsettled, _, _)
-            | (LedgerInput::Working, LedgerManner::Graceful, directory::WorkerChange::Start) => {
+            | (LedgerInput::Working, LedgerManner::Graceful, dynamic::WorkerChange::Start) => {
                 return None;
             }
             (LedgerInput::Working, _, _) => None,
@@ -6416,25 +6407,25 @@ impl LedgerLine {
         Some(match claim {
             LedgerClaim::Caller => match custody {
                 Some(worker) => self.cancelled(change, worker),
-                None => vec![self.retired(directory::EntryRetirement::Cancellation)],
+                None => vec![self.retired(dynamic::EntryRetirement::Cancellation)],
             },
-            LedgerClaim::Stop => interrupted(directory::WorkerChangeInterruption::ExplicitStop {
+            LedgerClaim::Stop => interrupted(dynamic::WorkerChangeInterruption::ExplicitStop {
                 operation: self.ticket,
             })
             .chain(match order {
                 LedgerOrder::Taken => Some(self.stop_finished(LedgerEnding::Clean(exit))),
                 LedgerOrder::TurnedAway | LedgerOrder::Unsettled => None,
             })
-            .chain([self.retired(directory::EntryRetirement::Stop)])
+            .chain([self.retired(dynamic::EntryRetirement::Stop)])
             .collect(),
             LedgerClaim::Closing => {
-                interrupted(directory::WorkerChangeInterruption::SupervisorShutdown { change })
-                    .chain([self.retired(directory::EntryRetirement::Shutdown)])
+                interrupted(dynamic::WorkerChangeInterruption::SupervisorShutdown { change })
+                    .chain([self.retired(dynamic::EntryRetirement::Shutdown)])
                     .collect()
             }
             LedgerClaim::Nobody => {
-                interrupted(directory::WorkerChangeInterruption::ProxyStopped { change })
-                    .chain([self.retired(directory::EntryRetirement::ProxyStopped)])
+                interrupted(dynamic::WorkerChangeInterruption::ProxyStopped { change })
+                    .chain([self.retired(dynamic::EntryRetirement::ProxyStopped)])
                     .collect()
             }
         })
@@ -6511,12 +6502,12 @@ impl LedgerModel {
                     LedgerStatus::Draining
                 }
                 LedgerPlace::Queued { errand, .. } => match errand.change {
-                    directory::WorkerChange::Start => LedgerStatus::WaitingForStartup,
-                    directory::WorkerChange::Replacement => LedgerStatus::Replacing,
+                    dynamic::WorkerChange::Start => LedgerStatus::WaitingForStartup,
+                    dynamic::WorkerChange::Replacement => LedgerStatus::Replacing,
                 },
                 LedgerPlace::Sent { errand, .. } => match errand.change {
-                    directory::WorkerChange::Start => LedgerStatus::AwaitingProxy,
-                    directory::WorkerChange::Replacement => LedgerStatus::Replacing,
+                    dynamic::WorkerChange::Start => LedgerStatus::AwaitingProxy,
+                    dynamic::WorkerChange::Replacement => LedgerStatus::Replacing,
                 },
                 LedgerPlace::Open {
                     tenant: LedgerTenant::Live(_),
@@ -6572,12 +6563,12 @@ impl LedgerModel {
     fn start(&mut self, name: u8, badge: u64, serial: u64) -> LedgerSeen {
         let mut seen = ledger_quiet();
         let refusal = match (self.closing, self.place_of(name)) {
-            (LedgerClosing::Serving, Some(_)) => Some(directory::StartRejection::AlreadyExists),
+            (LedgerClosing::Serving, Some(_)) => Some(dynamic::StartRejection::AlreadyExists),
             (LedgerClosing::Serving, None) if self.lines.len() >= self.terms.rooms => {
-                Some(directory::StartRejection::AtCapacity)
+                Some(dynamic::StartRejection::AtCapacity)
             }
             (LedgerClosing::Serving, None) => None,
-            _ => Some(directory::StartRejection::ShuttingDown),
+            _ => Some(dynamic::StartRejection::ShuttingDown),
         };
         let outcome = match refusal {
             Some(reason) => LedgerGrant::Declined { badge, reason },
@@ -6611,12 +6602,12 @@ impl LedgerModel {
     fn replace(&mut self, name: u8, badge: u64, serial: u64) -> LedgerSeen {
         let mut seen = ledger_quiet();
         let admission = match (self.closing, self.place_of(name)) {
-            (LedgerClosing::Serving, None) => Err(directory::ReplaceRejection::Unknown),
+            (LedgerClosing::Serving, None) => Err(dynamic::ReplaceRejection::Unknown),
             (LedgerClosing::Serving, Some(index)) => match self.lines[index].place {
                 LedgerPlace::Open { tenant, .. } => Ok((index, tenant)),
-                _ => Err(directory::ReplaceRejection::Unavailable),
+                _ => Err(dynamic::ReplaceRejection::Unavailable),
             },
-            _ => Err(directory::ReplaceRejection::ShuttingDown),
+            _ => Err(dynamic::ReplaceRejection::ShuttingDown),
         };
         let outcome = match admission {
             Err(reason) => LedgerGrant::Declined { badge, reason },
@@ -6626,7 +6617,7 @@ impl LedgerModel {
                 self.lines[index].ticket = self.tickets;
                 self.lines[index].place = LedgerPlace::Queued {
                     errand: LedgerErrand {
-                        change: directory::WorkerChange::Replacement,
+                        change: dynamic::WorkerChange::Replacement,
                         ticket: self.tickets,
                         badge,
                     },
@@ -6655,13 +6646,13 @@ impl LedgerModel {
         &mut self,
         name: u8,
         seen: &mut LedgerSeen,
-    ) -> Result<(), directory::StopRejection<u8>> {
+    ) -> Result<(), dynamic::StopRejection<u8>> {
         let index = match (self.closing, self.place_of(name)) {
             (LedgerClosing::Serving, Some(index)) => index,
             (LedgerClosing::Serving, None) => {
-                return Err(directory::StopRejection::Unknown { key: name });
+                return Err(dynamic::StopRejection::Unknown { key: name });
             }
-            _ => return Err(directory::StopRejection::ShuttingDown { key: name }),
+            _ => return Err(dynamic::StopRejection::ShuttingDown { key: name }),
         };
         let ticket = self.tickets + 1;
         let line = &mut self.lines[index];
@@ -6676,7 +6667,7 @@ impl LedgerModel {
             LedgerPlace::Queued {
                 errand:
                     LedgerErrand {
-                        change: directory::WorkerChange::Start,
+                        change: dynamic::WorkerChange::Start,
                         badge,
                         ticket: start,
                     },
@@ -6692,7 +6683,7 @@ impl LedgerModel {
                 };
             }
             LedgerPlace::Sent { errand, input, .. }
-                if errand.change == directory::WorkerChange::Start =>
+                if errand.change == dynamic::WorkerChange::Start =>
             {
                 line.ticket = ticket;
                 seen.orders.push(line.leave(LedgerLeave::Owed {
@@ -6711,13 +6702,13 @@ impl LedgerModel {
                 };
             }
             LedgerPlace::Unborn(LedgerWish::Stop { .. }) | LedgerPlace::Stopping { .. } => {
-                return Err(directory::StopRejection::AlreadyStopping { key: name });
+                return Err(dynamic::StopRejection::AlreadyStopping { key: name });
             }
             LedgerPlace::Unborn(_)
             | LedgerPlace::Queued { .. }
             | LedgerPlace::Sent { .. }
             | LedgerPlace::Leaving { .. } => {
-                return Err(directory::StopRejection::Unavailable { key: name });
+                return Err(dynamic::StopRejection::Unavailable { key: name });
             }
         }
         self.tickets = ticket;
@@ -6850,13 +6841,13 @@ impl LedgerModel {
                         LedgerWish::Serve { badge } => {
                             seen.notices.push(line.interrupted(
                                 line.ticket,
-                                directory::WorkerChangeInterruption::ProxyStopped {
-                                    change: directory::WorkerChange::Start,
+                                dynamic::WorkerChangeInterruption::ProxyStopped {
+                                    change: dynamic::WorkerChange::Start,
                                 },
                                 LedgerCustody::Kept { badge },
                             ));
                             seen.notices
-                                .push(line.retired(directory::EntryRetirement::ProxyStopped));
+                                .push(line.retired(dynamic::EntryRetirement::ProxyStopped));
                             seen.findings.push(LedgerFinding::StrayExit(exit));
                         }
                         LedgerWish::Stop { .. } | LedgerWish::CloseAfterStop => {
@@ -6884,7 +6875,7 @@ impl LedgerModel {
             LedgerWish::Serve { badge } => {
                 line.place = LedgerPlace::Queued {
                     errand: LedgerErrand {
-                        change: directory::WorkerChange::Start,
+                        change: dynamic::WorkerChange::Start,
                         ticket: line.ticket,
                         badge,
                     },
@@ -6894,11 +6885,11 @@ impl LedgerModel {
             }
             LedgerWish::Withdraw => {
                 seen.orders
-                    .push(line.leave(LedgerLeave::Handed(directory::WorkerChange::Start)));
+                    .push(line.leave(LedgerLeave::Handed(dynamic::WorkerChange::Start)));
             }
             LedgerWish::Close => {
                 seen.orders
-                    .push(line.leave(LedgerLeave::Plain(directory::EntryRetirement::Shutdown)));
+                    .push(line.leave(LedgerLeave::Plain(dynamic::EntryRetirement::Shutdown)));
             }
             LedgerWish::Stop { .. } | LedgerWish::CloseAfterStop => {
                 if let LedgerWish::Stop { start, badge } = wish {
@@ -6971,7 +6962,7 @@ impl LedgerModel {
                         seen.notices
                             .push(LedgerNotice::StartInputRefused { name, era });
                         seen.orders.push(
-                            line.leave(LedgerLeave::Plain(directory::EntryRetirement::StartFailed)),
+                            line.leave(LedgerLeave::Plain(dynamic::EntryRetirement::StartFailed)),
                         );
                         seen.orders.extend(self.authorise());
                     }
@@ -7027,7 +7018,7 @@ impl LedgerModel {
                     match (line.exit, restore) {
                         (Some(_), _) => {
                             seen.notices
-                                .push(line.retired(directory::EntryRetirement::Stop));
+                                .push(line.retired(dynamic::EntryRetirement::Stop));
                             drop(self.lines.remove(index));
                         }
                         (None, Some(tenant)) => {
@@ -7038,7 +7029,7 @@ impl LedgerModel {
                         }
                         (None, None) => {
                             line.place = LedgerPlace::Leaving {
-                                why: LedgerLeave::Plain(directory::EntryRetirement::Stop),
+                                why: LedgerLeave::Plain(dynamic::EntryRetirement::Stop),
                                 order: LedgerOrder::TurnedAway,
                             };
                         }
@@ -7076,7 +7067,7 @@ impl LedgerModel {
         seen.notices
             .push(line.stop_finished(LedgerEnding::Clean(exit)));
         seen.notices
-            .push(line.retired(directory::EntryRetirement::Stop));
+            .push(line.retired(dynamic::EntryRetirement::Stop));
     }
 
     fn report(&mut self, stall: u64, tale: LedgerTale, tick: u64) -> LedgerSeen {
@@ -7125,7 +7116,7 @@ impl LedgerModel {
                     tale,
                 });
                 seen.orders
-                    .push(line.leave(LedgerLeave::Plain(directory::EntryRetirement::StartFailed)));
+                    .push(line.leave(LedgerLeave::Plain(dynamic::EntryRetirement::StartFailed)));
                 seen.orders.extend(self.authorise());
             }
             (
@@ -7214,14 +7205,14 @@ impl LedgerModel {
                     policy,
                 });
                 match policy {
-                    directory::UnexpectedExit::KeepEmpty => {
+                    dynamic::UnexpectedExit::KeepEmpty => {
                         line.place = LedgerPlace::Open {
                             tenant: LedgerTenant::Gone(hand),
                             last,
                         };
                     }
-                    directory::UnexpectedExit::Retire => seen.orders.push(line.leave(
-                        LedgerLeave::Plain(directory::EntryRetirement::UnexpectedWorkerStopped),
+                    dynamic::UnexpectedExit::Retire => seen.orders.push(line.leave(
+                        LedgerLeave::Plain(dynamic::EntryRetirement::UnexpectedWorkerStopped),
                     )),
                 }
             }
@@ -7296,7 +7287,7 @@ impl LedgerModel {
                 seen.findings.push(LedgerFinding::StrayExit(exit));
                 seen.notices.push(line.interrupted(
                     errand.ticket,
-                    directory::WorkerChangeInterruption::ProxyStopped {
+                    dynamic::WorkerChangeInterruption::ProxyStopped {
                         change: errand.change,
                     },
                     LedgerCustody::Kept {
@@ -7316,7 +7307,7 @@ impl LedgerModel {
     fn orphan(&mut self, index: usize, seen: &mut LedgerSeen) {
         let line = self.lines.remove(index);
         seen.notices
-            .push(line.retired(directory::EntryRetirement::ProxyStopped));
+            .push(line.retired(dynamic::EntryRetirement::ProxyStopped));
         seen.orders.extend(self.authorise());
     }
 
@@ -7332,13 +7323,13 @@ impl LedgerModel {
                 LedgerClosing::TimerAsked
             }
         };
-        let closing = |change| directory::WorkerChangeInterruption::SupervisorShutdown { change };
+        let closing = |change| dynamic::WorkerChangeInterruption::SupervisorShutdown { change };
         for line in &mut self.lines {
             match line.place {
                 LedgerPlace::Unborn(LedgerWish::Serve { badge }) => {
                     seen.notices.push(line.interrupted(
                         line.ticket,
-                        closing(directory::WorkerChange::Start),
+                        closing(dynamic::WorkerChange::Start),
                         LedgerCustody::Kept { badge },
                     ));
                     line.place = LedgerPlace::Unborn(LedgerWish::Close);
@@ -7356,7 +7347,7 @@ impl LedgerModel {
                         },
                     ));
                     seen.orders
-                        .push(line.leave(LedgerLeave::Plain(directory::EntryRetirement::Shutdown)));
+                        .push(line.leave(LedgerLeave::Plain(dynamic::EntryRetirement::Shutdown)));
                 }
                 LedgerPlace::Sent { errand, input, .. } => {
                     seen.orders.push(line.leave(LedgerLeave::Owed {
@@ -7367,7 +7358,7 @@ impl LedgerModel {
                 }
                 LedgerPlace::Open { .. } => seen
                     .orders
-                    .push(line.leave(LedgerLeave::Plain(directory::EntryRetirement::Shutdown))),
+                    .push(line.leave(LedgerLeave::Plain(dynamic::EntryRetirement::Shutdown))),
                 LedgerPlace::Unborn(_)
                 | LedgerPlace::Stopping { .. }
                 | LedgerPlace::Leaving { .. } => {}
@@ -7449,13 +7440,13 @@ fn ledger_unmet(line: &LedgerLine, wish: LedgerWish) -> Vec<LedgerNotice> {
     match wish {
         LedgerWish::Stop { start, badge } => vec![
             line.stopped_early(start, badge),
-            line.retired(directory::EntryRetirement::Stop),
+            line.retired(dynamic::EntryRetirement::Stop),
         ],
-        LedgerWish::CloseAfterStop => vec![line.retired(directory::EntryRetirement::Stop)],
+        LedgerWish::CloseAfterStop => vec![line.retired(dynamic::EntryRetirement::Stop)],
         LedgerWish::Withdraw => {
-            line.cancelled(directory::WorkerChange::Start, LedgerCustody::Returned)
+            line.cancelled(dynamic::WorkerChange::Start, LedgerCustody::Returned)
         }
-        LedgerWish::Close => vec![line.retired(directory::EntryRetirement::Shutdown)],
+        LedgerWish::Close => vec![line.retired(dynamic::EntryRetirement::Shutdown)],
         LedgerWish::Serve { .. } => panic!("a served start has its own notices"),
     }
 }
@@ -7747,11 +7738,11 @@ fn dynamic_every_retained_entry_counts_against_the_capacity() {
                 (
                     LedgerGrant::Declined {
                         badge: u64::from(rooms) + 1,
-                        reason: directory::StartRejection::AtCapacity,
+                        reason: dynamic::StartRejection::AtCapacity,
                     },
                     LedgerGrant::Declined {
                         badge: u64::from(rooms) + 2,
-                        reason: directory::StartRejection::AlreadyExists,
+                        reason: dynamic::StartRejection::AlreadyExists,
                     },
                 ),
                 "a full directory returns the worker; a retained key is named first"
@@ -7932,7 +7923,7 @@ fn dynamic_a_stale_foreign_authority_still_serves_its_issuer() {
     ];
     for reached in 1..=served.len() {
         let terms = ledger_terms(2, 1);
-        let reselected = directory::new(ledger_config(terms))
+        let reselected = dynamic::new(ledger_config(terms))
             .with_replies::<SlipReplies>()
             .with_replies::<EstablishedReplies>()
             .with_replies::<SlipReplies>();
@@ -8112,12 +8103,12 @@ fn dynamic_a_late_exit_of_a_removed_proxy_leaves_its_successor_alone() {
 fn dynamic_an_unexpected_worker_exit_follows_the_configured_policy() {
     for (policy, orders, status) in [
         (
-            directory::UnexpectedExit::KeepEmpty,
+            dynamic::UnexpectedExit::KeepEmpty,
             Vec::new(),
             LedgerStatus::Empty,
         ),
         (
-            directory::UnexpectedExit::Retire,
+            dynamic::UnexpectedExit::Retire,
             vec![1],
             LedgerStatus::Retiring,
         ),
@@ -8149,7 +8140,7 @@ fn dynamic_an_unexpected_worker_exit_follows_the_configured_policy() {
             sole(full.starts).outcome,
             LedgerGrant::Declined {
                 badge: 2,
-                reason: directory::StartRejection::AtCapacity
+                reason: dynamic::StartRejection::AtCapacity
             }
         );
         bench.close();
@@ -8345,19 +8336,19 @@ fn dynamic_a_second_shutdown_is_idempotent_and_mutations_stay_closed() {
         sole(start.starts).outcome,
         LedgerGrant::Declined {
             badge: 3,
-            reason: directory::StartRejection::ShuttingDown
+            reason: dynamic::StartRejection::ShuttingDown
         }
     );
     assert_eq!(
         sole(replace.replaces).outcome,
         LedgerGrant::Declined {
             badge: 4,
-            reason: directory::ReplaceRejection::ShuttingDown
+            reason: dynamic::ReplaceRejection::ShuttingDown
         }
     );
     assert_eq!(
         sole(stop.stops).outcome,
-        Err(directory::StopRejection::ShuttingDown { key: 1 })
+        Err(dynamic::StopRejection::ShuttingDown { key: 1 })
     );
     assert_eq!(sole(cancel.cancels).outcome, LedgerReceipt::Draining);
     bench.close();
@@ -8434,8 +8425,8 @@ fn dynamic_every_phase_answers_every_short_follow_up() {
     ];
     let mut histories = 0_u32;
     for policy in [
-        directory::UnexpectedExit::KeepEmpty,
-        directory::UnexpectedExit::Retire,
+        dynamic::UnexpectedExit::KeepEmpty,
+        dynamic::UnexpectedExit::Retire,
     ] {
         for phase in ledger_phases() {
             for first in alphabet {
@@ -8521,8 +8512,8 @@ proptest! {
         rooms in 1_usize..=4,
         slots in 1_usize..=4,
         policy in prop_oneof![
-            Just(directory::UnexpectedExit::KeepEmpty),
-            Just(directory::UnexpectedExit::Retire),
+            Just(dynamic::UnexpectedExit::KeepEmpty),
+            Just(dynamic::UnexpectedExit::Retire),
         ],
         drain in prop_oneof![
             Just(ActorDrainPolicy::WaitForActorGraph),
@@ -8550,8 +8541,8 @@ proptest! {
     fn dynamic_generated_histories_from_every_phase_equal_the_model(
         phase in prop::sample::select(ledger_phases()),
         policy in prop_oneof![
-            Just(directory::UnexpectedExit::KeepEmpty),
-            Just(directory::UnexpectedExit::Retire),
+            Just(dynamic::UnexpectedExit::KeepEmpty),
+            Just(dynamic::UnexpectedExit::Retire),
         ],
         steps in vec(ledger_any_step(3), 0..60),
     ) {

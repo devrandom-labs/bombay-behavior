@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{self, FifoEvent, FifoPool};
+use behavior_actors::pool::fifo::{self, FifoEvent, FifoPool};
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolLifecycle,
     PoolLifecycleEvent, PoolRecovery, RecoveryPolicy,
@@ -3366,10 +3366,10 @@ macro_rules! shop_turn {
 
 impl Workshop {
     fn new(limit: RestartLimit, delay: RestartRelease) -> Self {
-        let initialized = queue::new(
+        let initialized = fifo::new(
             smith,
             OrderedRoles::new(Bench, Vec::new()).unwrap_or_else(|_| panic!("one role is unique")),
-            queue::Config {
+            fifo::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
                 recovery: PoolRecovery::permanent(
                     Apprentices,

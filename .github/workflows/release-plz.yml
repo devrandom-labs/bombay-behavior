@@ -143,7 +143,9 @@ jobs:
             --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --output json > "$release_pr_json"
           pr_branches="$(jq -r '.prs[]?.head_branch // empty' "$release_pr_json")"
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$auth_b64"
+          auth_header="AUTHORIZATION: basic $auth_b64"
           while IFS= read -r pr_branch; do
             [[ -z "$pr_branch" ]] && continue
             if [[ ! "$pr_branch" =~ ^release-plz-[A-Za-z0-9._/-]+$ ]]; then

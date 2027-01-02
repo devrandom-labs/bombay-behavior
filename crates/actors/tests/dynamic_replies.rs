@@ -8,7 +8,7 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::{
     self, DynamicCommand, DynamicLifecycle, EntryCapacity, QueryReply, ReplaceRejection,
     UnexpectedExit, WorkerChangeReceipt, WorkerChangeRejection,
 };
@@ -76,7 +76,7 @@ type Replacements = MessageProtocol<
 #[test]
 fn ordinary_query_returns_the_original_key_to_the_exact_endpoint() {
     let lifecycle = EstablishedRecipient::<Lifecycle>::issued(DocumentEndpoint(11));
-    let mut directory = directory::new(directory::Config {
+    let mut directory = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("one retained document fits"),
         startup: StartupLimit::new(1).expect("one document may start"),
         exit: UnexpectedExit::KeepEmpty,
@@ -126,7 +126,7 @@ fn ordinary_query_returns_the_original_key_to_the_exact_endpoint() {
 #[test]
 fn exact_replacement_refusal_returns_the_original_submission_and_key() {
     let lifecycle = EstablishedRecipient::<Lifecycle>::issued(DocumentEndpoint(19));
-    let mut directory = directory::new(directory::Config {
+    let mut directory = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("one retained document fits"),
         startup: StartupLimit::new(1).expect("one document may start"),
         exit: UnexpectedExit::KeepEmpty,
@@ -194,7 +194,7 @@ fn deadline_inside_keeps_exact_replies_and_its_terminal_reaction() {
     ) {
     }
 
-    let directory = directory::new(directory::Config {
+    let directory = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("one document fits"),
         startup: StartupLimit::new(1).expect("one document may start"),
         exit: UnexpectedExit::KeepEmpty,
@@ -330,7 +330,7 @@ fn inactivity_inside_keeps_exact_replies_and_its_terminal_reaction() {
     ) {
     }
 
-    let directory = directory::new(directory::Config {
+    let directory = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("one document fits"),
         startup: StartupLimit::new(1).expect("one document may start"),
         exit: UnexpectedExit::KeepEmpty,

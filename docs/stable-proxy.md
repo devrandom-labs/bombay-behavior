@@ -34,16 +34,15 @@ one domain owner each:
 
 - `mod.rs` owns the aggregate, every state transition, construction, and the
   sole `Behavior` implementation;
-- `state.rs` passively owns the complete current and terminal state sums;
-- `protocol.rs` owns commands, events, outcomes, diagnostics, and returned
-  terminal data;
-- `effects.rs` owns the six named action lanes and their declared order;
+- `state.rs` passively owns the complete current and terminal state sums,
+  pending and current worker values, creation correlation, and shutdown/stop
+  correlation;
+- `protocol.rs` owns commands, events, outcomes, diagnostics, returned
+  terminal data, and the six named action lanes;
 - `operation.rs` owns the parent request, receipt, rejection, and settlement
-  contract;
-- `worker/mod.rs` owns the proxy's pending and current worker values, creation
-  correlation, and shutdown/stop correlation.
+  contract.
 
-The shared `templates/worker/initialization.rs` module owns the worker-host
+The shared `worker` module owns the worker-host
 initialization request and result protocol used by every atomic aggregate. It
 is not a StableProxy child file.
 The pending proxy worker stores only creation correlation values; the

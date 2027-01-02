@@ -10,8 +10,8 @@ use behavior::{
 };
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
-use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
+use behavior_actors::pool::fifo;
+use behavior_actors::pool::fifo::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
     Admission, AssignWorker, BacklogCapacity, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
@@ -35,10 +35,10 @@ use super::{
 async fn creation_batch_requires_declared_worker_order() {
     let roles = OrderedRoles::new(Role::Search, [Role::Index])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(2)
                 .unwrap_or_else(|_| panic!("two activations are valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -81,10 +81,10 @@ async fn creation_batch_requires_declared_worker_order() {
 
     let roles = OrderedRoles::new(Role::Search, [Role::Index])
         .unwrap_or_else(|_| panic!("two distinct roles are a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(2)
                 .unwrap_or_else(|_| panic!("two activations are valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -559,10 +559,10 @@ async fn draining_workers_accept_receipts_for_the_exact_worker() {
 fn pending_creation_drain_accepts_only_the_exact_worker_stop() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(1)
                 .unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -628,10 +628,10 @@ fn pending_creation_drain_accepts_only_the_exact_worker_stop() {
 fn creation_returned_during_drain_stops_the_uninitialized_worker() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(1)
                 .unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -689,10 +689,10 @@ fn creation_returned_during_drain_stops_the_uninitialized_worker() {
 fn rejected_creation_during_drain_reports_creation_failure_and_stops() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(1)
                 .unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -733,10 +733,10 @@ fn rejected_creation_during_drain_reports_creation_failure_and_stops() {
 fn initialization_stop_must_name_its_exact_worker() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(1)
                 .unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -815,10 +815,10 @@ fn initialization_stop_must_name_its_exact_worker() {
 fn initialization_stop_during_drain_must_name_its_exact_worker() {
     let roles = OrderedRoles::new(Role::Search, [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_search_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: super::StartupLimit::new(1)
                 .unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
@@ -994,10 +994,10 @@ async fn non_source_diagnostic_returns_original_shared_role_and_reason() {
     let name = vec![31, 47, 59];
     let name_allocation = name.as_ptr();
     let roles = OrderedRoles::new(SearchDesk { name }, []).unwrap_or_else(|_| panic!("one role"));
-    let pool = queue::new(
+    let pool = fifo::new(
         |_: &SearchDesk| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup")),
             recovery: PoolRecovery::permanent(
                 SearchRecoverySource,

@@ -8,7 +8,7 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, BindingRequestId, KeyRetentionPolicy, KeyedAdmissionRejection,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
 };
@@ -65,11 +65,11 @@ async fn evicting_pool(bindings: usize) -> (Pool, CreationId) {
     let bindings = BindingCapacity::new(bindings)
         .unwrap_or_else(|_| panic!("a positive binding capacity is valid"))
         .with_retention(KeyRetentionPolicy::EvictIdleLru);
-    let initialized = router::new(
+    let initialized = keyed::new(
         prepare_worker,
         OrderedRoles::new(SearchRole::Primary, []).unwrap_or_else(|_| panic!("one role is valid")),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
             recovery: PoolRecovery::<behavior::Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),

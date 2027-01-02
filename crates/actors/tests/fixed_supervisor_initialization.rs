@@ -29,8 +29,8 @@ use behavior_actors::proxy::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyInputResult, ProxyOperation,
     ProxyOutcome, ProxyPhase, ReplacementOutcome, StableProxy, WorkerStartResult,
 };
-use behavior_actors::supervisor::roster;
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed;
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, EstablishedRoster, FailureReaction, FixedCommand, FixedDiagnostic,
     FixedLifecycle, FixedLifecycleEvent, FixedSupervisor, FixedSupervisorEvent, MemberStatus,
     Recovery, RecoveryDenialReason, RecoveryPolicy, Strategy, WorkerPreparationFailureReason,
@@ -493,10 +493,10 @@ fn first_proxy_dispatched(
     Active<FixedSupervisor<SearchRole, SearchWorker, Never, Infallible, Infallible>>,
     ProxyOperation<Here, SearchWorker>,
 ) {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -548,10 +548,10 @@ fn routed_start(
     >,
     ProxyOperation<Here, SearchWorker>,
 ) {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles,
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(ONE_WORKER.get()).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: reaction,
@@ -846,10 +846,10 @@ fn fixed_event_adapters_recover_exact_values_and_return_foreign_events() {
 
 #[test]
 fn automatic_recovery_has_one_named_worker_preparation_lane() {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(2).expect("startup capacity is positive"),
             recovery: Recovery::permanent(
                 SearchWorkshop,
@@ -874,10 +874,10 @@ fn automatic_recovery_has_one_named_worker_preparation_lane() {
 
 #[test]
 fn proxy_birth_batch_requires_each_roles_creation_and_birth_kind() {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(3).expect("three proxies may start together"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -949,10 +949,10 @@ fn proxy_birth_batch_requires_each_roles_creation_and_birth_kind() {
         rotated.map(|creation| (creation, CreationKind::Birth))
     );
 
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(3).expect("three proxies may start together"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -1028,10 +1028,10 @@ fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
     let diagnostic_route = EstablishedRecipient::<
         MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, Never>>,
     >::issued(Endpoint(500));
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(3).expect("three proxies may start together"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::RetireMember,
@@ -1096,10 +1096,10 @@ fn a_rejected_last_proxy_birth_leaves_its_prepared_predecessors_starting() {
 #[test]
 fn failed_proxy_birth_batches_require_exact_pending_creations() {
     let shutdown_with_pending_proxy_births = || {
-        let initialized = roster::new(
+        let initialized = fixed::new(
             initial_worker,
             roles(),
-            roster::Config {
+            fixed::Config {
                 startup: StartupLimit::new(3).expect("three proxies may start together"),
                 recovery: Recovery::temporary(),
                 failure: FailureReaction::StopSupervisor,
@@ -1116,7 +1116,7 @@ fn failed_proxy_birth_batches_require_exact_pending_creations() {
         let shutdown = supervisor
             .receive(
                 RuntimeAddr(951),
-                behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+                behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
             )
             .unwrap_or_else(|_| panic!("shutdown retains all three pending proxy births"));
         assert!(matches!(shutdown.become_, Step::Continue));
@@ -1261,10 +1261,10 @@ fn initial_admission_and_worker_birth_failures_return_their_original_evidence() 
     let diagnostics_route = behavior::EstablishedRecipient::<
         behavior::MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, Never>>,
     >::issued(Endpoint(594));
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::RetireMember,
@@ -1665,7 +1665,7 @@ async fn exact_worker_exit_vetoes_unpublished_fixed_readiness() {
     assert!(matches!(
         capability,
         CapabilityResult::Unavailable {
-            phase: roster::UnavailablePhase::Recovering,
+            phase: fixed::UnavailablePhase::Recovering,
             ..
         }
     ));
@@ -1869,7 +1869,7 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
     let replica_tracker = Arc::clone(&replica_drops);
     let roles = OrderedRoles::new(TrackedRole::Primary, [TrackedRole::Replica])
         .expect("tracked roles are unique");
-    let initialized = roster::new(
+    let initialized = fixed::new(
         move |role: &TrackedRole| {
             let drops = match role {
                 TrackedRole::Primary => Arc::clone(&primary_tracker),
@@ -1878,7 +1878,7 @@ fn terminal_initial_failure_retains_other_workers_until_supervisor_retirement() 
             WorkerSubmission::new(TrackedWorker { drops })
         },
         roles,
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -1972,7 +1972,7 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
     let member_drops = Arc::new(AtomicUsize::new(0));
     let replacement_drops = Arc::new(AtomicUsize::new(0));
     let source_drops = Arc::new(AtomicUsize::new(0));
-    let initialized = roster::new(
+    let initialized = fixed::new(
         {
             let initial_worker_drops = Arc::clone(&initial_worker_drops);
             move |_: &TrackedRole| {
@@ -1982,7 +1982,7 @@ async fn terminal_restart_denial_retains_member_and_prepared_worker_until_retire
             }
         },
         OrderedRoles::new(TrackedRole::Primary, []).expect("one tracked role is unique"),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("one tracked proxy may start"),
             recovery: Recovery::permanent(
                 TrackedWorkshop {
@@ -2209,7 +2209,7 @@ async fn routed_non_ready_report_delivers_diagnostic_and_retires_after_proxy_exi
     let fleet_shutdown = fixed
         .receive(
             RuntimeAddr(653),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("fleet shutdown adopts a member stop already in progress"));
     assert!(matches!(fleet_shutdown.become_, Step::Continue));
@@ -2448,11 +2448,11 @@ where
             FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(SearchRole::Search, [])
             .unwrap_or_else(|_| panic!("the single role is unique")),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: recovery,
             failure: failure_reaction,
@@ -2614,10 +2614,10 @@ where
             FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(SearchRole::Search, []).expect("one role is non-empty"),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(ONE_WORKER.get()).expect("startup capacity is positive"),
             recovery: recovery,
             failure: failure_reaction,
@@ -2694,10 +2694,10 @@ where
 #[tokio::test]
 async fn logical_lifecycle_route_publishes_exact_started_event() {
     let lifecycle = Recipient::<SearchLifecycleProtocol>::global(RuntimeAddr(972));
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(SearchRole::Search, []).expect("one role is non-empty"),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(ONE_WORKER.get()).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -2815,10 +2815,10 @@ where
             FixedDiagnostic<SearchRole, SearchWorker, Source>,
         > + Clone,
 {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(maximum.get()).expect("startup capacity is positive"),
             recovery: recovery,
             failure: failure_reaction,
@@ -3587,7 +3587,7 @@ async fn three_disjoint_recoveries_keep_exact_correlation_in_every_lawful_order(
                             capability,
                             CapabilityResult::Unavailable {
                                 role,
-                                phase: behavior_actors::supervisor::roster::UnavailablePhase::Recovering,
+                                phase: behavior_actors::supervisor::fixed::UnavailablePhase::Recovering,
                             } if role == queried_role
                         ));
                     }
@@ -3950,7 +3950,7 @@ async fn one_for_all_includes_dispatched_initial_peers_without_marking_them_read
     let shutdown = fixed
         .receive(
             RuntimeAddr(944),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains initial operations and prepared workers"));
     assert_eq!(shutdown.sends.proxy_operations.len(), 3);
@@ -4174,7 +4174,7 @@ async fn shutdown_drains_every_proxy_selected_for_coordinated_recovery_in_roster
     let shutdown = fixed
         .receive(
             RuntimeAddr(941),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown adopts every selected proxy"));
     assert!(shutdown.creates.is_empty());
@@ -4248,7 +4248,7 @@ async fn coordinated_preparation_issues_ready_replacements_in_declaration_order(
     let shutdown = fixed
         .receive(
             RuntimeAddr(942),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains every prepared participant"));
     assert_eq!(shutdown.sends.proxy_operations.len(), 3);
@@ -4416,7 +4416,7 @@ async fn coordinated_peer_restarts_when_replacement_outcome_precedes_worker_stop
     let shutdown = fixed
         .receive(
             RuntimeAddr(943),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the declared roster"));
     let proxy_ids = shutdown
@@ -4953,7 +4953,7 @@ async fn rest_for_one_returns_the_stop_when_its_suffix_is_already_recovering() {
     let shutdown = fixed
         .receive(
             RuntimeAddr(943),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("the unchanged roster still owns all three proxies"));
     assert_eq!(shutdown.sends.proxy_operations.len(), 3);
@@ -4961,10 +4961,10 @@ async fn rest_for_one_returns_the_stop_when_its_suffix_is_already_recovering() {
 
 #[test]
 fn shutdown_cancels_unemitted_initial_inputs_and_stops_proxies_in_roster_order() {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -4998,7 +4998,7 @@ fn shutdown_cancels_unemitted_initial_inputs_and_stops_proxies_in_roster_order()
     let shutting_down = fixed
         .receive(
             RuntimeAddr(931),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("every committed proxy can begin shutdown"));
     assert!(matches!(shutting_down.become_, Step::Continue));
@@ -5047,7 +5047,7 @@ fn shutdown_rejects_another_supervisors_initial_input_without_consuming_its_own(
     let shutting_down = owner
         .receive(
             RuntimeAddr(932),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("owner begins shutdown"));
     let owner_shutdown = shutting_down
@@ -5088,11 +5088,11 @@ fn shutdown_rejects_another_supervisors_initial_input_without_consuming_its_own(
 
 #[test]
 fn shutdown_retains_pending_proxy_creation_and_stops_an_exact_committed_proxy() {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(SearchRole::Search, [])
             .unwrap_or_else(|_| panic!("the single role is unique")),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -5117,7 +5117,7 @@ fn shutdown_retains_pending_proxy_creation_and_stops_an_exact_committed_proxy() 
     let shutting_down = fixed
         .receive(
             RuntimeAddr(933),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains an unresolved proxy creation"));
     assert!(matches!(shutting_down.become_, Step::Continue));
@@ -5504,7 +5504,7 @@ async fn shutdown_retains_emitted_initial_input_and_its_late_outcome() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(930),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("committed startup accepts shutdown"));
     assert!(matches!(shutting_down.become_, Step::Continue));
@@ -5597,7 +5597,7 @@ async fn ready_roster_shutdown_waits_for_operation_and_proxy_exit() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(900),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("a ready roster accepts shutdown"));
     assert!(matches!(shutting_down.become_, Step::Continue));
@@ -5620,7 +5620,7 @@ async fn ready_roster_shutdown_waits_for_operation_and_proxy_exit() {
     let repeated = fixed
         .receive(
             RuntimeAddr(901),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("repeated shutdown is idempotent"));
     assert!(matches!(repeated.become_, Step::Continue));
@@ -5691,7 +5691,7 @@ async fn temporary_worker_stop_leaves_one_empty_member_with_a_live_proxy() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(930),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("the empty member still owns its live proxy"));
     let shutdown = match shutting_down
@@ -5762,7 +5762,7 @@ async fn transient_normal_stop_leaves_one_empty_member_with_a_live_proxy() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(931),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("the empty transient member retains its live proxy"));
     let mut operations = shutting_down
@@ -5868,7 +5868,7 @@ async fn configured_temporary_stop_publishes_exact_ineligible_lifecycle_once() {
     let shutdown = fixed
         .receive(
             RuntimeAddr(971),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("the empty role still owns its live proxy"));
     assert_eq!(shutdown.sends.lifecycle.len(), 0);
@@ -6014,10 +6014,10 @@ async fn exact_unavailable_command_uses_diagnostics_when_lifecycle_is_omitted() 
 #[test]
 fn starting_roles_accept_unavailable_only_from_their_proxy() {
     let diagnostics = EstablishedRecipient::<SearchDiagnosticProtocol>::issued(Endpoint(992));
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1)
                 .expect("one proxy input may remain outside the supervisor"),
             recovery: Recovery::temporary(),
@@ -6447,10 +6447,10 @@ async fn terminal_unavailable_diagnostic_stops_with_the_complete_command() {
 
 #[test]
 fn unavailable_report_before_proxy_creation_returns_complete() {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(SearchRole::Search, []).expect("one role is non-empty"),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(ONE_WORKER.get()).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -6749,7 +6749,7 @@ async fn eligible_worker_stop_emits_one_exact_preparation_request() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(940),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown drains the proxy while preparation is outside"));
     let shutdown = match shutting_down
@@ -6811,11 +6811,11 @@ async fn one_replacement_operation() -> (
             delay: RestartRelease::immediate(),
         },
     );
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(SearchRole::Search, [])
             .unwrap_or_else(|_| panic!("the single role is unique")),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: recovery,
             failure: FailureReaction::StopSupervisor,
@@ -7154,7 +7154,7 @@ async fn accepted_replacement_receipt_keeps_shutdown_live_until_outcome_returns(
     let shutting_down = fixed
         .receive(
             RuntimeAddr(941),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the prepared replacement"));
     let shutdown = match shutting_down
@@ -7226,7 +7226,7 @@ async fn retired_proxy_rejects_a_later_outcome_from_a_foreign_child() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(941),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the prepared replacement"));
     let shutdown = match shutting_down
@@ -7703,7 +7703,7 @@ async fn routed_replacement_rejection_retires_only_the_failed_member() {
     let stopped = fixed
         .receive(
             RuntimeAddr(945),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| {
             panic!("the remaining supervisor can stop without another proxy input")
@@ -8284,7 +8284,7 @@ async fn shutdown_waits_for_an_emitted_restart_schedule_settlement() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(946),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown adopts the delayed recovery"));
     let shutdown = match shutting_down
@@ -8343,7 +8343,7 @@ async fn late_preparation_and_proxy_exit_close_shutdown_in_either_order() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(942),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the outstanding preparation"));
     let shutdown = match shutting_down
@@ -8410,7 +8410,7 @@ async fn late_corrupt_preparation_remains_owned_until_proxy_exit() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(943),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the outstanding preparation"));
     let shutdown = match shutting_down
@@ -8473,7 +8473,7 @@ async fn late_source_and_worker_rejections_remain_owned_through_shutdown() {
     let shutting_down = source_rejected
         .receive(
             RuntimeAddr(944),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the outstanding preparation"));
     let shutdown = match shutting_down
@@ -8528,7 +8528,7 @@ async fn late_source_and_worker_rejections_remain_owned_through_shutdown() {
     let shutting_down = worker_rejected
         .receive(
             RuntimeAddr(945),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown retains the worker rejection"));
     let shutdown = match shutting_down
@@ -8574,7 +8574,7 @@ async fn foreign_late_preparation_cannot_close_another_shutdown() {
     let owner_shutdown = owner
         .receive(
             RuntimeAddr(946),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("owner shutdown retains its preparation"));
     let shutdown = match owner_shutdown
@@ -8623,7 +8623,7 @@ async fn foreign_late_preparation_cannot_close_another_shutdown() {
     let source_shutdown = source
         .receive(
             RuntimeAddr(947),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("source shutdown retains its preparation"));
     assert!(matches!(source_shutdown.become_, Step::Continue));
@@ -8994,7 +8994,7 @@ async fn every_coordinated_preparation_return_preserves_selection_and_reaction()
                                 capability,
                                 CapabilityResult::Unavailable {
                                     role,
-                                    phase: behavior_actors::supervisor::roster::UnavailablePhase::Stopping,
+                                    phase: behavior_actors::supervisor::fixed::UnavailablePhase::Stopping,
                                 } if role == queried_role
                             ));
                         }
@@ -9397,7 +9397,7 @@ async fn routed_preparation_failure_retires_only_the_failed_member() {
     let stopped = fixed
         .receive(
             RuntimeAddr(912),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("shutdown sees the retired member and restored source"));
     assert!(matches!(stopped.become_, Step::Stop(_)));
@@ -9943,7 +9943,7 @@ async fn ready_roster_shutdown_accepts_proxy_exit_before_operation_settlement() 
     let shutting_down = fixed
         .receive(
             RuntimeAddr(910),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("a ready roster accepts shutdown"));
     let shutdown = match shutting_down
@@ -9990,7 +9990,7 @@ async fn ready_roster_shutdown_retires_after_rejection_and_exact_proxy_exit() {
     let shutting_down = fixed
         .receive(
             RuntimeAddr(920),
-            behavior_actors::supervisor::roster::FixedCommand::shutdown(),
+            behavior_actors::supervisor::fixed::FixedCommand::shutdown(),
         )
         .unwrap_or_else(|_| panic!("a ready roster accepts shutdown"));
     let shutdown = match shutting_down
@@ -10226,10 +10226,10 @@ async fn ready_management_queries_return_the_stable_proxy_without_mutating_the_r
 
 #[test]
 fn pending_proxy_births_are_observable_as_creating_proxy() {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         roles(),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(3).expect("three proxies may start together"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::StopSupervisor,
@@ -10275,7 +10275,7 @@ fn pending_proxy_births_are_observable_as_creating_proxy() {
         capability,
         CapabilityResult::Unavailable {
             role: SearchRole::Search,
-            phase: behavior_actors::supervisor::roster::UnavailablePhase::CreatingProxy,
+            phase: behavior_actors::supervisor::fixed::UnavailablePhase::CreatingProxy,
         }
     ));
     assert_eq!(pending_creations.len(), 3);
@@ -10345,7 +10345,7 @@ async fn draining_management_queries_distinguish_retired_and_stopping_roles() {
         capability,
         CapabilityResult::Unavailable {
             role: SearchRole::Search,
-            phase: behavior_actors::supervisor::roster::UnavailablePhase::Retired,
+            phase: behavior_actors::supervisor::fixed::UnavailablePhase::Retired,
         }
     ));
 }
@@ -10404,7 +10404,7 @@ async fn management_queries_project_coordinated_recovery_and_empty_roles() {
         recovery_capability,
         CapabilityResult::Unavailable {
             role: SearchRole::Index,
-            phase: behavior_actors::supervisor::roster::UnavailablePhase::Recovering,
+            phase: behavior_actors::supervisor::fixed::UnavailablePhase::Recovering,
         }
     ));
     drop(request);
@@ -10453,7 +10453,7 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
         known,
         CapabilityResult::Unavailable {
             role: SearchRole::Search,
-            phase: behavior_actors::supervisor::roster::UnavailablePhase::Recovering,
+            phase: behavior_actors::supervisor::fixed::UnavailablePhase::Recovering,
         }
     ));
     let unknown = preparing
@@ -10490,7 +10490,7 @@ async fn one_role_recovery_distinguishes_an_undeclared_capability_role() {
         known,
         CapabilityResult::Unavailable {
             role: SearchRole::Search,
-            phase: behavior_actors::supervisor::roster::UnavailablePhase::Recovering,
+            phase: behavior_actors::supervisor::fixed::UnavailablePhase::Recovering,
         }
     ));
     let unknown = admitted
@@ -10759,10 +10759,10 @@ fn refused_eager_proxy_birth_with_early_exit_reports_both_diagnostics_and_retire
     >::issued(Endpoint(942));
     let roles = OrderedRoles::new(SearchRole::Search, [SearchRole::Index])
         .expect("declared roles are distinct");
-    let initialized = roster::new(
+    let initialized = fixed::new(
         |role: &SearchRole| WorkerSubmission::new(SearchWorker(*role)),
         roles,
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(2).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::RetireMember,

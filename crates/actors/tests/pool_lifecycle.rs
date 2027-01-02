@@ -22,10 +22,10 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
-use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedEvent, KeyedPool};
+use behavior_actors::pool::fifo::{FifoCommand, FifoEvent, FifoPool};
+use behavior_actors::pool::keyed::{BindingCapacity, KeyedCommand, KeyedEvent, KeyedPool};
 use behavior_actors::pool::{
-    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, PoolFailureReaction,
+    self, Admission, AssignWorker, Assignment, BacklogCapacity, Completion, PoolFailureReaction,
     PoolLifecycle, PoolLifecycleEvent, PoolRecovery, RecoveryPolicy, SubmissionId,
 };
 use behavior_actors::worker::{
@@ -507,8 +507,10 @@ fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker> {
     WorkerSubmission::new(SearchWorker)
 }
 
-fn fifo_config(recovery: PoolRecovery<SearchSource>) -> queue::Config<SearchSource, Infallible> {
-    queue::Config {
+fn fifo_config(
+    recovery: PoolRecovery<SearchSource>,
+) -> pool::fifo::Config<SearchSource, Infallible> {
+    pool::fifo::Config {
         startup: one_startup(),
         recovery,
         backlog: BacklogCapacity::new(4),
@@ -536,7 +538,7 @@ impl PoolFamily for SharedQueue {
     type Pool<Route> = Fifo<Route>;
 
     fn declare(setup: Setup) -> Fifo<Infallible> {
-        queue::new(
+        pool::fifo::new(
             prepare_worker,
             Setup::roles(setup.others),
             fifo_config(setup.recovery),
@@ -546,7 +548,7 @@ impl PoolFamily for SharedQueue {
     }
 
     fn publish<Route>(setup: Setup, route: Route) -> Fifo<Route> {
-        queue::new(
+        pool::fifo::new(
             prepare_worker,
             Setup::roles(setup.others),
             fifo_config(setup.recovery),
@@ -564,11 +566,11 @@ impl PoolFamily for KeyAffinity {
 
     fn declare(setup: Setup) -> Keyed<Infallible> {
         let selector: fn(&Role) -> Role = |key| *key;
-        router::new(
+        pool::keyed::new(
             prepare_worker,
             Setup::roles(setup.others),
             selector,
-            router::Config {
+            pool::keyed::Config {
                 startup: one_startup(),
                 recovery: setup.recovery,
                 backlog: BacklogCapacity::new(4),
@@ -1935,7 +1937,7 @@ laws_for_both_pools!(
 
 #[test]
 fn fifo_construction_rejection_returns_the_lifecycle_route() {
-    let rejection = queue::new(
+    let rejection = pool::fifo::new(
         |_: &Role| Err::<WorkerSubmission<SearchWorker>, _>(WorkerRefusal::Unavailable),
         Setup::roles(Vec::new()),
         fifo_config(permanent(1)),

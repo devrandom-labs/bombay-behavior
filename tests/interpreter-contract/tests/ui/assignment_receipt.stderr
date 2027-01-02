@@ -4,7 +4,7 @@ error[E0624]: method `receipt` is private
 8 |     request.receipt()
   |             ^^^^^^^ private method
   |
- ::: $BEHAVIOR_ACTORS/src/templates/pool/assignment.rs
+ ::: $BEHAVIOR_ACTORS/src/pool/assignment.rs
   |
-  |     pub(in crate::templates) fn receipt(&self) -> AssignmentReceipt {
-  |     --------------------------------------------------------------- private method defined here
+  |     pub(crate) fn receipt(&self) -> AssignmentReceipt {
+  |     ------------------------------------------------- private method defined here

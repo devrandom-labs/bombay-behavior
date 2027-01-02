@@ -337,6 +337,11 @@ where
     /// Issue the request outside Behavior folds, then transfer the whole
     /// original into its owning Actions lane. A never-accepted rejected
     /// original may be transferred again; new construction has fresh identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the process-wide `u64` observation provenance counter is
+    /// exhausted.
     #[must_use]
     pub fn new(id: ObservationId, recipient: EstablishedRecipient<P>) -> Self {
         Self {

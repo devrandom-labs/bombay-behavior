@@ -18,7 +18,7 @@ mod installed_control;
 use behavior_actors::Activate as _;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
+use behavior_actors::pool::fifo;
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
 };
@@ -132,14 +132,14 @@ where
 #[test]
 fn initial_workers_preserve_roster_order_and_fresh_creation() {
     let prepared = Cell::new(0_usize);
-    let declaration = queue::new(
+    let declaration = fifo::new(
         |_| {
             prepared.set(prepared.get() + 1);
             WorkerSubmission::new(SearchWorker)
         },
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Reserve])
             .expect("two distinct search roles"),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -186,7 +186,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     let route = Box::new(vec![173_u8, 179]);
     let route_address = core::ptr::from_ref(route.as_ref());
     let activation = StartupLimit::new(2).expect("two activations");
-    let mut rejection = match queue::new(
+    let mut rejection = match fifo::new(
         |role| match role {
             SearchRole::Primary | SearchRole::Reserve => Ok(WorkerSubmission::new(SearchWorker)),
             SearchRole::Secondary => Err(Box::new(vec![181_u8, 191])),
@@ -196,7 +196,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
             [SearchRole::Secondary, SearchRole::Reserve],
         )
         .expect("three distinct search roles"),
-        queue::Config {
+        fifo::Config {
             startup: activation,
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -245,10 +245,10 @@ fn single_role_and_cloned_role_factory_infer_borrowed_role_without_duplicate_clo
         let _ = (*role, *tag);
         WorkerSubmission::new(SearchWorker)
     });
-    let pool = queue::new(
+    let pool = fifo::new(
         factory.clone(),
         OrderedRoles::single(SearchRole::Primary),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::permanent(
                 ClonedPoolSource::new(factory),

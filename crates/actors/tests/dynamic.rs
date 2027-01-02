@@ -1,5 +1,5 @@
 use behavior::InterpretationProgress;
-use behavior_actors::supervisor::directory;
+use behavior_actors::supervisor::dynamic;
 mod installed_control;
 
 use std::collections::VecDeque;
@@ -23,8 +23,8 @@ use behavior_actors::proxy::{
     ProxyInputReceipt, ProxyInputResult, ProxyOperation, ProxyOutcome, ProxyPhase,
     ReplacementOutcome, StableProxy, WorkerStartResult,
 };
-use behavior_actors::supervisor::directory::EntryCapacity;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::EntryCapacity;
+use behavior_actors::supervisor::dynamic::{
     CancellationOutcome, CancellationReceipt, DynamicCommand, DynamicDiagnostic, DynamicLifecycle,
     DynamicStatus, DynamicSupervisor, DynamicSupervisorEvent, EntryRetirement,
     EntryStopFailureReason, InterruptedWorker, QueryReply, ReplacementFailure, StartRejection,
@@ -159,7 +159,7 @@ enum CustomerCatalogue {
     Pending {
         service: ServiceName,
         creation: CreateChild<SearchAddress, StableProxy<SearchWorker>>,
-        authority: behavior_actors::supervisor::directory::CancelAuthority<SearchKey>,
+        authority: behavior_actors::supervisor::dynamic::CancelAuthority<SearchKey>,
     },
 }
 
@@ -235,7 +235,7 @@ fn dispatched_cancellable_search_start() -> (
     SearchSupervisor,
     CreationId,
     ProxyOperation<Here, SearchWorker>,
-    directory::CancelAuthority<SearchKey>,
+    dynamic::CancelAuthority<SearchKey>,
 ) {
     let mut supervisor = search_supervisor(
         EntryCapacity::new(1).unwrap(),
@@ -793,7 +793,7 @@ fn search_supervisor(
     actor_drain: ActorDrainPolicy,
     peers: RootPeers,
 ) -> SearchSupervisor {
-    directory::new(directory::Config {
+    dynamic::new(dynamic::Config {
         entries: entries,
         startup: startup,
         exit: UnexpectedExit::KeepEmpty,
@@ -1012,7 +1012,7 @@ fn role_first_construction_returns_the_complete_behavior() {
         lifecycle: Recipient::global(SearchAddress(1)),
         diagnostics: Recipient::global(SearchAddress(2)),
     };
-    let supervisor = directory::new(directory::Config {
+    let supervisor = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("entry capacity is positive"),
         startup: StartupLimit::new(1).expect("startup capacity is positive"),
         exit: UnexpectedExit::KeepEmpty,
@@ -3242,7 +3242,7 @@ async fn ready_service_accepts_one_replacement_on_its_current_proxy() {
 
 #[tokio::test]
 async fn retire_policy_drains_an_unexpected_worker_stop_and_releases_its_key() {
-    let initialized = directory::new(directory::Config {
+    let initialized = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("entry capacity is positive"),
         startup: StartupLimit::new(1).expect("startup capacity is positive"),
         exit: UnexpectedExit::Retire,
@@ -3732,7 +3732,7 @@ async fn a_ready_service_rejects_another_services_worker_stop() {
 
 #[test]
 fn accepted_start_cancellation_retires_before_fresh_key_reuse() {
-    let initialized = directory::new(directory::Config {
+    let initialized = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).expect("entry capacity is positive"),
         startup: StartupLimit::new(1).expect("startup capacity is positive"),
         exit: UnexpectedExit::KeepEmpty,
@@ -5147,7 +5147,7 @@ fn cancel_held_search_startup(
     order: HeldStartupReturn<'_>,
     first: StartupArrival,
 ) {
-    let mut supervisor = directory::new(directory::Config {
+    let mut supervisor = dynamic::new(dynamic::Config {
         entries: EntryCapacity::new(1).unwrap(),
         startup: StartupLimit::new(1).unwrap(),
         exit: UnexpectedExit::KeepEmpty,

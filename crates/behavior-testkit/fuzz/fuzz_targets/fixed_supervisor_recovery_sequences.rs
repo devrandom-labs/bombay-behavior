@@ -10,7 +10,7 @@ use core::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, FixedSupervisorEvent, Recovery, RecoveryPolicy, Strategy, UnavailablePhase,
 };
 use behavior_actors::worker::{RestartLimit, RestartRelease, WorkerSource, WorkerSubmission};

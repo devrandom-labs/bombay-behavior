@@ -7,7 +7,7 @@ use behavior::{
     Protocol, User,
 };
 use behavior_actors::ChildStopped;
-use behavior_actors::supervisor::roster::{FixedDiagnostic, RecoveryDenialReason, RecoveryDenied};
+use behavior_actors::supervisor::fixed::{FixedDiagnostic, RecoveryDenialReason, RecoveryDenied};
 use behavior_actors::worker::RestartReleaseFailure;
 
 #[derive(Clone, Copy, Eq, PartialEq)]

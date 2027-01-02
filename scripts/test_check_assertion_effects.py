@@ -145,7 +145,7 @@ class AssertionEffectsTests(unittest.TestCase):
             "fn exits(actions: Acted<Route>) -> usize",
             "fn exits(mut actions: Actions<A, B>) -> usize",
             "fn exits<Route: Into<Vec<u8>>, F: Fn(u8) -> u8>(first: F, acted: Acted<Route>,)",
-            "pub(crate) fn exits(\n    snapshot: roster::FixedSnapshot<Service>,\n) -> usize",
+            "pub(crate) fn exits(\n    snapshot: fixed::FixedSnapshot<Service>,\n) -> usize",
             "fn exits(Actions { sends, .. }: Actions<A, B>) -> usize",
             "type Step = behavior::Actions<A>;\nfn exits(step: Step) -> usize",
             "type Step = Acted<A>;\ntype Next<R> = Step;\nfn exits(step: Next<u8>) -> usize",

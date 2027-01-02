@@ -1,4 +1,4 @@
-use behavior_actors::pool::router;
+use behavior_actors::pool::keyed;
 use std::time::Instant;
 
 use behavior::{
@@ -7,7 +7,7 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, KeyedAssignedReturnReason, KeyedCommand, KeyedEvent, KeyedOutcome,
 };
 use behavior_actors::pool::{
@@ -52,7 +52,7 @@ fn keyed_customer_notice(
     delivery: CustomerDelivery<
         MessageProtocol<RuntimeAddr, KeyedOutcome<Account, SearchRole, SearchJob, SearchResult>>,
     >,
-) -> (DeskNotice, behavior_actors::pool::router::BindingGeneration) {
+) -> (DeskNotice, behavior_actors::pool::keyed::BindingGeneration) {
     let delivery = match delivery {
         CustomerDelivery::Logical { delivery } => delivery,
         CustomerDelivery::Established { .. }
@@ -128,11 +128,11 @@ async fn customer_desk_matches_every_keyed_assignment_exit_and_shutdown_order() 
     for order in input_orders() {
         let roles = OrderedRoles::new(SearchRole::Primary, [])
             .unwrap_or_else(|_| panic!("one role is a valid keyed roster"));
-        let pool = router::new(
+        let pool = keyed::new(
             prepare_worker,
             roles,
             |_: &Account| SearchRole::Primary,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
                 recovery: PoolRecovery::<behavior::Never>::temporary(
                     PoolFailureReaction::RetireRole,

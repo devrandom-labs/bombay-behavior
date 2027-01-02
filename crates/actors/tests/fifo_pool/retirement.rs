@@ -9,7 +9,7 @@ use super::{
     EstablishedShutdownResolved, Exit, FifoCommand, FifoEvent, ItemSettlement, Never, OrderedRoles,
     PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection, SearchWorker,
     SettledItem, StartupLimit, Step, TimerElapsed, TimerScheduled, WorkerInitializationOutcome,
-    WorkerSubmission, created_worker, queue,
+    WorkerSubmission, created_worker, fifo,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,10 +284,10 @@ async fn compare_sequence(sequence: &[DeskInput]) {
     let role_owner = Arc::new(0_u8);
     let roles = OrderedRoles::new(Arc::clone(&role_owner), [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         |_: &Arc<u8>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),

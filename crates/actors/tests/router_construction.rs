@@ -7,8 +7,8 @@ use behavior_actors::Activate as _;
 use behavior_actors::WorkerCreationRejection;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router;
-use behavior_actors::pool::router::{BindingCapacity, KeyRetentionPolicy};
+use behavior_actors::pool::keyed;
+use behavior_actors::pool::keyed::{BindingCapacity, KeyRetentionPolicy};
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
 };
@@ -100,12 +100,12 @@ fn select_role(key: &u64) -> SearchRole {
 
 #[test]
 fn initial_workers_preserve_roster_order_and_fresh_creation() {
-    let pool = router::new(
+    let pool = keyed::new(
         |_: &SearchRole| WorkerSubmission::new(SearchWorker),
         OrderedRoles::new(SearchRole::Primary, [SearchRole::Reserve])
             .expect("two distinct search roles"),
         select_role,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).expect("one startup"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
@@ -168,7 +168,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
     let route = Box::new(vec![173_u8, 179]);
     let route_address = core::ptr::from_ref(route.as_ref());
     let startup = StartupLimit::new(2).expect("two startups");
-    let mut rejection = match router::new(
+    let mut rejection = match keyed::new(
         |role: &SearchRole| match role {
             SearchRole::Primary | SearchRole::Reserve => Ok(WorkerSubmission::new(SearchWorker)),
             SearchRole::Secondary => Err(Box::new(vec![181_u8, 191])),
@@ -179,7 +179,7 @@ fn preparation_refusal_returns_all_workers_and_original_configuration() {
         )
         .expect("three distinct search roles"),
         selector,
-        router::Config {
+        keyed::Config {
             startup,
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),

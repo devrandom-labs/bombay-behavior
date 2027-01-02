@@ -1,14 +1,14 @@
 #![no_main]
 //! Unexpected worker exit through both retained-service policies.
 
-use behavior_actors::supervisor::directory;
+use behavior_actors::supervisor::dynamic;
 use std::time::Instant;
 
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{InitialWorkerOutcome, ProxyOutcome, WorkerStartResult};
-use behavior_actors::supervisor::directory::EntryCapacity;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::EntryCapacity;
+use behavior_actors::supervisor::dynamic::{
     CancellationReceipt, DynamicCommand, DynamicDiagnostic, DynamicLifecycle, DynamicStatus,
     EntryRetirement, StartRejection, UnexpectedExit, WorkerChangeRejection,
 };
@@ -59,7 +59,7 @@ fuzz_target!(|input: &[u8]| {
         let diagnostics = Recipient::<
             MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
-        let initialized = directory::new(directory::Config {
+        let initialized = dynamic::new(dynamic::Config {
             entries: EntryCapacity::new(1).expect("one entry is valid"),
             startup: StartupLimit::new(1).expect("one startup is valid"),
             exit: policy,
@@ -240,7 +240,7 @@ fuzz_target!(|input: &[u8]| {
                     .unwrap_or_else(|_| panic!("the retained service is queryable"));
                 assert!(matches!(
                     queried.sends.query_replies[0].message,
-                    behavior_actors::supervisor::directory::QueryReply::Known {
+                    behavior_actors::supervisor::dynamic::QueryReply::Known {
                         status: DynamicStatus::Empty,
                         ..
                     }
@@ -395,7 +395,7 @@ fuzz_target!(|input: &[u8]| {
                     .unwrap_or_else(|_| panic!("the fresh service remains queryable"));
                 assert!(matches!(
                     queried.sends.query_replies[0].message,
-                    behavior_actors::supervisor::directory::QueryReply::Known {
+                    behavior_actors::supervisor::dynamic::QueryReply::Known {
                         status: DynamicStatus::CreatingProxy,
                         ..
                     }

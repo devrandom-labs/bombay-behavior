@@ -1,9 +1,10 @@
 # Bombay Behavior
 
-> Core `0.37` adds the non-waiting `Offers` batch and owns `ReplyRoute`.
-> Actors `0.37` keeps `PubSub` alive on every command, adds a queue dwell, fair
-> flows, and clone-free jobs to `FifoPool` and `KeyedPool`, adds `Batcher`, and
-> makes `RateLimiter` a partitioned limiter with an exact retry time.
+> `0.38` organizes `bombay-behavior-actors` around first-principles domain
+> modules (`supervisor::{fixed, dynamic}` and `pool::{fifo, keyed}`), adds
+> multi-flight and partitioned `CircuitBreaker` (`PartitionedCircuitBreaker`),
+> opens unsealed `CustomerSink`, `ReplySink`, `LifecycleRoute`, and
+> `DiagnosticRoute` ports, and scales scheduling with `O(1)`/`O(log N)` indices.
 > See the [stable proxy contract](docs/stable-proxy.md).
 
 Bombay Behavior is the statically typed functional core of the Bombay actor

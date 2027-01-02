@@ -129,25 +129,25 @@
           });
 
         actorMutationCampaigns = {
-          actor_foundations = "crates/actors/src/{activation.rs,inputs.rs,retention.rs,runtime_address.rs,shutdown.rs,termination.rs,protocol/**/*.rs,composition/**/*.rs}";
+          actor_foundations = "crates/actors/src/{activation.rs,composition.rs,diagnostic.rs,retention.rs,runtime_address.rs,termination.rs,protocol/**/*.rs}";
           circuit_breaker = "crates/actors/src/routing/circuit_breaker/**/*.rs";
-          dynamic_directory = "crates/actors/src/templates/supervisor/directory/**/*.rs";
-          fifo_pool = "crates/actors/src/templates/pool/queue/**/*.rs";
-          fixed_roster_core = "crates/actors/src/templates/supervisor/roster/{*.rs,restart/**/*.rs}";
-          fixed_roster_proxy_shutdown = "crates/actors/src/templates/supervisor/roster/{proxy,shutdown}/**/*.rs";
-          fixed_roster_recovery = "crates/actors/src/templates/supervisor/roster/recovery/**/*.rs";
-          keyed_pool = "crates/actors/src/templates/pool/router/**/*.rs";
-          pool_worker = "crates/actors/src/templates/{pool/fair_queue,pool/dwell,pool/lifecycle,pool/worker,restart}.rs";
-          proxy_support = "crates/actors/src/templates/proxy/{effects.rs,operation.rs,protocol.rs,state.rs,worker/**/*.rs}";
-          pub_sub = "crates/actors/src/discovery/pub_sub.rs";
+          dynamic_supervisor = "crates/actors/src/supervisor/dynamic/*.rs";
+          fifo_pool = "crates/actors/src/pool/fifo/*.rs";
+          fixed_supervisor_core = "crates/actors/src/supervisor/{mod.rs,fixed/mod.rs,fixed/config.rs,fixed/member.rs,fixed/protocol.rs}";
+          fixed_supervisor_proxy_shutdown = "crates/actors/src/supervisor/fixed/{proxy,shutdown}.rs";
+          fixed_supervisor_recovery = "crates/actors/src/supervisor/fixed/recovery.rs";
+          keyed_pool = "crates/actors/src/pool/keyed/*.rs";
+          pool_worker = "crates/actors/src/pool/{fair_queue,worker}.rs";
+          proxy_support = "crates/actors/src/proxy/{operation,protocol,state}.rs";
+          pub_sub = "crates/actors/src/discovery.rs";
           routing_limits = "crates/actors/src/routing/{batcher,rate_limiter}.rs";
-          template_foundations = "crates/actors/src/templates/{capacity.rs,diagnostic.rs,drain.rs,proxy_creation.rs,roster.rs,schedule.rs,pool/admission.rs,pool/assignment.rs,pool/customer.rs,pool/mod.rs,pool/policy.rs,pool/shutdown.rs,supervisor/mod.rs,worker/initialization.rs,worker/limit.rs,worker/mod.rs,worker/roster.rs}";
-          time_stash_lifecycle = "crates/actors/src/{time,stash,lifecycle}/**/*.rs";
-          worker_preparation = "crates/actors/src/templates/worker/preparation.rs";
+          time_stash_lifecycle = "crates/actors/src/{lifecycle.rs,stash.rs,time/*.rs}";
+          worker_foundations = "crates/actors/src/{worker/mod.rs,worker/restart.rs,pool/mod.rs,pool/assignment.rs,pool/policy.rs}";
+          worker_preparation = "crates/actors/src/worker/preparation.rs";
         };
 
         shardedActorMutationCampaigns = {
-          stable_proxy = "crates/actors/src/templates/proxy/mod.rs";
+          stable_proxy = "crates/actors/src/proxy/mod.rs";
         };
 
         allActorMutationCampaigns = actorMutationCampaigns // shardedActorMutationCampaigns;

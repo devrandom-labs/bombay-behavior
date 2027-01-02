@@ -7,7 +7,7 @@ use behavior::{
     MessageProtocol, Never, SettledItem, Step,
 };
 use behavior_actors::Active;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     AdmissionRejection, FifoCommand, FifoEvent, FifoOutcomeKind, FifoPool,
 };
 use behavior_actors::pool::{

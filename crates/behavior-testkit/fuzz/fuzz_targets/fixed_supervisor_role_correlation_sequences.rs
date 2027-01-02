@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use behavior_actors::Active;
 use behavior_actors::diagnostic::DiagnosticAction;
 use behavior_actors::proxy::{ProxyControl, ProxyInputReceipt, ProxyOutcome, StableProxy};
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, FixedCommand, FixedDiagnostic, FixedSupervisor, FixedSupervisorEvent,
     Recovery, RecoveryPolicy, Strategy, UnavailablePhase,
 };

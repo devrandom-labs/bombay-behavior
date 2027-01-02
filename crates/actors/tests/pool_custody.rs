@@ -21,11 +21,11 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     self, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool,
     QueuedReturnReason,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, KeyRetentionPolicy, KeyedAdmissionRejection, KeyedAssignedReturnReason,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
 };
@@ -188,7 +188,7 @@ impl From<FifoOutcome<Role, u8, u16>> for Told {
                 let (_, payload, reason) = outcome
                     .into_rejected()
                     .unwrap_or_else(|_| panic!("the outcome is rejected"));
-                assert_eq!(reason, queue::AdmissionRejection::BacklogFull);
+                assert_eq!(reason, fifo::AdmissionRejection::BacklogFull);
                 Self::BacklogFull(payload)
             }
             FifoOutcomeKind::Completed => Self::Completed(
@@ -499,10 +499,10 @@ impl PoolFamily for SharedQueue {
     type Running = Active<Fifo>;
 
     fn open(setup: Setup) -> (Self::Running, Vec<WorkerCreation>) {
-        let initialized = queue::new(
+        let initialized = fifo::new(
             prepare_worker,
             sole_role(),
-            queue::Config {
+            fifo::Config {
                 startup: one_startup(),
                 recovery: setup.recovery,
                 backlog: BacklogCapacity::new(setup.backlog),
@@ -530,11 +530,11 @@ impl PoolFamily for KeyAffinity {
 
     fn open(setup: Setup) -> (Self::Running, Vec<WorkerCreation>) {
         let selector: fn(&u8) -> Role = |_| Role::Search;
-        let initialized = router::new(
+        let initialized = keyed::new(
             prepare_worker,
             sole_role(),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: one_startup(),
                 recovery: setup.recovery,
                 backlog: BacklogCapacity::new(setup.backlog),

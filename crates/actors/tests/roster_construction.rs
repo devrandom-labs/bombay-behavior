@@ -18,8 +18,8 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{
     ProxyControl, ProxyControlAdmission, ProxyOperation, ProxyPhase, StableProxy,
 };
-use behavior_actors::supervisor::roster;
-use behavior_actors::supervisor::roster::{FailureReaction, Recovery, RecoveryPolicy, Strategy};
+use behavior_actors::supervisor::fixed;
+use behavior_actors::supervisor::fixed::{FailureReaction, Recovery, RecoveryPolicy, Strategy};
 use behavior_actors::worker::{
     InitialWorkerPreparation, OrderedRoles, RestartLimit, RestartRelease, StartupLimit,
     WorkerSource, WorkerSubmission, role_factory,
@@ -152,13 +152,13 @@ fn canonical_construction_prepares_every_declared_role() {
     .expect("search roles are unique");
     let startup = StartupLimit::new(2).expect("startup capacity is positive");
 
-    let declaration = roster::new(
+    let declaration = fixed::new(
         move |role| {
             observed.set(observed.get() + 1);
             Ok::<_, PreparationRejection>(submission_for(role))
         },
         roles,
-        roster::Config {
+        fixed::Config {
             startup: startup,
             recovery: recovery(),
             failure: FailureReaction::StopSupervisor,
@@ -179,10 +179,10 @@ fn canonical_construction_prepares_every_declared_role() {
 fn route_free_diagnostic_termination_needs_no_annotation() {
     let roles = OrderedRoles::new(SearchRole::Search, []).expect("one role is non-empty");
 
-    let _supervisor = roster::new(
+    let _supervisor = fixed::new(
         |_| WorkerSubmission::new(SearchWorker::Search),
         roles,
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::RetireMember,
@@ -200,10 +200,10 @@ fn route_free_diagnostic_termination_needs_no_annotation() {
 fn transient_recovery_infers_its_worker_source() {
     let roles = OrderedRoles::new(SearchRole::Search, []).expect("one role is non-empty");
 
-    let _supervisor = roster::new(
+    let _supervisor = fixed::new(
         |role: &SearchRole| Ok::<_, PreparationRejection>(submission_for(role)),
         roles,
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::transient(
                 SearchWorkerSource { authority: 29 },
@@ -260,10 +260,10 @@ impl ProxyControlAdmission<SearchWorker> for SearchProxyHost {
 fn initialization_creates_and_admits_one_ordered_proxy_batch() {
     let roles = OrderedRoles::new(SearchRole::Search, [SearchRole::Index])
         .expect("search roles are unique");
-    let supervisor = roster::new(
+    let supervisor = fixed::new(
         |role: &SearchRole| Ok::<_, PreparationRejection>(submission_for(role)),
         roles,
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::temporary(),
             failure: FailureReaction::RetireMember,
@@ -374,13 +374,13 @@ fn preparation_rejection_returns_every_owned_input() {
     let route = Box::new(vec![173_u8, 179]);
     let route_address = core::ptr::from_ref(route.as_ref());
 
-    let mut rejection = match roster::new(
+    let mut rejection = match fixed::new(
         |role| match role {
             SearchRole::Index => Err(PreparationRejection::IndexUnavailable),
             SearchRole::Search | SearchRole::Spellcheck => Ok(submission_for(role)),
         },
         roles,
-        roster::Config {
+        fixed::Config {
             startup: startup,
             recovery: recovery(),
             failure: FailureReaction::StopSupervisor,
@@ -469,10 +469,10 @@ fn single_role_and_cloned_role_factory_construct_fixed_roster_without_eq_or_dupl
         let _ = *second_shared;
         submission_for(role)
     });
-    let _single_non_eq = roster::new(
+    let _single_non_eq = fixed::new(
         factory.clone(),
         OrderedRoles::single(NonEqSingleRole(1.0)),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::permanent(
                 ClonedFixedSource::new(factory),
@@ -490,10 +490,10 @@ fn single_role_and_cloned_role_factory_construct_fixed_roster_without_eq_or_dupl
     .build()
     .unwrap_or_else(|_| panic!("single non-Eq role prepares"));
 
-    let _unannotated_roster = roster::new(
+    let _unannotated_roster = fixed::new(
         unannotated.clone(),
         OrderedRoles::single(SearchRole::Search),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery: Recovery::transient(
                 ClonedFixedSource::new(unannotated),

@@ -427,7 +427,7 @@ existing Driver and both must pass the final atomic integration probe.
 
 H148 historically derived the target source equation independently of Bombay's
 current root-first API: typed lifecycle and diagnostic capabilities enter one
-pure root constructor, the named `directory::new(directory::Config { entries, startup,
+pure root constructor, the named `dynamic::new(dynamic::Config { entries, startup,
 exit, shutdown, lifecycle, diagnostics })` call infers its key, worker and startup
 types. The real production construction test and five
 command paths now own that contract; H589 removes the superseded facsimile while

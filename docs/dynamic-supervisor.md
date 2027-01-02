@@ -37,8 +37,8 @@ reporting are Bombay policies.
 Create an empty service directory with:
 
 ```rust,ignore
-behavior_actors::supervisor::directory::new(
-    behavior_actors::supervisor::directory::Config {
+behavior_actors::supervisor::dynamic::new(
+    behavior_actors::supervisor::dynamic::Config {
         entries,
         startup,
         exit,

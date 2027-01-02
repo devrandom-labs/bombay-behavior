@@ -7,8 +7,8 @@ use behavior::{
 };
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
-use behavior_actors::pool::queue::{FifoCommand, FifoOutcome};
+use behavior_actors::pool::fifo;
+use behavior_actors::pool::fifo::{FifoCommand, FifoOutcome};
 use behavior_actors::pool::{
     Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
     SubmissionId,
@@ -272,7 +272,7 @@ fn fifo_unavailable_uses_only_configured_failure_reaction() {
     ] {
         let retired = Arc::new(AtomicUsize::new(0));
         let workers = retired.clone();
-        let declared = queue::new(
+        let declared = fifo::new(
             move |role: &Role| {
                 Ok::<_, Never>(WorkerSubmission::new(SearchWorker::new(
                     match role {
@@ -283,7 +283,7 @@ fn fifo_unavailable_uses_only_configured_failure_reaction() {
                 )))
             },
             OrderedRoles::new(Role::Search, [Role::Index]).unwrap(),
-            queue::Config {
+            fifo::Config {
                 startup: StartupLimit::new(2).unwrap(),
                 recovery: PoolRecovery::<Never>::temporary(reaction),
                 backlog: BacklogCapacity::new(4),

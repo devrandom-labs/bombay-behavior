@@ -6,8 +6,8 @@ use std::time::Instant;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{InitialWorkerOutcome, ProxyOutcome, StableProxy, WorkerStartResult};
-use behavior_actors::supervisor::roster;
-use behavior_actors::supervisor::roster::{FailureReaction, FixedSupervisor, Recovery};
+use behavior_actors::supervisor::fixed;
+use behavior_actors::supervisor::fixed::{FailureReaction, FixedSupervisor, Recovery};
 use behavior_actors::worker::{
     OrderedRoles, StartupLimit, WorkerAttempt, WorkerSource, WorkerSubmission,
 };
@@ -68,10 +68,10 @@ pub(crate) fn ready_supervisor<Source>(recovery: Recovery<Source>) -> ReadySuper
 where
     Source: WorkerSource<Role, Worker>,
 {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(Role::Search, core::iter::empty()).expect("one role is a valid roster"),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(1).expect("startup capacity is positive"),
             recovery,
             failure: FailureReaction::StopSupervisor,

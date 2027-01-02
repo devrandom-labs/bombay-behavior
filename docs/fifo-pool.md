@@ -22,7 +22,7 @@ orders, six focused compile denials, and result-type inversion are retained.
 The warning-custody audit, complete viable mutation audit, and replacement
 performance baseline are retained. The complete FIFO suite passes in debug
 and optimized modes. The `fifo_pool` mutation campaign covers every source
-file under `pool/queue` without a surviving or timed-out candidate; its reviewed
+file under `pool/fifo` without a surviving or timed-out candidate; its reviewed
 floors are in `mutants/actors/fifo_pool.json`.
 The optimized canonical fixture sustains a median 2,732,844 complete assignment
 cycles/s across five 100,000-cycle runs; this is pure aggregate throughput, not

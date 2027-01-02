@@ -15,8 +15,8 @@ use behavior_actors::proxy::{
     InitialWorkerOutcome, ProxyControl, ProxyDiagnostic, ProxyDrain, ProxyOutcome, ProxyPhase,
     ReplacementOutcome, StableProxy, WorkerStartResult,
 };
-use behavior_actors::supervisor::directory::DynamicSupervisorEvent;
-use behavior_actors::supervisor::roster::{EstablishedRoster, FixedSupervisorEvent};
+use behavior_actors::supervisor::dynamic::DynamicSupervisorEvent;
+use behavior_actors::supervisor::fixed::{EstablishedRoster, FixedSupervisorEvent};
 use behavior_actors::worker::{
     InitializeWorker, PrepareWorkers, WorkerAttempt, WorkerCreationRejection,
     WorkerInitializationFailure, WorkerInitializationOutcome, WorkerInitializationReport,

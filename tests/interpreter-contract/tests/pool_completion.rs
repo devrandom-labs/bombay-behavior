@@ -2,7 +2,7 @@ use behavior::{Never, Recipient, initialize};
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::{BacklogCapacity, PoolFailureReaction, PoolRecovery};
-use behavior_actors::pool::{queue, router};
+use behavior_actors::pool::{fifo, keyed};
 use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 
 #[path = "pool/address.rs"]
@@ -19,14 +19,14 @@ enum Role {
 
 #[test]
 fn fifo_accepts_named_completion_with_business_sends_without_structural_types() {
-    let mut pool = queue::new(
+    let mut pool = fifo::new(
         |_: &Role| {
             WorkerSubmission::new(Clerk {
                 audits: Recipient::global(RuntimeAddr(17)),
             })
         },
         OrderedRoles::new(Role::Clerk, []).expect("one clerk"),
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).expect("one clerk startup"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
@@ -45,7 +45,7 @@ fn fifo_accepts_named_completion_with_business_sends_without_structural_types() 
 
 #[test]
 fn keyed_accepts_the_same_worker_and_infers_its_completion_result() {
-    let mut pool = router::new(
+    let mut pool = keyed::new(
         |_: &Role| {
             WorkerSubmission::new(Clerk {
                 audits: Recipient::global(RuntimeAddr(17)),
@@ -53,14 +53,14 @@ fn keyed_accepts_the_same_worker_and_infers_its_completion_result() {
         },
         OrderedRoles::new(Role::Clerk, []).expect("one clerk"),
         |_: &u64| Role::Clerk,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).expect("one clerk startup"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
             dwell: None,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
-            bindings: router::BindingCapacity::new(2).expect("two bindings"),
+            bindings: keyed::BindingCapacity::new(2).expect("two bindings"),
         },
     )
     .unwrap_or_else(|_| panic!("the ordinary clerk is prepared"));

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use behavior_actors::Active;
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, EstablishedRoster, FixedCommand, FixedSupervisor, Recovery,
 };
 use behavior_actors::worker::{PrepareWorkers, WorkerAttempt, WorkerSource};

@@ -15,15 +15,15 @@ Their distinct ownership laws remain separate.
 | Operation | Owning entry |
 | --- | --- |
 | Stable service across replacement | `proxy::StableProxy::new` |
-| Fixed roster supervision | `supervisor::roster::new(factory, roles, roster::Config { … }).build()` |
-| Dynamic membership supervision | `supervisor::directory::new(directory::Config { … })` |
-| FIFO worker distribution | `pool::queue::new(factory, roles, queue::Config { … }).build()` |
-| Key-affine worker distribution | `pool::router::new(factory, roles, selector, router::Config { … })` |
+| Fixed roster supervision | `supervisor::fixed::new(factory, roles, fixed::Config { … }).build()` |
+| Dynamic membership supervision | `supervisor::dynamic::new(dynamic::Config { … })` |
+| FIFO worker distribution | `pool::fifo::new(factory, roles, fifo::Config { … }).build()` |
+| Key-affine worker distribution | `pool::keyed::new(factory, roles, selector, keyed::Config { … })` |
 | Worker definition and submission | `worker::WorkerSubmission::new` |
 | Assignment worker authoring | Ordinary actor effects, `Assignment::payload`, `Assignment::complete` |
 
 Config names simultaneous choices and consumes them into flat actor storage.
-Automatic fixed recovery takes `roster::RecoveryPolicy { strategy, limit, delay }`;
+Automatic fixed recovery takes `fixed::RecoveryPolicy { strategy, limit, delay }`;
 automatic pool recovery takes `pool::RecoveryPolicy { limit, delay, failure }`.
 Keep the source separate: `Recovery::permanent(source, policy)` or
 `PoolRecovery::permanent(source, policy)`; transient has the same shape.

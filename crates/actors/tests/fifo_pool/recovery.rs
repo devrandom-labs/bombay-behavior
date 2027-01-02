@@ -6,7 +6,7 @@ use std::sync::Arc;
 use behavior::Never;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
+use behavior_actors::pool::fifo;
 use behavior_actors::worker::StartupLimit;
 use behavior_actors::worker::WorkerSource;
 use behavior_actors::{Activate, ObserveChild};
@@ -240,10 +240,10 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     let name = vec![31, 47, 59];
     let name_allocation = name.as_ptr();
     let roles = OrderedRoles::new(SearchDesk { name }, []).unwrap_or_else(|_| panic!("one role"));
-    let pool = queue::new(
+    let pool = fifo::new(
         |_: &SearchDesk| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup")),
             recovery: PoolRecovery::permanent(
                 SearchRecoverySource,

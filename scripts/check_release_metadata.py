@@ -31,10 +31,8 @@ LOCKFILES = (
 # may appear here. `_has_production_functions` rejects any exempted file that
 # defines an executable production `fn` body.
 ACTOR_MUTATION_EXEMPTIONS: dict[str, str] = {
-    "crates/actors/src/discovery/mod.rs": "Pure discovery module re-exports with zero executable functions.",
     "crates/actors/src/lib.rs": "Crate-root module wiring, public re-exports, and crate README doctest anchor.",
     "crates/actors/src/routing/mod.rs": "Pure routing module re-exports and trait-bound doctests with zero executable functions.",
-    "crates/actors/src/templates/mod.rs": "Pure template module declarations and re-exports with zero executable functions.",
 }
 
 PINNED_ACTION_REF = re.compile(

@@ -212,9 +212,12 @@ outcome through any unsealed `ReplySink<BatcherOutcome<Item>>`, and
 `BatchToken` without requiring the downstream to echo `Part`.
 
 `CircuitBreaker<A, Route>` and `PartitionedCircuitBreaker<Part, A, Route>`
-deliver both admission and terminal outcomes through any unsealed
-`CustomerSink<BreakerOutcome>`, including `Recipient`, `EstablishedRecipient`,
-`ReplyRoute`, custom interpreter request sinks, and zero-cost `DiscardOutcome`.
+deliver admission (`BreakerAttempt` settlement via
+`BreakerMessage::Completed(BreakerReport)`) and rejection outcomes through any
+unsealed `CustomerSink<BreakerOutcome>`, including `Recipient`,
+`EstablishedRecipient`, `ReplyRoute`, and custom interpreter request sinks.
+Fire-and-forget commands on `RateLimiter`, `Batcher`, `PubSub`, and pools may
+use zero-cost `DiscardOutcome` when outcomes need no delivery.
 
 ### Keyed fan-out with `PubSub`
 

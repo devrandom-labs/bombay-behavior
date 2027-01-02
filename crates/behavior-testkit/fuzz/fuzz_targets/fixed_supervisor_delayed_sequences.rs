@@ -10,7 +10,7 @@ use core::ops::ControlFlow;
 use std::time::Duration;
 
 use behavior_actors::diagnostic::DiagnosticAction;
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, FixedDiagnostic, FixedSupervisorEvent, Recovery, RecoveryPolicy, Strategy,
     UnavailablePhase,
 };

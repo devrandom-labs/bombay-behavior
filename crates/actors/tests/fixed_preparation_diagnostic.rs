@@ -4,7 +4,7 @@ use behavior::{
     ActiveTurn, Address, Behavior, BehaviorActed, EndpointAddress, InterpreterFault,
     MessageProtocol, Never, NoBirths, NoSends, Protocol, Recipient, User,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     FixedDiagnostic, WorkerPreparationFailure, WorkerPreparationFailureReason,
 };
 use behavior_actors::worker::WorkerSource;

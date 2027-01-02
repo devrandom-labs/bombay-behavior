@@ -6,8 +6,8 @@ use std::time::Instant;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{InitialWorkerOutcome, ProxyOutcome, StableProxy, WorkerStartResult};
-use behavior_actors::supervisor::roster;
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed;
+use behavior_actors::supervisor::fixed::{
     FailureReaction, FixedDiagnostic, FixedSupervisor, Recovery,
 };
 use behavior_actors::worker::{
@@ -93,11 +93,11 @@ pub(crate) fn ready_three_role_roster<Source>(recovery: Recovery<Source>) -> Rea
 where
     Source: WorkerSource<Role, Worker>,
 {
-    let initialized = roster::new(
+    let initialized = fixed::new(
         initial_worker,
         OrderedRoles::new(Role::Search, [Role::Index, Role::Spellcheck])
             .expect("three distinct roles form one fixed roster"),
-        roster::Config {
+        fixed::Config {
             startup: StartupLimit::new(3).expect("three workers may activate together"),
             recovery,
             failure: FailureReaction::StopSupervisor,

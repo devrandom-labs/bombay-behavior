@@ -61,8 +61,8 @@ proxy-owned. `WorkerSubmission`, `WorkerPreparation`, opaque worker and
 initialization correlations, initialization requests and results, exact
 established-worker custody, and pre-commit worker rejection
 are aggregate-neutral data. FIFO and KeyedPool now share only their proven
-direct-worker relationship beneath the private `templates::pool::worker` hierarchy. Public module owners are
-`supervisor::{roster, directory}`, `pool::{queue, router}`, `proxy` and `worker`;
+direct-worker relationship beneath the private `pool::worker` hierarchy. Public module owners are
+`supervisor::{fixed, dynamic}`, `pool::{fifo, keyed}`, `proxy` and `worker`;
 the private catalogue no longer forwards a flattened public family namespace.
 `PendingWorker`, `WorkerStartResult`, and `ProxyDrain` remain StableProxy
 concerns in their present form; a pool must not translate or ignore their proxy
@@ -112,65 +112,46 @@ uses the shortest name that is meaningful beneath its parent, and the aggregate
 `mod.rs` alone selects the public surface. For example:
 
 ```text
-stable_proxy/
+proxy/
     mod.rs
     state.rs
     protocol.rs
-    effects.rs
     operation.rs
-    worker/
-        mod.rs
 ```
 
-Thus `stable_proxy/worker/mod.rs` reads as the proxy's exact worker ownership, without a
-redundant `proxy_worker_start.rs` filename. Nested modules do not widen
-visibility or create another transition owner; their parents control what may
-be used by sibling concerns and what reaches applications.
+Thus `proxy/state.rs` owns the proxy's current states and exact worker custody
+without decorative single-file subdirectories. Child modules do not widen
+visibility or create another transition owner; `mod.rs` controls what reaches
+applications.
 
-The fixed supervisor follows the same rule without decorative directories:
+The fixed supervisor follows the same flat, concept-owned rule:
 
 ```text
-fixed/
+supervisor/fixed/
     mod.rs
+    config.rs
     member.rs
-    role.rs
-    proxy/
-        mod.rs
-        start.rs
-        stop.rs
-        outcome.rs
-    recovery/
-        mod.rs
-        correlation.rs
-        preparation.rs
-        stop.rs
-    restart/
-        mod.rs
-        admission.rs
-    shutdown/
-        mod.rs
-        member.rs
+    protocol.rs
+    proxy.rs
+    recovery.rs
+    shutdown.rs
 ```
 
-Each group uses its existing principal concern as `mod.rs`; there is no empty
-module whose only job is to make the tree deeper.
+Each file owns one cohesive domain concern directly beneath `supervisor/fixed/`;
+there are no micro-file subfolders.
 
 FIFO uses the same ownership rule with fewer concerns:
 
 ```text
-fifo/
+pool/fifo/
     mod.rs
-    member.rs
-    job.rs
-    policy.rs
+    config.rs
     protocol.rs
-    requests.rs
 ```
 
-`mod.rs` is the only transition authority. `member.rs` stores the current
-direct-worker relationship, `job.rs` owns customer custody and assignment
-reunion, and the other three modules separate validated application policy,
-application protocol, and interpreter requests. None receives arbitrary pool
+`mod.rs` is the only transition authority, `config.rs` owns construction choices
+and refusal custody, and `protocol.rs` owns application commands, events,
+outcomes, diagnostics, and request lanes. None receives arbitrary pool
 inputs or emits `Actions` independently. Creation, activation, readiness,
 assignment, recovery, and retirement are member alternatives, not one child
 module per arrival path.

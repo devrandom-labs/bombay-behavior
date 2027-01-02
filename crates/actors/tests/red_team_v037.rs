@@ -30,11 +30,11 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     AdmissionRejection, AssignedReturnReason, Config as FifoConfig, FifoCommand, FifoEvent,
     FifoOutcome, FifoOutcomeKind, QueuedReturnReason, new as fifo_new,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingExpectation, BindingGeneration, BindingReply, BindingRequestId,
     Config as KeyedConfig, KeyRetentionPolicy, KeyedAdmissionRejection, KeyedAssignedReturnReason,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason, new as keyed_new,
@@ -8313,7 +8313,7 @@ fn RED_WITNESS_pubsub_topics_introduction_order_corrupted_on_second_subscribe() 
     );
 }
 
-/// RED_WITNESS #2a (`pool::queue::FifoPool`):
+/// RED_WITNESS #2a (`pool::fifo::FifoPool`):
 /// `Admission::submitted_at` advances the pool's clock lower bound (proved because a subsequent
 /// `WorkerCompleted` at an earlier instant expires waiting jobs), yet `FifoCommand::Submit`
 /// fails to sweep dwell-exceeded jobs before checking `BacklogCapacity`. Consequently, an
@@ -8367,7 +8367,7 @@ fn RED_WITNESS_fifo_pool_submit_fails_to_sweep_dwell_exceeded_before_backlog_ful
     );
 }
 
-/// RED_WITNESS #2b (`pool::router::KeyedPool`):
+/// RED_WITNESS #2b (`pool::keyed::KeyedPool`):
 /// Same dwell-sweep omission in `KeyedPool`: when a role's backlog is full of jobs whose
 /// `QueueDwell` has already expired relative to an incoming `KeyedCommand::submit`'s
 /// `Admission::submitted_at`, `KeyedPool` fails to expire them and falsely rejects the new

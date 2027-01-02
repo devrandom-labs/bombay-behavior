@@ -17,7 +17,7 @@ use crate::effects::{
     Actions, InterpreterRequest, InterpreterRequests, NoReturnToEmitter, OwnedItem, SendEffects,
     SumSends,
 };
-use crate::next::Never;
+use crate::transition::Never;
 use crate::transition::{
     ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, InitializationTurn, MessageProtocol,
     Protocol, delegate_transition, initialize,

@@ -1,6 +1,7 @@
 {
   "floors": {
     "crates/actors/src/routing/batcher.rs::<impl Behavior for Batcher<Part, Item, TargetRoute, ReplyRoute, Lifecycle>>::transition": 1,
+    "crates/actors/src/routing/batcher.rs::<impl core::fmt::Debug for BatchToken>::fmt": 1,
     "crates/actors/src/routing/batcher.rs::BatchToken::get": 2,
     "crates/actors/src/routing/batcher.rs::Batcher<Part, Item, TargetRoute, ReplyRoute, Lifecycle>::accept_downstream_stop": 1,
     "crates/actors/src/routing/batcher.rs::Batcher<Part, Item, TargetRoute, ReplyRoute, Lifecycle>::accept_refused_batch": 1,

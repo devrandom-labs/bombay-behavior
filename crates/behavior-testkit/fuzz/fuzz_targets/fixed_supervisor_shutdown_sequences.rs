@@ -6,7 +6,7 @@ mod proxy_control;
 mod stable_proxy;
 
 use behavior_actors::proxy::StableProxy;
-use behavior_actors::supervisor::roster::{FixedCommand, Recovery};
+use behavior_actors::supervisor::fixed::{FixedCommand, Recovery};
 use behavior_core::{
     ActionItemResult, CreationSequence, EstablishedActor, ItemSettlement, NoSends, SettledItem,
     Step,

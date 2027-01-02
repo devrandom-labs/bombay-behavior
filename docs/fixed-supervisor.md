@@ -39,11 +39,11 @@ mode flag shared with another aggregate.
 ## Construction
 
 Two constructors choose when the initial workers are prepared.
-`roster::new(factory, roles, config)` prepares an initial `WorkerSubmission` for
-each role before the supervisor exists. `roster::deferred(source, roles, config)`
+`fixed::new(factory, roles, config)` prepares an initial `WorkerSubmission` for
+each role before the supervisor exists. `fixed::deferred(source, roles, config)`
 prepares them after every stable proxy exists, so a worker can be built with
 exact capabilities for its peers. In both, `OrderedRoles` owns the validated
-roster. `roster::Config` names the remaining choices: `startup`,
+roster. `fixed::Config` names the remaining choices: `startup`,
 `recovery`, `failure`, `shutdown`, and `diagnostics`.
 
 Lifecycle publication and logical reply capabilities are optional builder
@@ -386,7 +386,7 @@ in [`atomic-actor-verification.md`](engineering/atomic-actor-verification.md).
 
 ## Constructor migration
 
-Move the former five positional settings into `roster::Config`. The optional
+Move the former five positional settings into `fixed::Config`. The optional
 `.publish_lifecycle(route).build()` sequence retains its existing behavior.
 Construction rejection now owns `config`; inspect `rejection.config.startup`,
 `recovery`, `failure`, `shutdown` and `diagnostics` alongside `workers` and

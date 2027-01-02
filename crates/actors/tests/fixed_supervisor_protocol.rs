@@ -1,7 +1,7 @@
 mod installed_control;
 
 use behavior::{Address, EndpointAddress, EstablishedRecipient, Protocol};
-use behavior_actors::supervisor::roster::FixedCommand;
+use behavior_actors::supervisor::fixed::FixedCommand;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct RuntimeAddress(u64);
