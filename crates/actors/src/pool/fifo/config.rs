@@ -124,6 +124,11 @@ pub struct FifoBuilder<
 ///
 /// The factory accepts a borrowed role. Its parameter and return types are
 /// inferred here; preparation runs only when [`FifoBuilder::build`] is called.
+///
+/// # Panics
+///
+/// Staging the builder does not panic; [`FifoBuilder::build`] panics only if a
+/// process-wide `u64` pool, role, or worker provenance counter is exhausted.
 #[must_use]
 pub fn new<Factory, Role, Source, DiagnosticRoute, Preparation>(
     factory: Factory,
@@ -198,6 +203,11 @@ impl<Factory, Role, Source, DiagnosticRoute, Lifecycle, CustomerChoice>
     /// The factory may return `WorkerSubmission` directly or a fallible
     /// `Result`. Rejection preserves the factory, prepared prefix, rejected
     /// role and reason, untouched suffix and policies.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a process-wide `u64` pool, role, or worker provenance
+    /// counter is exhausted.
     pub fn build<W, Preparation, Job, WorkerResult, Path>(
         self,
     ) -> Result<

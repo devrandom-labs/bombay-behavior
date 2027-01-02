@@ -6,13 +6,12 @@
 
 mod established;
 
-pub(crate) use established::ObservationProvenance;
 pub use established::{
     CancelObservation, EstablishedObservation, EstablishedShutdownResolved,
     InterpretEstablishedObservation, InterpretEstablishedShutdown, ObservationAuthority,
-    ObservationId, ObservationOperation, ObservationRejection, ObservationRelationship,
-    ObserveEstablished, ObserveEstablishedCreation, ShutdownEstablished, ShutdownId,
-    ShutdownRejection,
+    ObservationId, ObservationOperation, ObservationProvenance, ObservationRejection,
+    ObservationRelationship, ObserveEstablished, ObserveEstablishedCreation, ShutdownEstablished,
+    ShutdownId, ShutdownRejection,
 };
 
 use std::time::Instant;
@@ -21,6 +20,16 @@ use crate::{Crash, Exit};
 
 pub use behavior::CreationRejection;
 use behavior::{Address, CreationId, CreationKind, OwnedItem, Protocol};
+
+pub(crate) type ChildCreationSettlement<Addr, Child> = behavior::SettledItem<
+    behavior::RoutedCreation<Addr, Child>,
+    behavior::ItemSettlement<
+        behavior::RoutedCreation<Addr, Child>,
+        behavior::ChildCreationOutcome<Child, behavior::ChildHead>,
+        CreationRejection,
+        behavior::Never,
+    >,
+>;
 
 pub mod timer;
 

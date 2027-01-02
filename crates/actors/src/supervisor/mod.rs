@@ -2,7 +2,7 @@
 
 use behavior::{Behavior, BehaviorAddr, CreationId, EndpointAddress, ItemSettlement, SettledItem};
 
-use crate::{ProxyInputResult, StableProxy};
+use crate::proxy::{ProxyInputResult, StableProxy};
 
 pub mod dynamic;
 pub mod fixed;

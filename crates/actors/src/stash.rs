@@ -8,7 +8,18 @@ use behavior::{
 };
 
 use crate::composition::DeliveryRoute;
-use crate::retention::{HeldInputs, InputLimit, InputRetention as _};
+use crate::retention::{InputLimit, InputRetention as _};
+
+struct HeldInputs<'a, A: Address, M> {
+    held: &'a mut VecDeque<User<A, M>>,
+    unread: VecDeque<User<A, M>>,
+}
+
+impl<A: Address, M> Drop for HeldInputs<'_, A, M> {
+    fn drop(&mut self) {
+        self.held.append(&mut self.unread);
+    }
+}
 
 /// Inner actor effects followed by complete original inputs refused by a full stash.
 ///

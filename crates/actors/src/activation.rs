@@ -45,10 +45,15 @@ pub struct Initialized<B: Behavior> {
 /// behavior_actors::Activate::initialize(active);
 /// ```
 pub struct Active<B: Behavior> {
-    pub(crate) behavior: B,
+    behavior: B,
 }
 
 impl<B: Behavior> Active<B> {
+    #[cfg(test)]
+    pub(crate) const fn uninitialized_for_test(behavior: B) -> Self {
+        Self { behavior }
+    }
+
     /// Borrow the activated definition.
     ///
     /// The borrow is read-only: folding still goes through

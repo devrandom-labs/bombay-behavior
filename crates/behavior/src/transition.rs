@@ -88,7 +88,7 @@ pub struct InitializationTurn {
 }
 
 impl InitializationTurn {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self { private: () }
     }
 }
@@ -102,7 +102,7 @@ pub struct ActiveTurn {
 }
 
 impl ActiveTurn {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self { private: () }
     }
 }

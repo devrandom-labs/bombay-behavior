@@ -2010,7 +2010,7 @@ fn red_witness_trap_f2_26b_fixed_supervisor_out_of_order_stop_stamps_do_not_fail
 }
 
 // ============================================================================
-// 15. Deterministic Verification of KeyedPool StartupLimit (`pool/router/mod.rs:898`)
+// 15. Deterministic Verification of KeyedPool StartupLimit (`pool/keyed/mod.rs:898`)
 // ============================================================================
 
 struct KeyedSimWorker;
@@ -8331,7 +8331,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 /// [LOOP3-BUG-1] Discovered by `bfs_explorer_dynamic_supervisor_early_stop_and_settlement_interleavings`
 /// (`EntryCapacity(1)`):
 ///
-/// In `crates/actors/src/templates/supervisor/directory/mod.rs:2296-2300`, Blue Team handled
+/// In `crates/actors/src/supervisor/dynamic/mod.rs:2296-2300`, Blue Team handled
 /// `ProxyInputCustody::AwaitingOutcome(_)` (when a `StableProxy` crashes/stops after its
 /// `ProxyControl::Start` or `Replace` was accepted into its mailbox, taking the worker with it
 /// without emitting a `ProxyOutcome`) **ONLY** inside `ProxyInputPurpose::ProxyStopped`.
@@ -8340,7 +8340,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 /// arrives *before* `ProxyStopped` (putting the entry into `DynamicEntryPhase::Retiring` under
 /// `ProxyInputPurpose::InterruptedStart`, `ProxyInputPurpose::Cancellation`, or
 /// `ProxyInputPurpose::SupervisorStart` / `SupervisorReplacement` at
-/// `directory/mod.rs:2192-2245` and `2338-2352`), `close_retirement` calls
+/// `dynamic/mod.rs:2192-2245` and `2338-2352`), `close_retirement` calls
 /// `input.into_interrupted_worker()` on `ProxyInputCustody::AwaitingOutcome(_)`, returning `Err`:
 /// 1. Under `Stop("alpha")` or `Cancel("alpha")`, `"alpha"` wedges **forever** in
 ///    `DynamicStatus::Retiring` even after all proxy operations have settled and the proxy child

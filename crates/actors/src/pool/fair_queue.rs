@@ -182,7 +182,7 @@ impl DwellClock {
         }
         if let Some(armed) = self
             .armed
-            .take_if(|armed| armed.timer.generation == elapsed.generation)
+            .take_if(|armed| armed.timer.generation() == elapsed.generation)
         {
             self.show(armed.deadline);
         }
@@ -219,167 +219,6 @@ impl DwellClock {
         self.armed
             .take_if(|armed| armed.timer.accepts_result(refused))
             .map(|armed| armed.deadline)
-    }
-}
-
-#[cfg(test)]
-mod dwell_tests {
-    use super::*;
-    use crate::{ScheduleAfterRejection, TimerScheduled};
-    use behavior::{ItemSettlement, SettledItem};
-    use proptest::prelude::*;
-
-    const DWELL: Duration = Duration::from_millis(50);
-
-    fn clock() -> DwellClock {
-        DwellClock::new(Some(QueueDwell(DWELL)))
-    }
-
-    #[test]
-    fn zero_dwell_is_rejected() {
-        assert_eq!(QueueDwell::new(Duration::ZERO), Err(ZeroDwell));
-        assert_eq!(
-            QueueDwell::new(Duration::from_nanos(1)).map(QueueDwell::limit),
-            Ok(Duration::from_nanos(1))
-        );
-    }
-
-    #[test]
-    fn unrepresentable_deadline_never_expires() {
-        let clock = DwellClock::new(Some(QueueDwell(Duration::MAX)));
-        assert_eq!(clock.deadline(Instant::now()), None);
-        assert_eq!(DwellClock::new(None).deadline(Instant::now()), None);
-    }
-
-    #[test]
-    fn delay_runs_from_the_latest_shown_instant() {
-        let origin = Instant::now();
-        let mut clock = clock();
-        clock.show(origin + Duration::from_millis(20));
-        clock.show(origin);
-        assert_eq!(
-            clock.arm(clock.deadline(origin)),
-            Some(ScheduleAfter::new(
-                DwellClock::TIMER,
-                TimerGeneration(0),
-                Duration::from_millis(30)
-            ))
-        );
-        assert_eq!(clock.arm(clock.deadline(origin)), None);
-        // A deadline that has already passed fires at once.
-        assert_eq!(
-            clock.arm(Some(origin)),
-            Some(ScheduleAfter::new(
-                DwellClock::TIMER,
-                TimerGeneration(1),
-                Duration::ZERO
-            ))
-        );
-    }
-
-    #[test]
-    fn superseded_generation_shows_nothing() {
-        let origin = Instant::now();
-        let mut clock = clock();
-        clock.show(origin);
-        assert!(clock.arm(Some(origin + DWELL)).is_some());
-        assert!(clock.arm(Some(origin + DWELL * 2)).is_some());
-        let fire = |generation| TimerElapsed::new(DwellClock::TIMER, TimerGeneration(generation));
-        assert_eq!(clock.accept_elapsed(fire(0)), Ok(()));
-        assert_eq!(clock.latest(), Some(origin));
-        assert_eq!(clock.accept_elapsed(fire(1)), Ok(()));
-        assert_eq!(clock.latest(), Some(origin + DWELL * 2));
-        // The timer fired, so the same deadline can be armed again.
-        assert!(clock.arm(Some(origin + DWELL * 2)).is_some());
-    }
-
-    #[test]
-    fn unstamped_turn_never_postpones_the_armed_timer() {
-        let origin = Instant::now();
-        let mut clock = clock();
-        clock.show(origin);
-        let after = |generation, delay| {
-            Some(ScheduleAfter::new(
-                DwellClock::TIMER,
-                TimerGeneration(generation),
-                delay,
-            ))
-        };
-        assert_eq!(clock.rearm(None, Some(origin + DWELL)), after(0, DWELL));
-        assert_eq!(clock.rearm(None, Some(origin + DWELL * 2)), None);
-        assert_eq!(clock.rearm(None, None), None);
-        // An earlier deadline cannot wait for the armed timer.
-        assert_eq!(
-            clock.rearm(None, Some(origin + DWELL / 2)),
-            after(1, DWELL / 2)
-        );
-        // A stamped turn knows the present and replaces the timer.
-        assert_eq!(
-            clock.rearm(Some(origin), Some(origin + DWELL)),
-            after(2, DWELL)
-        );
-    }
-
-    #[test]
-    fn refused_timer_names_its_deadline_once() {
-        let origin = Instant::now();
-        let mut clock = clock();
-        clock.show(origin);
-        assert!(clock.arm(Some(origin + DWELL)).is_some());
-        assert!(clock.arm(Some(origin + DWELL * 2)).is_some());
-        let refused = |generation| {
-            SettledItem::Attempted(ItemSettlement::Rejected {
-                item: ScheduleAfter::new(DwellClock::TIMER, TimerGeneration(generation), DWELL),
-                reason: ScheduleAfterRejection::DeadlineOverflow,
-            })
-        };
-        assert_eq!(clock.take_refused(&refused(0)), None);
-        assert_eq!(clock.take_refused(&refused(1)), Some(origin + DWELL * 2));
-        assert_eq!(clock.take_refused(&refused(1)), None);
-        // The refusal showed no instant.
-        assert_eq!(clock.latest(), Some(origin));
-    }
-
-    #[test]
-    fn timers_of_other_owners_are_returned() {
-        let mut clock = clock();
-        let foreign = TimerElapsed::new(TimerId(1), TimerGeneration(0));
-        assert_eq!(clock.accept_elapsed(foreign), Err(foreign));
-        let receipt = |id| {
-            SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
-                id,
-                generation: TimerGeneration(0),
-            }))
-        };
-        assert!(DwellClock::accept_schedule(receipt(DwellClock::TIMER)).is_ok());
-        assert!(DwellClock::accept_schedule(receipt(TimerId(1))).is_err());
-        assert!(
-            DwellClock::accept_schedule(SettledItem::Unattempted(ScheduleAfter::new(
-                DwellClock::TIMER,
-                TimerGeneration(0),
-                DWELL
-            )))
-            .is_err()
-        );
-    }
-
-    proptest! {
-        #[test]
-        fn clock_never_moves_backwards(
-            stamps in proptest::collection::vec(0_u64..50, 1..100),
-        ) {
-            let origin = Instant::now();
-            let mut clock = clock();
-            let mut latest = 0;
-            for stamp in stamps {
-                clock.show(origin + Duration::from_nanos(stamp));
-                latest = latest.max(stamp);
-                prop_assert_eq!(
-                    clock.latest(),
-                    Some(origin + Duration::from_nanos(latest))
-                );
-            }
-        }
     }
 }
 
@@ -611,6 +450,167 @@ impl<Item: QueuedWork> FairQueue<Item> {
             let ordinal = item.admission_ordinal();
             self.deadlines.remove(&(deadline, ordinal));
             self.deadline_flows.remove(&ordinal);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dwell_tests {
+    use super::*;
+    use crate::{ScheduleAfterRejection, TimerScheduled};
+    use behavior::{ItemSettlement, SettledItem};
+    use proptest::prelude::*;
+
+    const DWELL: Duration = Duration::from_millis(50);
+
+    fn clock() -> DwellClock {
+        DwellClock::new(Some(QueueDwell(DWELL)))
+    }
+
+    #[test]
+    fn zero_dwell_is_rejected() {
+        assert_eq!(QueueDwell::new(Duration::ZERO), Err(ZeroDwell));
+        assert_eq!(
+            QueueDwell::new(Duration::from_nanos(1)).map(QueueDwell::limit),
+            Ok(Duration::from_nanos(1))
+        );
+    }
+
+    #[test]
+    fn unrepresentable_deadline_never_expires() {
+        let clock = DwellClock::new(Some(QueueDwell(Duration::MAX)));
+        assert_eq!(clock.deadline(Instant::now()), None);
+        assert_eq!(DwellClock::new(None).deadline(Instant::now()), None);
+    }
+
+    #[test]
+    fn delay_runs_from_the_latest_shown_instant() {
+        let origin = Instant::now();
+        let mut clock = clock();
+        clock.show(origin + Duration::from_millis(20));
+        clock.show(origin);
+        assert_eq!(
+            clock.arm(clock.deadline(origin)),
+            Some(ScheduleAfter::new(
+                DwellClock::TIMER,
+                TimerGeneration(0),
+                Duration::from_millis(30)
+            ))
+        );
+        assert_eq!(clock.arm(clock.deadline(origin)), None);
+        // A deadline that has already passed fires at once.
+        assert_eq!(
+            clock.arm(Some(origin)),
+            Some(ScheduleAfter::new(
+                DwellClock::TIMER,
+                TimerGeneration(1),
+                Duration::ZERO
+            ))
+        );
+    }
+
+    #[test]
+    fn superseded_generation_shows_nothing() {
+        let origin = Instant::now();
+        let mut clock = clock();
+        clock.show(origin);
+        assert!(clock.arm(Some(origin + DWELL)).is_some());
+        assert!(clock.arm(Some(origin + DWELL * 2)).is_some());
+        let fire = |generation| TimerElapsed::new(DwellClock::TIMER, TimerGeneration(generation));
+        assert_eq!(clock.accept_elapsed(fire(0)), Ok(()));
+        assert_eq!(clock.latest(), Some(origin));
+        assert_eq!(clock.accept_elapsed(fire(1)), Ok(()));
+        assert_eq!(clock.latest(), Some(origin + DWELL * 2));
+        // The timer fired, so the same deadline can be armed again.
+        assert!(clock.arm(Some(origin + DWELL * 2)).is_some());
+    }
+
+    #[test]
+    fn unstamped_turn_never_postpones_the_armed_timer() {
+        let origin = Instant::now();
+        let mut clock = clock();
+        clock.show(origin);
+        let after = |generation, delay| {
+            Some(ScheduleAfter::new(
+                DwellClock::TIMER,
+                TimerGeneration(generation),
+                delay,
+            ))
+        };
+        assert_eq!(clock.rearm(None, Some(origin + DWELL)), after(0, DWELL));
+        assert_eq!(clock.rearm(None, Some(origin + DWELL * 2)), None);
+        assert_eq!(clock.rearm(None, None), None);
+        // An earlier deadline cannot wait for the armed timer.
+        assert_eq!(
+            clock.rearm(None, Some(origin + DWELL / 2)),
+            after(1, DWELL / 2)
+        );
+        // A stamped turn knows the present and replaces the timer.
+        assert_eq!(
+            clock.rearm(Some(origin), Some(origin + DWELL)),
+            after(2, DWELL)
+        );
+    }
+
+    #[test]
+    fn refused_timer_names_its_deadline_once() {
+        let origin = Instant::now();
+        let mut clock = clock();
+        clock.show(origin);
+        assert!(clock.arm(Some(origin + DWELL)).is_some());
+        assert!(clock.arm(Some(origin + DWELL * 2)).is_some());
+        let refused = |generation| {
+            SettledItem::Attempted(ItemSettlement::Rejected {
+                item: ScheduleAfter::new(DwellClock::TIMER, TimerGeneration(generation), DWELL),
+                reason: ScheduleAfterRejection::DeadlineOverflow,
+            })
+        };
+        assert_eq!(clock.take_refused(&refused(0)), None);
+        assert_eq!(clock.take_refused(&refused(1)), Some(origin + DWELL * 2));
+        assert_eq!(clock.take_refused(&refused(1)), None);
+        // The refusal showed no instant.
+        assert_eq!(clock.latest(), Some(origin));
+    }
+
+    #[test]
+    fn timers_of_other_owners_are_returned() {
+        let mut clock = clock();
+        let foreign = TimerElapsed::new(TimerId(1), TimerGeneration(0));
+        assert_eq!(clock.accept_elapsed(foreign), Err(foreign));
+        let receipt = |id| {
+            SettledItem::Attempted(ItemSettlement::Accepted(TimerScheduled {
+                id,
+                generation: TimerGeneration(0),
+            }))
+        };
+        assert!(DwellClock::accept_schedule(receipt(DwellClock::TIMER)).is_ok());
+        assert!(DwellClock::accept_schedule(receipt(TimerId(1))).is_err());
+        assert!(
+            DwellClock::accept_schedule(SettledItem::Unattempted(ScheduleAfter::new(
+                DwellClock::TIMER,
+                TimerGeneration(0),
+                DWELL
+            )))
+            .is_err()
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn clock_never_moves_backwards(
+            stamps in proptest::collection::vec(0_u64..50, 1..100),
+        ) {
+            let origin = Instant::now();
+            let mut clock = clock();
+            let mut latest = 0;
+            for stamp in stamps {
+                clock.show(origin + Duration::from_nanos(stamp));
+                latest = latest.max(stamp);
+                prop_assert_eq!(
+                    clock.latest(),
+                    Some(origin + Duration::from_nanos(latest))
+                );
+            }
         }
     }
 }

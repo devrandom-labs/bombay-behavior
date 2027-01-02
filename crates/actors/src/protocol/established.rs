@@ -86,9 +86,20 @@ where
 
 static NEXT_OBSERVATION_PROVENANCE: AtomicU64 = AtomicU64::new(1);
 
-/// Private unforgeable capability provenance for one [`ObserveEstablished`] request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ObservationProvenance(NonZeroU64);
+/// Unforgeable capability provenance for one [`ObserveEstablished`] request.
+///
+/// The inner counter cannot be constructed outside [`ObserveEstablished::new`],
+/// and [`fmt::Debug`] omits it so capability logs stay opaque.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct ObservationProvenance(NonZeroU64);
+
+impl fmt::Debug for ObservationProvenance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ObservationProvenance")
+            .finish_non_exhaustive()
+    }
+}
 
 impl ObservationProvenance {
     fn issue_from(counter: &AtomicU64) -> Self {
@@ -167,7 +178,9 @@ impl<P: Protocol> ObservationRelationship<P> {
         self.id
     }
 
-    pub(crate) const fn provenance(&self) -> ObservationProvenance {
+    /// Unforgeable provenance shared with the originating [`ObserveEstablished`] request.
+    #[must_use]
+    pub const fn provenance(&self) -> ObservationProvenance {
         self.provenance
     }
 }
@@ -356,7 +369,9 @@ where
         self.id
     }
 
-    pub(crate) const fn provenance(&self) -> ObservationProvenance {
+    /// Unforgeable provenance transferred into [`ObservationAuthority`] upon issuance.
+    #[must_use]
+    pub const fn provenance(&self) -> ObservationProvenance {
         self.provenance
     }
 
@@ -860,6 +875,7 @@ where
 #[cfg(test)]
 mod observation_request_ownership {
     use core::sync::atomic::AtomicU64;
+    use std::collections::HashMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
@@ -975,5 +991,33 @@ mod observation_request_ownership {
             )))
             .is_err()
         );
+    }
+
+    #[test]
+    fn observation_provenance_correlates_request_and_relationship_with_hash_and_opaque_debug() {
+        let id = ObservationId(77);
+        let recipient = EstablishedRecipient::<ObservedProtocol>::issued(Arc::new(vec![7]));
+        let first = ObserveEstablished::new(id, recipient.clone());
+        let second = ObserveEstablished::new(id, recipient);
+        let first_provenance = first.provenance();
+        let second_provenance = second.provenance();
+        assert_ne!(first_provenance, second_provenance);
+        assert_eq!(
+            format!("{first_provenance:?}"),
+            "ObservationProvenance { .. }"
+        );
+
+        let authority = ObservationAuthority::issued(first);
+        assert_eq!(authority.relationship().provenance(), first_provenance);
+        assert_ne!(authority.relationship().provenance(), second_provenance);
+
+        let mut table = HashMap::new();
+        table.insert(first_provenance, "first");
+        table.insert(second_provenance, "second");
+        assert_eq!(
+            table.get(&authority.relationship().provenance()),
+            Some(&"first")
+        );
+        assert_eq!(table.get(&second_provenance), Some(&"second"));
     }
 }

@@ -10,6 +10,7 @@
     "crates/actors/src/lifecycle.rs::EstablishedTerminationTarget<B, P>::take_cancellation": 1,
     "crates/actors/src/lifecycle.rs::ShutdownDeadline::accept_elapsed": 1,
     "crates/actors/src/lifecycle.rs::ShutdownDeadline::accept_schedule": 1,
+    "crates/actors/src/stash.rs::<impl Drop for HeldInputs<'_, A, M>>::drop": 1,
     "crates/actors/src/stash.rs::<impl StashStatus for Stash<B, R>>::stashed_messages": 2,
     "crates/actors/src/stash.rs::<impl StashStatus for UnlimitedStash<B>>::stashed_messages": 2,
     "crates/actors/src/stash.rs::Stash<B, R>::held": 2,

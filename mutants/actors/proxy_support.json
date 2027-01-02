@@ -75,7 +75,7 @@
     "crates/actors/src/proxy/state.rs::WorkerStopping<W>::into_stopped_before_shutdown",
     "crates/actors/src/proxy/state.rs::WorkerStopping<W>::worker",
     "crates/actors/src/proxy/state.rs::WorkerStopping<W>::worker_stopped",
-    "crates/actors/src/proxy/state.rs::identity",
-    "crates/actors/src/proxy/state.rs::resolve"
+    "crates/actors/src/proxy/state.rs::proxy_creation_identity",
+    "crates/actors/src/proxy/state.rs::resolve_proxy_creation"
   ]
 }

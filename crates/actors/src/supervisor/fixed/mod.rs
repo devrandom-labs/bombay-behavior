@@ -798,7 +798,7 @@ where
     fn accept_proxy_operation(
         &mut self,
         roster: FixedRoster<Role, Worker>,
-        settlement: crate::ProxyInputResult<behavior::Here, Worker>,
+        settlement: crate::proxy::ProxyInputResult<behavior::Here, Worker>,
     ) -> BehaviorActed<Self> {
         match roster {
             FixedRoster::ShuttingDown(shutdown) => match shutdown.accept_operation(settlement) {
@@ -978,11 +978,11 @@ where
                                 FixedLifecycle::worker_stopped_after_admission(
                                     name.clone(),
                                     stopped,
-                                    recovery.0,
+                                    recovery.get(),
                                 ),
                             ));
                             lifecycle.append(route_to_lifecycle.deliver(
-                                FixedLifecycle::restarted(name, proxy.clone(), recovery.0),
+                                FixedLifecycle::restarted(name, proxy.clone(), recovery.get()),
                             ));
                             lifecycle
                         }
@@ -1089,7 +1089,7 @@ where
                     route_to_lifecycle.deliver(FixedLifecycle::worker_stopped_after_admission(
                         role.name(),
                         stopped,
-                        recovery.0,
+                        recovery.get(),
                     ));
                 let _ = worker;
                 let (member, operation) =
@@ -1450,7 +1450,7 @@ where
         operation: ProxyOperation<behavior::Here, Worker>,
         reason: behavior::ChildInputReason,
         early_report: Option<crate::proxy::InitialProxyReport<Worker>>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     ) -> BehaviorActed<Self> {
         let role_name = role.name();
         owners.push(RosterOwner::starting(
@@ -1855,5 +1855,63 @@ mod tests {
         assert!(!Strategy::RestForOne.recovers_peer(p1, p0));
         assert!(!Strategy::RestForOne.recovers_peer(p1, p1));
         assert!(Strategy::RestForOne.recovers_peer(p1, p2));
+    }
+}
+
+#[cfg(test)]
+mod test_worker {
+    use behavior::{
+        ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, EndpointAddress,
+        MessageProtocol, Never, NoBirths, NoSends, Protocol, User,
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct StartupAddress(pub(super) u64);
+    impl Address for StartupAddress {
+        type Nonce = u64;
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct StartupEndpoint(pub(super) u64);
+    impl EndpointAddress for StartupAddress {
+        type Established<P>
+            = StartupEndpoint
+        where
+            P: Protocol<Addr = Self>;
+        type Installed<B>
+            = StartupEndpoint
+        where
+            B: Behavior<Protocol: Protocol<Addr = Self>>;
+        fn recipient<B>(installed: &Self::Installed<B>) -> Self::Established<B::Protocol>
+        where
+            B: Behavior<Protocol: Protocol<Addr = Self>>,
+        {
+            *installed
+        }
+        fn address<P>(endpoint: &StartupEndpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            StartupAddress(endpoint.0)
+        }
+    }
+
+    pub(super) struct StartupWorker;
+    impl BehaviorBase for StartupWorker {
+        type Base = Self;
+        fn base(&self) -> &Self::Base {
+            self
+        }
+    }
+    impl Behavior for StartupWorker {
+        type Protocol = MessageProtocol<StartupAddress, Never>;
+        type Event = User<StartupAddress, Never>;
+        type Sends = NoSends;
+        type Ph = Never;
+        type Error = Never;
+        type Birth = NoBirths;
+        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+            match event.message {}
+        }
     }
 }

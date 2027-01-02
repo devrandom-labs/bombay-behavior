@@ -207,7 +207,7 @@ where
     P: Protocol,
     P::Addr: RecipientAddress,
 {
-    pub(crate) endpoint: <P::Addr as RecipientAddress>::Established<P>,
+    pub(super) endpoint: <P::Addr as RecipientAddress>::Established<P>,
 }
 
 impl<P> EstablishedRecipient<P>

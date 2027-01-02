@@ -43,10 +43,7 @@ use state::{
     WorkerInitializationShutdown, WorkerStart, WorkerStartKind, WorkerStartPhase,
     WorkerStartRetirement,
 };
-pub(crate) use state::{
-    StableProxyCreation, StableProxyCreationSettlement, identity as proxy_creation_identity,
-    resolve as resolve_proxy_creation,
-};
+pub(crate) use state::{StableProxyCreation, proxy_creation_identity, resolve_proxy_creation};
 
 /// One stable service identity backed by zero or one exact current worker.
 pub struct StableProxy<W>
@@ -93,552 +90,6 @@ where
 {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod shutdown_ownership_tests {
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::{Duration, Instant};
-
-    use core::ops::ControlFlow;
-
-    use behavior::{
-        Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
-        ChildHead, ChildNamespaceExhausted, CommittedChild, CreationId, CreationSequence,
-        CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement,
-        Never, NoBirths, Protocol, SettledItem, Step, Stopped, User,
-    };
-
-    use crate::worker::{WorkerInitializationOutcome, WorkerInitializationReport};
-    use crate::{
-        Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ProxyPhase, ShutdownId,
-        StopOnShutdown,
-    };
-
-    use super::{
-        CurrentWorker, InitializationAttempt, ProxyControl, ProxyOutcome, ReplacementOutcome,
-        StableProxy, WorkerAttempt, WorkerInitializationRetirement, WorkerInitializationShutdown,
-        WorkerStopping,
-    };
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct SearchAddress;
-
-    impl Address for SearchAddress {
-        type Nonce = u64;
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct SearchEndpoint;
-
-    struct SearchInstalled<B: Behavior> {
-        endpoint: SearchEndpoint,
-        control: mpsc::Sender<B::Event>,
-        inbox: Arc<Mutex<mpsc::Receiver<B::Event>>>,
-    }
-
-    impl<B: Behavior> Clone for SearchInstalled<B> {
-        fn clone(&self) -> Self {
-            Self {
-                endpoint: self.endpoint,
-                control: self.control.clone(),
-                inbox: Arc::clone(&self.inbox),
-            }
-        }
-    }
-
-    impl<B: Behavior> SearchInstalled<B> {
-        fn new(endpoint: SearchEndpoint) -> Self {
-            let (control, inbox) = mpsc::channel();
-            Self {
-                endpoint,
-                control,
-                inbox: Arc::new(Mutex::new(inbox)),
-            }
-        }
-    }
-
-    impl EndpointAddress for SearchAddress {
-        type Established<P>
-            = SearchEndpoint
-        where
-            P: Protocol<Addr = Self>;
-
-        type Installed<B>
-            = SearchInstalled<B>
-        where
-            B: Behavior<Protocol: Protocol<Addr = Self>>;
-
-        fn recipient<B>(installed: &Self::Installed<B>) -> SearchEndpoint
-        where
-            B: Behavior<Protocol: Protocol<Addr = Self>>,
-        {
-            installed.endpoint
-        }
-
-        fn address<P>(_: &SearchEndpoint) -> Self
-        where
-            P: Protocol<Addr = Self>,
-        {
-            SearchAddress
-        }
-    }
-
-    struct SearchWorker;
-
-    impl Protocol for SearchWorker {
-        type Addr = SearchAddress;
-        type Msg = ();
-    }
-
-    impl BehaviorBase for SearchWorker {
-        type Base = Self;
-
-        fn base(&self) -> &Self::Base {
-            self
-        }
-    }
-
-    impl Behavior for SearchWorker {
-        type Protocol = Self;
-        type Event = User<SearchAddress, ()>;
-        type Sends = Vec<Never>;
-        type Ph = Never;
-        type Error = Never;
-        type Birth = NoBirths;
-
-        fn transition(&mut self, _: ActiveTurn, _: Self::Event) -> BehaviorActed<Self> {
-            Ok(Actions::cont())
-        }
-    }
-
-    #[test]
-    fn initialization_and_proxy_stops_remain_separately_owned_during_shutdown() {
-        let mut creations = CreationSequence::new();
-        let creation = creations
-            .issue()
-            .unwrap_or_else(|| panic!("the first worker creation is available"));
-        let worker = WorkerAttempt::issued(creation);
-        let initialization = InitializationAttempt::issued(&worker);
-        let current = CurrentWorker {
-            attempt: worker.clone(),
-            initialization: initialization.clone(),
-            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
-                SearchEndpoint,
-            )),
-        };
-        let (departing, _shutdown) = WorkerStopping::begin(current);
-        let proxy_stop = ChildStopped::new(creation, Ok(Exit::Normal), Instant::now());
-        let initialization_stop = ChildStopped::new(
-            creation,
-            Ok(Exit::Normal),
-            proxy_stop.at + Duration::from_nanos(1),
-        );
-        let departing = match departing.worker_stopped(proxy_stop) {
-            Ok(ControlFlow::Continue(departing)) => departing,
-            Ok(ControlFlow::Break(_)) => panic!("shutdown has not settled"),
-            Err(_) => panic!("the proxy stop belongs to the current worker"),
-        };
-
-        let (retained, contradictory) = StableProxy::<SearchWorker>::retain_initialization_stop(
-            departing,
-            worker,
-            initialization,
-            initialization_stop,
-        );
-        assert!(contradictory.is_none());
-        let shutdown = match retained {
-            ControlFlow::Continue(shutdown) => shutdown,
-            ControlFlow::Break(_) => panic!("shutdown still awaits its settlement"),
-        };
-        let WorkerInitializationShutdown::Departing {
-            initialization:
-                Some(WorkerInitializationRetirement::Stopped {
-                    initialization_stop: Some(retained_stop),
-                }),
-            departure,
-        } = shutdown
-        else {
-            panic!("both stop values remain in the current shutdown state");
-        };
-
-        assert_eq!(departure.stopped(), Some(&proxy_stop));
-        assert_eq!(retained_stop, initialization_stop);
-    }
-
-    #[test]
-    fn initialization_stop_occupies_the_worker_stop_slot_once() {
-        let mut creations = CreationSequence::new();
-        let creation = creations
-            .issue()
-            .unwrap_or_else(|| panic!("the first worker creation is available"));
-        let worker = WorkerAttempt::issued(creation);
-        let initialization = InitializationAttempt::issued(&worker);
-        let current = CurrentWorker {
-            attempt: worker.clone(),
-            initialization: initialization.clone(),
-            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
-                SearchEndpoint,
-            )),
-        };
-        let (departing, _shutdown) = WorkerStopping::begin(current);
-        let initialization_stop = ChildStopped::new(creation, Ok(Exit::Normal), Instant::now());
-
-        let (retained, contradictory) = StableProxy::<SearchWorker>::retain_initialization_stop(
-            departing,
-            worker,
-            initialization,
-            initialization_stop,
-        );
-        assert!(contradictory.is_none());
-        let shutdown = match retained {
-            ControlFlow::Continue(shutdown) => shutdown,
-            ControlFlow::Break(_) => panic!("shutdown still awaits its settlement"),
-        };
-        let WorkerInitializationShutdown::Departing {
-            initialization:
-                Some(WorkerInitializationRetirement::Stopped {
-                    initialization_stop: None,
-                }),
-            departure,
-        } = shutdown
-        else {
-            panic!("the initialization stop occupies one ownership slot");
-        };
-
-        assert_eq!(departure.stopped(), Some(&initialization_stop));
-    }
-
-    fn ready_search_proxy() -> (Active<StableProxy<SearchWorker>>, CreationId) {
-        let mut proxy = StableProxy::<SearchWorker>::new()
-            .initialize()
-            .expect("proxy initializes")
-            .behavior;
-        let creating = proxy
-            .on(ProxyControl::start(SearchWorker))
-            .expect("initial worker start");
-        let created = creating
-            .creates
-            .into_iter()
-            .next()
-            .expect("initial worker creation");
-        let (worker_id, _def, kind) = created.into_parts();
-        let actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
-        let init_actions = proxy
-            .on(CreationsSettled::new(CreationSettlement::Settled(
-                [SettledItem::Attempted(ItemSettlement::Accepted(
-                    ChildCreationOutcome::Established(CommittedChild::<
-                        StopOnShutdown<SearchWorker>,
-                        ChildHead,
-                    >::new(
-                        worker_id, kind, actor
-                    )),
-                ))]
-                .into_iter()
-                .collect(),
-            )))
-            .expect("worker birth settled");
-        let init_req = init_actions
-            .sends
-            .worker_initializations
-            .into_requests()
-            .pop()
-            .expect("worker initialization requested");
-        let _ready = proxy
-            .on(init_req.resolve(WorkerInitializationOutcome::Ready))
-            .expect("worker initialization ready");
-        assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
-        (proxy, worker_id)
-    }
-
-    fn foreign_shutdown_id() -> ShutdownId {
-        let now = Instant::now();
-        let (mut other_proxy, w1_id) = ready_search_proxy();
-        let first_replace = other_proxy
-            .on(ProxyControl::replace(SearchWorker))
-            .expect("other proxy first replace");
-        let first_id = first_replace
-            .sends
-            .worker_shutdowns
-            .into_requests()
-            .pop()
-            .expect("first shutdown id")
-            .id;
-        let _ack1 = other_proxy
-            .on(EstablishedShutdownResolved::accepted(first_id))
-            .expect("first shutdown settled");
-        let creating2 = other_proxy
-            .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
-            .expect("first worker stopped");
-        let (w2_id, _def, w2_kind) = creating2
-            .creates
-            .into_iter()
-            .next()
-            .expect("second worker birth")
-            .into_parts();
-        let w2_actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
-        let init2 = other_proxy
-            .on(CreationsSettled::new(CreationSettlement::Settled(
-                [SettledItem::Attempted(ItemSettlement::Accepted(
-                    ChildCreationOutcome::Established(CommittedChild::<
-                        StopOnShutdown<SearchWorker>,
-                        ChildHead,
-                    >::new(
-                        w2_id, w2_kind, w2_actor
-                    )),
-                ))]
-                .into_iter()
-                .collect(),
-            )))
-            .expect("second worker birth settled");
-        let init_req2 = init2
-            .sends
-            .worker_initializations
-            .into_requests()
-            .pop()
-            .expect("second worker init");
-        let _ready2 = other_proxy
-            .on(init_req2.resolve(WorkerInitializationOutcome::Ready))
-            .expect("second worker ready");
-        let shutting_down = other_proxy
-            .on(ProxyControl::shutdown())
-            .expect("other proxy second shutdown");
-        let second_id = shutting_down
-            .sends
-            .worker_shutdowns
-            .into_requests()
-            .pop()
-            .expect("second shutdown request")
-            .id;
-        assert_ne!(second_id, first_id);
-        second_id
-    }
-
-    #[test]
-    fn behavior_base_returns_active_proxy_and_admit_initialization_checks_both_attempts() {
-        let (proxy, _worker_id) = ready_search_proxy();
-        assert_eq!(proxy.definition().base().phase(), ProxyPhase::Ready);
-
-        let mut creations = CreationSequence::new();
-        let c1 = creations.issue().expect("creation 1");
-        let c2 = creations.issue().expect("creation 2");
-        let attempt_a = WorkerAttempt::issued(c1);
-        let attempt_b = WorkerAttempt::issued(c2);
-        let init_a1 = InitializationAttempt::issued(&attempt_a);
-        let init_a2 = InitializationAttempt::issued(&attempt_a);
-        let current = CurrentWorker {
-            attempt: attempt_a.clone(),
-            initialization: init_a1.clone(),
-            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
-                SearchEndpoint,
-            )),
-        };
-
-        let mismatched_init: WorkerInitializationReport<SearchWorker> =
-            WorkerInitializationReport::Ready {
-                worker: attempt_a.clone(),
-                initialization: init_a2,
-            };
-        let rejected_init = current.admit_initialization(mismatched_init);
-        assert!(rejected_init.is_err());
-
-        let mismatched_worker: WorkerInitializationReport<SearchWorker> =
-            WorkerInitializationReport::Ready {
-                worker: attempt_b,
-                initialization: init_a1.clone(),
-            };
-        let rejected_worker = current.admit_initialization(mismatched_worker);
-        assert!(rejected_worker.is_err());
-
-        let exact_report: WorkerInitializationReport<SearchWorker> =
-            WorkerInitializationReport::Ready {
-                worker: attempt_a,
-                initialization: init_a1,
-            };
-        let accepted = current.admit_initialization(exact_report);
-        assert!(accepted.is_ok());
-    }
-
-    #[test]
-    fn predecessor_shutdown_correlation_rejects_foreign_ids_across_replacement_and_drain() {
-        let now = Instant::now();
-        let foreign_id = foreign_shutdown_id();
-
-        // 1. Starting(Replacement { predecessor_shutdown: Awaiting { id } })
-        {
-            let (mut proxy, w1_id) = ready_search_proxy();
-            let replacing = proxy
-                .on(ProxyControl::replace(SearchWorker))
-                .expect("replace 1");
-            let pred_id = replacing
-                .sends
-                .worker_shutdowns
-                .into_requests()
-                .pop()
-                .expect("predecessor shutdown 1")
-                .id;
-            let _creating_w2 = proxy
-                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
-                .expect("predecessor stopped 1");
-
-            let foreign = proxy
-                .on(EstablishedShutdownResolved::accepted(foreign_id))
-                .expect("foreign shutdown delivered 1");
-            assert_eq!(foreign.sends.diagnostics.len(), 1);
-
-            let exact = proxy
-                .on(EstablishedShutdownResolved::accepted(pred_id))
-                .expect("exact predecessor shutdown 1");
-            assert!(exact.sends.diagnostics.is_empty());
-        }
-
-        // 2. ProxyShutdown::WaitingForCreation (ProxyShutdown::settle_predecessor)
-        {
-            let (mut proxy, w1_id) = ready_search_proxy();
-            let replacing = proxy
-                .on(ProxyControl::replace(SearchWorker))
-                .expect("replace 2");
-            let pred_id = replacing
-                .sends
-                .worker_shutdowns
-                .into_requests()
-                .pop()
-                .expect("predecessor shutdown 2")
-                .id;
-            let creating_w2 = proxy
-                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
-                .expect("predecessor stopped 2");
-            let w2_creates = creating_w2.creates;
-            let _draining = proxy
-                .on(ProxyControl::shutdown())
-                .expect("owner shutdown 2");
-
-            let foreign = proxy
-                .on(EstablishedShutdownResolved::accepted(foreign_id))
-                .expect("foreign shutdown delivered 2");
-            assert_eq!(foreign.sends.diagnostics.len(), 1);
-
-            let exact = proxy
-                .on(EstablishedShutdownResolved::accepted(pred_id))
-                .expect("exact predecessor shutdown 2");
-            assert!(exact.sends.diagnostics.is_empty());
-
-            let terminal = proxy
-                .on(CreationsSettled::new(CreationSettlement::Rejected {
-                    creations: w2_creates,
-                    reason: ChildNamespaceExhausted,
-                }))
-                .expect("w2 creation rejected 2");
-            assert_eq!(terminal.become_, Step::Stop(Stopped));
-        }
-
-        // 3. ProxyReplacement::SuccessorResultAwaitingShutdown
-        {
-            let (mut proxy, w1_id) = ready_search_proxy();
-            let replacing = proxy
-                .on(ProxyControl::replace(SearchWorker))
-                .expect("replace 3");
-            let pred_id = replacing
-                .sends
-                .worker_shutdowns
-                .into_requests()
-                .pop()
-                .expect("predecessor shutdown 3")
-                .id;
-            let creating_w2 = proxy
-                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
-                .expect("predecessor stopped 3");
-            let (w2_id, _def, w2_kind) = creating_w2
-                .creates
-                .into_iter()
-                .next()
-                .expect("w2 birth 3")
-                .into_parts();
-            let w2_actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
-            let w2_init = proxy
-                .on(CreationsSettled::new(CreationSettlement::Settled(
-                    [SettledItem::Attempted(ItemSettlement::Accepted(
-                        ChildCreationOutcome::Established(CommittedChild::<
-                            StopOnShutdown<SearchWorker>,
-                            ChildHead,
-                        >::new(
-                            w2_id, w2_kind, w2_actor
-                        )),
-                    ))]
-                    .into_iter()
-                    .collect(),
-                )))
-                .expect("w2 birth settled 3");
-            let w2_init_req = w2_init
-                .sends
-                .worker_initializations
-                .into_requests()
-                .pop()
-                .expect("w2 init req 3");
-            let _awaiting_pred = proxy
-                .on(w2_init_req.resolve(WorkerInitializationOutcome::Ready))
-                .expect("w2 ready awaiting predecessor 3");
-
-            let foreign = proxy
-                .on(EstablishedShutdownResolved::accepted(foreign_id))
-                .expect("foreign shutdown delivered 3");
-            assert_eq!(foreign.sends.diagnostics.len(), 1);
-            assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
-
-            let exact = proxy
-                .on(EstablishedShutdownResolved::accepted(pred_id))
-                .expect("exact predecessor shutdown 3");
-            assert!(exact.sends.diagnostics.is_empty());
-            assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
-        }
-
-        // 4. ProxyShutdown::WaitingForPredecessor
-        {
-            let (mut proxy, w1_id) = ready_search_proxy();
-            let replacing = proxy
-                .on(ProxyControl::replace(SearchWorker))
-                .expect("replace 4");
-            let pred_id = replacing
-                .sends
-                .worker_shutdowns
-                .into_requests()
-                .pop()
-                .expect("predecessor shutdown 4")
-                .id;
-            let creating_w2 = proxy
-                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
-                .expect("predecessor stopped 4");
-            let _w2_failed = proxy
-                .on(CreationsSettled::new(CreationSettlement::Rejected {
-                    creations: creating_w2.creates,
-                    reason: ChildNamespaceExhausted,
-                }))
-                .expect("w2 creation rejected 4");
-            let _draining = proxy
-                .on(ProxyControl::shutdown())
-                .expect("owner shutdown 4");
-
-            let foreign = proxy
-                .on(EstablishedShutdownResolved::accepted(foreign_id))
-                .expect("foreign shutdown delivered 4");
-            assert_eq!(foreign.sends.diagnostics.len(), 1);
-            assert_eq!(foreign.become_, Step::Continue);
-
-            let exact = proxy
-                .on(EstablishedShutdownResolved::accepted(pred_id))
-                .expect("exact predecessor shutdown 4");
-            assert!(exact.sends.diagnostics.is_empty());
-            assert_eq!(exact.become_, Step::Stop(Stopped));
-            let outcomes = exact.sends.owner_outcomes.into_requests();
-            assert_eq!(outcomes.len(), 1);
-            assert!(matches!(
-                &outcomes[0].report,
-                ProxyOutcome::Replacement {
-                    outcome: ReplacementOutcome::RetainedByProxy { replaces, .. },
-                } if replaces.creation() == w1_id
-            ));
-        }
     }
 }
 
@@ -3214,6 +2665,553 @@ where
                 shutdown: Some(shutdown),
                 stopped,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_ownership_tests {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use core::ops::ControlFlow;
+
+    use behavior::{
+        Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+        ChildHead, ChildNamespaceExhausted, CommittedChild, CreationId, CreationSequence,
+        CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement,
+        Never, NoBirths, Protocol, SettledItem, Step, Stopped, User,
+    };
+
+    use crate::proxy::ProxyPhase;
+    use crate::worker::{WorkerInitializationOutcome, WorkerInitializationReport};
+    use crate::{
+        Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit, ShutdownId,
+        StopOnShutdown,
+    };
+
+    use super::{
+        CurrentWorker, InitializationAttempt, ProxyControl, ProxyOutcome, ReplacementOutcome,
+        StableProxy, WorkerAttempt, WorkerInitializationRetirement, WorkerInitializationShutdown,
+        WorkerStopping,
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct SearchAddress;
+
+    impl Address for SearchAddress {
+        type Nonce = u64;
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct SearchEndpoint;
+
+    struct SearchInstalled<B: Behavior> {
+        endpoint: SearchEndpoint,
+        control: mpsc::Sender<B::Event>,
+        inbox: Arc<Mutex<mpsc::Receiver<B::Event>>>,
+    }
+
+    impl<B: Behavior> Clone for SearchInstalled<B> {
+        fn clone(&self) -> Self {
+            Self {
+                endpoint: self.endpoint,
+                control: self.control.clone(),
+                inbox: Arc::clone(&self.inbox),
+            }
+        }
+    }
+
+    impl<B: Behavior> SearchInstalled<B> {
+        fn new(endpoint: SearchEndpoint) -> Self {
+            let (control, inbox) = mpsc::channel();
+            Self {
+                endpoint,
+                control,
+                inbox: Arc::new(Mutex::new(inbox)),
+            }
+        }
+    }
+
+    impl EndpointAddress for SearchAddress {
+        type Established<P>
+            = SearchEndpoint
+        where
+            P: Protocol<Addr = Self>;
+
+        type Installed<B>
+            = SearchInstalled<B>
+        where
+            B: Behavior<Protocol: Protocol<Addr = Self>>;
+
+        fn recipient<B>(installed: &Self::Installed<B>) -> SearchEndpoint
+        where
+            B: Behavior<Protocol: Protocol<Addr = Self>>,
+        {
+            installed.endpoint
+        }
+
+        fn address<P>(_: &SearchEndpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            SearchAddress
+        }
+    }
+
+    struct SearchWorker;
+
+    impl Protocol for SearchWorker {
+        type Addr = SearchAddress;
+        type Msg = ();
+    }
+
+    impl BehaviorBase for SearchWorker {
+        type Base = Self;
+
+        fn base(&self) -> &Self::Base {
+            self
+        }
+    }
+
+    impl Behavior for SearchWorker {
+        type Protocol = Self;
+        type Event = User<SearchAddress, ()>;
+        type Sends = Vec<Never>;
+        type Ph = Never;
+        type Error = Never;
+        type Birth = NoBirths;
+
+        fn transition(&mut self, _: ActiveTurn, _: Self::Event) -> BehaviorActed<Self> {
+            Ok(Actions::cont())
+        }
+    }
+
+    #[test]
+    fn initialization_and_proxy_stops_remain_separately_owned_during_shutdown() {
+        let mut creations = CreationSequence::new();
+        let creation = creations
+            .issue()
+            .unwrap_or_else(|| panic!("the first worker creation is available"));
+        let worker = WorkerAttempt::issued(creation);
+        let initialization = InitializationAttempt::issued(&worker);
+        let current = CurrentWorker {
+            attempt: worker.clone(),
+            initialization: initialization.clone(),
+            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
+                SearchEndpoint,
+            )),
+        };
+        let (departing, _shutdown) = WorkerStopping::begin(current);
+        let proxy_stop = ChildStopped::new(creation, Ok(Exit::Normal), Instant::now());
+        let initialization_stop = ChildStopped::new(
+            creation,
+            Ok(Exit::Normal),
+            proxy_stop.at + Duration::from_nanos(1),
+        );
+        let departing = match departing.worker_stopped(proxy_stop) {
+            Ok(ControlFlow::Continue(departing)) => departing,
+            Ok(ControlFlow::Break(_)) => panic!("shutdown has not settled"),
+            Err(_) => panic!("the proxy stop belongs to the current worker"),
+        };
+
+        let (retained, contradictory) = StableProxy::<SearchWorker>::retain_initialization_stop(
+            departing,
+            worker,
+            initialization,
+            initialization_stop,
+        );
+        assert!(contradictory.is_none());
+        let shutdown = match retained {
+            ControlFlow::Continue(shutdown) => shutdown,
+            ControlFlow::Break(_) => panic!("shutdown still awaits its settlement"),
+        };
+        let WorkerInitializationShutdown::Departing {
+            initialization:
+                Some(WorkerInitializationRetirement::Stopped {
+                    initialization_stop: Some(retained_stop),
+                }),
+            departure,
+        } = shutdown
+        else {
+            panic!("both stop values remain in the current shutdown state");
+        };
+
+        assert_eq!(departure.stopped(), Some(&proxy_stop));
+        assert_eq!(retained_stop, initialization_stop);
+    }
+
+    #[test]
+    fn initialization_stop_occupies_the_worker_stop_slot_once() {
+        let mut creations = CreationSequence::new();
+        let creation = creations
+            .issue()
+            .unwrap_or_else(|| panic!("the first worker creation is available"));
+        let worker = WorkerAttempt::issued(creation);
+        let initialization = InitializationAttempt::issued(&worker);
+        let current = CurrentWorker {
+            attempt: worker.clone(),
+            initialization: initialization.clone(),
+            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
+                SearchEndpoint,
+            )),
+        };
+        let (departing, _shutdown) = WorkerStopping::begin(current);
+        let initialization_stop = ChildStopped::new(creation, Ok(Exit::Normal), Instant::now());
+
+        let (retained, contradictory) = StableProxy::<SearchWorker>::retain_initialization_stop(
+            departing,
+            worker,
+            initialization,
+            initialization_stop,
+        );
+        assert!(contradictory.is_none());
+        let shutdown = match retained {
+            ControlFlow::Continue(shutdown) => shutdown,
+            ControlFlow::Break(_) => panic!("shutdown still awaits its settlement"),
+        };
+        let WorkerInitializationShutdown::Departing {
+            initialization:
+                Some(WorkerInitializationRetirement::Stopped {
+                    initialization_stop: None,
+                }),
+            departure,
+        } = shutdown
+        else {
+            panic!("the initialization stop occupies one ownership slot");
+        };
+
+        assert_eq!(departure.stopped(), Some(&initialization_stop));
+    }
+
+    fn ready_search_proxy() -> (Active<StableProxy<SearchWorker>>, CreationId) {
+        let mut proxy = StableProxy::<SearchWorker>::new()
+            .initialize()
+            .expect("proxy initializes")
+            .behavior;
+        let creating = proxy
+            .on(ProxyControl::start(SearchWorker))
+            .expect("initial worker start");
+        let created = creating
+            .creates
+            .into_iter()
+            .next()
+            .expect("initial worker creation");
+        let (worker_id, _def, kind) = created.into_parts();
+        let actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
+        let init_actions = proxy
+            .on(CreationsSettled::new(CreationSettlement::Settled(
+                [SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(CommittedChild::<
+                        StopOnShutdown<SearchWorker>,
+                        ChildHead,
+                    >::new(
+                        worker_id, kind, actor
+                    )),
+                ))]
+                .into_iter()
+                .collect(),
+            )))
+            .expect("worker birth settled");
+        let init_req = init_actions
+            .sends
+            .worker_initializations
+            .into_requests()
+            .pop()
+            .expect("worker initialization requested");
+        let _ready = proxy
+            .on(init_req.resolve(WorkerInitializationOutcome::Ready))
+            .expect("worker initialization ready");
+        assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
+        (proxy, worker_id)
+    }
+
+    fn foreign_shutdown_id() -> ShutdownId {
+        let now = Instant::now();
+        let (mut other_proxy, w1_id) = ready_search_proxy();
+        let first_replace = other_proxy
+            .on(ProxyControl::replace(SearchWorker))
+            .expect("other proxy first replace");
+        let first_id = first_replace
+            .sends
+            .worker_shutdowns
+            .into_requests()
+            .pop()
+            .expect("first shutdown id")
+            .id;
+        let _ack1 = other_proxy
+            .on(EstablishedShutdownResolved::accepted(first_id))
+            .expect("first shutdown settled");
+        let creating2 = other_proxy
+            .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+            .expect("first worker stopped");
+        let (w2_id, _def, w2_kind) = creating2
+            .creates
+            .into_iter()
+            .next()
+            .expect("second worker birth")
+            .into_parts();
+        let w2_actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
+        let init2 = other_proxy
+            .on(CreationsSettled::new(CreationSettlement::Settled(
+                [SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(CommittedChild::<
+                        StopOnShutdown<SearchWorker>,
+                        ChildHead,
+                    >::new(
+                        w2_id, w2_kind, w2_actor
+                    )),
+                ))]
+                .into_iter()
+                .collect(),
+            )))
+            .expect("second worker birth settled");
+        let init_req2 = init2
+            .sends
+            .worker_initializations
+            .into_requests()
+            .pop()
+            .expect("second worker init");
+        let _ready2 = other_proxy
+            .on(init_req2.resolve(WorkerInitializationOutcome::Ready))
+            .expect("second worker ready");
+        let shutting_down = other_proxy
+            .on(ProxyControl::shutdown())
+            .expect("other proxy second shutdown");
+        let second_id = shutting_down
+            .sends
+            .worker_shutdowns
+            .into_requests()
+            .pop()
+            .expect("second shutdown request")
+            .id;
+        assert_ne!(second_id, first_id);
+        second_id
+    }
+
+    #[test]
+    fn behavior_base_returns_active_proxy_and_admit_initialization_checks_both_attempts() {
+        let (proxy, _worker_id) = ready_search_proxy();
+        assert_eq!(proxy.definition().base().phase(), ProxyPhase::Ready);
+
+        let mut creations = CreationSequence::new();
+        let c1 = creations.issue().expect("creation 1");
+        let c2 = creations.issue().expect("creation 2");
+        let attempt_a = WorkerAttempt::issued(c1);
+        let attempt_b = WorkerAttempt::issued(c2);
+        let init_a1 = InitializationAttempt::issued(&attempt_a);
+        let init_a2 = InitializationAttempt::issued(&attempt_a);
+        let current = CurrentWorker {
+            attempt: attempt_a.clone(),
+            initialization: init_a1.clone(),
+            actor: EstablishedActor::<StopOnShutdown<SearchWorker>>::issued(SearchInstalled::new(
+                SearchEndpoint,
+            )),
+        };
+
+        let mismatched_init: WorkerInitializationReport<SearchWorker> =
+            WorkerInitializationReport::Ready {
+                worker: attempt_a.clone(),
+                initialization: init_a2,
+            };
+        let rejected_init = current.admit_initialization(mismatched_init);
+        assert!(rejected_init.is_err());
+
+        let mismatched_worker: WorkerInitializationReport<SearchWorker> =
+            WorkerInitializationReport::Ready {
+                worker: attempt_b,
+                initialization: init_a1.clone(),
+            };
+        let rejected_worker = current.admit_initialization(mismatched_worker);
+        assert!(rejected_worker.is_err());
+
+        let exact_report: WorkerInitializationReport<SearchWorker> =
+            WorkerInitializationReport::Ready {
+                worker: attempt_a,
+                initialization: init_a1,
+            };
+        let accepted = current.admit_initialization(exact_report);
+        assert!(accepted.is_ok());
+    }
+
+    #[test]
+    fn predecessor_shutdown_correlation_rejects_foreign_ids_across_replacement_and_drain() {
+        let now = Instant::now();
+        let foreign_id = foreign_shutdown_id();
+
+        // 1. Starting(Replacement { predecessor_shutdown: Awaiting { id } })
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 1");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 1")
+                .id;
+            let _creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 1");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 1");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 1");
+            assert!(exact.sends.diagnostics.is_empty());
+        }
+
+        // 2. ProxyShutdown::WaitingForCreation (ProxyShutdown::settle_predecessor)
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 2");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 2")
+                .id;
+            let creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 2");
+            let w2_creates = creating_w2.creates;
+            let _draining = proxy
+                .on(ProxyControl::shutdown())
+                .expect("owner shutdown 2");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 2");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 2");
+            assert!(exact.sends.diagnostics.is_empty());
+
+            let terminal = proxy
+                .on(CreationsSettled::new(CreationSettlement::Rejected {
+                    creations: w2_creates,
+                    reason: ChildNamespaceExhausted,
+                }))
+                .expect("w2 creation rejected 2");
+            assert_eq!(terminal.become_, Step::Stop(Stopped));
+        }
+
+        // 3. ProxyReplacement::SuccessorResultAwaitingShutdown
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 3");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 3")
+                .id;
+            let creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 3");
+            let (w2_id, _def, w2_kind) = creating_w2
+                .creates
+                .into_iter()
+                .next()
+                .expect("w2 birth 3")
+                .into_parts();
+            let w2_actor = EstablishedActor::issued(SearchInstalled::new(SearchEndpoint));
+            let w2_init = proxy
+                .on(CreationsSettled::new(CreationSettlement::Settled(
+                    [SettledItem::Attempted(ItemSettlement::Accepted(
+                        ChildCreationOutcome::Established(CommittedChild::<
+                            StopOnShutdown<SearchWorker>,
+                            ChildHead,
+                        >::new(
+                            w2_id, w2_kind, w2_actor
+                        )),
+                    ))]
+                    .into_iter()
+                    .collect(),
+                )))
+                .expect("w2 birth settled 3");
+            let w2_init_req = w2_init
+                .sends
+                .worker_initializations
+                .into_requests()
+                .pop()
+                .expect("w2 init req 3");
+            let _awaiting_pred = proxy
+                .on(w2_init_req.resolve(WorkerInitializationOutcome::Ready))
+                .expect("w2 ready awaiting predecessor 3");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 3");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+            assert_eq!(proxy.definition().phase(), ProxyPhase::Replacing);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 3");
+            assert!(exact.sends.diagnostics.is_empty());
+            assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
+        }
+
+        // 4. ProxyShutdown::WaitingForPredecessor
+        {
+            let (mut proxy, w1_id) = ready_search_proxy();
+            let replacing = proxy
+                .on(ProxyControl::replace(SearchWorker))
+                .expect("replace 4");
+            let pred_id = replacing
+                .sends
+                .worker_shutdowns
+                .into_requests()
+                .pop()
+                .expect("predecessor shutdown 4")
+                .id;
+            let creating_w2 = proxy
+                .on(ChildStopped::new(w1_id, Ok(Exit::Normal), now))
+                .expect("predecessor stopped 4");
+            let _w2_failed = proxy
+                .on(CreationsSettled::new(CreationSettlement::Rejected {
+                    creations: creating_w2.creates,
+                    reason: ChildNamespaceExhausted,
+                }))
+                .expect("w2 creation rejected 4");
+            let _draining = proxy
+                .on(ProxyControl::shutdown())
+                .expect("owner shutdown 4");
+
+            let foreign = proxy
+                .on(EstablishedShutdownResolved::accepted(foreign_id))
+                .expect("foreign shutdown delivered 4");
+            assert_eq!(foreign.sends.diagnostics.len(), 1);
+            assert_eq!(foreign.become_, Step::Continue);
+
+            let exact = proxy
+                .on(EstablishedShutdownResolved::accepted(pred_id))
+                .expect("exact predecessor shutdown 4");
+            assert!(exact.sends.diagnostics.is_empty());
+            assert_eq!(exact.become_, Step::Stop(Stopped));
+            let outcomes = exact.sends.owner_outcomes.into_requests();
+            assert_eq!(outcomes.len(), 1);
+            assert!(matches!(
+                &outcomes[0].report,
+                ProxyOutcome::Replacement {
+                    outcome: ReplacementOutcome::RetainedByProxy { replaces, .. },
+                } if replaces.creation() == w1_id
+            ));
         }
     }
 }

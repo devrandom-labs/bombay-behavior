@@ -3,7 +3,6 @@
 use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
-use std::time::Instant;
 
 use behavior::{
     Behavior, BehaviorAddr, CreationSequence, EndpointAddress, EstablishedRecipient, Never,
@@ -14,12 +13,9 @@ use crate::diagnostic::DiagnosticDisposition;
 use crate::lifecycle::ActorDrainPolicy;
 use crate::proxy::StableProxy;
 use crate::worker::{
-    InitialWorkerPreparation, InitialWorkerRejection, OrderedRoles, RecoveryCount,
-    RestartAdmission as SharedRestartAdmission, RestartDenial, RestartLimit, RestartProposal,
-    RestartRelease, RestartReleaseFailure, RoleName, StartupLimit, WorkerSource,
-    admit_restart as shared_admit_restart, prepare_initial_workers,
+    InitialWorkerPreparation, InitialWorkerRejection, OrderedRoles, RecoveryCount, RestartDenial,
+    RestartReleaseFailure, RoleName, StartupLimit, WorkerSource, prepare_initial_workers,
 };
-pub(super) use crate::worker::{RecoveryRelease, RestartBudget};
 
 use super::{FailureReaction, FixedRoster, FixedSupervisor, Recovery, SupervisorRecovery};
 
@@ -356,6 +352,53 @@ impl<Role> MemberRole<Role> {
     }
 }
 
+/// Exact reason an otherwise prepared fixed-roster recovery was denied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryDenialReason {
+    /// The supervisor cannot issue another non-reused recovery ticket.
+    RecoveryTicketsExhausted,
+    /// The supervisor cannot issue another non-reused restart-timer identity.
+    RestartTimersExhausted,
+    /// The active inclusive-window charge plus this request exceeds the limit.
+    RestartLimitReached {
+        /// Replacement attempts still active inside the configured window.
+        active: u32,
+        /// Positive replacement count requested by this complete recovery.
+        requested: NonZeroUsize,
+        /// Configured maximum active replacement count.
+        maximum: u32,
+    },
+    /// The triggering role's checked lifetime recovery count cannot advance.
+    RecoveryCountExhausted {
+        /// Greatest admitted recovery count representable by this policy.
+        admitted: u32,
+    },
+    /// Checked release-delay calculation failed.
+    ReleaseCalculationFailed(RestartReleaseFailure),
+}
+
+impl RecoveryDenialReason {
+    pub(super) const fn from_restart_denial(reason: RestartDenial) -> Self {
+        match reason {
+            RestartDenial::RestartLimitReached {
+                active,
+                requested,
+                maximum,
+            } => Self::RestartLimitReached {
+                active,
+                requested,
+                maximum,
+            },
+            RestartDenial::RecoveryCountExhausted { admitted } => {
+                Self::RecoveryCountExhausted { admitted }
+            }
+            RestartDenial::ReleaseCalculationFailed(reason) => {
+                Self::ReleaseCalculationFailed(reason)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -409,84 +452,5 @@ mod tests {
         };
         assert_eq!(second.ordinal().get(), 2);
         second.decline();
-    }
-}
-
-/// Exact reason an otherwise prepared fixed-roster recovery was denied.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecoveryDenialReason {
-    /// The supervisor cannot issue another non-reused recovery ticket.
-    RecoveryTicketsExhausted,
-    /// The supervisor cannot issue another non-reused restart-timer identity.
-    RestartTimersExhausted,
-    /// The active inclusive-window charge plus this request exceeds the limit.
-    RestartLimitReached {
-        /// Replacement attempts still active inside the configured window.
-        active: u32,
-        /// Positive replacement count requested by this complete recovery.
-        requested: NonZeroUsize,
-        /// Configured maximum active replacement count.
-        maximum: u32,
-    },
-    /// The triggering role's checked lifetime recovery count cannot advance.
-    RecoveryCountExhausted {
-        /// Greatest admitted recovery count representable by this policy.
-        admitted: u32,
-    },
-    /// Checked release-delay calculation failed.
-    ReleaseCalculationFailed(RestartReleaseFailure),
-}
-
-pub(super) enum RestartAdmission<'a> {
-    Proposed(RestartProposal<'a>),
-    Denied {
-        budget: RestartBudget,
-        reason: RecoveryDenialReason,
-    },
-}
-
-impl RecoveryDenialReason {
-    fn restart(reason: RestartDenial) -> Self {
-        match reason {
-            RestartDenial::RestartLimitReached {
-                active,
-                requested,
-                maximum,
-            } => Self::RestartLimitReached {
-                active,
-                requested,
-                maximum,
-            },
-            RestartDenial::RecoveryCountExhausted { admitted } => {
-                Self::RecoveryCountExhausted { admitted }
-            }
-            RestartDenial::ReleaseCalculationFailed(reason) => {
-                Self::ReleaseCalculationFailed(reason)
-            }
-        }
-    }
-}
-
-pub(super) fn admit_restart<'a, Role>(
-    role: &'a mut MemberRole<Role>,
-    budget: RestartBudget,
-    limit: RestartLimit,
-    release: RestartRelease,
-    observed_at: Instant,
-    replacements: NonZeroUsize,
-) -> RestartAdmission<'a> {
-    match shared_admit_restart(
-        role.recovery_count(),
-        budget,
-        limit,
-        release,
-        observed_at,
-        replacements,
-    ) {
-        SharedRestartAdmission::Proposed(proposal) => RestartAdmission::Proposed(proposal),
-        SharedRestartAdmission::Denied { budget, reason } => RestartAdmission::Denied {
-            budget,
-            reason: RecoveryDenialReason::restart(reason),
-        },
     }
 }

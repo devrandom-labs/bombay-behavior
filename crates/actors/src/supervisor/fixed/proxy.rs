@@ -9,21 +9,18 @@ use behavior::{
     EndpointAddress, EstablishedActor, EstablishedRecipient, ItemSettlement, SettledItem,
 };
 
+use crate::protocol::ChildCreationSettlement;
 use crate::proxy::{
     InitialProxyProgress, InitialProxyReport, PendingProxyInput, ProxyOperationWitness,
-    SettledInitialProxy,
+    SettledInitialProxy, StableProxyCreation, proxy_creation_identity, resolve_proxy_creation,
 };
-pub(super) use crate::proxy::{
-    StableProxyCreation as ProxyBirthResolution,
-    StableProxyCreationSettlement as ProxyCreationSettlement,
-    proxy_creation_identity as proxy_settlement_identity, resolve_proxy_creation,
+use crate::proxy::{
+    InitialWorkerOutcome, ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome,
+    StableProxy, WorkerStartResult,
 };
 use crate::supervisor::proxy_input_creation;
 use crate::worker::{PreparedWorker, RoleName, WorkerPreparationExpectation};
-use crate::{
-    ChildStopped, InitialWorkerOutcome, ObserveChild, ProxyInputResult, ProxyOperation,
-    ProxyOperationId, ProxyOutcome, ReplyChannel, StableProxy, WorkerStartResult,
-};
+use crate::{ChildStopped, ObserveChild, ReplyChannel};
 
 use super::config::{MemberRole, RosterPosition};
 use super::member::{LiveProxy, OnlineMember, OwnerTable, RosterOwner};
@@ -222,7 +219,7 @@ where
         operation: ProxyOperation<behavior::Here, Worker>,
         reason: ChildInputReason,
         early_report: Option<InitialProxyReport<Worker>>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     },
 }
 
@@ -414,31 +411,31 @@ where
     CreatingProxy {
         role: MemberRole<Role>,
         creation: CreationId,
-        submission: Option<crate::WorkerSubmission<Worker>>,
+        submission: Option<crate::worker::WorkerSubmission<Worker>>,
         exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
     WaitingForAuthorization {
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker>>,
-        submission: crate::WorkerSubmission<Worker>,
+        submission: crate::worker::WorkerSubmission<Worker>,
     },
     Initial {
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker>>,
         pending: PendingProxyInput<Worker>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     },
     InitialInputRejected {
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker>>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     },
     ProxyBirthRejected {
         role: MemberRole<Role>,
-        submission: crate::WorkerSubmission<Worker>,
+        submission: crate::worker::WorkerSubmission<Worker>,
     },
     DormantProxy {
         role: MemberRole<Role>,
@@ -466,7 +463,9 @@ where
     Wait(RosterOwner<Role, Worker>),
 }
 
-fn is_established<Worker>(settlement: &ProxyCreationSettlement<Worker>) -> bool
+fn is_established<Worker>(
+    settlement: &ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
+) -> bool
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
@@ -629,7 +628,7 @@ where
                 .iter()
                 .zip(&members)
                 .all(|(settlement, member)| {
-                    let (creation, kind) = proxy_settlement_identity(settlement);
+                    let (creation, kind) = proxy_creation_identity(settlement);
                     kind == CreationKind::Birth && member.awaits_birth(creation)
                 })
         {
@@ -835,7 +834,7 @@ where
     }
 
     /// Keep the exit of a proxy whose birth has not settled yet.
-    pub(super) fn retain_early_exit(
+    fn retain_early_exit(
         &mut self,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
     ) -> Option<ProxyExit<Role>> {
@@ -849,7 +848,7 @@ where
         Some(ProxyExit::Retained)
     }
 
-    pub(super) const fn early_exit(&self) -> Option<ChildStopped<BehaviorAddr<Worker>>> {
+    const fn early_exit(&self) -> Option<ChildStopped<BehaviorAddr<Worker>>> {
         match self {
             Self::CreatingProxy { exit, .. } => *exit,
             Self::WaitingForAuthorization { .. }
@@ -897,7 +896,7 @@ where
 
     fn settle_birth(
         self,
-        settlement: ProxyCreationSettlement<Worker>,
+        settlement: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> (Self, Option<ProxyCreationFailure<Role, Worker>>) {
         match (self, resolve_proxy_creation(settlement)) {
             (
@@ -907,7 +906,7 @@ where
                     submission: Some(submission),
                     exit: _,
                 },
-                ProxyBirthResolution::Committed(proxy),
+                StableProxyCreation::Committed(proxy),
             ) => (
                 Self::WaitingForAuthorization {
                     role,
@@ -924,7 +923,7 @@ where
                     submission: Some(submission),
                     exit: _,
                 },
-                ProxyBirthResolution::Rejected(settlement),
+                StableProxyCreation::Rejected(settlement),
             ) => {
                 let failure = ProxyCreationFailure::new(role.name(), settlement);
                 (Self::ProxyBirthRejected { role, submission }, Some(failure))
@@ -936,7 +935,7 @@ where
                     submission: None,
                     exit: _,
                 },
-                ProxyBirthResolution::Committed(proxy),
+                StableProxyCreation::Committed(proxy),
             ) => (
                 Self::DormantProxy {
                     role,
@@ -1182,7 +1181,7 @@ where
         dead_code,
         reason = "a prepared replacement paired before retirement remains owned until supervisor retirement"
     )]
-    prepared: Option<crate::WorkerSubmission<Worker>>,
+    prepared: Option<crate::worker::WorkerSubmission<Worker>>,
 }
 
 pub(super) struct ProxyStoppingMember<Role, Worker>
@@ -1196,7 +1195,7 @@ where
     proxy: EstablishedActor<StableProxy<Worker>>,
     shutdown: ProxyShutdown<Worker>,
     stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-    prepared: Option<crate::WorkerSubmission<Worker>>,
+    prepared: Option<crate::worker::WorkerSubmission<Worker>>,
 }
 
 impl<Role, Worker> ProxyStoppingMember<Role, Worker>
@@ -1229,11 +1228,11 @@ where
         Self::begin_with_prepared(role, creation, proxy, None)
     }
 
-    pub(super) fn begin_with_prepared(
+    fn begin_with_prepared(
         role: MemberRole<Role>,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker>>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     ) -> (Self, ProxyOperation<behavior::Here, Worker>) {
         let (witness, operation) = ProxyOperation::shutdown(creation);
         (
@@ -1407,10 +1406,10 @@ where
     }
 
     /// A proxy that stopped on its own while retaining a prepared replacement.
-    pub(super) const fn departed_with_prepared(
+    const fn departed_with_prepared(
         role: MemberRole<Role>,
         stopped: ChildStopped<BehaviorAddr<Worker>>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     ) -> Self {
         Self {
             role,
@@ -1550,7 +1549,8 @@ mod tests {
         SettledItem, User,
     };
 
-    use crate::{Exit, ProxyInputReceipt, StableProxy};
+    use crate::Exit;
+    use crate::proxy::{ProxyInputReceipt, StableProxy};
 
     use super::super::config::{MemberRole, RosterPosition};
     use super::{ProxyStoppingMember, RetiredProxyMember};

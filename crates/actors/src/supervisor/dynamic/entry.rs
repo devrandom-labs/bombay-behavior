@@ -7,17 +7,21 @@ use behavior::{
     SettledItem,
 };
 
+use crate::ChildStopped;
 use crate::proxy::{InitialProxyReport, PendingProxyInput, ProxyOperationWitness};
-use crate::{
-    ChildStopped, InterruptedWorker, ProxyInputResult, ProxyOperation, ProxyOperationId,
-    ProxyOutcome, StableProxy, WorkerAttempt, WorkerChange, WorkerSubmission,
-};
+use crate::proxy::{ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy};
+use crate::supervisor::dynamic::{InterruptedWorker, WorkerChange};
+use crate::worker::{WorkerAttempt, WorkerSubmission};
 
 use super::{DynamicStatus, WorkerChangeInterruption};
 
 pub(super) enum ServiceAvailability {
-    Ready { worker: crate::WorkerAttempt },
-    Empty { previous: crate::WorkerAttempt },
+    Ready {
+        worker: crate::worker::WorkerAttempt,
+    },
+    Empty {
+        previous: crate::worker::WorkerAttempt,
+    },
 }
 
 pub(super) enum WorkerChangeDisposition {
@@ -51,7 +55,7 @@ where
     CancellingProxyCreation,
     StoppingProxyCreation {
         start_operation: NonZeroU64,
-        submission: crate::WorkerSubmission<Worker>,
+        submission: crate::worker::WorkerSubmission<Worker>,
     },
     Available {
         proxy: EstablishedActor<StableProxy<Worker>>,
@@ -289,31 +293,6 @@ where
     pub(super) phase: DynamicEntryPhase<Worker>,
 }
 
-#[cfg(test)]
-mod tests {
-    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
-
-    use super::DynamicEntryPhase;
-    use crate::StableProxy;
-
-    #[expect(
-        dead_code,
-        reason = "compile-only proof of explicit proxy-creation drain phases"
-    )]
-    fn proxy_creation_drain_names_its_current_cause<Worker>(phase: DynamicEntryPhase<Worker>)
-    where
-        Worker: Behavior,
-        BehaviorAddr<Worker>: EndpointAddress,
-        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
-    {
-        match phase {
-            DynamicEntryPhase::ShuttingDownProxyCreation => {}
-            DynamicEntryPhase::DrainingProxyCreationStop => {}
-            _ => {}
-        }
-    }
-}
-
 pub(super) enum ProxyShutdown {
     AwaitingSettlement(ProxyOperationWitness),
     Accepted(ProxyOperationId),
@@ -497,11 +476,36 @@ where
 }
 
 #[cfg(test)]
+mod tests {
+    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
+
+    use super::DynamicEntryPhase;
+    use crate::proxy::StableProxy;
+
+    #[expect(
+        dead_code,
+        reason = "compile-only proof of explicit proxy-creation drain phases"
+    )]
+    fn proxy_creation_drain_names_its_current_cause<Worker>(phase: DynamicEntryPhase<Worker>)
+    where
+        Worker: Behavior,
+        BehaviorAddr<Worker>: EndpointAddress,
+        StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    {
+        match phase {
+            DynamicEntryPhase::ShuttingDownProxyCreation => {}
+            DynamicEntryPhase::DrainingProxyCreationStop => {}
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
 mod retirement_tests {
     use behavior::{Behavior, BehaviorAddr, EndpointAddress};
 
     use super::{ProxyInputCustody, RetiringWork};
-    use crate::{ProxyInputResult, StableProxy};
+    use crate::proxy::{ProxyInputResult, StableProxy};
 
     #[expect(
         dead_code,

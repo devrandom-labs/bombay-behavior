@@ -978,11 +978,11 @@ mod live_startup_correlation {
     };
     use crate::lifecycle::ActorDrainPolicy;
     use crate::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
-    use crate::pool::startup_pool_correlation::{
-        StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
-    };
     use crate::pool::worker::{
         CurrentWorker, Member, MemberState, PoolCore, Worker, WorkerPhase, WorkerSlots,
+    };
+    use crate::pool::worker::{
+        StartupAddress, StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
     };
     use crate::pool::{
         Admission, BacklogCapacity, PoolFailureReaction, PoolRecovery, SubmissionId,
@@ -1050,7 +1050,7 @@ mod live_startup_correlation {
             lifecycle: None,
             customer: PhantomData,
         };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
         let customer = EstablishedRecipient::issued(StartupEndpoint(88));
         let mut outcomes = Vec::new();
         for (submission, payload, assignments) in [(1, 41, 1), (2, 42, 0), (3, 43, 0)] {
@@ -1166,7 +1166,7 @@ mod live_startup_correlation {
             lifecycle: None,
             customer: PhantomData,
         };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
             let actions = pool
@@ -1292,7 +1292,7 @@ mod live_startup_correlation {
             lifecycle: None,
             customer: PhantomData,
         };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
             let actions = pool
@@ -1419,7 +1419,7 @@ mod live_startup_correlation {
             lifecycle: None,
             customer: PhantomData,
         };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
 
         let actions = pool
             .transition(FifoEvent::WorkerInitialization(
@@ -1480,7 +1480,7 @@ mod custody;
 #[cfg(test)]
 mod rejection_custody {
     use super::{FifoDiagnostic, FifoDiagnosticCause};
-    use crate::pool::startup_pool_correlation::StartupWorker;
+    use crate::pool::worker::StartupWorker;
     use crate::pool::worker::WorkerPreparationError;
     use crate::worker::RoleName;
     use crate::worker::{WorkerAttempt, WorkerSource};

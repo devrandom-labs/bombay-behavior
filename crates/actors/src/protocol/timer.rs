@@ -272,13 +272,26 @@ impl<Target: TimerTarget> From<(Target, TimerGeneration)> for TimerElapsed<Targe
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScheduleKey {
-    pub(crate) id: TimerId,
-    pub(crate) generation: TimerGeneration,
+    id: TimerId,
+    generation: TimerGeneration,
 }
 
 impl ScheduleKey {
+    pub(crate) const ZERO: Self = Self {
+        id: TimerId(0),
+        generation: TimerGeneration(0),
+    };
+
     pub(crate) const fn new(id: TimerId, generation: TimerGeneration) -> Self {
         Self { id, generation }
+    }
+
+    pub(crate) const fn id(self) -> TimerId {
+        self.id
+    }
+
+    pub(crate) const fn generation(self) -> TimerGeneration {
+        self.generation
     }
 
     pub(crate) const fn after(self, delay: core::time::Duration) -> crate::ScheduleAfter {

@@ -10,12 +10,14 @@ use behavior::{
 };
 
 use crate::composition::LifecycleRoute;
-use crate::proxy::{ProxyDiagnostic, StableProxyCreationSettlement};
+use crate::protocol::ChildCreationSettlement;
+use crate::proxy::ProxyDiagnostic;
+use crate::proxy::{ProxyInputResult, ProxyOperation, ProxyOutcome, ProxyPhase, StableProxy};
+use crate::worker::WorkerSubmission;
 use crate::worker::{PreparedWorker, RoleName, WorkerPreparation, WorkerSource};
 use crate::{
-    ChildStopped, EstablishedReplies, ProxyInputResult, ProxyOperation, ProxyOutcome, ProxyPhase,
-    ReplyChannel, ScheduleAfter, ScheduleAfterRejection, StableProxy, TimerElapsed,
-    WorkerSubmission,
+    ChildStopped, EstablishedReplies, ReplyChannel, ScheduleAfter, ScheduleAfterRejection,
+    TimerElapsed,
 };
 
 use super::RosterPreparation;
@@ -1029,7 +1031,7 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     role: RoleName<Role>,
-    creation: StableProxyCreationSettlement<Worker>,
+    creation: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
 }
 
 impl<Role, Worker> ProxyCreationFailure<Role, Worker>
@@ -1040,7 +1042,7 @@ where
 {
     pub(super) const fn new(
         role: RoleName<Role>,
-        creation: StableProxyCreationSettlement<Worker>,
+        creation: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> Self {
         Self { role, creation }
     }
@@ -1057,7 +1059,9 @@ where
 
     /// Inspect the complete rejected StableProxy creation settlement.
     #[must_use]
-    pub const fn creation(&self) -> &StableProxyCreationSettlement<Worker> {
+    pub const fn creation(
+        &self,
+    ) -> &ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>> {
         &self.creation
     }
 }
@@ -1371,9 +1375,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{WorkerPreparationFailure, WorkerPreparationFailureReason};
-    use crate::WorkerSubmission;
     use crate::worker::PreparedWorker;
     use crate::worker::RoleName;
+    use crate::worker::WorkerSubmission;
     use behavior::Never;
 
     const fn submission(worker: u8) -> WorkerSubmission<u8> {

@@ -28,7 +28,7 @@ use behavior::{
 /// ```
 pub type DeadlineReaction<B> = fn(&mut B) -> Become;
 
-pub(crate) type DeadlineActions<B> = Actions<
+type DeadlineActions<B> = Actions<
     behavior::BehaviorAddr<B>,
     <B as Behavior>::Ph,
     SendLayer<InterpreterRequests<OwnedScheduleAt>, <B as Behavior>::Sends>,

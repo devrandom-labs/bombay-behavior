@@ -106,7 +106,7 @@ pub struct CreateChild<A: Address, New> {
 
 impl<A: Address, New> CreateChild<A, New> {
     #[must_use]
-    pub(crate) const fn from_parts(id: CreationId, child: New, kind: CreationKind) -> Self {
+    const fn from_parts(id: CreationId, child: New, kind: CreationKind) -> Self {
         Self {
             id,
             child,

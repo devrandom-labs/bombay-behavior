@@ -11,21 +11,22 @@ use behavior::{
 use foldhash::fast::RandomState;
 
 use crate::lifecycle::ShutdownDeadline;
+use crate::protocol::ChildCreationSettlement;
 use crate::protocol::timer::ScheduleKey;
-use crate::proxy::PendingProxyInput;
-use crate::supervisor::proxy_input_creation;
-use crate::worker::{RoleName, WorkerPreparationExpectation, WorkerSource};
-use crate::{
-    ChildStopped, ProxyInputResult, ProxyOperation, ProxyOutcome, ScheduleAfter, StableProxy,
-    TimerId, WorkerAttempt,
+use crate::proxy::{
+    PendingProxyInput, StableProxyCreation, proxy_creation_identity, resolve_proxy_creation,
 };
+use crate::proxy::{ProxyInputResult, ProxyOperation, ProxyOutcome, StableProxy};
+use crate::supervisor::proxy_input_creation;
+use crate::worker::WorkerAttempt;
+use crate::worker::{RoleName, WorkerPreparationExpectation, WorkerSource};
+use crate::{ChildStopped, ScheduleAfter, TimerId};
 
 use super::config::{MemberRole, RosterPosition};
 use super::member::{OwnerTable, RosterOwner};
 use super::protocol::{MemberStatus, UnavailablePhase};
 use super::proxy::{
-    FixedRoster, ProxyBirthResolution, ProxyCreationSettlement, ProxyCustody, ProxyStartingMember,
-    ProxyStoppingMember, RetiredProxyMember, proxy_settlement_identity, resolve_proxy_creation,
+    FixedRoster, ProxyCustody, ProxyStartingMember, ProxyStoppingMember, RetiredProxyMember,
 };
 use super::recovery::{
     PreparationStartResolution, PreparedParticipant, RecoveryBatch, RecoveryMember,
@@ -79,7 +80,7 @@ where
     }
 }
 
-pub(super) enum CancelledRecovery {
+enum CancelledRecovery {
     Awaiting(ScheduleKey),
     Waiting(ScheduleKey),
     Returned {
@@ -92,10 +93,10 @@ pub(super) enum CancelledRecovery {
 impl CancelledRecovery {
     const fn timer_id(&self) -> Option<TimerId> {
         match self {
-            Self::Awaiting(timer) | Self::Waiting(timer) => Some(timer.id),
+            Self::Awaiting(timer) | Self::Waiting(timer) => Some(timer.id()),
             Self::Returned {
                 timer: Some(timer), ..
-            } => Some(timer.id),
+            } => Some(timer.id()),
             Self::Returned { timer: None, .. } | Self::Elapsed => None,
         }
     }
@@ -556,7 +557,7 @@ where
                         .iter()
                         .zip(&members)
                         .all(|(settlement, member)| {
-                            let (creation, kind) = proxy_settlement_identity(settlement);
+                            let (creation, kind) = proxy_creation_identity(settlement);
                             member.awaits_creation(creation, kind)
                         }) => {}
             CreationSettlement::Rejected { creations, .. }
@@ -741,7 +742,7 @@ where
     AbsentProxy {
         role: MemberRole<Role>,
         ownership: FixedProxyOwnership<Worker>,
-        settlement: Option<ProxyCreationSettlement<Worker>>,
+        settlement: Option<ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>>,
         exit: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
 }
@@ -754,20 +755,20 @@ where
 {
     Ready {
         worker: WorkerAttempt,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     },
     #[expect(dead_code, reason = "retained until supervisor retirement")]
     WorkerStopped {
         worker: WorkerAttempt,
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     },
     Initial {
         pending: PendingProxyInput<Worker>,
-        prepared: Option<crate::WorkerSubmission<Worker>>,
+        prepared: Option<crate::worker::WorkerSubmission<Worker>>,
     },
     Replacement(WorkerReplacement<Worker>),
-    Prepared(crate::WorkerSubmission<Worker>),
+    Prepared(crate::worker::WorkerSubmission<Worker>),
     Unavailable,
 }
 
@@ -910,7 +911,7 @@ where
     /// retires here and receives no shutdown request.
     fn settle_birth(
         self,
-        birth: ProxyBirthResolution<Worker>,
+        birth: StableProxyCreation<Worker>,
     ) -> (Self, Option<ProxyOperation<behavior::Here, Worker>>) {
         let Self::AwaitingProxyBirth {
             role,
@@ -922,14 +923,14 @@ where
             return (self, None);
         };
         match (birth, exit) {
-            (ProxyBirthResolution::Committed(_), Some(stopped)) => (
+            (StableProxyCreation::Committed(_), Some(stopped)) => (
                 Self::Proxy {
                     proxy: ControlFlow::Break(RetiredProxyMember::departed(role, stopped)),
                     ownership,
                 },
                 None,
             ),
-            (ProxyBirthResolution::Committed(proxy), None) => {
+            (StableProxyCreation::Committed(proxy), None) => {
                 let (proxy, shutdown) = ProxyStoppingMember::begin(role, creation, proxy);
                 (
                     Self::Proxy {
@@ -939,7 +940,7 @@ where
                     Some(shutdown),
                 )
             }
-            (ProxyBirthResolution::Rejected(settlement), exit) => (
+            (StableProxyCreation::Rejected(settlement), exit) => (
                 Self::AbsentProxy {
                     role,
                     ownership,

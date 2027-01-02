@@ -8,8 +8,10 @@ use behavior::{
 };
 use foldhash::fast::RandomState;
 
+use crate::TimerId;
+use crate::proxy::StableProxy;
 use crate::worker::RoleName;
-use crate::{StableProxy, TimerId, WorkerAttempt, WorkerSubmission};
+use crate::worker::{WorkerAttempt, WorkerSubmission};
 
 use super::config::{MemberRole, RosterPosition};
 use super::protocol::{MemberStatus, UnavailablePhase};
@@ -277,7 +279,7 @@ where
         }
     }
 
-    pub(super) fn for_each_creation(&self, mut visit: impl FnMut(CreationId)) {
+    fn for_each_creation(&self, mut visit: impl FnMut(CreationId)) {
         match self {
             Self::Starting(member) => {
                 if let Some(creation) = member.owned_creation() {
@@ -294,7 +296,7 @@ where
         }
     }
 
-    pub(super) const fn recovery_timer_id(&self) -> Option<TimerId> {
+    const fn recovery_timer_id(&self) -> Option<TimerId> {
         match self {
             Self::Recovery(recovery) => recovery.timer_id(),
             Self::Starting(_)
@@ -307,7 +309,7 @@ where
         }
     }
 
-    pub(super) const fn is_preparing_recovery(&self) -> bool {
+    const fn is_preparing_recovery(&self) -> bool {
         matches!(self, Self::Recovery(RecoveryRosterOwner::Preparing(_)))
     }
 
@@ -547,12 +549,12 @@ where
     }
 
     #[cfg(test)]
-    pub(super) fn tracked_creations(&self) -> usize {
+    fn tracked_creations(&self) -> usize {
         self.by_creation.len()
     }
 
     #[cfg(test)]
-    pub(super) fn tracked_timers(&self) -> usize {
+    fn tracked_timers(&self) -> usize {
         self.by_timer.len()
     }
 }
@@ -564,13 +566,13 @@ mod tests {
 
     use behavior::{CreationSequence, MessageProtocol, Never};
 
-    use crate::pool::startup_pool_correlation::{StartupAddress, StartupWorker};
     use crate::protocol::timer::ScheduleKey;
     use crate::supervisor::fixed::config::{MemberRole, RosterPosition};
     use crate::supervisor::fixed::proxy::ProxyStartingMember;
     use crate::supervisor::fixed::recovery::{
         RecoveryBatch, RecoveryRosterOwner, RecoveryTicket, RestartReleaseState,
     };
+    use crate::supervisor::fixed::test_worker::{StartupAddress, StartupWorker};
     use crate::worker::RoleName;
     use crate::{TimerGeneration, TimerId};
 
@@ -607,7 +609,7 @@ mod tests {
             });
         let owner1 = RosterOwner::<&str, StartupWorker>::Recovery(RecoveryRosterOwner::Admitted(
             RecoveryBatch {
-                ticket: RecoveryTicket(NonZeroU64::MIN),
+                ticket: RecoveryTicket::for_test(NonZeroU64::MIN),
                 trigger: RoleName::indexed(1, "beta"),
                 release: RestartReleaseState::Waiting {
                     timer: ScheduleKey::new(t1, TimerGeneration(0)),
@@ -656,7 +658,7 @@ mod tests {
         let () = table.modify_in_place(1, |_| {
             (
                 RosterOwner::Recovery(RecoveryRosterOwner::Admitted(RecoveryBatch {
-                    ticket: RecoveryTicket(NonZeroU64::MIN),
+                    ticket: RecoveryTicket::for_test(NonZeroU64::MIN),
                     trigger: RoleName::indexed(1, "beta"),
                     release: RestartReleaseState::Scheduling {
                         timer: ScheduleKey::new(t2, TimerGeneration(0)),

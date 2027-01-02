@@ -212,12 +212,16 @@ outcome through any unsealed `ReplySink<BatcherOutcome<Item>>`, and
 `BatchToken` without requiring the downstream to echo `Part`.
 
 `CircuitBreaker<A, Route>` and `PartitionedCircuitBreaker<Part, A, Route>`
-deliver admission (`BreakerAttempt` settlement via
-`BreakerMessage::Completed(BreakerReport)`) and rejection outcomes through any
-unsealed `CustomerSink<BreakerOutcome>`, including `Recipient`,
-`EstablishedRecipient`, `ReplyRoute`, and custom interpreter request sinks.
-Fire-and-forget commands on `RateLimiter`, `Batcher`, `PubSub`, and pools may
-use zero-cost `DiscardOutcome` when outcomes need no delivery.
+deliver admission, rejection, and completion outcomes through any unsealed
+`CustomerSink<BreakerOutcome>`, including `Recipient`,
+`EstablishedRecipient`, `ReplyRoute`, custom interpreter request sinks, and
+zero-cost `DiscardOutcome` (when a caller drives attempts without observing
+returned outcomes). Callers settle an admitted `BreakerAttempt` via
+`BreakerMessage::Succeeded { attempt }` or `BreakerMessage::Failed { attempt }`
+(`PartitionedBreakerMessage::Succeeded { attempt }` or
+`PartitionedBreakerMessage::Failed { attempt }` on partitioned breakers).
+Fire-and-forget commands on `Batcher`, `PubSub`, and pools may likewise use
+`DiscardOutcome` when outcomes need no delivery.
 
 ### Keyed fan-out with `PubSub`
 

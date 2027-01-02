@@ -24,7 +24,7 @@ impl PreparationTicket {
         (ticket, ticket)
     }
 
-    pub(crate) fn matches(self, other: &Self) -> bool {
+    fn matches(self, other: &Self) -> bool {
         self.provenance == other.provenance
     }
 }
@@ -710,7 +710,7 @@ mod tests {
     use super::{
         PrepareWorkers, WorkerPreparationExpectation, WorkerPreparationOutcome, WorkerSource,
     };
-    use crate::WorkerSubmission;
+    use crate::worker::WorkerSubmission;
 
     #[derive(Debug, Eq, PartialEq)]
     enum Role {

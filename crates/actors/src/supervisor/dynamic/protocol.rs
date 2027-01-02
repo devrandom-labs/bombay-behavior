@@ -9,11 +9,13 @@ use behavior::{
     InterpreterFault, Protocol, RecoverEvent, User, UserEvent,
 };
 
-use crate::proxy::{ProxyDiagnostic, StableProxyCreationSettlement};
+use crate::protocol::ChildCreationSettlement;
+use crate::proxy::ProxyDiagnostic;
+use crate::proxy::{InitialWorkerOutcome, ProxyInputResult, ProxyOutcome, ProxyPhase, StableProxy};
+use crate::worker::{WorkerAttempt, WorkerSubmission};
 use crate::{
-    ChildStopped, EstablishedReplies, InitialWorkerOutcome, ProxyInputResult, ProxyOutcome,
-    ProxyPhase, ReplyChannel, ScheduleAfter, ShutdownRequested, StableProxy, TimerElapsed,
-    WorkerAttempt, WorkerCreationRejection, WorkerSubmission,
+    ChildStopped, EstablishedReplies, ReplyChannel, ScheduleAfter, ShutdownRequested, TimerElapsed,
+    WorkerCreationRejection,
 };
 
 /// Named request lanes in their declared interpretation order.
@@ -64,7 +66,7 @@ where
     ProxyCreationRejected {
         key: Key,
         generation: u64,
-        creation: StableProxyCreationSettlement<Worker>,
+        creation: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
     },
     ProxyShutdownRejected {
         key: Key,
@@ -445,7 +447,9 @@ where
         stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
     },
     /// A committed successor could not become available and was drained.
-    WorkerUnavailable { drain: crate::ProxyDrain<Worker> },
+    WorkerUnavailable {
+        drain: crate::proxy::ProxyDrain<Worker>,
+    },
 }
 
 /// Durable dynamic-supervisor lifecycle message.
@@ -465,7 +469,7 @@ where
         key: Key,
         generation: u64,
         submission: WorkerSubmission<Worker>,
-        creation: StableProxyCreationSettlement<Worker>,
+        creation: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
     },
     WorkerChangeInterrupted {
         key: Key,

@@ -32,11 +32,11 @@ use super::{
     Completion, DwellClock, PoolFailureReaction, PoolRecovery, PoolRecoveryState, QueueDwell,
     RoleChange, ShutdownSequence, WorkerRecoveryDecision,
 };
+use crate::protocol::ChildCreationSettlement;
 use crate::protocol::timer::ScheduleKey;
 use crate::worker::{
-    PreparationTicket, WorkerCreationOutcome, WorkerCreationSettlement,
-    WorkerPreparationExpectation, WorkerPreparationOutcome, preparation_start_ticket,
-    settle_worker_creation, stop_kind,
+    PreparationTicket, WorkerCreationOutcome, WorkerPreparationExpectation,
+    WorkerPreparationOutcome, preparation_start_ticket, settle_worker_creation, stop_kind,
 };
 use crate::worker::{
     RecoveryCount, RecoveryOrdinal, RecoveryRelease, RestartAdmission, RestartBudget,
@@ -44,13 +44,13 @@ use crate::worker::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum CreationBatchRejection {
+enum CreationBatchRejection {
     NamespaceExhausted,
     InterpreterCorrupt(InterpreterFault),
 }
 
 impl CreationBatchRejection {
-    pub(super) fn worker<W>(self, worker: W) -> WorkerCreationRejection<W>
+    fn worker<W>(self, worker: W) -> WorkerCreationRejection<W>
     where
         W: Behavior,
     {
@@ -62,7 +62,7 @@ impl CreationBatchRejection {
         }
     }
 
-    pub(super) fn settlement<W>(
+    fn settlement<W>(
         self,
         creations: Creations<CreateChild<BehaviorAddr<W>, StopOnShutdown<W>>>,
     ) -> CreationsSettled<BehaviorAddr<W>, StopOnShutdown<W>>
@@ -96,7 +96,7 @@ pub(super) enum WorkerPreparationError<WorkerRejection, SourceRejection> {
     SourceStateCorrupt,
 }
 
-pub(crate) struct CurrentWorker<W>
+pub(super) struct CurrentWorker<W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
@@ -122,10 +122,7 @@ where
         self.actor.recipient()
     }
 
-    pub(super) fn shutdown_request(
-        &self,
-        id: ShutdownId,
-    ) -> ShutdownEstablished<StopOnShutdown<W>, Here>
+    fn shutdown_request(&self, id: ShutdownId) -> ShutdownEstablished<StopOnShutdown<W>, Here>
     where
         <StopOnShutdown<W> as Behavior>::Event: InjectEvent<ShutdownRequested, Here>,
     {
@@ -236,7 +233,7 @@ pub(super) enum WorkerReplacementError {
     SourceStateCorrupt,
 }
 
-pub(super) enum WorkerReplacementRelease {
+enum WorkerReplacementRelease {
     Now(CreationId),
     After {
         timer: ScheduleKey,
@@ -294,7 +291,7 @@ where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    pub(super) fn admit_restart_schedule(
+    fn admit_restart_schedule(
         self,
         input: ActionItemResult<ScheduleAfter>,
     ) -> Result<
@@ -350,7 +347,7 @@ where
         }
     }
 
-    pub(super) fn admit_restart_timer(
+    fn admit_restart_timer(
         self,
         elapsed: TimerElapsed,
     ) -> Result<PendingWorkerReplacement<W>, (RecoveringWorker<W>, TimerElapsed)> {
@@ -570,7 +567,7 @@ where
         }
     }
 
-    pub(super) fn settled(
+    fn settled(
         self,
         settlement: EstablishedShutdownResolved<P>,
     ) -> Result<
@@ -673,16 +670,16 @@ where
     pub(super) state: RetirementStatus<W>,
 }
 
-pub(super) struct WorkerDeparture<Role, W>
+struct WorkerDeparture<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    pub(super) role: RoleName<Role>,
-    pub(super) shutdown: EstablishedShutdownResolved<W::Protocol>,
+    role: RoleName<Role>,
+    shutdown: EstablishedShutdownResolved<W::Protocol>,
 }
 
-pub(super) enum WorkerCustody<Role, W>
+enum WorkerCustody<Role, W>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
@@ -719,7 +716,7 @@ where
         }
     }
 
-    pub(super) fn expected_creation(&self) -> Option<(CreationId, CreationKind)> {
+    fn expected_creation(&self) -> Option<(CreationId, CreationKind)> {
         match &self.state {
             RetirementStatus::AwaitingCreation(worker) => {
                 Some((worker.attempt.creation(), worker.kind))
@@ -731,7 +728,7 @@ where
         }
     }
 
-    pub(super) fn accept_exit(
+    fn accept_exit(
         self,
         stopped: ChildStopped<BehaviorAddr<W>>,
     ) -> Result<ControlFlow<WorkerDeparture<Role, W>, Self>, (Self, ChildStopped<BehaviorAddr<W>>)>
@@ -790,7 +787,7 @@ where
         }
     }
 
-    pub(super) fn accept_creation(
+    fn accept_creation(
         self,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
     ) -> Result<WorkerCustody<Role, W>, (Self, ChildCreationSettled<StopOnShutdown<W>, ChildHead>)>
@@ -837,7 +834,7 @@ where
         }
     }
 
-    pub(super) fn accept_creation_rejection(
+    fn accept_creation_rejection(
         self,
         id: CreationId,
         kind: CreationKind,
@@ -866,7 +863,7 @@ where
         })
     }
 
-    pub(super) fn accept_shutdown_settlement(
+    fn accept_shutdown_settlement(
         self,
         settlement: EstablishedShutdownResolved<W::Protocol>,
     ) -> Result<
@@ -929,7 +926,7 @@ where
     Replacement(PendingWorkerReplacement<W>),
 }
 
-pub(super) enum WorkerCreationAdmission<Role, W, WorkerResult, Customer>
+enum WorkerCreationAdmission<Role, W, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
@@ -956,14 +953,14 @@ where
 }
 
 /// Progress of one member after an exact initialization report.
-pub(super) struct ReadyMember<Role, W, WorkerResult, Customer>
+struct ReadyMember<Role, W, WorkerResult, Customer>
 where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    pub(super) member: Member<Role, W, WorkerResult, Customer>,
+    member: Member<Role, W, WorkerResult, Customer>,
     /// Recovery that admitted this worker; absent for an initial worker.
-    pub(super) recovery: Option<RecoveryOrdinal>,
+    recovery: Option<RecoveryOrdinal>,
 }
 
 impl<Role, W, WorkerResult, Customer> Member<Role, W, WorkerResult, Customer>
@@ -977,7 +974,7 @@ where
         self.role.clone()
     }
 
-    pub(super) fn worker_attempt(&self) -> Option<&WorkerAttempt> {
+    fn worker_attempt(&self) -> Option<&WorkerAttempt> {
         match &self.state {
             MemberState::Worker(worker) => Some(&worker.current.attempt),
             MemberState::Creating(_) | MemberState::Recovering(_) | MemberState::Retired => None,
@@ -985,7 +982,7 @@ where
     }
 
     /// Borrow where this member keeps a stop that arrives before it is ready.
-    pub(super) fn early_stop(&mut self) -> Option<&mut Option<ChildStopped<BehaviorAddr<W>>>> {
+    fn early_stop(&mut self) -> Option<&mut Option<ChildStopped<BehaviorAddr<W>>>> {
         match &mut self.state {
             MemberState::Creating(CreatingWorker { stopped, .. })
             | MemberState::Worker(Worker {
@@ -1005,7 +1002,7 @@ where
         }
     }
 
-    pub(super) fn authorize_initialization(self) -> Result<(Self, InitializeWorker<W>), Self> {
+    fn authorize_initialization(self) -> Result<(Self, InitializeWorker<W>), Self> {
         let Self {
             role,
             recoveries,
@@ -1160,14 +1157,14 @@ where
         }
     }
 
-    pub(super) fn expected_creation(&self) -> Option<(CreationId, CreationKind)> {
+    fn expected_creation(&self) -> Option<(CreationId, CreationKind)> {
         match &self.state {
             MemberState::Creating(worker) => Some((worker.attempt.creation(), worker.kind)),
             MemberState::Worker(_) | MemberState::Recovering(_) | MemberState::Retired => None,
         }
     }
 
-    pub(super) fn shutdown_target(&self) -> Option<&CurrentWorker<W>> {
+    fn shutdown_target(&self) -> Option<&CurrentWorker<W>> {
         let MemberState::Worker(worker) = &self.state else {
             return None;
         };
@@ -1186,7 +1183,7 @@ where
         }
     }
 
-    pub(super) fn begin_indexed(
+    fn begin_indexed(
         slot: usize,
         prepared: PreparedWorker<Role, W>,
         creation: CreationId,
@@ -1201,7 +1198,7 @@ where
         Self::start(RoleName::indexed(slot, role), RecoveryCount::new(), request)
     }
 
-    pub(super) fn begin_replacement(
+    fn begin_replacement(
         prepared: PreparedWorker<RoleName<Role>, W>,
         recoveries: RecoveryCount,
         previous: CreationId,
@@ -1246,7 +1243,7 @@ where
         )
     }
 
-    pub(super) fn admit_creation(
+    fn admit_creation(
         self,
         creation: ChildCreationSettled<StopOnShutdown<W>, ChildHead>,
     ) -> WorkerCreationAdmission<Role, W, WorkerResult, Customer> {
@@ -1314,7 +1311,7 @@ where
         }
     }
 
-    pub(super) fn admit_initialization(
+    fn admit_initialization(
         self,
         input: WorkerInitializationReport<W>,
     ) -> Result<ReadyMember<Role, W, WorkerResult, Customer>, (Self, WorkerInitializationReport<W>)>
@@ -1539,7 +1536,7 @@ where
     }
 }
 
-pub(super) fn retire_worker<Role, W>(
+fn retire_worker<Role, W>(
     role: RoleName<Role>,
     current: CurrentWorker<W>,
     initialization: Option<InitializationAttempt>,
@@ -1585,8 +1582,8 @@ where
     }
 }
 
-pub(super) fn creation_identity<W>(
-    settlement: &WorkerCreationSettlement<W>,
+fn creation_identity<W>(
+    settlement: &ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
 ) -> Option<(CreationId, CreationKind)>
 where
     W: Behavior + BehaviorBase,
@@ -1732,7 +1729,7 @@ where
     StopOnShutdown<W>:
         Behavior<Protocol = W::Protocol, Error = W::Error, Ph = W::Ph, Birth = W::Birth>,
 {
-    pub(super) const fn operating() -> Self {
+    const fn operating() -> Self {
         Self::Operating {
             retired_roles: Vec::new(),
             check_unrecoverable_roles: Vec::new(),
@@ -1857,7 +1854,7 @@ where
         self.members.iter()
     }
 
-    pub(super) fn into_members(self) -> Vec<Member<Role, W, WorkerResult, Customer>> {
+    fn into_members(self) -> Vec<Member<Role, W, WorkerResult, Customer>> {
         self.members
     }
 
@@ -1895,19 +1892,19 @@ where
         self.creations_to_slot.get(&child).copied()
     }
 
-    pub(super) fn shutdown_slot(&self, request: ShutdownId) -> Option<usize> {
+    fn shutdown_slot(&self, request: ShutdownId) -> Option<usize> {
         self.shutdowns_to_slot.get(&request).copied()
     }
 
-    pub(super) fn timer_slot(&self, timer: TimerId) -> Option<usize> {
+    fn timer_slot(&self, timer: TimerId) -> Option<usize> {
         self.timers_to_slot.get(&timer).copied()
     }
 
-    pub(super) fn preparation_slot(&self, ticket: PreparationTicket) -> Option<usize> {
+    fn preparation_slot(&self, ticket: PreparationTicket) -> Option<usize> {
         self.preparations_to_slot.get(&ticket).copied()
     }
 
-    pub(super) fn creation_positions(
+    fn creation_positions(
         &self,
         identities: impl IntoIterator<Item = (CreationId, CreationKind)>,
     ) -> Option<Vec<usize>> {
@@ -2010,7 +2007,7 @@ where
                     }
                     RecoveringWorker::Scheduling { timer, .. }
                     | RecoveringWorker::WaitingForTimer { timer, .. } => {
-                        self.timers_to_slot.insert(timer.id, slot);
+                        self.timers_to_slot.insert(timer.id(), slot);
                     }
                 }
             }
@@ -2089,7 +2086,7 @@ where
                     }
                     RecoveringWorker::Scheduling { timer, .. }
                     | RecoveringWorker::WaitingForTimer { timer, .. } => {
-                        self.timers_to_slot.remove(&timer.id);
+                        self.timers_to_slot.remove(&timer.id());
                     }
                 }
             }
@@ -2133,17 +2130,17 @@ impl<Source> PoolCore<Source> {
         }
     }
 
-    pub(super) fn issue_shutdown(&mut self) -> Option<ShutdownId> {
+    fn issue_shutdown(&mut self) -> Option<ShutdownId> {
         self.shutdowns
             .reserve(1)
             .and_then(|reserved| reserved.into_iter().next())
     }
 
-    pub(super) fn issue_restart_timer(&mut self) -> Option<ScheduleKey> {
+    fn issue_restart_timer(&mut self) -> Option<ScheduleKey> {
         ScheduleKey::issue(&mut self.next_restart_timer)
     }
 
-    pub(super) fn authorize_waiting<Role, W, WorkerResult, Customer>(
+    fn authorize_waiting<Role, W, WorkerResult, Customer>(
         &self,
         slots: &mut WorkerSlots<Role, W, WorkerResult, Customer>,
         effects: &mut SlotEffects<Role, W, Source, WorkerResult>,
@@ -2179,7 +2176,7 @@ impl<Source> PoolCore<Source> {
         }
     }
 
-    pub(super) fn prepare_next_waiting<Role, W, WorkerResult, Customer>(
+    fn prepare_next_waiting<Role, W, WorkerResult, Customer>(
         &mut self,
         slots: &mut WorkerSlots<Role, W, WorkerResult, Customer>,
         effects: &mut SlotEffects<Role, W, Source, WorkerResult>,
@@ -2240,7 +2237,7 @@ impl<Source> PoolCore<Source> {
         }
     }
 
-    pub(super) fn retire_role_after_error<Role, W, WorkerResult, Customer>(
+    fn retire_role_after_error<Role, W, WorkerResult, Customer>(
         &mut self,
         slots: &mut WorkerSlots<Role, W, WorkerResult, Customer>,
         slot: usize,
@@ -2362,7 +2359,7 @@ impl<Source> PoolCore<Source> {
         }
     }
 
-    pub(super) fn continue_after_pre_ready_stop<Role, W, WorkerResult, Customer>(
+    fn continue_after_pre_ready_stop<Role, W, WorkerResult, Customer>(
         &mut self,
         slots: &mut WorkerSlots<Role, W, WorkerResult, Customer>,
         slot: usize,
@@ -2501,7 +2498,7 @@ impl<Source> PoolCore<Source> {
         self.retire_role_after_error(slots, slot, role, recoveries, effects)
     }
 
-    pub(super) fn quarantine_worker<Role, W, WorkerResult, Customer>(
+    fn quarantine_worker<Role, W, WorkerResult, Customer>(
         slots: &mut WorkerSlots<Role, W, WorkerResult, Customer>,
         slot: usize,
         role: RoleName<Role>,
@@ -3748,7 +3745,7 @@ where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
-    pub(super) fn from_workers(workers: Vec<RetiringWorker<Role, W>>) -> Self {
+    fn from_workers(workers: Vec<RetiringWorker<Role, W>>) -> Self {
         let count = workers.len();
         let mut table = Self {
             workers,
@@ -3769,7 +3766,7 @@ where
         &self.workers
     }
 
-    pub(super) fn pending_count(&self) -> Option<NonZeroUsize> {
+    fn pending_count(&self) -> Option<NonZeroUsize> {
         NonZeroUsize::new(self.waiting_count)
     }
 
@@ -3829,7 +3826,7 @@ where
                     .expect("slot count fits usize");
             }
             RetirementStatus::AwaitingRestartSchedule { timer, .. } => {
-                self.timers_to_slot.insert(timer.id, slot);
+                self.timers_to_slot.insert(timer.id(), slot);
                 self.waiting_count = self
                     .waiting_count
                     .checked_add(1)
@@ -3868,7 +3865,7 @@ where
                     .expect("indexed slot was counted");
             }
             RetirementStatus::AwaitingRestartSchedule { timer, .. } => {
-                self.timers_to_slot.remove(&timer.id);
+                self.timers_to_slot.remove(&timer.id());
                 self.waiting_count = self
                     .waiting_count
                     .checked_sub(1)
@@ -4809,13 +4806,13 @@ mod preparation_correlation {
         ItemSettlement, MessageProtocol, Never, SettledItem,
     };
 
-    use super::startup_pool_correlation::{StartupAddress, StartupEndpoint, StartupWorker};
     use super::{
         CreatingWorker, CurrentWorker, DrainLifecycle, PoolCore, PoolFailureReaction, PoolProgress,
         PoolRecovery, PreparedWorker, RecoveryCount, RetirementStatus, RetiringWorker,
         RetiringWorkers, RoleName, ShutdownDeadline, ShutdownJoin, SlotDiagnostic, SlotEffects,
         WorkerPreparationExpectation, WorkerReplacementError, WorkerShutdownStatus, WorkerSlots,
     };
+    use super::{StartupAddress, StartupEndpoint, StartupWorker};
     use crate::lifecycle::ActorDrainPolicy;
     use crate::pool::{Assignment, ShutdownSequence};
     use crate::worker::{
@@ -5182,84 +5179,88 @@ mod preparation_correlation {
 }
 
 #[cfg(test)]
-pub(crate) mod startup_pool_correlation {
-    use super::CurrentWorker;
-    use crate::StopOnShutdown;
-    use crate::pool::{Assignment, Completion};
-    use crate::worker::{InitializationAttempt, InitializeWorker, WorkerAttempt};
-    use behavior::{
-        Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, EndpointAddress,
-        EstablishedActor, EstablishedRecipient, InterpreterRequests, MessageProtocol, Never,
-        NoBirths, Protocol, ReportToParent, User,
-    };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct StartupAddress(pub(super) u64);
+#[cfg(test)]
+impl behavior::Address for StartupAddress {
+    type Nonce = u64;
+}
 
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct StartupAddress(pub(crate) u64);
-    impl Address for StartupAddress {
-        type Nonce = u64;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct StartupEndpoint(pub(super) u64);
+#[cfg(test)]
+impl EndpointAddress for StartupAddress {
+    type Established<P>
+        = StartupEndpoint
+    where
+        P: behavior::Protocol<Addr = Self>;
+    type Installed<B>
+        = StartupEndpoint
+    where
+        B: Behavior<Protocol: behavior::Protocol<Addr = Self>>;
+    fn recipient<B>(installed: &Self::Installed<B>) -> Self::Established<B::Protocol>
+    where
+        B: Behavior<Protocol: behavior::Protocol<Addr = Self>>,
+    {
+        *installed
     }
+    fn address<P>(endpoint: &StartupEndpoint) -> Self
+    where
+        P: behavior::Protocol<Addr = Self>,
+    {
+        StartupAddress(endpoint.0)
+    }
+}
 
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct StartupEndpoint(pub(crate) u64);
-    impl EndpointAddress for StartupAddress {
-        type Established<P>
-            = StartupEndpoint
-        where
-            P: Protocol<Addr = Self>;
-        type Installed<B>
-            = StartupEndpoint
-        where
-            B: Behavior<Protocol: Protocol<Addr = Self>>;
-        fn recipient<B>(installed: &Self::Installed<B>) -> Self::Established<B::Protocol>
-        where
-            B: Behavior<Protocol: Protocol<Addr = Self>>,
-        {
-            *installed
-        }
+#[cfg(test)]
+pub(super) struct StartupWorker;
+#[cfg(test)]
+impl BehaviorBase for StartupWorker {
+    type Base = Self;
+    fn base(&self) -> &Self::Base {
+        self
+    }
+}
+#[cfg(test)]
+impl Behavior for StartupWorker {
+    type Protocol = behavior::MessageProtocol<StartupAddress, crate::pool::Assignment<u8>>;
+    type Event = behavior::User<StartupAddress, crate::pool::Assignment<u8>>;
+    type Sends = InterpreterRequests<behavior::ReportToParent<crate::pool::Completion<u16>>>;
+    type Ph = behavior::Never;
+    type Error = behavior::Never;
+    type Birth = behavior::NoBirths;
+    fn transition(
+        &mut self,
+        _: behavior::ActiveTurn,
+        event: Self::Event,
+    ) -> behavior::BehaviorActed<Self> {
+        let result = u16::from(*event.message.payload());
+        Ok(behavior::Actions::cont().with_send(event.message.complete(result)))
+    }
+}
 
-        fn address<P>(endpoint: &StartupEndpoint) -> Self
-        where
-            P: Protocol<Addr = Self>,
-        {
-            StartupAddress(endpoint.0)
-        }
-    }
+#[cfg(test)]
+pub(super) fn issue_initialization(
+    worker: WorkerAttempt,
+    target: behavior::EstablishedRecipient<
+        behavior::MessageProtocol<StartupAddress, crate::pool::Assignment<u8>>,
+    >,
+) -> (
+    InitializationAttempt,
+    crate::worker::InitializeWorker<StartupWorker>,
+) {
+    let initialization = InitializationAttempt::issued(&worker);
+    let request = crate::worker::InitializeWorker::new(worker, initialization.clone(), target);
+    (initialization, request)
+}
 
-    pub(crate) struct StartupWorker;
-    impl BehaviorBase for StartupWorker {
-        type Base = Self;
-        fn base(&self) -> &Self::Base {
-            self
-        }
-    }
-    impl Behavior for StartupWorker {
-        type Protocol = MessageProtocol<StartupAddress, Assignment<u8>>;
-        type Event = User<StartupAddress, Assignment<u8>>;
-        type Sends = InterpreterRequests<ReportToParent<Completion<u16>>>;
-        type Ph = Never;
-        type Error = Never;
-        type Birth = NoBirths;
-        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-            let result = u16::from(*event.message.payload());
-            Ok(Actions::cont().with_send(event.message.complete(result)))
-        }
-    }
-
-    pub(crate) fn issue_initialization(
-        worker: WorkerAttempt,
-        target: EstablishedRecipient<MessageProtocol<StartupAddress, Assignment<u8>>>,
-    ) -> (InitializationAttempt, InitializeWorker<StartupWorker>) {
-        let initialization = InitializationAttempt::issued(&worker);
-        let request = InitializeWorker::new(worker, initialization.clone(), target);
-        (initialization, request)
-    }
-
-    pub(crate) fn assert_current_worker(
-        current: &CurrentWorker<StartupWorker>,
-        worker: &WorkerAttempt,
-        actor: &EstablishedActor<StopOnShutdown<StartupWorker>>,
-    ) {
-        assert_eq!(&current.attempt, worker);
-        assert_eq!(&current.actor, actor);
-    }
+#[cfg(test)]
+pub(super) fn assert_current_worker(
+    current: &CurrentWorker<StartupWorker>,
+    worker: &WorkerAttempt,
+    actor: &EstablishedActor<StopOnShutdown<StartupWorker>>,
+) {
+    assert_eq!(&current.attempt, worker);
+    assert_eq!(&current.actor, actor);
 }

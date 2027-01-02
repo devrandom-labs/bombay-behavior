@@ -119,6 +119,7 @@
     "crates/actors/src/supervisor/fixed/recovery.rs::RecoveryPreparation<Source>::strategy",
     "crates/actors/src/supervisor/fixed/recovery.rs::RecoveryRosterOwner<Role, Worker>::accept_elapsed",
     "crates/actors/src/supervisor/fixed/recovery.rs::RecoveryRosterOwner<Role, Worker>::authorize",
+    "crates/actors/src/supervisor/fixed/recovery.rs::RecoveryTicket::get",
     "crates/actors/src/supervisor/fixed/recovery.rs::RecoveryTicketProposal::decline",
     "crates/actors/src/supervisor/fixed/recovery.rs::RecoveryTicketProposal::select_release",
     "crates/actors/src/supervisor/fixed/recovery.rs::RejectedRestartSchedule<Role, Worker>::into_parts",

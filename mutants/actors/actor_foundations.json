@@ -13,6 +13,7 @@
     "crates/actors/src/diagnostic.rs::<impl OwnedItem for DiagnosticAction<Route, Diagnostic>>::retain_accepted": 1,
     "crates/actors/src/protocol/established.rs::<impl PartialEq for ObservationRelationship<P>>::eq": 3,
     "crates/actors/src/protocol/established.rs::<impl fmt::Debug for ObservationAuthority<P>>::fmt": 1,
+    "crates/actors/src/protocol/established.rs::<impl fmt::Debug for ObservationProvenance>::fmt": 1,
     "crates/actors/src/protocol/established.rs::<impl fmt::Debug for ObservationRelationship<P>>::fmt": 1,
     "crates/actors/src/protocol/mod.rs::<impl PartialEq for ObserveChild<P, Occurrence>>::eq": 3,
     "crates/actors/src/protocol/mod.rs::<impl PartialEq for ObserveCreation<P, Occurrence>>::eq": 3,
@@ -29,7 +30,6 @@
     "crates/actors/src/protocol/timer.rs::ScheduleKey::issue": 1,
     "crates/actors/src/protocol/timer.rs::TimerGeneration::get": 2,
     "crates/actors/src/protocol/timer.rs::TimerId::get": 2,
-    "crates/actors/src/retention.rs::<impl Drop for HeldInputs<'_, A, M>>::drop": 1,
     "crates/actors/src/retention.rs::<impl InputRetention<A, M> for ()>::hold": 1,
     "crates/actors/src/retention.rs::<impl InputRetention<A, M> for InputLimit<R>>::hold": 3
   },
@@ -108,6 +108,8 @@
     "crates/actors/src/protocol/timer.rs::<impl From<(Target, TimerGeneration, Instant)> for ScheduleAt<Target>>::from",
     "crates/actors/src/protocol/timer.rs::ScheduleKey::admit_result",
     "crates/actors/src/protocol/timer.rs::ScheduleKey::after",
+    "crates/actors/src/protocol/timer.rs::ScheduleKey::generation",
+    "crates/actors/src/protocol/timer.rs::ScheduleKey::id",
     "crates/actors/src/protocol/timer.rs::ScheduleKey::result_id"
   ]
 }

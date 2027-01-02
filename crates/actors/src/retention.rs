@@ -86,14 +86,3 @@ where
         }
     }
 }
-
-pub(crate) struct HeldInputs<'a, A: Address, M> {
-    pub(crate) held: &'a mut VecDeque<User<A, M>>,
-    pub(crate) unread: VecDeque<User<A, M>>,
-}
-
-impl<A: Address, M> Drop for HeldInputs<'_, A, M> {
-    fn drop(&mut self) {
-        self.held.append(&mut self.unread);
-    }
-}

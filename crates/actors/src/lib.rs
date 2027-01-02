@@ -92,16 +92,13 @@ pub use protocol::{
     CancelObservation, ChildShutdownRejected, ChildShutdownRejection, ChildStopped,
     CreationResolved, EstablishedObservation, EstablishedShutdownResolved,
     InterpretEstablishedObservation, InterpretEstablishedShutdown, ObservationAuthority,
-    ObservationId, ObservationOperation, ObservationRejection, ObservationRelationship,
-    ObserveChild, ObserveCreation, ObserveEstablished, ObserveEstablishedCreation, ObservePeer,
-    OwnedScheduleAfter, OwnedScheduleAt, OwnedTimerElapsed, OwnedTimerScheduled,
-    PeerObservationRejection, PeerStopped, ScheduleAfter, ScheduleAfterRejection, ScheduleAt,
-    ScheduleAtRejection, ShutdownChild, ShutdownEstablished, ShutdownId, ShutdownRejection,
-    ShutdownRequested, TimerElapsed, TimerGeneration, TimerId, TimerScheduled, UnwatchPeer,
-};
-pub(crate) use proxy::{
-    InitialWorkerOutcome, ProxyDrain, ProxyInputReceipt, ProxyInputResult, ProxyOperation,
-    ProxyOperationId, ProxyOutcome, ProxyPhase, ReplacementOutcome, StableProxy, WorkerStartResult,
+    ObservationId, ObservationOperation, ObservationProvenance, ObservationRejection,
+    ObservationRelationship, ObserveChild, ObserveCreation, ObserveEstablished,
+    ObserveEstablishedCreation, ObservePeer, OwnedScheduleAfter, OwnedScheduleAt,
+    OwnedTimerElapsed, OwnedTimerScheduled, PeerObservationRejection, PeerStopped, ScheduleAfter,
+    ScheduleAfterRejection, ScheduleAt, ScheduleAtRejection, ShutdownChild, ShutdownEstablished,
+    ShutdownId, ShutdownRejection, ShutdownRequested, TimerElapsed, TimerGeneration, TimerId,
+    TimerScheduled, UnwatchPeer,
 };
 pub use retention::{InputLimit, InputRetention};
 pub use routing::{
@@ -114,14 +111,12 @@ pub use routing::{
     STANDARD_ATTEMPT_LEASE,
 };
 pub use stash::{Stash, StashRoute, StashSends, StashStatus, StaticallyInfallible, UnlimitedStash};
-pub(crate) use supervisor::dynamic::{InterruptedWorker, WorkerChange};
 pub use termination::{
     Crash, Exit, ReportTerminalOutcome, RestartDenial, SupervisionFailureReason, TerminalOutcome,
 };
 pub use time::{
     Deadline, DeadlineReaction, OneShot, Periodic, ReceiveTimeout, TimedEvent, TimedReaction,
 };
-pub(crate) use worker::{RestartReleaseFailure, WorkerAttempt, WorkerSubmission};
 pub use worker::{WorkerCreationRejection, ZeroCapacity};
 
 #[cfg(doctest)]

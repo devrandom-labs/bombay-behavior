@@ -11,7 +11,7 @@ use behavior::{
     UserEvent,
 };
 
-pub(crate) type ReceiveTimeoutActions<B> = Actions<
+type ReceiveTimeoutActions<B> = Actions<
     behavior::BehaviorAddr<B>,
     <B as Behavior>::Ph,
     SendLayer<InterpreterRequests<OwnedScheduleAfter>, <B as Behavior>::Sends>,

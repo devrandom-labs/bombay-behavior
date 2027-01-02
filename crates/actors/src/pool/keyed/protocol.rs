@@ -468,7 +468,7 @@ where
     A: Address + EndpointAddress,
     Replies: ReplyChannel<A>,
 {
-    pub(super) fn rebalance(
+    fn rebalance(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
@@ -484,7 +484,7 @@ where
         }
     }
 
-    pub(super) fn unbind(
+    fn unbind(
         request: BindingRequestId,
         key: Key,
         expected: BindingExpectation,
@@ -1135,11 +1135,11 @@ mod live_startup_correlation {
     use super::{KeyedDiagnostic, KeyedDiagnosticCause, KeyedEvent};
     use crate::lifecycle::ActorDrainPolicy;
     use crate::pool::assignment::{AcceptedJobSequence, AssignmentSequence};
-    use crate::pool::startup_pool_correlation::{
-        StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
-    };
     use crate::pool::worker::{
         CurrentWorker, Member, MemberState, PoolCore, Worker, WorkerPhase, WorkerSlots,
+    };
+    use crate::pool::worker::{
+        StartupEndpoint, StartupWorker, assert_current_worker, issue_initialization,
     };
     use crate::pool::{BacklogCapacity, PoolFailureReaction, PoolRecovery};
     use crate::pool::{DwellClock, FairQueue, ShutdownSequence};
@@ -1214,7 +1214,7 @@ mod live_startup_correlation {
                 lifecycle: None,
                 channels: PhantomData,
             };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
             let actions = pool
@@ -1347,7 +1347,7 @@ mod live_startup_correlation {
                 lifecycle: None,
                 channels: PhantomData,
             };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
         let mut returned = foreign_request.resolve(WorkerInitializationOutcome::Ready);
         for _ in 0..2 {
             let actions = pool
@@ -1481,7 +1481,7 @@ mod live_startup_correlation {
                 lifecycle: None,
                 channels: PhantomData,
             };
-        let mut pool = Active { behavior: pool };
+        let mut pool = Active::uninitialized_for_test(pool);
 
         let actions = pool
             .transition(KeyedEvent::WorkerInitialization(

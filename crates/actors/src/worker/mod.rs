@@ -21,7 +21,7 @@ mod restart;
 pub(crate) use restart::RecoveryProposal;
 pub(crate) use restart::{
     RecoveryCount, RecoveryOrdinal, RecoveryRelease, RestartAdmission, RestartBudget,
-    RestartDenial, RestartProposal, admit_restart,
+    RestartDenial, admit_restart,
 };
 pub use restart::{
     RestartLimit, RestartRelease, RestartReleaseError, RestartReleaseFailure, RestartWindowVerdict,
@@ -202,15 +202,7 @@ where
     }
 }
 
-pub(crate) type WorkerCreationSettlement<W> = SettledItem<
-    RoutedCreation<BehaviorAddr<W>, StopOnShutdown<W>>,
-    ItemSettlement<
-        RoutedCreation<BehaviorAddr<W>, StopOnShutdown<W>>,
-        ChildCreationOutcome<StopOnShutdown<W>, behavior::ChildHead>,
-        CreationRejection,
-        Never,
-    >,
->;
+use crate::protocol::ChildCreationSettlement;
 
 pub(crate) enum WorkerCreationOutcome<W>
 where
@@ -222,133 +214,8 @@ where
     Rejected(WorkerCreationRejection<W>),
 }
 
-#[cfg(test)]
-mod creation_outcome_tests {
-    use core::sync::atomic::AtomicU64;
-    use std::panic::catch_unwind;
-
-    use behavior::{
-        Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, CreationKind,
-        CreationRejection, CreationSequence, EndpointAddress, InterpreterFault, MailAddr, Never,
-        NoBirths, NoSends, Protocol, User,
-    };
-
-    use super::{
-        InitializationAttempt, WorkerAttempt, WorkerCreationOutcome, WorkerCreationRejection,
-        WorkerProvenance, WorkerRecovery, WorkerSubmission,
-    };
-    use crate::StopOnShutdown;
-
-    #[derive(Debug, Eq, PartialEq)]
-    struct SampleWorker(u32);
-
-    impl Protocol for SampleWorker {
-        type Addr = MailAddr;
-        type Msg = Never;
-    }
-
-    impl Behavior for SampleWorker {
-        type Protocol = Self;
-        type Event = User<MailAddr, Never>;
-        type Sends = NoSends;
-        type Ph = Never;
-        type Error = &'static str;
-        type Birth = NoBirths;
-
-        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-            match event.message {}
-        }
-    }
-
-    #[expect(
-        dead_code,
-        reason = "compile contract for complete worker creation custody"
-    )]
-    fn settled_worker_outcome<W>(outcome: WorkerCreationOutcome<W>)
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-        StopOnShutdown<W>: Behavior<Protocol = W::Protocol>,
-    {
-        match outcome {
-            WorkerCreationOutcome::Established(_) | WorkerCreationOutcome::Rejected(_) => {}
-        }
-    }
-
-    #[test]
-    fn worker_provenance_issues_unique_tokens_and_refuses_zero_or_exhaustion() {
-        let counter = AtomicU64::new(u64::MAX - 1);
-        let penultimate = WorkerProvenance::issue_from(&counter);
-        assert_eq!(penultimate.0.get(), u64::MAX - 1);
-
-        let exhausted = catch_unwind(|| WorkerProvenance::issue_from(&counter));
-        assert!(exhausted.is_err());
-
-        let zero_counter = AtomicU64::new(0);
-        let zero = catch_unwind(|| WorkerProvenance::issue_from(&zero_counter));
-        assert!(zero.is_err());
-
-        let mut creations = CreationSequence::new();
-        let creation = creations.issue().expect("first creation is available");
-        let first = WorkerAttempt::issued(creation);
-        let second = WorkerAttempt::issued(creation);
-        assert_eq!(first.creation(), second.creation());
-        assert_eq!(first, first.clone());
-        assert_ne!(first, second);
-        assert!(format!("{first:?}").contains("WorkerAttempt"));
-
-        let init_attempt = InitializationAttempt::issued(&first);
-        assert!(format!("{init_attempt:?}").contains("InitializationAttempt"));
-
-        let submission = WorkerSubmission::new(SampleWorker(9));
-        assert_eq!(submission.worker(), &SampleWorker(9));
-        let unpacked_worker = submission.into_worker();
-        assert_eq!(unpacked_worker, SampleWorker(9));
-
-        let recovery = WorkerRecovery::new(SampleWorker(1), Actions::cont());
-        assert!(format!("{recovery:?}").contains("WorkerRecovery"));
-        let (recovered_worker, _) = recovery.into_retirement();
-        assert_eq!(recovered_worker, SampleWorker(1));
-
-        let rejections: [WorkerCreationRejection<SampleWorker>; 8] = [
-            WorkerCreationRejection::Unavailable {
-                id: creation,
-                kind: CreationKind::Birth,
-            },
-            WorkerCreationRejection::NamespaceExhausted {
-                worker: SampleWorker(2),
-            },
-            WorkerCreationRejection::WorkerRejected {
-                worker: SampleWorker(3),
-                error: "invalid config",
-            },
-            WorkerCreationRejection::WorkerPanicked {
-                worker: SampleWorker(4),
-            },
-            WorkerCreationRejection::HostRejected {
-                recovery: WorkerRecovery::new(SampleWorker(5), Actions::cont()),
-                reason: CreationRejection::EnvironmentFailed,
-            },
-            WorkerCreationRejection::CreationRejected {
-                worker: SampleWorker(6),
-                reason: CreationRejection::EnvironmentFailed,
-            },
-            WorkerCreationRejection::InterpreterCorrupt {
-                worker: SampleWorker(7),
-                fault: InterpreterFault::CorruptTraversal,
-            },
-            WorkerCreationRejection::InterpretationSkipped {
-                worker: SampleWorker(8),
-            },
-        ];
-        for rejection in &rejections {
-            assert!(!format!("{rejection:?}").is_empty());
-        }
-    }
-}
-
 pub(crate) fn settle_worker_creation<W>(
-    settlement: WorkerCreationSettlement<W>,
+    settlement: ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
 ) -> WorkerCreationOutcome<W>
 where
     W: Behavior,
@@ -524,28 +391,6 @@ impl PositiveCapacity {
     }
 }
 
-#[cfg(test)]
-mod capacity_tests {
-    use super::{PositiveCapacity, ZeroCapacity};
-    use crate::pool::keyed::BindingCapacity;
-    use crate::supervisor::dynamic::EntryCapacity;
-    use crate::worker::StartupLimit;
-
-    #[test]
-    fn every_atomic_capacity_rejects_zero() {
-        assert_eq!(StartupLimit::new(0), Err(ZeroCapacity));
-        assert_eq!(EntryCapacity::new(0), Err(ZeroCapacity));
-        assert_eq!(BindingCapacity::new(0), Err(ZeroCapacity));
-    }
-
-    #[test]
-    fn positive_capacity_preserves_the_validated_maximum() {
-        let capacity =
-            PositiveCapacity::new(7).unwrap_or_else(|_| panic!("seven is a positive capacity"));
-        assert_eq!(capacity.get(), 7);
-    }
-}
-
 /// Positive maximum for unresolved worker startup authorizations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartupLimit {
@@ -583,27 +428,6 @@ impl StartupLimit {
     #[must_use]
     pub const fn maximum(self) -> usize {
         self.maximum.get()
-    }
-}
-
-#[cfg(test)]
-mod startup_limit_tests {
-    use core::num::NonZeroUsize;
-
-    use super::StartupLimit;
-    use crate::worker::ZeroCapacity;
-
-    #[test]
-    fn startup_limit_validates_positive_counts_and_exposes_exact_getters() {
-        assert_eq!(StartupLimit::new(0), Err(ZeroCapacity));
-
-        let checked = StartupLimit::new(4).expect("positive startup limit");
-        assert_eq!(checked.get().get(), 4);
-        assert_eq!(checked.maximum(), 4);
-
-        let direct = StartupLimit::from_non_zero(NonZeroUsize::new(7).expect("7 > 0"));
-        assert_eq!(direct.get().get(), 7);
-        assert_eq!(direct.maximum(), 7);
     }
 }
 
@@ -699,6 +523,12 @@ where
     Role: Eq,
 {
     /// Validate one required first role followed by any number of later roles.
+    ///
+    /// # Panics
+    ///
+    /// Role validation itself does not panic; building a supervisor or pool
+    /// from the resulting roster panics only if the process-wide `u64` role
+    /// provenance counter is exhausted.
     pub fn new(
         first: Role,
         remaining: impl IntoIterator<Item = Role>,
@@ -738,6 +568,12 @@ impl OrderedRoles<usize> {
 
 impl<Role> OrderedRoles<Role> {
     /// Construct a single-role roster without fallible uniqueness validation.
+    ///
+    /// # Panics
+    ///
+    /// Roster construction itself does not panic; building a supervisor or pool
+    /// from the resulting roster panics only if the process-wide `u64` role
+    /// provenance counter is exhausted.
     #[must_use]
     pub fn single(role: Role) -> Self {
         Self {
@@ -747,49 +583,6 @@ impl<Role> OrderedRoles<Role> {
 
     pub(crate) fn into_roles(self) -> Vec<Role> {
         self.declared
-    }
-}
-
-#[cfg(test)]
-mod roster_tests {
-    use core::num::NonZeroUsize;
-
-    use super::{DuplicateRole, OrderedRoles, RoleName};
-
-    #[test]
-    fn consecutive_roles_equal_the_validated_ascending_roster() {
-        for count in [1, 2, 3, 64] {
-            let consecutive =
-                OrderedRoles::consecutive(NonZeroUsize::new(count).expect("the count is positive"));
-            assert_eq!(OrderedRoles::new(0, 1..count), Ok(consecutive));
-        }
-    }
-
-    #[test]
-    fn role_name_tracks_slot_and_provenance_independently_of_role_value() {
-        let first = RoleName::indexed(3, "gateway");
-        let cloned = first.clone();
-        let distinct = RoleName::indexed(3, "gateway");
-
-        assert_eq!(first.slot(), 3);
-        assert_eq!(cloned.slot(), 3);
-        assert_eq!(*first.role(), "gateway");
-        assert!(first.names_same_role(&cloned));
-        assert!(!first.names_same_role(&distinct));
-        let distinct_role = distinct.into_role();
-        assert_eq!(*distinct_role, "gateway");
-
-        let single = OrderedRoles::single("solo");
-        let single_roles = single.into_roles();
-        assert_eq!(single_roles, vec!["solo"]);
-        assert_eq!(
-            OrderedRoles::new("a", ["b", "a", "c"]),
-            Err(DuplicateRole {
-                declared: vec!["a", "b"],
-                duplicate: "a",
-                remaining: vec!["c"],
-            })
-        );
     }
 }
 
@@ -887,89 +680,6 @@ where
         }
     }
     Ok(prepared)
-}
-
-#[cfg(test)]
-mod initial_preparation_tests {
-    use super::prepare_initial_workers;
-    use crate::worker::{OrderedRoles, WorkerSubmission};
-    use std::collections::VecDeque;
-
-    #[derive(Debug, Eq, PartialEq)]
-    enum WorkerRole {
-        Primary,
-        Replica,
-        Archive,
-    }
-
-    #[test]
-    fn direct_factory_prepares_all_roles_without_an_error_annotation() {
-        let primary = Box::<[u8]>::from([3, 5]);
-        let replica = Box::<[u8]>::from([7, 11]);
-        let allocations = [primary.as_ptr(), replica.as_ptr()];
-        let mut definitions = VecDeque::from([primary, replica]);
-        let roles = OrderedRoles::new(WorkerRole::Primary, [WorkerRole::Replica])
-            .expect("the declared roles are distinct");
-        let prepared = prepare_initial_workers(
-            move |_: &WorkerRole| {
-                WorkerSubmission::new(definitions.pop_front().expect("one definition per role"))
-            },
-            roles,
-        )
-        .unwrap_or_else(|rejected| {
-            drop(rejected);
-            panic!("direct preparation requires no invented error type");
-        });
-        assert_eq!(prepared.len(), 2);
-        assert_eq!(prepared[0].role, WorkerRole::Primary);
-        assert_eq!(prepared[1].role, WorkerRole::Replica);
-        assert_eq!(prepared[0].submission.worker.as_ref(), [3, 5]);
-        assert_eq!(prepared[1].submission.worker.as_ref(), [7, 11]);
-        assert_eq!(prepared[0].submission.worker.as_ptr(), allocations[0]);
-        assert_eq!(prepared[1].submission.worker.as_ptr(), allocations[1]);
-    }
-
-    #[test]
-    fn fallible_factory_returns_original_prefix_refusal_suffix_and_factory() {
-        let primary = Box::<[u8]>::from([13, 17]);
-        let refusal = Box::<[u8]>::from([19, 23]);
-        let archive = Box::<[u8]>::from([29, 31]);
-        let primary_allocation = primary.as_ptr();
-        let refusal_allocation = refusal.as_ptr();
-        let archive_allocation = archive.as_ptr();
-        let mut definitions = VecDeque::from([
-            Ok(WorkerSubmission::new(primary)),
-            Err(refusal),
-            Ok(WorkerSubmission::new(archive)),
-        ]);
-        let roles = OrderedRoles::new(
-            WorkerRole::Primary,
-            [WorkerRole::Replica, WorkerRole::Archive],
-        )
-        .expect("the declared roles are distinct");
-        let result = prepare_initial_workers(
-            move |_: &WorkerRole| definitions.pop_front().expect("one preparation per role"),
-            roles,
-        );
-        let Err(mut rejected) = result else {
-            panic!("the exact middle preparation refuses");
-        };
-        assert_eq!(rejected.prepared.len(), 1);
-        assert_eq!(rejected.prepared[0].role, WorkerRole::Primary);
-        assert_eq!(rejected.prepared[0].submission.worker.as_ref(), [13, 17]);
-        assert_eq!(
-            rejected.prepared[0].submission.worker.as_ptr(),
-            primary_allocation
-        );
-        assert_eq!(rejected.role, WorkerRole::Replica);
-        assert_eq!(rejected.reason.as_ref(), [19, 23]);
-        assert_eq!(rejected.reason.as_ptr(), refusal_allocation);
-        assert_eq!(rejected.remaining, [WorkerRole::Archive]);
-        let untouched = (rejected.factory)(&WorkerRole::Archive)
-            .expect("the original factory still owns its unrequested definition");
-        assert_eq!(untouched.worker.as_ref(), [29, 31]);
-        assert_eq!(untouched.worker.as_ptr(), archive_allocation);
-    }
 }
 
 /// Non-reused correlation for one worker's initialization settlement.
@@ -1172,4 +882,298 @@ pub enum WorkerInitializationFailure {
     EffectsRejected,
     /// Interpretation corrupted or left an unattempted suffix.
     InterpreterCorrupt,
+}
+
+#[cfg(test)]
+mod creation_outcome_tests {
+    use core::sync::atomic::AtomicU64;
+    use std::panic::catch_unwind;
+
+    use behavior::{
+        Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, CreationKind,
+        CreationRejection, CreationSequence, EndpointAddress, InterpreterFault, MailAddr, Never,
+        NoBirths, NoSends, Protocol, User,
+    };
+
+    use super::{
+        InitializationAttempt, WorkerAttempt, WorkerCreationOutcome, WorkerCreationRejection,
+        WorkerProvenance, WorkerRecovery, WorkerSubmission,
+    };
+    use crate::StopOnShutdown;
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct SampleWorker(u32);
+
+    impl Protocol for SampleWorker {
+        type Addr = MailAddr;
+        type Msg = Never;
+    }
+
+    impl Behavior for SampleWorker {
+        type Protocol = Self;
+        type Event = User<MailAddr, Never>;
+        type Sends = NoSends;
+        type Ph = Never;
+        type Error = &'static str;
+        type Birth = NoBirths;
+
+        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+            match event.message {}
+        }
+    }
+
+    #[expect(
+        dead_code,
+        reason = "compile contract for complete worker creation custody"
+    )]
+    fn settled_worker_outcome<W>(outcome: WorkerCreationOutcome<W>)
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+        StopOnShutdown<W>: Behavior<Protocol = W::Protocol>,
+    {
+        match outcome {
+            WorkerCreationOutcome::Established(_) | WorkerCreationOutcome::Rejected(_) => {}
+        }
+    }
+
+    #[test]
+    fn worker_provenance_issues_unique_tokens_and_refuses_zero_or_exhaustion() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        let penultimate = WorkerProvenance::issue_from(&counter);
+        assert_eq!(penultimate.0.get(), u64::MAX - 1);
+
+        let exhausted = catch_unwind(|| WorkerProvenance::issue_from(&counter));
+        assert!(exhausted.is_err());
+
+        let zero_counter = AtomicU64::new(0);
+        let zero = catch_unwind(|| WorkerProvenance::issue_from(&zero_counter));
+        assert!(zero.is_err());
+
+        let mut creations = CreationSequence::new();
+        let creation = creations.issue().expect("first creation is available");
+        let first = WorkerAttempt::issued(creation);
+        let second = WorkerAttempt::issued(creation);
+        assert_eq!(first.creation(), second.creation());
+        assert_eq!(first, first.clone());
+        assert_ne!(first, second);
+        assert!(format!("{first:?}").contains("WorkerAttempt"));
+
+        let init_attempt = InitializationAttempt::issued(&first);
+        assert!(format!("{init_attempt:?}").contains("InitializationAttempt"));
+
+        let submission = WorkerSubmission::new(SampleWorker(9));
+        assert_eq!(submission.worker(), &SampleWorker(9));
+        let unpacked_worker = submission.into_worker();
+        assert_eq!(unpacked_worker, SampleWorker(9));
+
+        let recovery = WorkerRecovery::new(SampleWorker(1), Actions::cont());
+        assert!(format!("{recovery:?}").contains("WorkerRecovery"));
+        let (recovered_worker, _) = recovery.into_retirement();
+        assert_eq!(recovered_worker, SampleWorker(1));
+
+        let rejections: [WorkerCreationRejection<SampleWorker>; 8] = [
+            WorkerCreationRejection::Unavailable {
+                id: creation,
+                kind: CreationKind::Birth,
+            },
+            WorkerCreationRejection::NamespaceExhausted {
+                worker: SampleWorker(2),
+            },
+            WorkerCreationRejection::WorkerRejected {
+                worker: SampleWorker(3),
+                error: "invalid config",
+            },
+            WorkerCreationRejection::WorkerPanicked {
+                worker: SampleWorker(4),
+            },
+            WorkerCreationRejection::HostRejected {
+                recovery: WorkerRecovery::new(SampleWorker(5), Actions::cont()),
+                reason: CreationRejection::EnvironmentFailed,
+            },
+            WorkerCreationRejection::CreationRejected {
+                worker: SampleWorker(6),
+                reason: CreationRejection::EnvironmentFailed,
+            },
+            WorkerCreationRejection::InterpreterCorrupt {
+                worker: SampleWorker(7),
+                fault: InterpreterFault::CorruptTraversal,
+            },
+            WorkerCreationRejection::InterpretationSkipped {
+                worker: SampleWorker(8),
+            },
+        ];
+        for rejection in &rejections {
+            assert!(!format!("{rejection:?}").is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::{PositiveCapacity, ZeroCapacity};
+    use crate::pool::keyed::BindingCapacity;
+    use crate::supervisor::dynamic::EntryCapacity;
+    use crate::worker::StartupLimit;
+
+    #[test]
+    fn every_atomic_capacity_rejects_zero() {
+        assert_eq!(StartupLimit::new(0), Err(ZeroCapacity));
+        assert_eq!(EntryCapacity::new(0), Err(ZeroCapacity));
+        assert_eq!(BindingCapacity::new(0), Err(ZeroCapacity));
+    }
+
+    #[test]
+    fn positive_capacity_preserves_the_validated_maximum() {
+        let capacity =
+            PositiveCapacity::new(7).unwrap_or_else(|_| panic!("seven is a positive capacity"));
+        assert_eq!(capacity.get(), 7);
+    }
+}
+
+#[cfg(test)]
+mod startup_limit_tests {
+    use core::num::NonZeroUsize;
+
+    use super::StartupLimit;
+    use crate::worker::ZeroCapacity;
+
+    #[test]
+    fn startup_limit_validates_positive_counts_and_exposes_exact_getters() {
+        assert_eq!(StartupLimit::new(0), Err(ZeroCapacity));
+
+        let checked = StartupLimit::new(4).expect("positive startup limit");
+        assert_eq!(checked.get().get(), 4);
+        assert_eq!(checked.maximum(), 4);
+
+        let direct = StartupLimit::from_non_zero(NonZeroUsize::new(7).expect("7 > 0"));
+        assert_eq!(direct.get().get(), 7);
+        assert_eq!(direct.maximum(), 7);
+    }
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use core::num::NonZeroUsize;
+
+    use super::{DuplicateRole, OrderedRoles, RoleName};
+
+    #[test]
+    fn consecutive_roles_equal_the_validated_ascending_roster() {
+        for count in [1, 2, 3, 64] {
+            let consecutive =
+                OrderedRoles::consecutive(NonZeroUsize::new(count).expect("the count is positive"));
+            assert_eq!(OrderedRoles::new(0, 1..count), Ok(consecutive));
+        }
+    }
+
+    #[test]
+    fn role_name_tracks_slot_and_provenance_independently_of_role_value() {
+        let first = RoleName::indexed(3, "gateway");
+        let cloned = first.clone();
+        let distinct = RoleName::indexed(3, "gateway");
+
+        assert_eq!(first.slot(), 3);
+        assert_eq!(cloned.slot(), 3);
+        assert_eq!(*first.role(), "gateway");
+        assert!(first.names_same_role(&cloned));
+        assert!(!first.names_same_role(&distinct));
+        let distinct_role = distinct.into_role();
+        assert_eq!(*distinct_role, "gateway");
+
+        let single = OrderedRoles::single("solo");
+        let single_roles = single.into_roles();
+        assert_eq!(single_roles, vec!["solo"]);
+        assert_eq!(
+            OrderedRoles::new("a", ["b", "a", "c"]),
+            Err(DuplicateRole {
+                declared: vec!["a", "b"],
+                duplicate: "a",
+                remaining: vec!["c"],
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod initial_preparation_tests {
+    use super::prepare_initial_workers;
+    use crate::worker::{OrderedRoles, WorkerSubmission};
+    use std::collections::VecDeque;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum WorkerRole {
+        Primary,
+        Replica,
+        Archive,
+    }
+
+    #[test]
+    fn direct_factory_prepares_all_roles_without_an_error_annotation() {
+        let primary = Box::<[u8]>::from([3, 5]);
+        let replica = Box::<[u8]>::from([7, 11]);
+        let allocations = [primary.as_ptr(), replica.as_ptr()];
+        let mut definitions = VecDeque::from([primary, replica]);
+        let roles = OrderedRoles::new(WorkerRole::Primary, [WorkerRole::Replica])
+            .expect("the declared roles are distinct");
+        let prepared = prepare_initial_workers(
+            move |_: &WorkerRole| {
+                WorkerSubmission::new(definitions.pop_front().expect("one definition per role"))
+            },
+            roles,
+        )
+        .unwrap_or_else(|rejected| {
+            drop(rejected);
+            panic!("direct preparation requires no invented error type");
+        });
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].role, WorkerRole::Primary);
+        assert_eq!(prepared[1].role, WorkerRole::Replica);
+        assert_eq!(prepared[0].submission.worker.as_ref(), [3, 5]);
+        assert_eq!(prepared[1].submission.worker.as_ref(), [7, 11]);
+        assert_eq!(prepared[0].submission.worker.as_ptr(), allocations[0]);
+        assert_eq!(prepared[1].submission.worker.as_ptr(), allocations[1]);
+    }
+
+    #[test]
+    fn fallible_factory_returns_original_prefix_refusal_suffix_and_factory() {
+        let primary = Box::<[u8]>::from([13, 17]);
+        let refusal = Box::<[u8]>::from([19, 23]);
+        let archive = Box::<[u8]>::from([29, 31]);
+        let primary_allocation = primary.as_ptr();
+        let refusal_allocation = refusal.as_ptr();
+        let archive_allocation = archive.as_ptr();
+        let mut definitions = VecDeque::from([
+            Ok(WorkerSubmission::new(primary)),
+            Err(refusal),
+            Ok(WorkerSubmission::new(archive)),
+        ]);
+        let roles = OrderedRoles::new(
+            WorkerRole::Primary,
+            [WorkerRole::Replica, WorkerRole::Archive],
+        )
+        .expect("the declared roles are distinct");
+        let result = prepare_initial_workers(
+            move |_: &WorkerRole| definitions.pop_front().expect("one preparation per role"),
+            roles,
+        );
+        let Err(mut rejected) = result else {
+            panic!("the exact middle preparation refuses");
+        };
+        assert_eq!(rejected.prepared.len(), 1);
+        assert_eq!(rejected.prepared[0].role, WorkerRole::Primary);
+        assert_eq!(rejected.prepared[0].submission.worker.as_ref(), [13, 17]);
+        assert_eq!(
+            rejected.prepared[0].submission.worker.as_ptr(),
+            primary_allocation
+        );
+        assert_eq!(rejected.role, WorkerRole::Replica);
+        assert_eq!(rejected.reason.as_ref(), [19, 23]);
+        assert_eq!(rejected.reason.as_ptr(), refusal_allocation);
+        assert_eq!(rejected.remaining, [WorkerRole::Archive]);
+        let untouched = (rejected.factory)(&WorkerRole::Archive)
+            .expect("the original factory still owns its unrequested definition");
+        assert_eq!(untouched.worker.as_ref(), [29, 31]);
+        assert_eq!(untouched.worker.as_ptr(), archive_allocation);
+    }
 }

@@ -113,6 +113,11 @@ pub struct KeyedBuilder<
 }
 
 /// Begin keyed-pool construction with configurable lifecycle, customer, and reply channels.
+///
+/// # Panics
+///
+/// Staging the builder does not panic; [`KeyedBuilder::build`] panics only if a
+/// process-wide `u64` pool, role, or worker provenance counter is exhausted.
 #[must_use]
 pub fn builder<Factory, Selector, Role, Source, Diagnostics, Preparation>(
     factory: Factory,
@@ -208,6 +213,11 @@ impl<Factory, Selector, Role, Source, Diagnostics, Lifecycle, CustomerChoice, Re
     }
 
     /// Prepare every declared worker in order or return complete custody.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a process-wide `u64` pool, role, or worker provenance
+    /// counter is exhausted.
     pub fn build<W, Preparation, Key, Job, WorkerResult, Path>(
         self,
     ) -> Result<
@@ -406,6 +416,11 @@ where
 /// The factory may return `WorkerSubmission` directly or a fallible `Result`.
 /// Rejection returns the original factory, prepared prefix, role, refusal and
 /// untouched suffix together with the selector and every construction policy.
+///
+/// # Panics
+///
+/// Panics only if a process-wide `u64` pool, role, or worker provenance
+/// counter is exhausted.
 pub fn new<
     Factory,
     Selector,

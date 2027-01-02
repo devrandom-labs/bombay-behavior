@@ -57,27 +57,6 @@ impl EntryCapacity {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use core::num::NonZeroUsize;
-
-    use super::EntryCapacity;
-    use crate::worker::ZeroCapacity;
-
-    #[test]
-    fn entry_capacity_validates_positive_counts_and_exposes_exact_getters() {
-        assert_eq!(EntryCapacity::new(0), Err(ZeroCapacity));
-
-        let checked = EntryCapacity::new(5).expect("positive entry capacity");
-        assert_eq!(checked.get().get(), 5);
-        assert_eq!(checked.maximum(), 5);
-
-        let direct = EntryCapacity::from_non_zero(NonZeroUsize::new(9).expect("9 > 0"));
-        assert_eq!(direct.get().get(), 9);
-        assert_eq!(direct.maximum(), 9);
-    }
-}
-
 /// All simultaneous choices for one bounded dynamic supervisor.
 ///
 /// The directory owns retained service entries; startup bounds concurrent worker
@@ -103,6 +82,11 @@ pub struct Config<LifecycleRoute, DiagnosticRoute> {
 /// Capacity and startup limits are already validated by their owning values.
 /// Construction performs no worker preparation or runtime effect.
 /// Management replies use direct recipients without reply-protocol hosts.
+///
+/// # Panics
+///
+/// Panics only if the process-wide `u64` directory provenance counter is
+/// exhausted.
 #[must_use]
 pub fn new<Key, Worker, LifecycleRoute, DiagnosticRoute>(
     config: Config<LifecycleRoute, DiagnosticRoute>,
@@ -164,5 +148,26 @@ where
             diagnostics: self.diagnostics,
             replies: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroUsize;
+
+    use super::EntryCapacity;
+    use crate::worker::ZeroCapacity;
+
+    #[test]
+    fn entry_capacity_validates_positive_counts_and_exposes_exact_getters() {
+        assert_eq!(EntryCapacity::new(0), Err(ZeroCapacity));
+
+        let checked = EntryCapacity::new(5).expect("positive entry capacity");
+        assert_eq!(checked.get().get(), 5);
+        assert_eq!(checked.maximum(), 5);
+
+        let direct = EntryCapacity::from_non_zero(NonZeroUsize::new(9).expect("9 > 0"));
+        assert_eq!(direct.get().get(), 9);
+        assert_eq!(direct.maximum(), 9);
     }
 }

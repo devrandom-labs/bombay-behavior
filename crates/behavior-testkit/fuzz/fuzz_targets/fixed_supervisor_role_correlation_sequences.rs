@@ -6,8 +6,8 @@
 //! Three simultaneous recoveries preserve exact role ownership under noisy returns.
 
 mod proxy_control;
-#[path = "fixed_supervisor/roster.rs"]
-mod roster;
+#[path = "fixed_supervisor/fixed.rs"]
+mod fixed;
 mod stable_proxy;
 
 use core::convert::Infallible;
@@ -31,7 +31,7 @@ use behavior_core::{
 };
 use libfuzzer_sys::fuzz_target;
 use proxy_control::admit_proxy_operation;
-use roster::{ReadyMember, Role, ready_three_role_roster};
+use fixed::{ReadyMember, Role, ready_three_role_roster};
 use stable_proxy::{RuntimeAddress, Worker, WorkerEndpoint, start_ready_worker, worker_stopped};
 
 const ROLES: [Role; 3] = [Role::Search, Role::Index, Role::Spellcheck];

@@ -42,7 +42,7 @@ pub enum RestartDenial {
         maximum_restarts: u32,
     },
     /// The configured release policy rejected the next delay.
-    ReleaseRejected(crate::RestartReleaseFailure),
+    ReleaseRejected(crate::worker::RestartReleaseFailure),
     /// The per-trigger restart-attempt sequence could not advance.
     AttemptSequenceExhausted,
     /// The per-trigger timer generation could not advance.

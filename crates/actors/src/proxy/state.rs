@@ -3,16 +3,15 @@
 use core::ops::ControlFlow;
 
 use behavior::{
-    Address, Behavior, BehaviorAddr, ChildCreationOutcome, ChildHead, CreateChild, CreationId,
-    CreationKind, CreationRejection, CreationSequence, CreationSettlement, CreationsSettled,
-    EndpointAddress, EstablishedActor, Here, Ingress, InjectEvent, ItemSettlement, Never,
-    RoutedCreation, SettledItem,
+    Address, Behavior, BehaviorAddr, ChildCreationOutcome, CreateChild, CreationId, CreationKind,
+    CreationSequence, CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor,
+    Here, Ingress, InjectEvent, ItemSettlement, SettledItem,
 };
 
+use crate::protocol::ChildCreationSettlement;
 use crate::worker::{
     InitializationAttempt, WorkerAttempt, WorkerCreationOutcome, WorkerCreationRejection,
-    WorkerCreationSettlement, WorkerInitializationFailure, WorkerInitializationReport,
-    settle_worker_creation,
+    WorkerInitializationFailure, WorkerInitializationReport, settle_worker_creation,
 };
 use crate::{
     ChildStopped, EstablishedShutdownResolved, ShutdownEstablished, ShutdownId, ShutdownRequested,
@@ -332,148 +331,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod direct_stop_presence_contract {
-    use super::WorkerStartPhase;
-    use super::{WorkerInitializationRetirement, WorkerInitializationShutdown};
-    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
-
-    #[expect(dead_code, reason = "compile contract for the private state product")]
-    fn creation<W>(phase: WorkerStartPhase<W>)
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        if let WorkerStartPhase::Creating {
-            worker: _,
-            stopped: _,
-        } = phase
-        {}
-    }
-
-    #[expect(dead_code, reason = "compile contract for the private state product")]
-    fn initialization<W>(phase: WorkerStartPhase<W>)
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        if let WorkerStartPhase::Initializing {
-            worker: _,
-            stopped: _,
-        } = phase
-        {}
-    }
-
-    #[expect(dead_code, reason = "compile contract for exact optional return")]
-    fn shutdown<W>(shutdown: WorkerInitializationShutdown<W>)
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        if let WorkerInitializationShutdown::Departing { initialization, .. } = shutdown {
-            let _: Option<WorkerInitializationRetirement<W>> = initialization;
-        }
-    }
-}
-
-#[cfg(test)]
-mod terminal_ownership_contract {
-    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
-
-    use crate::{ChildStopped, EstablishedShutdownResolved};
-
-    use super::{WorkerInitializationRetirement, WorkerStartRetirement};
-
-    #[expect(
-        dead_code,
-        reason = "compile contract for initialization stop ownership"
-    )]
-    fn initialization_stop<W>(retired: WorkerInitializationRetirement<W>)
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        if let WorkerInitializationRetirement::Stopped {
-            initialization_stop,
-        } = retired
-        {
-            let _: Option<ChildStopped<BehaviorAddr<W>>> = initialization_stop;
-        }
-    }
-
-    #[expect(dead_code, reason = "compile contract for terminal worker ownership")]
-    fn shutdown<W>(
-        retired: WorkerStartRetirement<W>,
-    ) -> Option<EstablishedShutdownResolved<W::Protocol>>
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        match retired {
-            WorkerStartRetirement::Initialization { shutdown, .. } => shutdown,
-            _ => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod direct_worker_admission_contract {
-    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
-
-    use crate::ChildStopped;
-
-    use super::{CurrentWorker, PendingWorker, WorkerCreationSettlement};
-    use crate::worker::WorkerInitializationReport;
-
-    #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn current_stop<W>(
-        worker: &CurrentWorker<W>,
-        input: ChildStopped<BehaviorAddr<W>>,
-    ) -> Result<ChildStopped<BehaviorAddr<W>>, ChildStopped<BehaviorAddr<W>>>
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        worker.admit_stop(input)
-    }
-
-    #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn current_initialization<W>(
-        worker: &CurrentWorker<W>,
-        input: WorkerInitializationReport<W>,
-    ) -> Result<WorkerInitializationReport<W>, WorkerInitializationReport<W>>
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        worker.admit_initialization(input)
-    }
-
-    #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn pending_stop<W>(
-        worker: &PendingWorker,
-        input: ChildStopped<BehaviorAddr<W>>,
-    ) -> Result<ChildStopped<BehaviorAddr<W>>, ChildStopped<BehaviorAddr<W>>>
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        worker.admit_stop(input)
-    }
-
-    #[expect(dead_code, reason = "compile contract for exact worker input")]
-    fn pending_creation<W>(
-        worker: &PendingWorker,
-        input: WorkerCreationSettlement<W>,
-    ) -> Result<WorkerCreationSettlement<W>, WorkerCreationSettlement<W>>
-    where
-        W: Behavior,
-        BehaviorAddr<W>: EndpointAddress,
-    {
-        worker.admit_creation(input)
-    }
-}
-
 /// Complete result of one owner-submitted worker start.
 pub enum WorkerStartResult<W>
 where
@@ -597,8 +454,11 @@ impl PendingWorker {
 
     fn admit_creation<W>(
         &self,
-        settlement: WorkerCreationSettlement<W>,
-    ) -> Result<WorkerCreationSettlement<W>, WorkerCreationSettlement<W>>
+        settlement: ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
+    ) -> Result<
+        ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
+        ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
+    >
     where
         W: Behavior,
         BehaviorAddr<W>: EndpointAddress,
@@ -920,7 +780,7 @@ impl PendingWorker {
 
     fn created_one<W>(
         self,
-        worker: WorkerCreationSettlement<W>,
+        worker: ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
         stopped: Option<ChildStopped<BehaviorAddr<W>>>,
     ) -> WorkerCreation<W>
     where
@@ -954,16 +814,6 @@ impl PendingWorker {
     }
 }
 
-pub(crate) type StableProxyCreationSettlement<Worker> = SettledItem<
-    RoutedCreation<BehaviorAddr<Worker>, StableProxy<Worker>>,
-    ItemSettlement<
-        RoutedCreation<BehaviorAddr<Worker>, StableProxy<Worker>>,
-        ChildCreationOutcome<StableProxy<Worker>, ChildHead>,
-        CreationRejection,
-        Never,
-    >,
->;
-
 pub(crate) enum StableProxyCreation<Worker>
 where
     Worker: Behavior,
@@ -971,11 +821,11 @@ where
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     Committed(EstablishedActor<StableProxy<Worker>>),
-    Rejected(StableProxyCreationSettlement<Worker>),
+    Rejected(ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>),
 }
 
-pub(crate) fn identity<Worker>(
-    settlement: &StableProxyCreationSettlement<Worker>,
+pub(crate) fn proxy_creation_identity<Worker>(
+    settlement: &ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
 ) -> (CreationId, CreationKind)
 where
     Worker: Behavior,
@@ -1001,15 +851,15 @@ where
     }
 }
 
-pub(crate) fn resolve<Worker>(
-    settlement: StableProxyCreationSettlement<Worker>,
+pub(crate) fn resolve_proxy_creation<Worker>(
+    settlement: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
 ) -> StableProxyCreation<Worker>
 where
     Worker: Behavior,
     BehaviorAddr<Worker>: EndpointAddress,
     StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    let (_, kind) = identity(&settlement);
+    let (_, kind) = proxy_creation_identity(&settlement);
     match kind {
         CreationKind::Birth => match settlement {
             SettledItem::Attempted(ItemSettlement::Accepted(
@@ -1018,5 +868,150 @@ where
             settlement => StableProxyCreation::Rejected(settlement),
         },
         CreationKind::Replacement { .. } => StableProxyCreation::Rejected(settlement),
+    }
+}
+
+#[cfg(test)]
+mod direct_stop_presence_contract {
+    use super::WorkerStartPhase;
+    use super::{WorkerInitializationRetirement, WorkerInitializationShutdown};
+    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
+
+    #[expect(dead_code, reason = "compile contract for the private state product")]
+    fn creation<W>(phase: WorkerStartPhase<W>)
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        if let WorkerStartPhase::Creating {
+            worker: _,
+            stopped: _,
+        } = phase
+        {}
+    }
+
+    #[expect(dead_code, reason = "compile contract for the private state product")]
+    fn initialization<W>(phase: WorkerStartPhase<W>)
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        if let WorkerStartPhase::Initializing {
+            worker: _,
+            stopped: _,
+        } = phase
+        {}
+    }
+
+    #[expect(dead_code, reason = "compile contract for exact optional return")]
+    fn shutdown<W>(shutdown: WorkerInitializationShutdown<W>)
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        if let WorkerInitializationShutdown::Departing { initialization, .. } = shutdown {
+            let _: Option<WorkerInitializationRetirement<W>> = initialization;
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_ownership_contract {
+    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
+
+    use crate::{ChildStopped, EstablishedShutdownResolved};
+
+    use super::{WorkerInitializationRetirement, WorkerStartRetirement};
+
+    #[expect(
+        dead_code,
+        reason = "compile contract for initialization stop ownership"
+    )]
+    fn initialization_stop<W>(retired: WorkerInitializationRetirement<W>)
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        if let WorkerInitializationRetirement::Stopped {
+            initialization_stop,
+        } = retired
+        {
+            let _: Option<ChildStopped<BehaviorAddr<W>>> = initialization_stop;
+        }
+    }
+
+    #[expect(dead_code, reason = "compile contract for terminal worker ownership")]
+    fn shutdown<W>(
+        retired: WorkerStartRetirement<W>,
+    ) -> Option<EstablishedShutdownResolved<W::Protocol>>
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        match retired {
+            WorkerStartRetirement::Initialization { shutdown, .. } => shutdown,
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_worker_admission_contract {
+    use behavior::{Behavior, BehaviorAddr, EndpointAddress};
+
+    use crate::{ChildStopped, StopOnShutdown};
+
+    use super::{ChildCreationSettlement, CurrentWorker, PendingWorker};
+    use crate::worker::WorkerInitializationReport;
+
+    #[expect(dead_code, reason = "compile contract for exact worker input")]
+    fn current_stop<W>(
+        worker: &CurrentWorker<W>,
+        input: ChildStopped<BehaviorAddr<W>>,
+    ) -> Result<ChildStopped<BehaviorAddr<W>>, ChildStopped<BehaviorAddr<W>>>
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        worker.admit_stop(input)
+    }
+
+    #[expect(dead_code, reason = "compile contract for exact worker input")]
+    fn current_initialization<W>(
+        worker: &CurrentWorker<W>,
+        input: WorkerInitializationReport<W>,
+    ) -> Result<WorkerInitializationReport<W>, WorkerInitializationReport<W>>
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        worker.admit_initialization(input)
+    }
+
+    #[expect(dead_code, reason = "compile contract for exact worker input")]
+    fn pending_stop<W>(
+        worker: &PendingWorker,
+        input: ChildStopped<BehaviorAddr<W>>,
+    ) -> Result<ChildStopped<BehaviorAddr<W>>, ChildStopped<BehaviorAddr<W>>>
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        worker.admit_stop(input)
+    }
+
+    #[expect(dead_code, reason = "compile contract for exact worker input")]
+    fn pending_creation<W>(
+        worker: &PendingWorker,
+        input: ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
+    ) -> Result<
+        ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
+        ChildCreationSettlement<BehaviorAddr<W>, StopOnShutdown<W>>,
+    >
+    where
+        W: Behavior,
+        BehaviorAddr<W>: EndpointAddress,
+    {
+        worker.admit_creation(input)
     }
 }

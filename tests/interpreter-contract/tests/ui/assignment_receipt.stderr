@@ -6,5 +6,5 @@ error[E0624]: method `receipt` is private
   |
  ::: $BEHAVIOR_ACTORS/src/pool/assignment.rs
   |
-  |     pub(crate) fn receipt(&self) -> AssignmentReceipt {
+  |     pub(super) fn receipt(&self) -> AssignmentReceipt {
   |     ------------------------------------------------- private method defined here

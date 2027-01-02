@@ -14,7 +14,6 @@ use crate::protocol::{ObservationProvenance, ShutdownRequested};
 use crate::{
     CancelObservation, EstablishedObservation, ObservationAuthority, ObservationOperation,
     ObservationRejection, ObservationRelationship, ObserveEstablished, ScheduleAfter, TimerElapsed,
-    TimerGeneration, TimerId,
 };
 
 /// Complete consumption phase of one exact terminal observation.
@@ -467,6 +466,258 @@ where
                 .map_err(TerminationMonitorError::Inner),
         }
     }
+}
+
+/// Internal event sum of a behavior that supports graceful shutdown.
+pub type ShutdownEvent<E> = EventLayer<ShutdownRequested, E>;
+
+/// Stop normally when the shutdown lane is received.
+pub struct StopOnShutdown<B> {
+    inner: B,
+}
+
+impl<B> StopOnShutdown<B> {
+    /// Wrap `inner` so the first typed shutdown request stops it normally.
+    /// This wrapper owns every shutdown request it adds. It therefore composes
+    /// over any behavior without requiring the inner event algebra to already
+    /// accept shutdown. When shutdown wrappers are nested, the outermost
+    /// wrapper owns the request.
+    #[must_use]
+    pub const fn new(inner: B) -> Self {
+        Self { inner }
+    }
+
+    /// Recover the original wrapped behavior after this wrapper is consumed.
+    #[must_use]
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+}
+
+impl<B: Behavior + behavior::BehaviorBase> behavior::BehaviorBase for StopOnShutdown<B> {
+    type Base = B::Base;
+
+    fn base(&self) -> &Self::Base {
+        self.inner.base()
+    }
+}
+
+impl<B: crate::StashStatus> crate::StashStatus for StopOnShutdown<B> {
+    fn stashed_messages(&self) -> usize {
+        self.inner.stashed_messages()
+    }
+}
+
+/// A final shutdown fold. Its sends and fresh creations are retained, while
+/// its become verdict is replaced with `Stop(Normal)`.
+pub type ShutdownReaction<B> = fn(
+    &mut B,
+    ShutdownRequested,
+) -> Actions<
+    behavior::BehaviorAddr<B>,
+    <B as Behavior>::Ph,
+    <B as Behavior>::Sends,
+    <B as Behavior>::Birth,
+>;
+
+/// Run one explicit final fold and then stop normally.
+///
+/// The finalization reaction is infallible because it receives mutable access
+/// to `B`: a fallible reaction could change `B` and then reject the same
+/// shutdown fact, violating transition atomicity. Ordinary delegated `B`
+/// transitions retain `B::Error`.
+///
+/// ```compile_fail,E0308
+/// # struct App;
+/// # impl behavior::Protocol for App { type Addr = behavior::MailAddr; type Msg = (); }
+/// # impl behavior::Behavior for App {
+/// #   type Protocol = Self; type Event = behavior::User<behavior::MailAddr, ()>; type Sends = Vec<behavior::Never>;
+/// #   type Ph = behavior::Never; type Error = behavior::Never; type Birth = behavior::NoBirths;
+/// #   fn transition(&mut self, _: behavior::ActiveTurn, _: Self::Event) -> behavior::BehaviorActed<Self> { Ok(behavior::Actions::cont()) }
+/// # }
+/// fn fallible(_: &mut App, _: behavior_actors::ShutdownRequested) -> behavior::BehaviorActed<App> {
+///     Ok(behavior::Actions::cont())
+/// }
+/// let _ = behavior_actors::FinalizeOnShutdown::new(App, fallible);
+/// ```
+pub struct FinalizeOnShutdown<B: Behavior> {
+    inner: B,
+    finalize: ShutdownReaction<B>,
+}
+
+impl<B: Behavior> FinalizeOnShutdown<B> {
+    /// Wrap `inner` with one pure finalization fold on typed shutdown.
+    ///
+    /// The final fold's sends and creations are preserved and the wrapper then
+    /// stops normally regardless of the fold's continuation verdict.
+    /// Like [`StopOnShutdown`], this wrapper owns the lane it adds; an outer
+    /// shutdown wrapper therefore takes precedence over this reaction.
+    #[must_use]
+    pub const fn new(inner: B, finalize: ShutdownReaction<B>) -> Self {
+        Self { inner, finalize }
+    }
+}
+
+impl<B: Behavior + behavior::BehaviorBase> behavior::BehaviorBase for FinalizeOnShutdown<B> {
+    type Base = B::Base;
+
+    fn base(&self) -> &Self::Base {
+        self.inner.base()
+    }
+}
+
+impl<B> crate::StashStatus for FinalizeOnShutdown<B>
+where
+    B: Behavior + crate::StashStatus,
+{
+    fn stashed_messages(&self) -> usize {
+        self.inner.stashed_messages()
+    }
+}
+
+macro_rules! impl_shutdown_behavior {
+    ($wrapper:ident, $shutdown:expr) => {
+        impl<B, A, Ph, Sends, Br> Behavior for $wrapper<B>
+        where
+            A: Address,
+            Sends: SendEffects + behavior::SendsFor<B::Event>,
+            Br: BirthMode,
+            B: Behavior<Ph = Ph, Sends = Sends, Birth = Br>,
+            B::Protocol: behavior::Protocol<Addr = A>,
+        {
+            type Protocol = B::Protocol;
+            type Event = ShutdownEvent<B::Event>;
+            type Sends = SendLayer<NoSends, Sends>;
+            type Ph = Ph;
+            type Error = B::Error;
+            type Birth = Br;
+
+            fn init(
+                &mut self,
+                _: behavior::InitializationTurn,
+            ) -> Result<Actions<A, Ph, Self::Sends, Br>, B::Error> {
+                behavior::initialize(&mut self.inner)
+                    .map(|actions| actions.map_sends(|inner| SendLayer::new(NoSends, inner)))
+            }
+
+            fn transition(
+                &mut self,
+                _: behavior::ActiveTurn,
+                event: Self::Event,
+            ) -> Result<Actions<A, Ph, Self::Sends, Br>, B::Error> {
+                match event {
+                    EventLayer::Inner(event) => {
+                        behavior::delegate_transition(&mut self.inner, event).map(|actions| {
+                            actions.map_sends(|inner| SendLayer::new(NoSends, inner))
+                        })
+                    }
+                    EventLayer::Owned(request) => $shutdown(self, request),
+                }
+            }
+        }
+    };
+}
+
+impl_shutdown_behavior!(StopOnShutdown, |_this: &mut StopOnShutdown<B>, _request| {
+    Ok(Actions::stop())
+});
+
+impl_shutdown_behavior!(
+    FinalizeOnShutdown,
+    |this: &mut FinalizeOnShutdown<B>, request| {
+        let actions = (this.finalize)(&mut this.inner, request);
+        Ok(actions
+            .map_become(|_| Step::Stop(behavior::Stopped))
+            .map_sends(|inner| SendLayer::new(NoSends, inner)))
+    }
+);
+
+/// Actor-graph retirement policy after aggregate shutdown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ActorDrainPolicy {
+    /// Wait until every owned actor has retired.
+    #[default]
+    WaitForActorGraph,
+    /// Force-transfer unresolved actor ownership after this duration.
+    RetireActorGraphAfter {
+        /// Duration from drain start to forced actor retirement.
+        deadline: Duration,
+    },
+}
+
+pub(crate) enum ShutdownDeadline {
+    Unlimited,
+    Scheduling(ScheduleKey),
+    Waiting(ScheduleKey),
+    NotScheduled(ActionItemResult<ScheduleAfter>),
+    Elapsed(TimerElapsed),
+}
+
+impl ShutdownDeadline {
+    const KEY: ScheduleKey = ScheduleKey::ZERO;
+
+    pub(crate) fn begin(policy: ActorDrainPolicy) -> (Self, Option<ScheduleAfter>) {
+        match policy {
+            ActorDrainPolicy::WaitForActorGraph => (Self::Unlimited, None),
+            ActorDrainPolicy::RetireActorGraphAfter { deadline } => {
+                (Self::Scheduling(Self::KEY), Some(Self::KEY.after(deadline)))
+            }
+        }
+    }
+
+    pub(crate) fn accept_schedule(
+        &mut self,
+        input: ActionItemResult<ScheduleAfter>,
+    ) -> Result<(), ActionItemResult<ScheduleAfter>> {
+        let Self::Scheduling(expected) = self else {
+            return Err(input);
+        };
+        let expected = *expected;
+        let input = match expected.admit_result(input) {
+            Ok(input) => input,
+            Err(input) => return Err(input),
+        };
+        match input {
+            SettledItem::Attempted(ItemSettlement::Accepted(_)) => {
+                *self = Self::Waiting(expected);
+                Ok(())
+            }
+            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
+                match prerequisite {}
+            }
+            input @ (SettledItem::Attempted(
+                ItemSettlement::Rejected { .. } | ItemSettlement::Corrupt { .. },
+            )
+            | SettledItem::Unattempted(_)) => {
+                *self = Self::NotScheduled(input);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn accept_elapsed(&mut self, elapsed: TimerElapsed) -> Result<(), TimerElapsed> {
+        let Self::Waiting(expected) = self else {
+            return Err(elapsed);
+        };
+        let expected = *expected;
+        match expected.admit_elapsed(elapsed) {
+            Ok(elapsed) => {
+                *self = Self::Elapsed(elapsed);
+                Ok(())
+            }
+            Err(elapsed) => Err(elapsed),
+        }
+    }
+}
+
+#[expect(
+    dead_code,
+    reason = "Bombay's retirement custodian receives the complete cause"
+)]
+pub(crate) enum ForcedRetirementCause {
+    WorkerShutdownIdsExhausted,
+    DeadlineNotScheduled(ActionItemResult<ScheduleAfter>),
+    DeadlineElapsed(TimerElapsed),
 }
 
 #[cfg(test)]
@@ -968,258 +1219,6 @@ mod tests {
         assert_eq!(recovered_cancel.id(), ObservationId(51));
         assert_eq!(reason, ObservationRejection::NotObserved);
     }
-}
-
-/// Internal event sum of a behavior that supports graceful shutdown.
-pub type ShutdownEvent<E> = EventLayer<ShutdownRequested, E>;
-
-/// Stop normally when the shutdown lane is received.
-pub struct StopOnShutdown<B> {
-    inner: B,
-}
-
-impl<B> StopOnShutdown<B> {
-    /// Wrap `inner` so the first typed shutdown request stops it normally.
-    /// This wrapper owns every shutdown request it adds. It therefore composes
-    /// over any behavior without requiring the inner event algebra to already
-    /// accept shutdown. When shutdown wrappers are nested, the outermost
-    /// wrapper owns the request.
-    #[must_use]
-    pub const fn new(inner: B) -> Self {
-        Self { inner }
-    }
-
-    /// Recover the original wrapped behavior after this wrapper is consumed.
-    #[must_use]
-    pub fn into_inner(self) -> B {
-        self.inner
-    }
-}
-
-impl<B: Behavior + behavior::BehaviorBase> behavior::BehaviorBase for StopOnShutdown<B> {
-    type Base = B::Base;
-
-    fn base(&self) -> &Self::Base {
-        self.inner.base()
-    }
-}
-
-impl<B: crate::StashStatus> crate::StashStatus for StopOnShutdown<B> {
-    fn stashed_messages(&self) -> usize {
-        self.inner.stashed_messages()
-    }
-}
-
-/// A final shutdown fold. Its sends and fresh creations are retained, while
-/// its become verdict is replaced with `Stop(Normal)`.
-pub type ShutdownReaction<B> = fn(
-    &mut B,
-    ShutdownRequested,
-) -> Actions<
-    behavior::BehaviorAddr<B>,
-    <B as Behavior>::Ph,
-    <B as Behavior>::Sends,
-    <B as Behavior>::Birth,
->;
-
-/// Run one explicit final fold and then stop normally.
-///
-/// The finalization reaction is infallible because it receives mutable access
-/// to `B`: a fallible reaction could change `B` and then reject the same
-/// shutdown fact, violating transition atomicity. Ordinary delegated `B`
-/// transitions retain `B::Error`.
-///
-/// ```compile_fail,E0308
-/// # struct App;
-/// # impl behavior::Protocol for App { type Addr = behavior::MailAddr; type Msg = (); }
-/// # impl behavior::Behavior for App {
-/// #   type Protocol = Self; type Event = behavior::User<behavior::MailAddr, ()>; type Sends = Vec<behavior::Never>;
-/// #   type Ph = behavior::Never; type Error = behavior::Never; type Birth = behavior::NoBirths;
-/// #   fn transition(&mut self, _: behavior::ActiveTurn, _: Self::Event) -> behavior::BehaviorActed<Self> { Ok(behavior::Actions::cont()) }
-/// # }
-/// fn fallible(_: &mut App, _: behavior_actors::ShutdownRequested) -> behavior::BehaviorActed<App> {
-///     Ok(behavior::Actions::cont())
-/// }
-/// let _ = behavior_actors::FinalizeOnShutdown::new(App, fallible);
-/// ```
-pub struct FinalizeOnShutdown<B: Behavior> {
-    inner: B,
-    finalize: ShutdownReaction<B>,
-}
-
-impl<B: Behavior> FinalizeOnShutdown<B> {
-    /// Wrap `inner` with one pure finalization fold on typed shutdown.
-    ///
-    /// The final fold's sends and creations are preserved and the wrapper then
-    /// stops normally regardless of the fold's continuation verdict.
-    /// Like [`StopOnShutdown`], this wrapper owns the lane it adds; an outer
-    /// shutdown wrapper therefore takes precedence over this reaction.
-    #[must_use]
-    pub const fn new(inner: B, finalize: ShutdownReaction<B>) -> Self {
-        Self { inner, finalize }
-    }
-}
-
-impl<B: Behavior + behavior::BehaviorBase> behavior::BehaviorBase for FinalizeOnShutdown<B> {
-    type Base = B::Base;
-
-    fn base(&self) -> &Self::Base {
-        self.inner.base()
-    }
-}
-
-impl<B> crate::StashStatus for FinalizeOnShutdown<B>
-where
-    B: Behavior + crate::StashStatus,
-{
-    fn stashed_messages(&self) -> usize {
-        self.inner.stashed_messages()
-    }
-}
-
-macro_rules! impl_shutdown_behavior {
-    ($wrapper:ident, $shutdown:expr) => {
-        impl<B, A, Ph, Sends, Br> Behavior for $wrapper<B>
-        where
-            A: Address,
-            Sends: SendEffects + behavior::SendsFor<B::Event>,
-            Br: BirthMode,
-            B: Behavior<Ph = Ph, Sends = Sends, Birth = Br>,
-            B::Protocol: behavior::Protocol<Addr = A>,
-        {
-            type Protocol = B::Protocol;
-            type Event = ShutdownEvent<B::Event>;
-            type Sends = SendLayer<NoSends, Sends>;
-            type Ph = Ph;
-            type Error = B::Error;
-            type Birth = Br;
-
-            fn init(
-                &mut self,
-                _: behavior::InitializationTurn,
-            ) -> Result<Actions<A, Ph, Self::Sends, Br>, B::Error> {
-                behavior::initialize(&mut self.inner)
-                    .map(|actions| actions.map_sends(|inner| SendLayer::new(NoSends, inner)))
-            }
-
-            fn transition(
-                &mut self,
-                _: behavior::ActiveTurn,
-                event: Self::Event,
-            ) -> Result<Actions<A, Ph, Self::Sends, Br>, B::Error> {
-                match event {
-                    EventLayer::Inner(event) => {
-                        behavior::delegate_transition(&mut self.inner, event).map(|actions| {
-                            actions.map_sends(|inner| SendLayer::new(NoSends, inner))
-                        })
-                    }
-                    EventLayer::Owned(request) => $shutdown(self, request),
-                }
-            }
-        }
-    };
-}
-
-impl_shutdown_behavior!(StopOnShutdown, |_this: &mut StopOnShutdown<B>, _request| {
-    Ok(Actions::stop())
-});
-
-impl_shutdown_behavior!(
-    FinalizeOnShutdown,
-    |this: &mut FinalizeOnShutdown<B>, request| {
-        let actions = (this.finalize)(&mut this.inner, request);
-        Ok(actions
-            .map_become(|_| Step::Stop(behavior::Stopped))
-            .map_sends(|inner| SendLayer::new(NoSends, inner)))
-    }
-);
-
-/// Actor-graph retirement policy after aggregate shutdown.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ActorDrainPolicy {
-    /// Wait until every owned actor has retired.
-    #[default]
-    WaitForActorGraph,
-    /// Force-transfer unresolved actor ownership after this duration.
-    RetireActorGraphAfter {
-        /// Duration from drain start to forced actor retirement.
-        deadline: Duration,
-    },
-}
-
-pub(crate) enum ShutdownDeadline {
-    Unlimited,
-    Scheduling(ScheduleKey),
-    Waiting(ScheduleKey),
-    NotScheduled(ActionItemResult<ScheduleAfter>),
-    Elapsed(TimerElapsed),
-}
-
-impl ShutdownDeadline {
-    const KEY: ScheduleKey = ScheduleKey::new(TimerId(0), TimerGeneration(0));
-
-    pub(crate) fn begin(policy: ActorDrainPolicy) -> (Self, Option<ScheduleAfter>) {
-        match policy {
-            ActorDrainPolicy::WaitForActorGraph => (Self::Unlimited, None),
-            ActorDrainPolicy::RetireActorGraphAfter { deadline } => {
-                (Self::Scheduling(Self::KEY), Some(Self::KEY.after(deadline)))
-            }
-        }
-    }
-
-    pub(crate) fn accept_schedule(
-        &mut self,
-        input: ActionItemResult<ScheduleAfter>,
-    ) -> Result<(), ActionItemResult<ScheduleAfter>> {
-        let Self::Scheduling(expected) = self else {
-            return Err(input);
-        };
-        let expected = *expected;
-        let input = match expected.admit_result(input) {
-            Ok(input) => input,
-            Err(input) => return Err(input),
-        };
-        match input {
-            SettledItem::Attempted(ItemSettlement::Accepted(_)) => {
-                *self = Self::Waiting(expected);
-                Ok(())
-            }
-            SettledItem::Attempted(ItemSettlement::Blocked { prerequisite, .. }) => {
-                match prerequisite {}
-            }
-            input @ (SettledItem::Attempted(
-                ItemSettlement::Rejected { .. } | ItemSettlement::Corrupt { .. },
-            )
-            | SettledItem::Unattempted(_)) => {
-                *self = Self::NotScheduled(input);
-                Ok(())
-            }
-        }
-    }
-
-    pub(crate) fn accept_elapsed(&mut self, elapsed: TimerElapsed) -> Result<(), TimerElapsed> {
-        let Self::Waiting(expected) = self else {
-            return Err(elapsed);
-        };
-        let expected = *expected;
-        match expected.admit_elapsed(elapsed) {
-            Ok(elapsed) => {
-                *self = Self::Elapsed(elapsed);
-                Ok(())
-            }
-            Err(elapsed) => Err(elapsed),
-        }
-    }
-}
-
-#[expect(
-    dead_code,
-    reason = "Bombay's retirement custodian receives the complete cause"
-)]
-pub(crate) enum ForcedRetirementCause {
-    WorkerShutdownIdsExhausted,
-    DeadlineNotScheduled(ActionItemResult<ScheduleAfter>),
-    DeadlineElapsed(TimerElapsed),
 }
 
 #[cfg(test)]

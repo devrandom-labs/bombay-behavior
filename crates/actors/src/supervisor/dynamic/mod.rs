@@ -13,21 +13,19 @@ use behavior::{
 };
 use foldhash::fast::RandomState;
 
+use crate::proxy::{InitialWorkerOutcome, ProxyOutcome, ReplacementOutcome, WorkerStartResult};
+use crate::worker::WorkerSubmission;
 use crate::{
     ActorDrainPolicy, ChildStopped, DiagnosticAction, DiagnosticDisposition, EstablishedReplies,
-    Exit, InitialWorkerOutcome, LifecycleRoute as LifecycleSink, ObserveChild, ProxyOutcome,
-    ReplacementOutcome, ReplyChannel, ReplySink, ScheduleAfter, WorkerStartResult,
-    WorkerSubmission,
+    Exit, LifecycleRoute as LifecycleSink, ObserveChild, ReplyChannel, ReplySink, ScheduleAfter,
 };
 
 use super::proxy_input_creation;
 use crate::lifecycle::ShutdownDeadline;
+use crate::protocol::ChildCreationSettlement;
 use crate::proxy::{InitialProxyReport, PendingProxyInput, ProxyOperationWitness};
 use crate::proxy::{ProxyInputResult, ProxyOperation, StableProxy};
-use crate::proxy::{
-    StableProxyCreation, StableProxyCreationSettlement, proxy_creation_identity as identity,
-    resolve_proxy_creation as resolve,
-};
+use crate::proxy::{StableProxyCreation, proxy_creation_identity, resolve_proxy_creation};
 use crate::worker::StartupLimit;
 
 mod config;
@@ -493,7 +491,7 @@ where
             },
             WaitingForOutcome {
                 proxy: EstablishedActor<StableProxy<Worker>>,
-                proxy_operation: crate::ProxyOperationId,
+                proxy_operation: crate::proxy::ProxyOperationId,
             },
         }
 
@@ -1113,7 +1111,7 @@ where
                 ));
             }
         };
-        let (creation, kind) = identity(&settlement);
+        let (creation, kind) = proxy_creation_identity(&settlement);
         if kind != CreationKind::Birth {
             return self.reject_input(DynamicSupervisorEvent::ProxyCreationsSettled(
                 behavior::CreationsSettled::new(behavior::CreationSettlement::Settled(
@@ -1132,7 +1130,7 @@ where
         let Some(stopped) = early_exit else {
             return self.settle_creation(key, entry, settlement);
         };
-        match resolve(settlement) {
+        match resolve_proxy_creation(settlement) {
             StableProxyCreation::Committed(proxy) => {
                 Ok(self.retire_departed_proxy(key, entry, proxy, stopped))
             }
@@ -1247,7 +1245,7 @@ where
         &mut self,
         key: Key,
         entry: DynamicEntry<Worker>,
-        settlement: StableProxyCreationSettlement<Worker>,
+        settlement: ChildCreationSettlement<BehaviorAddr<Worker>, StableProxy<Worker>>,
     ) -> BehaviorActed<Self> {
         enum InterruptedCreation<Worker> {
             Shutdown,
@@ -1266,35 +1264,36 @@ where
             phase,
         } = entry;
         let interrupted = match phase {
-            DynamicEntryPhase::CreatingProxy { submission } => match resolve(settlement) {
-                StableProxyCreation::Committed(proxy) => {
-                    self.services.insert(
-                        key,
-                        DynamicEntry {
-                            creation,
-                            generation,
-                            operation,
-                            phase: DynamicEntryPhase::WaitingForStartup { proxy, submission },
-                        },
-                    );
-                    let mut requests = DynamicSupervisorRequests::empty();
-                    requests.proxy_operations = self.authorize_waiting();
-                    return Ok(Actions::send(requests));
-                }
-                StableProxyCreation::Rejected(creation_settlement) => {
-                    let mut requests = DynamicSupervisorRequests::empty();
-                    requests.lifecycle =
-                        self.lifecycle
-                            .clone()
-                            .publish(DynamicLifecycle::StartCreationRejected {
+            DynamicEntryPhase::CreatingProxy { submission } => {
+                match resolve_proxy_creation(settlement) {
+                    StableProxyCreation::Committed(proxy) => {
+                        self.services.insert(
+                            key,
+                            DynamicEntry {
+                                creation,
+                                generation,
+                                operation,
+                                phase: DynamicEntryPhase::WaitingForStartup { proxy, submission },
+                            },
+                        );
+                        let mut requests = DynamicSupervisorRequests::empty();
+                        requests.proxy_operations = self.authorize_waiting();
+                        return Ok(Actions::send(requests));
+                    }
+                    StableProxyCreation::Rejected(creation_settlement) => {
+                        let mut requests = DynamicSupervisorRequests::empty();
+                        requests.lifecycle = self.lifecycle.clone().publish(
+                            DynamicLifecycle::StartCreationRejected {
                                 key,
                                 generation: generation.get(),
                                 submission,
                                 creation: creation_settlement,
-                            });
-                    return Ok(Actions::send(requests));
+                            },
+                        );
+                        return Ok(Actions::send(requests));
+                    }
                 }
-            },
+            }
             DynamicEntryPhase::ShuttingDownProxyCreation => InterruptedCreation::Shutdown,
             DynamicEntryPhase::DrainingProxyCreationStop => InterruptedCreation::DrainingStop,
             DynamicEntryPhase::CancellingProxyCreation => InterruptedCreation::Cancelled,
@@ -1322,7 +1321,7 @@ where
                 ));
             }
         };
-        match resolve(settlement) {
+        match resolve_proxy_creation(settlement) {
             StableProxyCreation::Committed(proxy) => {
                 let (next_phase, shutdown_request, lifecycle) = match interrupted {
                     InterruptedCreation::Shutdown => {
@@ -2536,7 +2535,10 @@ where
     fn accept_proxy_report(
         &mut self,
         report: ChildReport<ProxyOutcome<Worker>>,
-        initial_stop: Option<(crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>)>,
+        initial_stop: Option<(
+            crate::worker::WorkerAttempt,
+            ChildStopped<BehaviorAddr<Worker>>,
+        )>,
     ) -> BehaviorActed<Self> {
         let (child, at) = (report.child, report.at);
         let Some((key, mut entry)) = self.take_proxy_entry(child) else {
@@ -3024,9 +3026,12 @@ where
         operation: NonZeroU64,
         creation: CreationId,
         proxy: EstablishedActor<StableProxy<Worker>>,
-        worker: crate::WorkerAttempt,
+        worker: crate::worker::WorkerAttempt,
         latest: WorkerChangeDisposition,
-        (reported_worker, stopped): (crate::WorkerAttempt, ChildStopped<BehaviorAddr<Worker>>),
+        (reported_worker, stopped): (
+            crate::worker::WorkerAttempt,
+            ChildStopped<BehaviorAddr<Worker>>,
+        ),
     ) -> <Self as Behavior>::Sends {
         let disposition = self.unexpected_exit;
         let mut proxy_operations = SourceActions::empty();
@@ -3103,7 +3108,7 @@ fn entry_stop_result<Worker>(
     stopped: Option<ChildStopped<BehaviorAddr<Worker>>>,
     input: ProxyInputResult<behavior::Here, Worker>,
 ) -> Result<
-    crate::ProxyInputReceipt<Worker>,
+    crate::proxy::ProxyInputReceipt<Worker>,
     (
         EntryStopFailure<BehaviorAddr<Worker>>,
         ProxyInputResult<behavior::Here, Worker>,
@@ -3250,11 +3255,15 @@ mod tests {
         DynamicSupervisorEvent, EntryCapacity, EntryRetirement, QueryReply, UnexpectedExit, new,
     };
     use crate::proxy::ProxyInputReceipt;
+    use crate::proxy::{
+        InitialWorkerOutcome, ProxyOperation, ProxyOutcome, ProxyPhase, ReplacementOutcome,
+        StableProxy, WorkerStartResult,
+    };
     use crate::worker::StartupLimit;
+    use crate::worker::{WorkerAttempt, WorkerSubmission};
     use crate::{
         Activate as _, ActorDrainPolicy, ChildStopped, Crash, DiagnosticDisposition, Exit,
-        InitialWorkerOutcome, LogicalReplies, ProxyOperation, ProxyOutcome, ProxyPhase,
-        ReplacementOutcome, StableProxy, WorkerAttempt, WorkerStartResult, WorkerSubmission,
+        LogicalReplies,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3500,7 +3509,7 @@ mod tests {
     fn accept_proxy_operation(
         operation: ProxyOperation<behavior::Here, TestWorker>,
         endpoint_id: u64,
-    ) -> crate::ProxyInputResult<behavior::Here, TestWorker> {
+    ) -> crate::proxy::ProxyInputResult<behavior::Here, TestWorker> {
         let (creation, _, id) = operation.into_parts();
         SettledItem::Attempted(ItemSettlement::Accepted(ProxyInputReceipt::new(
             creation,

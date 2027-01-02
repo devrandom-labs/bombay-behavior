@@ -6,7 +6,8 @@ use behavior::{
 };
 
 use crate::worker::WorkerInitializationFailure;
-use crate::{ChildStopped, EstablishedShutdownResolved, StopOnShutdown, WorkerSubmission};
+use crate::worker::WorkerSubmission;
+use crate::{ChildStopped, EstablishedShutdownResolved, StopOnShutdown};
 
 use super::{StableProxy, WorkerAttempt, WorkerInitializationReport, WorkerStartResult};
 
@@ -60,6 +61,16 @@ impl<W> ProxyControl<W> {
     pub(super) const fn supervised_replace(submission: WorkerSubmission<W>) -> Self {
         Self {
             command: ProxyCommand::Replace(submission),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn submitted_worker(&self) -> Option<&W> {
+        match &self.command {
+            ProxyCommand::Start(submission, _) | ProxyCommand::Replace(submission) => {
+                Some(submission.worker())
+            }
+            ProxyCommand::Shutdown => None,
         }
     }
 }

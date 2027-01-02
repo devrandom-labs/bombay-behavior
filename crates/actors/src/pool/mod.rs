@@ -14,18 +14,12 @@ use behavior::{
 use crate::worker::{RecoveryOrdinal, RoleName};
 use crate::{ReplyDelivery, ReplyRoute, ShutdownId};
 
-#[cfg(test)]
-pub(crate) mod assignment;
-#[cfg(not(test))]
 mod assignment;
 mod fair_queue;
 pub mod fifo;
 pub mod keyed;
 mod policy;
 mod worker;
-
-#[cfg(test)]
-pub(crate) use worker::startup_pool_correlation;
 
 pub use assignment::{
     AssignWorker, Assignment, AssignmentReceipt, Completion, JobId, SubmissionId,
@@ -389,6 +383,29 @@ impl<Role: PartialEq> PartialEq for PoolLifecycle<Role> {
 
 impl<Role: Eq> Eq for PoolLifecycle<Role> {}
 
+/// Checked worker-shutdown correlation shared by direct-worker pools.
+struct ShutdownSequence {
+    next: Option<u64>,
+}
+
+impl ShutdownSequence {
+    const fn new() -> Self {
+        Self { next: Some(0) }
+    }
+
+    fn reserve(&mut self, count: usize) -> Option<Vec<ShutdownId>> {
+        let mut next = self.next;
+        let mut reserved = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = next?;
+            reserved.push(ShutdownId(id));
+            next = id.checked_add(1);
+        }
+        self.next = next;
+        Some(reserved)
+    }
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{PoolLifecycle, PoolLifecycleChange, RoleChange};
@@ -475,29 +492,6 @@ mod lifecycle_tests {
                 "PoolLifecycle(RoleRetired { role: \"index\" })",
             ]
         );
-    }
-}
-
-/// Checked worker-shutdown correlation shared by direct-worker pools.
-struct ShutdownSequence {
-    next: Option<u64>,
-}
-
-impl ShutdownSequence {
-    const fn new() -> Self {
-        Self { next: Some(0) }
-    }
-
-    fn reserve(&mut self, count: usize) -> Option<Vec<ShutdownId>> {
-        let mut next = self.next;
-        let mut reserved = Vec::with_capacity(count);
-        for _ in 0..count {
-            let id = next?;
-            reserved.push(ShutdownId(id));
-            next = id.checked_add(1);
-        }
-        self.next = next;
-        Some(reserved)
     }
 }
 

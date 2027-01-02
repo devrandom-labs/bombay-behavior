@@ -3,8 +3,9 @@
 Status: `feature-complete` locally. The aggregate implementation and both bounded independent
 models are executable. Separate retained stateful targets isolate binding
 management from assignment/retirement custody. The `keyed_pool` mutation
-campaign covers every source file under `pool/keyed`, and `pool_worker` covers
-the worker and restart code both pools share. Neither has a surviving or
+campaign covers every source file under `pool/keyed`, while `pool_worker` and
+`worker_foundations` cover the queue, worker, policy, and restart modules both
+pools share. Neither has a surviving or
 timed-out candidate. Their reviewed floors in
 `mutants/actors` record the caught candidates of each
 function and the functions whose candidates do not compile. Final campaign

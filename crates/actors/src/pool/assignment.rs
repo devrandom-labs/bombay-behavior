@@ -52,7 +52,7 @@ impl JobId {
     }
 
     #[cfg(test)]
-    pub(crate) const fn ordinal(&self) -> NonZeroU64 {
+    pub(super) const fn ordinal(&self) -> NonZeroU64 {
         self.ordinal
     }
 
@@ -94,7 +94,7 @@ pub struct Assignment<Job> {
 }
 
 impl<Job> Assignment<Job> {
-    pub(crate) const fn issued(payload: Job, authority: CompletionAuthority) -> Self {
+    pub(super) const fn issued(payload: Job, authority: CompletionAuthority) -> Self {
         Self { payload, authority }
     }
 
@@ -128,7 +128,7 @@ impl<Job> Assignment<Job> {
         })
     }
 
-    pub(crate) fn into_parts(self) -> (Job, CompletionAuthority) {
+    pub(super) fn into_parts(self) -> (Job, CompletionAuthority) {
         (self.payload, self.authority)
     }
 }
@@ -159,11 +159,11 @@ pub struct Completion<WorkerResult> {
 }
 
 impl<WorkerResult> Completion<WorkerResult> {
-    pub(crate) const fn authority(&self) -> &CompletionAuthority {
+    const fn authority(&self) -> &CompletionAuthority {
         &self.authority
     }
 
-    pub(crate) fn into_parts(self) -> (WorkerResult, CompletionAuthority) {
+    pub(super) fn into_parts(self) -> (WorkerResult, CompletionAuthority) {
         (self.worker_result, self.authority)
     }
 }
@@ -181,11 +181,11 @@ where
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AdmissionOrdinal(NonZeroU64);
+pub(super) struct AdmissionOrdinal(NonZeroU64);
 
 #[cfg(test)]
 impl AdmissionOrdinal {
-    pub(crate) const fn from_job(job: &JobId) -> Self {
+    pub(super) const fn from_job(job: &JobId) -> Self {
         Self(job.ordinal())
     }
 }
@@ -194,20 +194,20 @@ impl AdmissionOrdinal {
 struct AssignmentId(NonZeroU64);
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct AcceptedJobSequence {
+pub(super) struct AcceptedJobSequence {
     pool: PoolProvenance,
     next: Option<NonZeroU64>,
 }
 
 impl AcceptedJobSequence {
-    pub(crate) fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             pool: PoolProvenance::issue(),
             next: Some(NonZeroU64::MIN),
         }
     }
 
-    pub(crate) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
+    pub(super) fn issue(&mut self) -> Option<(JobId, AdmissionOrdinal)> {
         let value = self.next?;
         self.next = value.checked_add(1);
         Some((JobId::issued(value, self.pool), AdmissionOrdinal(value)))
@@ -215,12 +215,12 @@ impl AcceptedJobSequence {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct AssignmentSequence {
+pub(super) struct AssignmentSequence {
     next: Option<NonZeroU64>,
 }
 
 impl AssignmentSequence {
-    pub(crate) const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             next: Some(NonZeroU64::MIN),
         }
@@ -244,7 +244,7 @@ impl AssignmentSequence {
     /// # Errors
     ///
     /// Returns the payload once every assignment identity is issued.
-    pub(crate) fn assign<Job>(
+    pub(super) fn assign<Job>(
         &mut self,
         worker: &WorkerAttempt,
         payload: Job,
@@ -274,7 +274,7 @@ impl AssignmentSequence {
     /// # Errors
     ///
     /// Returns the whole job once every assignment identity is issued.
-    pub(crate) fn assign_customer<Job, Customer>(
+    pub(super) fn assign_customer<Job, Customer>(
         &mut self,
         worker: &WorkerAttempt,
         customer: CustomerJob<Job, Customer>,
@@ -291,14 +291,14 @@ impl AssignmentSequence {
     }
 }
 
-pub(crate) struct CompletionAuthority {
+pub(super) struct CompletionAuthority {
     assignment: AssignmentId,
     worker: WorkerAttempt,
     provenance: PoolProvenance,
 }
 
 #[derive(Clone)]
-pub(crate) struct CompletionCorrelation {
+pub(super) struct CompletionCorrelation {
     assignment: AssignmentId,
     worker: WorkerAttempt,
     provenance: PoolProvenance,
@@ -317,7 +317,7 @@ impl CompletionCorrelation {
     }
 }
 
-pub(crate) enum CorrelationMatch {
+enum CorrelationMatch {
     Exact,
     Foreign,
 }
@@ -336,7 +336,7 @@ impl AssignmentReceipt {
         }
     }
 
-    pub(crate) const fn worker(&self) -> &WorkerAttempt {
+    pub(super) const fn worker(&self) -> &WorkerAttempt {
         &self.worker
     }
 
@@ -368,7 +368,7 @@ where
     P: Protocol<Msg = Assignment<Job>>,
     P::Addr: RecipientAddress,
 {
-    pub(crate) fn new(
+    pub(super) fn new(
         target: EstablishedRecipient<P>,
         correlation: &CompletionCorrelation,
         assignment: Assignment<Job>,
@@ -389,7 +389,7 @@ where
 
     /// Borrow the opaque accepted receipt inside the owning atomic module.
     #[must_use]
-    pub(crate) fn receipt(&self) -> AssignmentReceipt {
+    pub(super) fn receipt(&self) -> AssignmentReceipt {
         AssignmentReceipt {
             assignment: self.receipt.assignment,
             worker: self.receipt.worker.clone(),
@@ -398,13 +398,13 @@ where
 
     /// Recover the exact delivery values inside the owning atomic module.
     #[must_use]
-    pub(crate) fn into_parts(
+    pub(super) fn into_parts(
         self,
     ) -> (EstablishedRecipient<P>, Assignment<Job>, AssignmentReceipt) {
         (self.target, self.assignment, self.receipt)
     }
 
-    pub(crate) fn returned(
+    pub(super) fn returned(
         target: EstablishedRecipient<P>,
         assignment: Assignment<Job>,
         receipt: AssignmentReceipt,
@@ -572,7 +572,7 @@ where
 
 /// Why no worker received one assignment. The refused item still holds the job.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AssignmentRefusal {
+pub(super) enum AssignmentRefusal {
     Rejected(ExactDeliveryReason),
     Unattempted,
     Corrupt(InterpreterFault),
@@ -580,7 +580,7 @@ pub(crate) enum AssignmentRefusal {
 
 impl AssignmentRefusal {
     /// Restore the settlement this refusal came from.
-    pub(crate) fn settlement<P, Job>(
+    pub(super) fn settlement<P, Job>(
         self,
         item: AssignWorker<P, Job>,
     ) -> ActionItemResult<AssignWorker<P, Job>>
@@ -601,7 +601,7 @@ impl AssignmentRefusal {
 }
 
 /// One settled assignment: with its worker, or back in the pool's hands.
-pub(crate) enum AssignmentSettlement<P, Job>
+pub(super) enum AssignmentSettlement<P, Job>
 where
     P: Protocol<Msg = Assignment<Job>>,
     P::Addr: RecipientAddress,
@@ -646,14 +646,14 @@ where
 ///
 /// `Job` is the execution payload while the pool holds the job, and what the
 /// interruption policy retained while a worker holds it.
-pub(crate) struct CustomerJob<Job, Customer> {
-    pub(crate) id: JobId,
-    pub(crate) admitted: AdmissionOrdinal,
-    pub(crate) flow: FlowId,
+pub(super) struct CustomerJob<Job, Customer> {
+    pub(super) id: JobId,
+    pub(super) admitted: AdmissionOrdinal,
+    pub(super) flow: FlowId,
     /// Instant from which the job may no longer be assigned, if any.
-    pub(crate) expires_at: Option<Instant>,
-    pub(crate) payload: Job,
-    pub(crate) customer: Customer,
+    pub(super) expires_at: Option<Instant>,
+    pub(super) payload: Job,
+    pub(super) customer: Customer,
 }
 
 impl<Job, Customer> CustomerJob<Job, Customer> {
@@ -666,7 +666,7 @@ impl<Job, Customer> CustomerJob<Job, Customer> {
     }
 
     /// Put `payload` in place of the held one and return the latter.
-    pub(crate) fn exchange<Other>(self, payload: Other) -> (CustomerJob<Other, Customer>, Job) {
+    fn exchange<Other>(self, payload: Other) -> (CustomerJob<Other, Customer>, Job) {
         let Self {
             id,
             admitted,
@@ -700,10 +700,10 @@ impl<Job, Customer> QueuedWork for CustomerJob<Job, Customer> {
 }
 
 /// One job on its way to a worker, split between the worker and the pool.
-pub(crate) struct CustomerAssignment<Job, Customer> {
-    pub(crate) customer: CustomerJob<(), Customer>,
-    pub(crate) correlation: CompletionCorrelation,
-    pub(crate) assignment: Assignment<Job>,
+pub(super) struct CustomerAssignment<Job, Customer> {
+    pub(super) customer: CustomerJob<(), Customer>,
+    pub(super) correlation: CompletionCorrelation,
+    pub(super) assignment: Assignment<Job>,
 }
 
 enum AssignmentDelivery<WorkerResult, A>
@@ -722,25 +722,25 @@ where
     },
 }
 
-pub(crate) struct AssignmentShutdown<Customer, WorkerResult, A>
+pub(super) struct AssignmentShutdown<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    pub(crate) customer: CustomerJob<(), Customer>,
-    pub(crate) stopped: Option<crate::ChildStopped<A>>,
-    pub(crate) completion: Option<ChildReport<Completion<WorkerResult>>>,
+    pub(super) customer: CustomerJob<(), Customer>,
+    pub(super) stopped: Option<crate::ChildStopped<A>>,
+    pub(super) completion: Option<ChildReport<Completion<WorkerResult>>>,
 }
 
-pub(crate) struct AssignedJob<Customer, WorkerResult, A>
+pub(super) struct AssignedJob<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    pub(crate) customer: CustomerJob<(), Customer>,
+    pub(super) customer: CustomerJob<(), Customer>,
     correlation: CompletionCorrelation,
     delivery: AssignmentDelivery<WorkerResult, A>,
 }
 
-pub(crate) enum AssignmentReceiptOutcome<Customer, WorkerResult, A>
+pub(super) enum AssignmentReceiptOutcome<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
@@ -757,7 +757,7 @@ where
     },
 }
 
-pub(crate) enum WorkerCompletionOutcome<Customer, WorkerResult, A>
+pub(super) enum WorkerCompletionOutcome<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
@@ -769,7 +769,7 @@ where
     },
 }
 
-pub(crate) enum AssignmentRejectionOutcome<Job, Customer, WorkerResult, A>
+pub(super) enum AssignmentRejectionOutcome<Job, Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
@@ -784,7 +784,7 @@ where
     },
 }
 
-pub(crate) enum WorkerExitOutcome<Customer, WorkerResult, A>
+pub(super) enum WorkerExitOutcome<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
@@ -800,7 +800,7 @@ impl<Customer, WorkerResult, A> AssignedJob<Customer, WorkerResult, A>
 where
     A: behavior::Address,
 {
-    pub(crate) fn new(
+    pub(super) fn new(
         customer: CustomerJob<(), Customer>,
         correlation: CompletionCorrelation,
     ) -> Self {
@@ -812,11 +812,11 @@ where
     }
 
     #[cfg(test)]
-    pub(crate) fn compare_receipt(&self, receipt: &AssignmentReceipt) -> CorrelationMatch {
+    fn compare_receipt(&self, receipt: &AssignmentReceipt) -> CorrelationMatch {
         receipt.compare(&self.correlation)
     }
 
-    pub(crate) fn shutdown(self) -> AssignmentShutdown<Customer, WorkerResult, A> {
+    pub(super) fn shutdown(self) -> AssignmentShutdown<Customer, WorkerResult, A> {
         let Self {
             customer,
             correlation: _,
@@ -849,7 +849,7 @@ where
         }
     }
 
-    pub(crate) fn accept_receipt(
+    pub(super) fn accept_receipt(
         self,
         receipt: AssignmentReceipt,
     ) -> Result<AssignmentReceiptOutcome<Customer, WorkerResult, A>, (Self, AssignmentReceipt)>
@@ -903,7 +903,7 @@ where
     }
 
     /// Reunite the job with its customer after no worker received it.
-    pub(crate) fn accept_rejection<Job>(
+    pub(super) fn accept_rejection<Job>(
         self,
         assignment: Assignment<Job>,
     ) -> Result<AssignmentRejectionOutcome<Job, Customer, WorkerResult, A>, (Self, Assignment<Job>)>
@@ -949,7 +949,7 @@ where
         })
     }
 
-    pub(crate) fn accept_completion(
+    pub(super) fn accept_completion(
         self,
         completion: ChildReport<Completion<WorkerResult>>,
     ) -> Result<
@@ -1010,7 +1010,7 @@ where
         })
     }
 
-    pub(crate) fn accept_worker_exit(
+    pub(super) fn accept_worker_exit(
         self,
         stopped: crate::ChildStopped<A>,
     ) -> Result<WorkerExitOutcome<Customer, WorkerResult, A>, (Self, crate::ChildStopped<A>)> {
@@ -1064,7 +1064,7 @@ where
         })
     }
 
-    pub(crate) fn observed_stop(&self) -> Option<&crate::ChildStopped<A>> {
+    pub(super) fn observed_stop(&self) -> Option<&crate::ChildStopped<A>> {
         match &self.delivery {
             AssignmentDelivery::CompletionHasPriority {
                 later_exit: Some(stopped),
@@ -1463,5 +1463,463 @@ mod tests {
         assert_eq!(returned.id, id);
         assert_eq!(returned.payload, SoleCopy(Box::from("job")));
         assert_eq!(returned.customer, 9);
+    }
+}
+
+#[cfg(test)]
+mod cross_request_custody {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use behavior::{
+        ActionItem, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildInputReason,
+        CreationId, CreationSequence, EndpointAddress, EstablishedActor, EstablishedDelivery,
+        EstablishedRecipient, ExactDeliveryReason, Here, InterpretItem, InterpretSends,
+        Interpretation, InterpretationProgress, InterpreterRequests, ItemSettlement,
+        MessageProtocol, Never, NoBirths, NoSends, Protocol, SendLayer, SettledItem, User,
+    };
+
+    use super::{
+        AcceptedJobSequence, AssignWorker, AssignedJob, Assignment, AssignmentSequence,
+        CorrelationMatch, CustomerJob,
+    };
+    use crate::pool::FlowId;
+    use crate::proxy::{ProxyControl, ProxyControlAdmission, ProxyOperation, StableProxy};
+    use crate::worker::{WorkerAttempt, WorkerSubmission};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct RuntimeAddr(u64);
+    impl Address for RuntimeAddr {
+        type Nonce = u64;
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Endpoint(u64);
+
+    struct Installed<B: Behavior> {
+        endpoint: Endpoint,
+        control: mpsc::Sender<B::Event>,
+        inbox: Arc<Mutex<mpsc::Receiver<B::Event>>>,
+    }
+
+    impl<B: Behavior> Clone for Installed<B> {
+        fn clone(&self) -> Self {
+            Self {
+                endpoint: self.endpoint,
+                control: self.control.clone(),
+                inbox: Arc::clone(&self.inbox),
+            }
+        }
+    }
+
+    impl<B: Behavior> Installed<B> {
+        fn new(endpoint: Endpoint) -> Self {
+            let (control, inbox) = mpsc::channel();
+            Self {
+                endpoint,
+                control,
+                inbox: Arc::new(Mutex::new(inbox)),
+            }
+        }
+    }
+
+    impl EndpointAddress for RuntimeAddr {
+        type Established<P>
+            = Endpoint
+        where
+            P: Protocol<Addr = Self>;
+        type Installed<B>
+            = Installed<B>
+        where
+            B: Behavior<Protocol: Protocol<Addr = Self>>;
+        fn recipient<B>(installed: &Self::Installed<B>) -> Endpoint
+        where
+            B: Behavior<Protocol: Protocol<Addr = Self>>,
+        {
+            installed.endpoint
+        }
+        fn address<P>(endpoint: &Endpoint) -> Self
+        where
+            P: Protocol<Addr = Self>,
+        {
+            RuntimeAddr(endpoint.0)
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct Worker(u8);
+    impl Protocol for Worker {
+        type Addr = RuntimeAddr;
+        type Msg = Never;
+    }
+    impl BehaviorBase for Worker {
+        type Base = Self;
+        fn base(&self) -> &Self::Base {
+            self
+        }
+    }
+    impl Behavior for Worker {
+        type Protocol = Self;
+        type Event = User<RuntimeAddr, Never>;
+        type Sends = NoSends;
+        type Ph = Never;
+        type Error = Never;
+        type Birth = NoBirths;
+        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+            match event.message {}
+        }
+    }
+
+    struct Owner;
+
+    enum ControlAdmission {
+        Accept(EstablishedActor<StableProxy<Worker>>),
+        Interrupt,
+    }
+
+    enum AssignmentAdmission {
+        Accept,
+        Reject,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum CapabilityAttempt {
+        Proxy(CreationId, u8),
+        Assignment(usize),
+    }
+
+    struct ProxyControlHost {
+        admissions: VecDeque<ControlAdmission>,
+        observed: Vec<(u64, u8)>,
+        assignment_admissions: VecDeque<AssignmentAdmission>,
+        attempts: Vec<CapabilityAttempt>,
+    }
+
+    impl ProxyControlAdmission<Worker> for ProxyControlHost {
+        fn admit_proxy_control(
+            &mut self,
+            creation: CreationId,
+            control: ProxyControl<Worker>,
+        ) -> ItemSettlement<
+            ProxyControl<Worker>,
+            EstablishedActor<StableProxy<Worker>>,
+            ChildInputReason,
+            Never,
+        > {
+            let worker = control
+                .submitted_worker()
+                .expect("worker start or replace")
+                .0;
+            self.observed.push((creation.get(), worker));
+            self.attempts
+                .push(CapabilityAttempt::Proxy(creation, worker));
+            match self
+                .admissions
+                .pop_front()
+                .expect("one lower admission per proxy control")
+            {
+                ControlAdmission::Accept(proxy) => ItemSettlement::Accepted(proxy),
+                ControlAdmission::Interrupt => {
+                    panic!("application proxy control conversion interrupted")
+                }
+            }
+        }
+    }
+
+    impl<Path>
+        InterpretItem<
+            EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
+            (),
+            Path,
+        > for ProxyControlHost
+    {
+        fn interpret_item<'a>(
+            &'a mut self,
+            input: &'a mut Option<
+                EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
+            >,
+            received: &'a mut Option<<EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>> as ActionItem>::Reply>,
+        ) -> impl Future<Output = ()> + Send + 'a
+        where
+            EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>: 'a,
+        {
+            async move {
+                if received.is_some() {
+                    return;
+                }
+                let Some(delivery) = input.take() else {
+                    return;
+                };
+                *received = Some({
+                    self.attempts.push(CapabilityAttempt::Assignment(
+                        delivery.message.payload().as_ptr() as usize,
+                    ));
+                    match self
+                        .assignment_admissions
+                        .pop_front()
+                        .expect("one actual assignment admission")
+                    {
+                        AssignmentAdmission::Accept => ItemSettlement::Accepted(()),
+                        AssignmentAdmission::Reject => ItemSettlement::Rejected {
+                            item: delivery,
+                            reason: ExactDeliveryReason::ClosedRecipient,
+                        },
+                    }
+                });
+            }
+        }
+    }
+
+    impl<Path>
+        InterpretItem<
+            AssignWorker<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>, Box<str>>,
+            (),
+            Path,
+        > for ProxyControlHost
+    {
+        fn interpret_item<'a>(
+            &'a mut self,
+            input: &'a mut Option<
+                EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
+            >,
+            received: &'a mut Option<<EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>> as ActionItem>::Reply>,
+        ) -> impl Future<Output = ()> + Send + 'a
+        where
+            AssignWorker<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>, Box<str>>: 'a,
+        {
+            <Self as InterpretItem<
+                EstablishedDelivery<MessageProtocol<RuntimeAddr, Assignment<Box<str>>>>,
+                (),
+                Path,
+            >>::interpret_item(self, input, received)
+        }
+    }
+
+    impl<Path> InterpretItem<ProxyOperation<Owner, Worker>, (), Path> for ProxyControlHost {
+        fn interpret_item<'a>(
+            &'a mut self,
+            input: (CreationId, &'a mut Option<ProxyControl<Worker>>),
+            received: &'a mut Option<
+                ItemSettlement<
+                    ProxyControl<Worker>,
+                    EstablishedActor<StableProxy<Worker>>,
+                    ChildInputReason,
+                    Never,
+                >,
+            >,
+        ) -> impl Future<Output = ()> + Send + 'a
+        where
+            ProxyOperation<Owner, Worker>: 'a,
+        {
+            async move {
+                if received.is_some() {
+                    return;
+                }
+                let (creation, input) = input;
+                let Some(control) = input.take() else {
+                    return;
+                };
+                *received = Some(self.admit_proxy_control(creation, control));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_templates_proxy_then_assignment_complete_original_products() {
+        let mut creations = CreationSequence::new();
+        let proxy_creation = creations.issue().expect("original proxy creation");
+        let worker_creation = creations.issue().expect("original worker attempt");
+        let worker_attempt = WorkerAttempt::issued(worker_creation);
+        let mut assignments = AssignmentSequence::new();
+        let (correlation, assignment) = assignments
+            .assign(&worker_attempt, Box::<str>::from("original assignment"))
+            .expect("original assignment correlation");
+        let original_payload = assignment.payload().as_ptr() as usize;
+        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
+        let assignment_request = AssignWorker::<
+            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
+            _,
+        >::new(assignment_target.clone(), &correlation, assignment);
+        let mut jobs = AcceptedJobSequence::new();
+        let (job_id, admitted) = jobs.issue().expect("original customer admission");
+        let assigned: AssignedJob<u8, u8, RuntimeAddr> = AssignedJob::new(
+            CustomerJob {
+                id: job_id,
+                admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
+                payload: (),
+                customer: 9,
+            },
+            correlation,
+        );
+        let (proxy_witness, proxy_request) =
+            ProxyOperation::<Owner, _>::initial(proxy_creation, WorkerSubmission::new(Worker(7)));
+        let proxy = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(31)));
+        let original_proxy_recipient = proxy.recipient();
+
+        let mut host = ProxyControlHost {
+            admissions: VecDeque::from([ControlAdmission::Accept(proxy)]),
+            observed: Vec::new(),
+            assignment_admissions: VecDeque::from([AssignmentAdmission::Reject]),
+            attempts: Vec::new(),
+        };
+        let product = SendLayer::new(
+            InterpreterRequests::one(assignment_request),
+            InterpreterRequests::one(proxy_request),
+        );
+        let interpretation = {
+            let mut progress = Some(InterpretationProgress::Original(product));
+            InterpretSends::<_, (), Here>::interpret(&mut progress, &mut host).await;
+            let Some(InterpretationProgress::Completed(interpretation)) = progress else {
+                panic!("both real templates must complete their exact product");
+            };
+            interpretation
+        };
+        let Interpretation::Complete(product) = interpretation else {
+            panic!("both real templates complete");
+        };
+        let SendLayer { owned, inner } = product;
+        let (mut assignment_rows, mut proxy_rows) = (owned, inner);
+
+        let assignment_row = assignment_rows
+            .pop()
+            .expect("whole original assignment row");
+        let proxy_row = proxy_rows.pop().expect("whole original proxy row");
+        let SettledItem::Attempted(ItemSettlement::Rejected {
+            item: returned,
+            reason,
+        }) = assignment_row
+        else {
+            panic!("actual original rejection");
+        };
+        let (target, assignment, receipt) = returned.into_parts();
+        let receipt_match = assigned.compare_receipt(&receipt);
+        let SettledItem::Attempted(ItemSettlement::Accepted(proxy_receipt)) = proxy_row else {
+            panic!("actual proxy admission");
+        };
+        let proxy_receipt = proxy_witness
+            .admit_receipt(proxy_receipt)
+            .unwrap_or_else(|_| panic!("original proxy operation correlation"));
+        let (returned_creation, returned_proxy, operation) = proxy_receipt.into_parts();
+        assert_eq!(target, assignment_target);
+        assert_eq!(assignment.payload().as_ptr() as usize, original_payload);
+        assert_eq!(&**assignment.payload(), "original assignment");
+        assert!(matches!(receipt_match, CorrelationMatch::Exact));
+        assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
+        assert_eq!(returned_creation, proxy_creation);
+        assert_eq!(returned_proxy.recipient(), original_proxy_recipient);
+        drop(operation);
+        assert!(assignment_rows.is_empty());
+        assert!(proxy_rows.is_empty());
+        assert_eq!(
+            host.attempts,
+            [
+                CapabilityAttempt::Proxy(proxy_creation, 7),
+                CapabilityAttempt::Assignment(original_payload)
+            ]
+        );
+        assert_eq!(host.observed, [(proxy_creation.get(), 7)]);
+        assert!(host.admissions.is_empty());
+        assert!(host.assignment_admissions.is_empty());
+    }
+
+    #[test]
+    fn unrelated_templates_assignment_then_proxy_lexical_receipt_custody_survives_lower_panic() {
+        let mut creations = CreationSequence::new();
+        let proxy_creation = creations.issue().expect("original proxy creation");
+        let worker_creation = creations.issue().expect("original worker attempt");
+        let worker_attempt = WorkerAttempt::issued(worker_creation);
+        let mut assignments = AssignmentSequence::new();
+        let (correlation, assignment) = assignments
+            .assign(&worker_attempt, Box::<str>::from("original assignment"))
+            .expect("original assignment correlation");
+        let original_payload = assignment.payload().as_ptr() as usize;
+        let assignment_target = EstablishedRecipient::issued(Endpoint(41));
+        let assignment_request = AssignWorker::<
+            MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
+            _,
+        >::new(assignment_target.clone(), &correlation, assignment);
+        let mut jobs = AcceptedJobSequence::new();
+        let (job_id, admitted) = jobs.issue().expect("original customer admission");
+        let assigned: AssignedJob<u8, u8, RuntimeAddr> = AssignedJob::new(
+            CustomerJob {
+                id: job_id,
+                admitted,
+                flow: FlowId::SHARED,
+                expires_at: None,
+                payload: (),
+                customer: 9,
+            },
+            correlation,
+        );
+        let (proxy_witness, proxy_request) =
+            ProxyOperation::<Owner, _>::initial(proxy_creation, WorkerSubmission::new(Worker(7)));
+        let proxy = EstablishedActor::<StableProxy<Worker>>::issued(Installed::new(Endpoint(31)));
+
+        let mut host = ProxyControlHost {
+            admissions: VecDeque::from([ControlAdmission::Interrupt]),
+            observed: Vec::new(),
+            assignment_admissions: VecDeque::from([AssignmentAdmission::Accept]),
+            attempts: Vec::new(),
+        };
+
+        drop(proxy);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut assignment_progress = Some(InterpretationProgress::Original(assignment_request));
+        let settlement = {
+            let mut normal = pin!(AssignWorker::<
+                MessageProtocol<RuntimeAddr, Assignment<Box<str>>>,
+                Box<str>,
+            >::settle::<_, (), Here>(
+                &mut assignment_progress, &mut host
+            ));
+            normal.as_mut().poll(&mut context)
+        };
+        let Poll::Ready(()) = settlement else {
+            panic!("normal first assignment producer completes");
+        };
+        let Some(InterpretationProgress::Completed(Interpretation::Complete(
+            ItemSettlement::Accepted(receipt),
+        ))) = assignment_progress
+        else {
+            panic!("normal first assignment receipt");
+        };
+        let (returned_creation, control, operation) = proxy_request.into_parts();
+        let interruption = catch_unwind(AssertUnwindSafe(|| {
+            host.admit_proxy_control(returned_creation, control)
+        }));
+        let receipt_match = assigned.compare_receipt(&receipt);
+        let original_operation = proxy_witness.matches_id(&operation);
+        drop(operation);
+
+        let ProxyControlHost {
+            admissions,
+            observed,
+            assignment_admissions,
+            attempts,
+        } = host;
+        let _ = assigned;
+        let interruption_was_caught = interruption.is_err();
+        drop(interruption);
+        assert!(interruption_was_caught);
+        assert!(matches!(receipt_match, CorrelationMatch::Exact));
+        assert_eq!(returned_creation, proxy_creation);
+        assert!(original_operation);
+
+        assert_eq!(
+            attempts,
+            [
+                CapabilityAttempt::Assignment(original_payload),
+                CapabilityAttempt::Proxy(proxy_creation, 7)
+            ]
+        );
+        assert_eq!(observed, [(proxy_creation.get(), 7)]);
+        assert!(admissions.is_empty());
+        assert!(assignment_admissions.is_empty());
     }
 }
