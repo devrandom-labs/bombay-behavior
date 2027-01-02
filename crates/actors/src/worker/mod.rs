@@ -12,6 +12,7 @@ use behavior::{
 };
 use thiserror::Error;
 
+use crate::protocol::ChildCreationSettlement;
 use crate::{ChildStopped, Exit, StopOnShutdown, TerminalOutcome};
 
 mod preparation;
@@ -201,8 +202,6 @@ where
         }
     }
 }
-
-use crate::protocol::ChildCreationSettlement;
 
 pub(crate) enum WorkerCreationOutcome<W>
 where
@@ -523,12 +522,6 @@ where
     Role: Eq,
 {
     /// Validate one required first role followed by any number of later roles.
-    ///
-    /// # Panics
-    ///
-    /// Role validation itself does not panic; building a supervisor or pool
-    /// from the resulting roster panics only if the process-wide `u64` role
-    /// provenance counter is exhausted.
     pub fn new(
         first: Role,
         remaining: impl IntoIterator<Item = Role>,
@@ -568,12 +561,6 @@ impl OrderedRoles<usize> {
 
 impl<Role> OrderedRoles<Role> {
     /// Construct a single-role roster without fallible uniqueness validation.
-    ///
-    /// # Panics
-    ///
-    /// Roster construction itself does not panic; building a supervisor or pool
-    /// from the resulting roster panics only if the process-wide `u64` role
-    /// provenance counter is exhausted.
     #[must_use]
     pub fn single(role: Role) -> Self {
         Self {

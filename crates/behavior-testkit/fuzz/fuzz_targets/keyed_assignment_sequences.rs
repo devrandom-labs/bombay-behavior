@@ -91,16 +91,7 @@ struct Account(u8);
 struct SearchWorker;
 
 type SearchPool = Active<
-    KeyedPool<
-        Role,
-        SearchWorker,
-        Never,
-        fn(&Account) -> Role,
-        Infallible,
-        Account,
-        u8,
-        u16,
-    >,
+    KeyedPool<Role, SearchWorker, Never, fn(&Account) -> Role, Infallible, Account, u8, u16>,
 >;
 
 impl Protocol for SearchWorker {

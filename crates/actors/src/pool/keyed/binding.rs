@@ -543,7 +543,7 @@ where
         CommittedBinding { evidence, evicted }
     }
 
-    pub(super) fn reject(self) -> Key {
+    fn reject(self) -> Key {
         self.key
     }
 }

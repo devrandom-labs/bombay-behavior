@@ -218,6 +218,11 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, Replies>
     /// The factory returns `WorkerSubmission` directly when preparation cannot
     /// fail, or `Result<WorkerSubmission, Rejection>` for an actual refusal.
     /// Its return value determines the rejection type without a separate slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the process-wide `u64` role or worker provenance counter
+    /// is exhausted.
     pub fn build<Worker, Preparation>(
         self,
     ) -> Result<
@@ -282,6 +287,11 @@ impl<Factory, Role, Source, DiagnosticRoute, LifecycleRoute, Replies>
     /// Build a [`deferred`] supervisor.
     ///
     /// Nothing is prepared here, so construction cannot be rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the process-wide `u64` role provenance counter is
+    /// exhausted when the deferred roster is initialized.
     #[must_use]
     pub fn build_deferred<Worker>(
         self,

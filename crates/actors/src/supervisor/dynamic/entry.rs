@@ -10,9 +10,9 @@ use behavior::{
 use crate::ChildStopped;
 use crate::proxy::{InitialProxyReport, PendingProxyInput, ProxyOperationWitness};
 use crate::proxy::{ProxyInputResult, ProxyOperation, ProxyOperationId, ProxyOutcome, StableProxy};
-use crate::supervisor::dynamic::{InterruptedWorker, WorkerChange};
 use crate::worker::{WorkerAttempt, WorkerSubmission};
 
+use super::protocol::{InterruptedWorker, WorkerChange};
 use super::{DynamicStatus, WorkerChangeInterruption};
 
 pub(super) enum ServiceAvailability {

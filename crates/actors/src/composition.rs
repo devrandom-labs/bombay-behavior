@@ -18,10 +18,9 @@ pub use behavior::ReplyRoute;
 /// Zero-cost sink that discards an outcome and emits [`NoSends`].
 ///
 /// Callers that deliberately ignore per-command outcomes (for example
-/// fire-and-forget [`Batcher`](crate::Batcher), [`PubSub`](crate::PubSub),
-/// [`CircuitBreaker`](crate::CircuitBreaker), or direct-worker pool
-/// submissions) pass `DiscardOutcome` without allocating an actor address or
-/// send vector.
+/// fire-and-forget [`Batcher`](crate::Batcher), [`PubSub`](crate::PubSub), or
+/// direct-worker pool submissions) pass `DiscardOutcome` without allocating an
+/// actor address or send vector.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DiscardOutcome;
 
