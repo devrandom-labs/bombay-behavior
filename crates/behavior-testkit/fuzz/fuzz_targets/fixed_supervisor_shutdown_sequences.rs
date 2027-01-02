@@ -6,8 +6,7 @@ mod proxy_control;
 mod stable_proxy;
 
 use behavior_actors::proxy::StableProxy;
-use behavior_actors::supervisor::roster::{FixedCommand, Recovery};
-use behavior_actors::worker::ImmediateStartup;
+use behavior_actors::supervisor::fixed::{FixedCommand, Recovery};
 use behavior_core::{
     ActionItemResult, CreationSequence, EstablishedActor, ItemSettlement, NoSends, SettledItem,
     Step,
@@ -90,7 +89,7 @@ fn exercise(inputs: &[u8]) {
     let mut supervisor = ready.supervisor;
     let proxy = ready.proxy_id;
     drop(ready.proxy);
-    drop(ready.worker);
+    let _ = ready.worker;
 
     let shutting_down = supervisor
         .receive(RuntimeAddress, FixedCommand::shutdown())
@@ -142,7 +141,7 @@ fn exercise(inputs: &[u8]) {
                 Some(operation) => {
                     let (_, _, receipt) = admit_proxy_operation(
                         operation,
-                        EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
+                        EstablishedActor::<StableProxy<Worker>>::issued(
                             stable_proxy::installed_control::InstalledControl::new(WorkerEndpoint),
                         ),
                     );

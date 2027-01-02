@@ -68,6 +68,20 @@ impl<Settlement> Interpretation<Settlement> {
             Self::Complete(settlement) | Self::Corrupt(settlement) => settlement,
         }
     }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn zip<Later>(self, later: Interpretation<Later>) -> Interpretation<(Settlement, Later)> {
+        match (self, later) {
+            (Self::Complete(earlier), Interpretation::Complete(later)) => {
+                Interpretation::Complete((earlier, later))
+            }
+            (Self::Complete(earlier) | Self::Corrupt(earlier), Interpretation::Corrupt(later))
+            | (Self::Corrupt(earlier), Interpretation::Complete(later)) => {
+                Interpretation::Corrupt((earlier, later))
+            }
+        }
+    }
 }
 
 /// Read-only control-flow status of one complete retained settlement product.
@@ -546,21 +560,8 @@ pub trait SendEffects: Sized {
 ///     fn empty() -> Self { Self }
 ///     fn append(&mut self, _: Self) {}
 /// }
-/// impl<E> behavior::SendsFor<E> for OpaqueSends {}
-/// struct Actor;
-/// impl behavior::Protocol for Actor { type Addr = behavior::MailAddr; type Msg = (); }
-/// impl behavior::Behavior for Actor {
-///     type Protocol = Self;
-///     type Event = behavior::User<behavior::MailAddr, ()>;
-///     type Sends = OpaqueSends;
-///     type Ph = behavior::Never;
-///     type Error = behavior::Never;
-///     type Birth = behavior::NoBirths;
-///     fn transition(&mut self, _: behavior::ActiveTurn, _: Self::Event)
-///         -> behavior::BehaviorActed<Self> { Ok(behavior::Actions::cont()) }
-/// }
-/// fn require_complete<B: behavior::LogicalHostRequirements>() {}
-/// require_complete::<Actor>();
+/// fn require_complete<S: behavior::LogicalDeliveryProtocols>() {}
+/// require_complete::<OpaqueSends>();
 /// ```
 pub trait LogicalDeliveryProtocols: SendEffects {
     /// Ordered, duplicate-preserving logical protocol occurrences.
@@ -578,7 +579,7 @@ pub trait LogicalDeliveryProtocols: SendEffects {
 /// An un-reindexed return to the emitter cannot be paired with an added outer event
 /// layer:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// struct Request;
 /// impl behavior::InterpreterRequest for Request {
 ///     type ReturnToEmitter = behavior::ReturnsToEmitter<u8, behavior::Here>;
@@ -691,6 +692,158 @@ where
     }
 }
 
+#[doc(hidden)]
+pub enum LaneAdvance {
+    Continue,
+    Corrupt,
+    Incomplete,
+}
+
+#[doc(hidden)]
+pub fn advance_send_lane<Lane: SendSettlements>(
+    lane: &mut Option<InterpretationProgress<Lane, Lane::InterpretationCustody, Lane::Settlements>>,
+) -> LaneAdvance {
+    Lane::finish_interpretation(lane);
+    match lane {
+        Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {
+            LaneAdvance::Continue
+        }
+        Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => LaneAdvance::Corrupt,
+        _ => LaneAdvance::Incomplete,
+    }
+}
+
+type ItemProgress<Item> = Option<
+    InterpretationProgress<
+        Item,
+        <Item as ActionItem>::Custody,
+        ItemSettlement<
+            Item,
+            <Item as ActionItem>::Accepted,
+            <Item as ActionItem>::Rejection,
+            <Item as ActionItem>::Prerequisite,
+        >,
+    >,
+>;
+
+fn prepare_item_lane<Lane, Item, Settlements>(
+    progress: &mut Option<InterpretationProgress<Lane, Vec<ItemProgress<Item>>, Settlements>>,
+    into_items: fn(Lane) -> Vec<Item>,
+) where
+    Item: ActionItem,
+{
+    match progress.take() {
+        Some(InterpretationProgress::Original(lane)) => {
+            let rows = into_items(lane)
+                .into_iter()
+                .map(|item| Some(InterpretationProgress::Original(item)))
+                .collect();
+            *progress = Some(InterpretationProgress::Interpreting(rows));
+        }
+        retained => *progress = retained,
+    }
+}
+
+fn finish_item_lane<Lane, Item, Settlements>(
+    progress: &mut Option<InterpretationProgress<Lane, Vec<ItemProgress<Item>>, Settlements>>,
+    wrap: fn(Vec<ActionItemResult<Item>>) -> Settlements,
+) where
+    Item: ActionItem,
+{
+    let Some(InterpretationProgress::Interpreting(rows)) = progress else {
+        return;
+    };
+    if let Some(received) = finish_item_rows::<Item>(rows) {
+        *progress = Some(InterpretationProgress::Completed(received.map(wrap)));
+    }
+}
+
+fn unattempted_item_lane<Lane, Item, Settlements>(
+    progress: &mut Option<InterpretationProgress<Lane, Vec<ItemProgress<Item>>, Settlements>>,
+    into_items: fn(Lane) -> Vec<Item>,
+    wrap: fn(Vec<ActionItemResult<Item>>) -> Settlements,
+) where
+    Item: ActionItem,
+{
+    match progress.take() {
+        Some(InterpretationProgress::Original(lane)) => {
+            let untouched = into_items(lane)
+                .into_iter()
+                .map(SettledItem::Unattempted)
+                .collect();
+            *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
+                wrap(untouched),
+            )));
+        }
+        retained => *progress = retained,
+    }
+}
+
+async fn interpret_item_lane<Lane, Item, Interpreter, RootEvent, Path>(
+    progress: &mut Option<
+        InterpretationProgress<Lane, Lane::InterpretationCustody, Lane::Settlements>,
+    >,
+    interpreter: &mut Interpreter,
+) where
+    Lane: SendSettlements<InterpretationCustody = Vec<ItemProgress<Item>>> + Send,
+    Lane::Settlements: Send,
+    Item: ActionItem,
+    Item::Custody: Send,
+    Interpreter: InterpretItem<Item, RootEvent, Path>,
+{
+    Lane::prepare_interpretation(progress);
+    let Some(InterpretationProgress::Interpreting(rows)) = progress else {
+        return;
+    };
+    for row in rows {
+        match row.as_ref() {
+            Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => break,
+            Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => continue,
+            Some(InterpretationProgress::Original(_) | InterpretationProgress::Interpreting(_)) => {
+            }
+            None => return,
+        }
+        settle_item::<Item, Interpreter, RootEvent, Path>(row, interpreter).await;
+        Item::finish_interpretation(row);
+        match row.as_ref() {
+            Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {}
+            _ => break,
+        }
+    }
+    Lane::finish_interpretation(progress);
+}
+
+fn complete_empty_interpretation<Empty>(
+    progress: &mut Option<InterpretationProgress<Empty, Empty, Empty>>,
+) {
+    match progress.take() {
+        Some(InterpretationProgress::Original(original)) => {
+            *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
+                original,
+            )));
+        }
+        retained => *progress = retained,
+    }
+}
+
+pub(super) fn prepare_empty_source<Empty>(progress: &mut Option<SourceProgress<Empty, Empty>>) {
+    *progress = match progress.take() {
+        Some(SourceProgress::Original(original)) => Some(SourceProgress::Completed(
+            SourceCustody::Exhausted(original),
+        )),
+        retained => retained,
+    };
+}
+
+pub(super) fn finish_empty_source<Empty>(progress: &mut Option<SourceProgress<Empty, Empty>>) {
+    *progress = match progress.take() {
+        Some(SourceProgress::Original(original) | SourceProgress::Offering(original)) => Some(
+            SourceProgress::Completed(SourceCustody::Exhausted(original)),
+        ),
+        retained => retained,
+    };
+}
+
 impl<Item> SendSettlements for SourceActions<Item>
 where
     Item: SourceAction,
@@ -701,70 +854,30 @@ where
         vec::IntoIter<ActionItemResult<Item>>,
         Option<Result<(), ActionItemResult<Item>>>,
     );
-    type InterpretationCustody = Vec<
-        Option<
-            InterpretationProgress<
-                Item,
-                Item::Custody,
-                ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-            >,
-        >,
-    >;
+    type InterpretationCustody = Vec<ItemProgress<Item>>;
+
     fn prepare_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        if matches!(progress, Some(InterpretationProgress::Original(_))) {
-            match progress.take() {
-                Some(InterpretationProgress::Original(original)) => {
-                    *progress = Some(InterpretationProgress::Interpreting(
-                        original
-                            .items
-                            .into_iter()
-                            .map(|item| Some(InterpretationProgress::Original(item)))
-                            .collect(),
-                    ));
-                }
-                retained => *progress = retained,
-            }
-        }
+        prepare_item_lane(progress, Self::into_items);
     }
+
     fn finish_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        let Some(InterpretationProgress::Interpreting(rows)) = progress else {
-            return;
-        };
-        if let Some(received) = finish_item_rows::<Item>(rows) {
-            *progress = Some(InterpretationProgress::Completed(match received {
-                Interpretation::Complete(items) => {
-                    Interpretation::Complete(SourceSettlements::new(items))
-                }
-                Interpretation::Corrupt(items) => {
-                    Interpretation::Corrupt(SourceSettlements::new(items))
-                }
-            }));
-        }
+        finish_item_lane(progress, SourceSettlements::new);
     }
+
     fn unattempted(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(original)) => {
-                let items = original.items;
-                *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                    SourceSettlements::new(
-                        items.into_iter().map(SettledItem::Unattempted).collect(),
-                    ),
-                )));
-            }
-            retained => *progress = retained,
-        }
+        unattempted_item_lane(progress, Self::into_items, SourceSettlements::new);
     }
 }
 
@@ -781,30 +894,7 @@ where
         >,
         interpreter: &mut Interpreter,
     ) -> impl Future<Output = ()> + Send {
-        async move {
-            Self::prepare_interpretation(progress);
-            let Some(InterpretationProgress::Interpreting(rows)) = progress else {
-                return;
-            };
-            for row in rows {
-                match row.as_ref() {
-                    Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => break,
-                    Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {
-                        continue;
-                    }
-                    Some(InterpretationProgress::Original(_))
-                    | Some(InterpretationProgress::Interpreting(_)) => {}
-                    None => return,
-                }
-                settle_item::<Item, Interpreter, RootEvent, Path>(row, interpreter).await;
-                Item::finish_interpretation(row);
-                match row.as_ref() {
-                    Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {}
-                    _ => break,
-                }
-            }
-            Self::finish_interpretation(progress);
-        }
+        interpret_item_lane::<Self, Item, Interpreter, RootEvent, Path>(progress, interpreter)
     }
 }
 
@@ -873,6 +963,21 @@ pub enum SourceProgress<Settlement, Custody> {
     Original(Settlement),
     Offering(Custody),
     Completed(SourceCustody<Settlement>),
+}
+
+impl<Settlement, Custody> SourceProgress<Settlement, Custody> {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn map_settlement<Mapped>(
+        self,
+        map: impl FnOnce(Settlement) -> Mapped,
+    ) -> SourceProgress<Mapped, Custody> {
+        match self {
+            Self::Original(settlement) => SourceProgress::Original(map(settlement)),
+            Self::Offering(custody) => SourceProgress::Offering(custody),
+            Self::Completed(custody) => SourceProgress::Completed(custody.map(map)),
+        }
+    }
 }
 
 /// Ordered, one-at-a-time return of a settlement product's source inputs.
@@ -948,51 +1053,78 @@ pub(super) async fn offer_source_in_order<
     }
 }
 
+pub(super) type PairSourceCustody<Earlier, EarlierCustody, Later, LaterCustody> = (
+    Option<SourceProgress<Earlier, EarlierCustody>>,
+    Option<SourceProgress<Later, LaterCustody>>,
+);
+
 /// Combine two separately finished child slots into their ordered product.
 ///
 /// This total structural combination calls no child or host method; each
 /// child finalization has already borrowed its own slot. Children may sit at
 /// different source prefixes, so the combination is independent of `Prefix`.
-pub(super) fn finish_source_in_order<Earlier, EarlierCustody, Later, LaterCustody>(
-    progress: &mut Option<
-        SourceProgress<
-            (Earlier, Later),
-            (
-                Option<SourceProgress<Earlier, EarlierCustody>>,
-                Option<SourceProgress<Later, LaterCustody>>,
-            ),
-        >,
-    >,
-) {
-    let completed = match progress.take() {
-        Some(SourceProgress::Offering((
+fn finish_source_pair<Earlier, EarlierCustody, Later, LaterCustody>(
+    custody: PairSourceCustody<Earlier, EarlierCustody, Later, LaterCustody>,
+) -> Result<
+    SourceCustody<(Earlier, Later)>,
+    PairSourceCustody<Earlier, EarlierCustody, Later, LaterCustody>,
+> {
+    match custody {
+        (
             Some(SourceProgress::Completed(SourceCustody::Admitted(earlier))),
             Some(SourceProgress::Original(later)),
-        ))) => SourceCustody::Admitted((earlier, later)),
-        Some(SourceProgress::Offering((
+        ) => Ok(SourceCustody::Admitted((earlier, later))),
+        (
             Some(SourceProgress::Completed(SourceCustody::Closed(earlier))),
             Some(SourceProgress::Original(later)),
-        ))) => SourceCustody::Closed((earlier, later)),
-        Some(SourceProgress::Offering((
+        ) => Ok(SourceCustody::Closed((earlier, later))),
+        (
             Some(SourceProgress::Completed(SourceCustody::Exhausted(earlier))),
             Some(SourceProgress::Completed(later)),
-        ))) => later.map(|later| (earlier, later)),
-        Some(SourceProgress::Offering((
+        ) => Ok(later.map(|later| (earlier, later))),
+        (
             Some(SourceProgress::Completed(SourceCustody::Retained(earlier))),
             Some(SourceProgress::Completed(later)),
-        ))) => match later {
+        ) => Ok(match later {
             SourceCustody::Exhausted(later) | SourceCustody::Retained(later) => {
                 SourceCustody::Retained((earlier, later))
             }
             SourceCustody::Admitted(later) => SourceCustody::Admitted((earlier, later)),
             SourceCustody::Closed(later) => SourceCustody::Closed((earlier, later)),
-        },
-        progress_ => {
-            *progress = progress_;
-            return;
+        }),
+        custody => Err(custody),
+    }
+}
+
+pub(super) fn finish_source_with<
+    Product,
+    Custody,
+    Carry,
+    Earlier,
+    EarlierCustody,
+    Later,
+    LaterCustody,
+>(
+    progress: &mut Option<SourceProgress<Product, Custody>>,
+    split: fn(
+        Custody,
+    ) -> (
+        PairSourceCustody<Earlier, EarlierCustody, Later, LaterCustody>,
+        Carry,
+    ),
+    keep: fn(PairSourceCustody<Earlier, EarlierCustody, Later, LaterCustody>, Carry) -> Custody,
+    complete: fn((Earlier, Later), Carry) -> Product,
+) {
+    match progress.take() {
+        Some(SourceProgress::Offering(custody)) => {
+            let (pair, carry) = split(custody);
+            *progress = Some(match finish_source_pair(pair) {
+                Ok(settled) => SourceProgress::Completed(settled.map(|pair| complete(pair, carry))),
+                Err(pair) => SourceProgress::Offering(keep(pair, carry)),
+            });
         }
-    };
-    *progress = Some(SourceProgress::Completed(completed));
+        retained => *progress = retained,
+    }
 }
 
 impl<Host, RootEvent, Prefix, Earlier, Later> SourceSettlementCustody<Host, RootEvent, Prefix>
@@ -1003,10 +1135,7 @@ where
     Earlier: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Later: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
 {
-    type Custody = (
-        Option<SourceProgress<Earlier, Earlier::Custody>>,
-        Option<SourceProgress<Later, Later::Custody>>,
-    );
+    type Custody = PairSourceCustody<Earlier, Earlier::Custody, Later, Later::Custody>;
 
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         let original = match progress.take() {
@@ -1031,7 +1160,12 @@ where
     }
 
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        finish_source_in_order(progress);
+        finish_source_with(
+            progress,
+            |custody| (custody, ()),
+            |pair, ()| pair,
+            |pair, ()| pair,
+        );
     }
 }
 
@@ -1112,12 +1246,7 @@ impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent
 {
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        *progress = match progress.take() {
-            Some(SourceProgress::Original(original)) => Some(SourceProgress::Completed(
-                SourceCustody::Exhausted(original),
-            )),
-            progress => progress,
-        };
+        prepare_empty_source(progress);
     }
     fn offer_next_to_source(
         _: &mut Self::Custody,
@@ -1126,12 +1255,7 @@ impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent
         future::ready(())
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        *progress = match progress.take() {
-            Some(SourceProgress::Original(original) | SourceProgress::Offering(original)) => Some(
-                SourceProgress::Completed(SourceCustody::Exhausted(original)),
-            ),
-            retained => retained,
-        };
+        finish_empty_source(progress);
     }
 }
 
@@ -1196,12 +1320,7 @@ impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent
 {
     type Custody = Self;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        *progress = match progress.take() {
-            Some(SourceProgress::Original(original)) => Some(SourceProgress::Completed(
-                SourceCustody::Exhausted(original),
-            )),
-            progress => progress,
-        };
+        prepare_empty_source(progress);
     }
     fn offer_next_to_source(
         _: &mut Self::Custody,
@@ -1210,12 +1329,7 @@ impl<Host, RootEvent, Prefix: EventPath> SourceSettlementCustody<Host, RootEvent
         future::ready(())
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        *progress = match progress.take() {
-            Some(SourceProgress::Original(original) | SourceProgress::Offering(original)) => Some(
-                SourceProgress::Completed(SourceCustody::Exhausted(original)),
-            ),
-            retained => retained,
-        };
+        finish_empty_source(progress);
     }
 }
 
@@ -1227,10 +1341,7 @@ where
     Owned: SourceSettlementCustody<Host, RootEvent, Prefix> + Send,
     Inner: SourceSettlementCustody<Host, RootEvent, Prefix::Then<Inside<Here>>> + Send,
 {
-    type Custody = (
-        Option<SourceProgress<Inner, Inner::Custody>>,
-        Option<SourceProgress<Owned, Owned::Custody>>,
-    );
+    type Custody = PairSourceCustody<Inner, Inner::Custody, Owned, Owned::Custody>;
     fn prepare_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
         *progress = match progress.take() {
             Some(SourceProgress::Original(original)) => Some(SourceProgress::Offering((
@@ -1249,26 +1360,12 @@ where
         )
     }
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        let custody = match progress.take() {
-            Some(SourceProgress::Offering(custody)) => custody,
-            retained => {
-                *progress = retained;
-                return;
-            }
-        };
-        // The structural ordered finish is total and calls no child methods.
-        let mut product = Some(SourceProgress::Offering(custody));
-        finish_source_in_order(&mut product);
-        *progress = match product {
-            Some(SourceProgress::Original((inner, owned))) => {
-                Some(SourceProgress::Original(Self::new(owned, inner)))
-            }
-            Some(SourceProgress::Offering(custody)) => Some(SourceProgress::Offering(custody)),
-            Some(SourceProgress::Completed(reply)) => Some(SourceProgress::Completed(
-                reply.map(|(inner, owned)| Self::new(owned, inner)),
-            )),
-            None => None,
-        };
+        finish_source_with(
+            progress,
+            |custody| (custody, ()),
+            |pair, ()| pair,
+            |(inner, owned), ()| Self::new(owned, inner),
+        );
     }
 }
 
@@ -1333,41 +1430,7 @@ impl<R> InterpreterRequest for ReportToParent<R> {
     type LogicalProtocols = NoBirthProtocols;
 }
 
-impl<R> ActionItem for ReportToParent<R>
-where
-    R: Send,
-{
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
+impl<R: Send> OwnedItem for ReportToParent<R> {
     type Accepted = ();
     type Rejection = ParentReportReason;
     type Prerequisite = crate::Never;
@@ -1403,35 +1466,21 @@ impl SendSettlements for NoSends {
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(original)) => {
-                *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                    original,
-                )))
-            }
-            retained => *progress = retained,
-        }
+        complete_empty_interpretation(progress);
     }
     fn finish_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        Self::prepare_interpretation(progress);
+        complete_empty_interpretation(progress);
     }
     fn unattempted(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(original)) => {
-                *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                    original,
-                )))
-            }
-            retained => *progress = retained,
-        }
+        complete_empty_interpretation(progress);
     }
 }
 
@@ -1534,19 +1583,17 @@ where
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        if matches!(progress, Some(InterpretationProgress::Original(_))) {
-            match progress.take() {
-                Some(InterpretationProgress::Original(layer)) => {
-                    *progress = Some(InterpretationProgress::Interpreting(SendLayer::new(
-                        Some(InterpretationProgress::Original(layer.owned)),
-                        Some(InterpretationProgress::Original(layer.inner)),
-                    )));
-                }
-                other => *progress = other,
-            }
-        }
         // Both originals are installed. Each actual interpret operation
         // prepares only its own child; untouched siblings stay Original.
+        *progress = match progress.take() {
+            Some(InterpretationProgress::Original(layer)) => {
+                Some(InterpretationProgress::Interpreting(SendLayer::new(
+                    Some(InterpretationProgress::Original(layer.owned)),
+                    Some(InterpretationProgress::Original(layer.inner)),
+                )))
+            }
+            retained => retained,
+        };
     }
 
     fn finish_interpretation(
@@ -1554,41 +1601,19 @@ where
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        let Some(InterpretationProgress::Interpreting(layer)) = progress else {
-            return;
-        };
         // Total structural extraction only. Child preparation/finalization
         // borrows the outside child slots in the actual traversal below.
-        if !matches!(
-            (&layer.inner, &layer.owned),
-            (
-                Some(InterpretationProgress::Completed(_)),
-                Some(InterpretationProgress::Completed(_))
-            )
-        ) {
-            return;
-        }
-        match progress.take() {
+        *progress = match progress.take() {
             Some(InterpretationProgress::Interpreting(SendLayer {
                 owned: Some(InterpretationProgress::Completed(owned)),
                 inner: Some(InterpretationProgress::Completed(inner)),
-            })) => {
-                let combined = match (inner, owned) {
-                    (Interpretation::Complete(inner), Interpretation::Complete(owned)) => {
-                        Interpretation::Complete(SendLayer::new(owned, inner))
-                    }
-                    (
-                        Interpretation::Complete(inner) | Interpretation::Corrupt(inner),
-                        Interpretation::Corrupt(owned),
-                    )
-                    | (Interpretation::Corrupt(inner), Interpretation::Complete(owned)) => {
-                        Interpretation::Corrupt(SendLayer::new(owned, inner))
-                    }
-                };
-                *progress = Some(InterpretationProgress::Completed(combined));
-            }
-            other => *progress = other,
-        }
+            })) => Some(InterpretationProgress::Completed(
+                inner
+                    .zip(owned)
+                    .map(|(inner, owned)| SendLayer::new(owned, inner)),
+            )),
+            retained => retained,
+        };
     }
 
     fn unattempted(
@@ -1598,17 +1623,7 @@ where
     ) {
         // Install child originals but do not run prepare callbacks: these are
         // untouched children after another owner's actual corrupt fact.
-        if matches!(progress, Some(InterpretationProgress::Original(_))) {
-            match progress.take() {
-                Some(InterpretationProgress::Original(layer)) => {
-                    *progress = Some(InterpretationProgress::Interpreting(SendLayer::new(
-                        Some(InterpretationProgress::Original(layer.owned)),
-                        Some(InterpretationProgress::Original(layer.inner)),
-                    )));
-                }
-                other => *progress = other,
-            }
-        }
+        Self::prepare_interpretation(progress);
         if let Some(InterpretationProgress::Interpreting(layer)) = progress {
             Inner::unattempted(&mut layer.inner);
             Owned::unattempted(&mut layer.owned);
@@ -1858,18 +1873,10 @@ where
             Some(InterpretationProgress::Interpreting(SumSends {
                 left: Some(InterpretationProgress::Completed(left)),
                 right: Some(InterpretationProgress::Completed(right)),
-            })) => Some(InterpretationProgress::Completed(match (left, right) {
-                (Interpretation::Complete(left), Interpretation::Complete(right)) => {
-                    Interpretation::Complete(SumSends::new(left, right))
-                }
-                (
-                    Interpretation::Complete(left) | Interpretation::Corrupt(left),
-                    Interpretation::Corrupt(right),
-                )
-                | (Interpretation::Corrupt(left), Interpretation::Complete(right)) => {
-                    Interpretation::Corrupt(SumSends::new(left, right))
-                }
-            })),
+            })) => Some(InterpretationProgress::Completed(
+                left.zip(right)
+                    .map(|(left, right)| SumSends::new(left, right)),
+            )),
             retained => retained,
         };
     }
@@ -1974,25 +1981,12 @@ where
     }
 
     fn finish_source(progress: &mut Option<SourceProgress<Self, Self::Custody>>) {
-        let custody = match progress.take() {
-            Some(SourceProgress::Offering(custody)) => custody,
-            retained => {
-                *progress = retained;
-                return;
-            }
-        };
-        let mut product = Some(SourceProgress::Offering(custody));
-        finish_source_in_order(&mut product);
-        *progress = match product {
-            Some(SourceProgress::Original((left, right))) => {
-                Some(SourceProgress::Original(Self::new(left, right)))
-            }
-            Some(SourceProgress::Offering(custody)) => Some(SourceProgress::Offering(custody)),
-            Some(SourceProgress::Completed(reply)) => Some(SourceProgress::Completed(
-                reply.map(|(left, right)| Self::new(left, right)),
-            )),
-            None => None,
-        };
+        finish_source_with(
+            progress,
+            |custody| (custody, ()),
+            |pair, ()| pair,
+            |(left, right), ()| Self::new(left, right),
+        );
     }
 }
 
@@ -2042,35 +2036,27 @@ where
 {
     type Settlements = Vec<ActionItemResult<Item>>;
     type SourceCustody = (Self::Settlements, vec::IntoIter<ActionItemResult<Item>>);
-    type InterpretationCustody = Vec<
-        Option<
-            InterpretationProgress<
-                Item,
-                Item::Custody,
-                ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-            >,
-        >,
-    >;
+    type InterpretationCustody = Vec<ItemProgress<Item>>;
     fn prepare_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        prepare_items(progress);
+        prepare_item_lane(progress, core::convert::identity);
     }
     fn finish_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        finish_items(progress);
+        finish_item_lane(progress, core::convert::identity);
     }
     fn unattempted(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        unattempted_items(progress);
+        unattempted_item_lane(progress, core::convert::identity, core::convert::identity);
     }
 }
 
@@ -2099,9 +2085,6 @@ pub fn prepare_item<Item>(
         ),
     >,
 {
-    if !matches!(progress, Some(InterpretationProgress::Original(_))) {
-        return;
-    }
     match progress.take() {
         Some(InterpretationProgress::Original(item)) => {
             *progress = Some(InterpretationProgress::Interpreting((Some(item), None)));
@@ -2135,12 +2118,6 @@ pub fn finish_item<Item>(
         ),
     >,
 {
-    if !matches!(
-        progress,
-        Some(InterpretationProgress::Interpreting((None, Some(_))))
-    ) {
-        return;
-    }
     match progress.take() {
         Some(InterpretationProgress::Interpreting((None, Some(received)))) => {
             let interpretation = match received {
@@ -2191,50 +2168,8 @@ where
     }
 }
 
-fn prepare_items<Item>(
-    progress: &mut Option<
-        InterpretationProgress<
-            Vec<Item>,
-            Vec<
-                Option<
-                    InterpretationProgress<
-                        Item,
-                        Item::Custody,
-                        ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-                    >,
-                >,
-            >,
-            Vec<ActionItemResult<Item>>,
-        >,
-    >,
-) where
-    Item: ActionItem,
-{
-    if !matches!(progress, Some(InterpretationProgress::Original(_))) {
-        return;
-    }
-    match progress.take() {
-        Some(InterpretationProgress::Original(items)) => {
-            let rows = items
-                .into_iter()
-                .map(|item| Some(InterpretationProgress::Original(item)))
-                .collect();
-            *progress = Some(InterpretationProgress::Interpreting(rows));
-        }
-        retained => *progress = retained,
-    }
-}
-
 fn finish_item_rows<Item>(
-    rows: &mut Vec<
-        Option<
-            InterpretationProgress<
-                Item,
-                Item::Custody,
-                ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-            >,
-        >,
-    >,
+    rows: &mut Vec<ItemProgress<Item>>,
 ) -> Option<Interpretation<Vec<ActionItemResult<Item>>>>
 where
     Item: ActionItem,
@@ -2294,109 +2229,6 @@ where
     })
 }
 
-fn finish_items<Item>(
-    progress: &mut Option<
-        InterpretationProgress<
-            Vec<Item>,
-            Vec<
-                Option<
-                    InterpretationProgress<
-                        Item,
-                        Item::Custody,
-                        ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-                    >,
-                >,
-            >,
-            Vec<ActionItemResult<Item>>,
-        >,
-    >,
-) where
-    Item: ActionItem,
-{
-    let Some(InterpretationProgress::Interpreting(rows)) = progress else {
-        return;
-    };
-    if let Some(received) = finish_item_rows(rows) {
-        *progress = Some(InterpretationProgress::Completed(received));
-    }
-}
-
-async fn interpret_items<Item, Interpreter, RootEvent, Path>(
-    progress: &mut Option<
-        InterpretationProgress<
-            Vec<Item>,
-            Vec<
-                Option<
-                    InterpretationProgress<
-                        Item,
-                        Item::Custody,
-                        ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-                    >,
-                >,
-            >,
-            Vec<ActionItemResult<Item>>,
-        >,
-    >,
-    interpreter: &mut Interpreter,
-) where
-    Item: ActionItem,
-    Item::Custody: Send,
-    Interpreter: InterpretItem<Item, RootEvent, Path>,
-{
-    prepare_items(progress);
-    let Some(InterpretationProgress::Interpreting(rows)) = progress else {
-        return;
-    };
-    for row in rows {
-        match row.as_ref() {
-            Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => return,
-            Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => continue,
-            Some(InterpretationProgress::Original(_))
-            | Some(InterpretationProgress::Interpreting(_)) => {}
-            None => return,
-        }
-        settle_item::<Item, Interpreter, RootEvent, Path>(row, interpreter).await;
-        Item::finish_interpretation(row);
-        match row.as_ref() {
-            Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {}
-            _ => return,
-        }
-    }
-}
-
-fn unattempted_items<Item>(
-    progress: &mut Option<
-        InterpretationProgress<
-            Vec<Item>,
-            Vec<
-                Option<
-                    InterpretationProgress<
-                        Item,
-                        Item::Custody,
-                        ItemSettlement<Item, Item::Accepted, Item::Rejection, Item::Prerequisite>,
-                    >,
-                >,
-            >,
-            Vec<ActionItemResult<Item>>,
-        >,
-    >,
-) where
-    Item: ActionItem,
-{
-    if !matches!(progress, Some(InterpretationProgress::Original(_))) {
-        return;
-    }
-    match progress.take() {
-        Some(InterpretationProgress::Original(items)) => {
-            let untouched = items.into_iter().map(SettledItem::Unattempted).collect();
-            *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                untouched,
-            )));
-        }
-        other => *progress = other,
-    }
-}
-
 impl<Interpreter, RootEvent, Path, P> InterpretSends<Interpreter, RootEvent, Path>
     for Vec<Delivery<P>>
 where
@@ -2411,10 +2243,10 @@ where
         >,
         interpreter: &mut Interpreter,
     ) -> impl Future<Output = ()> + Send {
-        async move {
-            interpret_items(progress, interpreter).await;
-            Self::finish_interpretation(progress);
-        }
+        interpret_item_lane::<Self, Delivery<P>, Interpreter, RootEvent, Path>(
+            progress,
+            interpreter,
+        )
     }
 }
 
@@ -2431,10 +2263,10 @@ where
         >,
         interpreter: &mut Interpreter,
     ) -> impl Future<Output = ()> + Send {
-        async move {
-            interpret_items(progress, interpreter).await;
-            Self::finish_interpretation(progress);
-        }
+        interpret_item_lane::<Self, ChildDelivery<P, Occurrence>, Interpreter, RootEvent, Path>(
+            progress,
+            interpreter,
+        )
     }
 }
 
@@ -2453,10 +2285,13 @@ where
         >,
         interpreter: &mut Interpreter,
     ) -> impl Future<Output = ()> + Send {
-        async move {
-            interpret_items(progress, interpreter).await;
-            Self::finish_interpretation(progress);
-        }
+        interpret_item_lane::<
+            Self,
+            ChildInput<Child, Source, Input, Occurrence>,
+            Interpreter,
+            RootEvent,
+            Path,
+        >(progress, interpreter)
     }
 }
 
@@ -2475,10 +2310,10 @@ where
         >,
         interpreter: &mut Interpreter,
     ) -> impl Future<Output = ()> + Send {
-        async move {
-            interpret_items(progress, interpreter).await;
-            Self::finish_interpretation(progress);
-        }
+        interpret_item_lane::<Self, EstablishedDelivery<P>, Interpreter, RootEvent, Path>(
+            progress,
+            interpreter,
+        )
     }
 }
 
@@ -2491,35 +2326,21 @@ impl SendSettlements for Vec<crate::Never> {
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(original)) => {
-                *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                    original,
-                )))
-            }
-            retained => *progress = retained,
-        }
+        complete_empty_interpretation(progress);
     }
     fn finish_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        Self::prepare_interpretation(progress);
+        complete_empty_interpretation(progress);
     }
     fn unattempted(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(original)) => {
-                *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                    original,
-                )))
-            }
-            retained => *progress = retained,
-        }
+        complete_empty_interpretation(progress);
     }
 }
 
@@ -2644,66 +2465,27 @@ where
 {
     type Settlements = Vec<ActionItemResult<Request>>;
     type SourceCustody = (Self::Settlements, vec::IntoIter<ActionItemResult<Request>>);
-    type InterpretationCustody = Vec<
-        Option<
-            InterpretationProgress<
-                Request,
-                Request::Custody,
-                ItemSettlement<
-                    Request,
-                    Request::Accepted,
-                    Request::Rejection,
-                    Request::Prerequisite,
-                >,
-            >,
-        >,
-    >;
+    type InterpretationCustody = Vec<ItemProgress<Request>>;
     fn prepare_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        if matches!(progress, Some(InterpretationProgress::Original(_))) {
-            match progress.take() {
-                Some(InterpretationProgress::Original(original)) => {
-                    *progress = Some(InterpretationProgress::Interpreting(
-                        original
-                            .requests
-                            .into_iter()
-                            .map(|item| Some(InterpretationProgress::Original(item)))
-                            .collect(),
-                    ));
-                }
-                retained => *progress = retained,
-            }
-        }
+        prepare_item_lane(progress, Self::into_requests);
     }
     fn finish_interpretation(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        let Some(InterpretationProgress::Interpreting(rows)) = progress else {
-            return;
-        };
-        if let Some(received) = finish_item_rows::<Request>(rows) {
-            *progress = Some(InterpretationProgress::Completed(received));
-        }
+        finish_item_lane(progress, core::convert::identity);
     }
     fn unattempted(
         progress: &mut Option<
             InterpretationProgress<Self, Self::InterpretationCustody, Self::Settlements>,
         >,
     ) {
-        match progress.take() {
-            Some(InterpretationProgress::Original(original)) => {
-                let items = original.requests;
-                *progress = Some(InterpretationProgress::Completed(Interpretation::Complete(
-                    items.into_iter().map(SettledItem::Unattempted).collect(),
-                )));
-            }
-            retained => *progress = retained,
-        }
+        unattempted_item_lane(progress, Self::into_requests, core::convert::identity);
     }
 }
 
@@ -2720,30 +2502,7 @@ where
         >,
         interpreter: &mut Interpreter,
     ) -> impl Future<Output = ()> + Send {
-        async move {
-            Self::prepare_interpretation(progress);
-            let Some(InterpretationProgress::Interpreting(rows)) = progress else {
-                return;
-            };
-            for row in rows {
-                match row.as_ref() {
-                    Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => break,
-                    Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {
-                        continue;
-                    }
-                    Some(InterpretationProgress::Original(_))
-                    | Some(InterpretationProgress::Interpreting(_)) => {}
-                    None => return,
-                }
-                settle_item::<Request, Interpreter, RootEvent, Path>(row, interpreter).await;
-                Request::finish_interpretation(row);
-                match row.as_ref() {
-                    Some(InterpretationProgress::Completed(Interpretation::Complete(_))) => {}
-                    _ => break,
-                }
-            }
-            Self::finish_interpretation(progress);
-        }
+        interpret_item_lane::<Self, Request, Interpreter, RootEvent, Path>(progress, interpreter)
     }
 }
 
@@ -2986,5 +2745,60 @@ mod tests {
         let NoSends = settlement.inner.inner;
 
         assert_eq!(trace.0, [Seen::Inner(2), Seen::Outer(3), Seen::Outer(5)]);
+    }
+
+    #[test]
+    fn zip_and_lane_advance_preserve_completion_and_corruption() {
+        assert_eq!(
+            Interpretation::Complete(1_u8).zip(Interpretation::Complete(2_u16)),
+            Interpretation::Complete((1, 2))
+        );
+        assert_eq!(
+            Interpretation::Complete(1_u8).zip(Interpretation::Corrupt(2_u16)),
+            Interpretation::Corrupt((1, 2))
+        );
+        assert_eq!(
+            Interpretation::Corrupt(1_u8).zip(Interpretation::Complete(2_u16)),
+            Interpretation::Corrupt((1, 2))
+        );
+        assert_eq!(
+            Interpretation::Corrupt(1_u8).zip(Interpretation::Corrupt(2_u16)),
+            Interpretation::Corrupt((1, 2))
+        );
+
+        let mut complete = Some(InterpretationProgress::Original(NoSends));
+        let step = advance_send_lane::<NoSends>(&mut complete);
+        assert!(matches!(step, LaneAdvance::Continue));
+
+        let mut corrupt = Some(InterpretationProgress::<Vec<u8>, _, _>::Completed(
+            Interpretation::Corrupt(Vec::new()),
+        ));
+        let step = advance_send_lane::<Vec<u8>>(&mut corrupt);
+        assert!(matches!(step, LaneAdvance::Corrupt));
+
+        let mut incomplete = Some(InterpretationProgress::Original(vec![7_u8]));
+        <Vec<u8> as SendSettlements>::prepare_interpretation(&mut incomplete);
+        let step = advance_send_lane::<Vec<u8>>(&mut incomplete);
+        assert!(matches!(step, LaneAdvance::Incomplete));
+
+        let SourceProgress::Original(mapped) =
+            SourceProgress::<u8, u16>::Original(3).map_settlement(|v| v + 4)
+        else {
+            panic!("original maps its settlement");
+        };
+        assert_eq!(mapped, 7);
+        let SourceProgress::Offering(offering) =
+            SourceProgress::<u8, u16>::Offering(11).map_settlement(|v| v + 4)
+        else {
+            panic!("offering preserves custody");
+        };
+        assert_eq!(offering, 11);
+        let SourceProgress::Completed(SourceCustody::Admitted(admitted)) =
+            SourceProgress::<u8, u16>::Completed(SourceCustody::Admitted(5))
+                .map_settlement(|v| v + 4)
+        else {
+            panic!("completed maps its residual");
+        };
+        assert_eq!(admitted, 9);
     }
 }

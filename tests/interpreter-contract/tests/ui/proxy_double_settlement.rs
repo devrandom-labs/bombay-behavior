@@ -1,17 +1,15 @@
 use behavior::{Behavior, BehaviorAddr, EndpointAddress, InterpretationProgress};
-use behavior_actors::worker::{StartupPlan};
 use behavior_actors::proxy::{ProxyControlAdmission, ProxyOperation, StableProxy};
 
 // Borrowed polling can repeat; the same original private authority cannot enter two owners.
-fn reuse_original_proxy_operation<Source, Worker, Plan, Host>(
-    operation: ProxyOperation<Source, Worker, Plan>,
+fn reuse_original_proxy_operation<Source, Worker, Host>(
+    operation: ProxyOperation<Source, Worker>,
     host: &mut Host,
 ) where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
-    Host: ProxyControlAdmission<Worker, Plan>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
+    Host: ProxyControlAdmission<Worker>,
 {
     let mut progress = Some(InterpretationProgress::Original(operation));
     ProxyOperation::settle(&mut progress, host);

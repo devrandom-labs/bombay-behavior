@@ -19,18 +19,6 @@
 //! assert_eq!(counter.value, 4);
 //! assert_eq!(actions, bombay::behavior::Actions::cont());
 //! ```
-//!
-//! ```
-//! struct Worker;
-//! #[bombay::pool::pool_worker(addr = bombay::behavior::MailAddr, result = u16)]
-//! impl Worker {
-//!     fn transition(&mut self, assignment: bombay::pool::Assignment<u8>)
-//!         -> WorkerActed<Self>
-//!     {
-//!         Ok(bombay::behavior::Actions::cont().with_send(assignment.complete(7)))
-//!     }
-//! }
-//! ```
 
 pub use catalog::pool;
 pub use foundation as behavior;

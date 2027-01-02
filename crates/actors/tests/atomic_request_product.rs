@@ -4,8 +4,8 @@ use behavior::{
     Behavior, BehaviorAddr, ClassifySettlement, EndpointAddress, InterpretSends, Interpretation,
     InterpretationProgress, SendEffects, SendSettlements, SettlementStatus,
 };
-use behavior_actors::supervisor::directory::DynamicSupervisorRequests;
-use behavior_actors::supervisor::roster::FixedSupervisorRequests;
+use behavior_actors::supervisor::dynamic::DynamicSupervisorRequests;
+use behavior_actors::supervisor::fixed::FixedSupervisorRequests;
 use behavior_actors::worker::{
     InitializeWorker, WorkerInitializationOutcome, WorkerInitializationReport,
 };
@@ -14,21 +14,21 @@ use behavior_actors::worker::{
     dead_code,
     reason = "this compile contract names the three worker initialization protocol roles"
 )]
-fn worker_initialization_protocol<W, P>(
-    _: InitializeWorker<W, P>,
+fn worker_initialization_protocol<W>(
+    _: InitializeWorker<W>,
     outcome: WorkerInitializationOutcome<W>,
-    report: WorkerInitializationReport<W, P>,
+    report: WorkerInitializationReport<W>,
 ) where
     W: Behavior,
     BehaviorAddr<W>: EndpointAddress,
 {
     match outcome {
-        WorkerInitializationOutcome::ReadyForStartup
+        WorkerInitializationOutcome::Ready
         | WorkerInitializationOutcome::EffectsRejected(_)
         | WorkerInitializationOutcome::Stopped(_) => {}
     }
     match report {
-        WorkerInitializationReport::ReadyForStartup { .. }
+        WorkerInitializationReport::Ready { .. }
         | WorkerInitializationReport::EffectsRejected { .. }
         | WorkerInitializationReport::Stopped { .. } => {}
     }

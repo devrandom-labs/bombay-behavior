@@ -21,7 +21,7 @@ owns runtime interpretation and custody.
 The actor-model law used here is fresh allocation: creating a replacement must
 establish a fresh actor rather than overwrite an existing address. Staged
 creator-local correlation, commit-before-dependent-effects ordering, exact
-installation, activation, owner-only control, and drain policy are Bombay
+installation, initialization settlement, owner-only control, and drain policy are Bombay
 derivations or policy choices. The stable public identity and replacement
 protocol are template laws.
 
@@ -36,8 +36,8 @@ Bombay.
 
 Older shutdown labels that distinguish worker-return order describe semantic
 cases, not required Rust variants. Once the worker has stopped, the retained
-current product is the worker, exact stop, remaining initialization or
-activation value, and an optional exact shutdown receipt. Absence is lawful only
+current product is the worker, exact stop, remaining initialization
+value, and an optional exact shutdown receipt. Absence is lawful only
 when no shutdown request was emitted. H147 proves that separate
 `AfterDeparture`, `AfterStop`, and terminal `*AfterStop` Rust alternatives add
 arrival history without changing an accepted transition.
@@ -51,7 +51,7 @@ The model must falsify designs that make any of these claims false:
 5. Every accepted transition produces one next state and one complete named
    action product; no effect is ambient.
 6. Shutdown closes admission and settles every definition, creation,
-   initialization, activation, and incarnation the proxy still owns.
+   initialization, and incarnation the proxy still owns.
 7. Stale, duplicate, foreign, and contradictory facts cannot advance state.
 
 “Atomic” below means one local `Behavior` fold commits a state and its complete
@@ -73,24 +73,12 @@ WorkerIncarnationEvidence = opaque non-routable provenance for that birth
 WorkerIncarnation = private { recipient: WorkerRecipient, evidence: WorkerIncarnationEvidence }
 InitSettlement = complete initialization effects retained by the lifecycle host
 InitAttempt = exact correlation for host-owned initialization work
-ActivationPlan = the concrete work required before the worker may be ready
-ActivationPermit = a one-shot capability issued only after successful initialization
-ActivationAttempt = a fresh, non-reused correlation for one consumed permit and plan
-
-ActivationPhase =
-    AwaitingStartSettlement
-  | InFlight
 
 DrainCompletion =
     ReturnToEmpty
   | StopProxy
 
-ActivationFailure =
-    StartRejected { request, reason }
-  | Rejected { rejection }
-
 WorkerInitializationFailure = EffectsRejected | InterpreterCorrupt
-InitFailure = { failure: WorkerInitializationFailure, activation }
 
 ExitEvidence =
     FromInitialization {
@@ -112,30 +100,25 @@ WorkerDrain =
 
 PreReadyStop =
     DuringInit {
-        activation,
-        exit: ExitSettlement
-    }
-  | InitializedAfterExit {
-        permit, activation,
         exit: ExitSettlement
     }
   | ReadyAfterExit {
-        attempt, proof,
+        attempt,
         exit: ExitSettlement
     }
 
 BirthDrainResult =
     FoldRejected {
-        creation, error, definition_and_plan
+        creation, error, definition
     }
   | HostRejected {
-        creation, rejection, prepared_init, activation
+        creation, rejection, prepared_init
     }
   | Contradiction { facts }
 
 InitDrainWork =
-    Initialized { permit, activation }
-  | Rejected { rejection, activation }
+    Ready
+  | EffectsRejected { failure: WorkerInitializationFailure }
 
 InitDrainResult =
     WorkAndExit {
@@ -143,11 +126,10 @@ InitDrainResult =
         exit: ExitSettlement
     }
   | FailureAndExit {
-        failure: InitFailure,
+        failure: WorkerInitializationFailure,
         exit: ExitSettlement
     }
   | StoppedDuringInit {
-        activation,
         exit: ExitSettlement
     }
   | Transferred {
@@ -162,19 +144,6 @@ InitDrainPhase =
     }
   | ExitObserved {
         attempt: InitAttempt,
-        exit: ExitSettlement
-    }
-
-ActivationDrainResult =
-    StartRejected { request, reason }
-  | ReadyAfterCancel { proof }
-  | RejectedAfterCancel { rejection }
-
-ActivationDrainPhase =
-    AwaitingBoth { phase: ActivationPhase }
-  | ActivationSettled { result: ActivationDrainResult }
-  | ExitObserved {
-        phase: ActivationPhase,
         exit: ExitSettlement
     }
 ```
@@ -209,7 +178,7 @@ Creating {
     kind, reservation: ChildReservation,
     stopped: Option<ExitSettlement>
 }
-    one complete worker definition and activation plan have moved into the
+    one complete worker definition has moved into the
     staged creation action and its unresolved settlement; `stopped` is exactly
     absence or one authoritative pre-birth stop
 
@@ -218,16 +187,8 @@ Initializing {
     stopped: Option<ExitSettlement>
 }
     installation committed; the lifecycle host owns unresolved initialization
-    settlement and the activation plan under this exact correlation; the proxy
+    settlement under this exact correlation via `InitializeWorker`; the proxy
     retains at most one already-arrived exact stop
-
-Starting {
-    kind, worker: WorkerIncarnation,
-    attempt: ActivationAttempt, phase: ActivationPhase,
-    stopped: Option<ExitSettlement>
-}
-    one exact permit and plan were consumed by one `BeginActivation` action;
-    stop absence/presence remains current input to the readiness decision
 
 Ready { worker: WorkerIncarnation }
     the one routable exact current worker
@@ -256,22 +217,12 @@ DrainingCreationAfterExit {
     shutdown owns creation settlement and already has the pre-birth exit
 
 DrainingInitFailure {
-    kind, worker: WorkerIncarnation, failure: InitFailure,
+    kind, worker: WorkerIncarnation, failure: WorkerInitializationFailure,
     completion: DrainCompletion
 }
 
 DrainingInit {
     kind, worker: WorkerIncarnation, phase: InitDrainPhase
-}
-
-DrainingActivationFailure {
-    kind, worker: WorkerIncarnation, attempt: ActivationAttempt,
-    failure: ActivationFailure, completion: DrainCompletion
-}
-
-DrainingActivation {
-    kind, worker: WorkerIncarnation, attempt: ActivationAttempt,
-    phase: ActivationDrainPhase
 }
 
 DrainingWorker { worker: WorkerIncarnation }
@@ -286,8 +237,8 @@ replacement provenance. The drain variants contain closed work/cause and join
 sums; they do not coordinate optional fields, cross-product flags, or
 already-settled live combinations.
 
-At most one of `Initializing`, `Starting`, `Ready`,
-`StoppingForReplacement`, `DrainingInit*`, `DrainingActivation*`,
+At most one of `Initializing`, `Ready`,
+`StoppingForReplacement`, `DrainingInit*`,
 or `DrainingWorker` can exist, proving the installed-incarnation bound
 structurally. `Creating` and `DrainingCreation*` own no installed capability.
 
@@ -316,8 +267,8 @@ Service { sender, command }
 ### Private owner control input
 
 ```text
-InstallInitial { definition, activation }
-Replace { definition, activation }
+InstallInitial { definition }
+Replace { definition }
 Shutdown
 ```
 
@@ -328,42 +279,25 @@ Clients can construct only the worker's concrete service protocol.
 
 ```text
 BirthResult =
-    FoldRejected { reservation, definition_and_plan, error }
+    FoldRejected { reservation, definition, error }
   | HostRejected {
-        reservation, behavior, init_actions, activation, reason
+        reservation, behavior, init_actions, reason
     }
   | Committed {
         reservation, worker: WorkerIncarnation, init: InitAttempt
     }
 
 InitResult =
-    Initialized {
-        worker: WorkerIncarnation, init: InitAttempt,
-        permit: ActivationPermit, activation: ActivationPlan
+    Ready {
+        worker: WorkerIncarnation, init: InitAttempt
     }
   | EffectsRejected {
         worker: WorkerIncarnation, init: InitAttempt,
-        failure: WorkerInitializationFailure, activation: ActivationPlan
+        failure: WorkerInitializationFailure
     }
   | Stopped {
         worker: WorkerIncarnation, init: InitAttempt,
-        activation: ActivationPlan,
         exit: ExitEvidence
-    }
-
-ActivationStartResult =
-    Accepted { worker: WorkerIncarnation, attempt: ActivationAttempt }
-  | Rejected {
-        worker: WorkerIncarnation, attempt: ActivationAttempt,
-        request, reason
-    }
-
-ActivationResult =
-    Ready { worker: WorkerIncarnation, attempt: ActivationAttempt, proof }
-  | Rejected { worker: WorkerIncarnation, attempt: ActivationAttempt, rejection }
-  | ReadyAfterCancel { worker: WorkerIncarnation, attempt: ActivationAttempt, proof }
-  | RejectedAfterCancel {
-        worker: WorkerIncarnation, attempt: ActivationAttempt, rejection
     }
 
 WorkerExit =
@@ -381,7 +315,6 @@ ProxyDiagnostic =
   | UnexpectedWorkerStart { phase, worker: WorkerStart }
   | UnexpectedWorkerStop { phase, stopped: WorkerStop }
   | UnexpectedWorkerInitialization { phase, initialization: WorkerInitialization }
-  | UnexpectedWorkerActivation { phase, activation: WorkerActivation }
   | UnexpectedWorkerShutdown { phase, shutdown: WorkerShutdown }
 ```
 
@@ -391,9 +324,9 @@ worker, attempt, or shutdown token remains solely in the unchanged proxy state.
 Requiring the diagnostic to own that token as well would either duplicate an
 affine authority or make unchanged-state preservation impossible in safe Rust.
 
-The split between activation start settlement and later activation result is
-intentional. A typed `Ready` value injected by a test is only model input. It
-is not implementation evidence.
+A typed `Ready` value injected by a test is only model input unless produced by
+resolving the affine `InitializeWorker` request issued for that exact worker and
+initialization attempt.
 
 Delivery rejection for service sends, parent reports, worker shutdowns, and
 logical cancellation remains lifecycle-host settlement rather than proxy
@@ -411,11 +344,11 @@ ParentReport =
   | Unavailable { sender, phase, command }
 
 InstallationOutcome =
-    Rejected { definition_and_plan, phase, reason }
+    Rejected { definition, phase, reason }
   | Resolved { result: WorkerStartResult }
 
 ReplacementOutcome =
-    Rejected { definition_and_plan, phase, reason }
+    Rejected { definition, phase, reason }
   | CancelledBeforeBirth {
         replaces: WorkerIncarnationEvidence,
         replacement,
@@ -428,10 +361,9 @@ ReplacementOutcome =
 WorkerStartResult =
     CreationRejected {
         rejection: WorkerCreationRejection,
-        activation,
         stopped: None | ExactWorkerStop
     }
-  | Ready { attempt: WorkerAttempt, readiness }
+  | Ready { attempt: WorkerAttempt }
   | Unavailable { attempt: WorkerAttempt, drain: WorkerDrain }
 ```
 
@@ -460,9 +392,9 @@ be reconciled before production authority changes.
 
 For non-shutdown operations, the atomic parent outcome carries every
 proxy-owned leftover. A creation rejection carries the complete creation
-rejection, activation plan, and any already accepted exact stop. An unavailable
+rejection and any already accepted exact stop. An unavailable
 committed worker carries one `WorkerDrain`, whose exhaustive alternative owns
-the exact initialization, activation, early-stop, shutdown, and stop values.
+the exact initialization, early-stop, shutdown, and stop values.
 The lifecycle host separately retains the complete concrete action settlement
 in the worker environment. That settlement follows the one runtime retirement
 path; it is not a second Behavior outcome channel.
@@ -484,19 +416,15 @@ receives `BirthDrainResult` for a pre-birth behavior/host rejection
 or contradiction. After commit it receives exactly one
 `InitDrainResult`: completed
 initialization work plus exact exit settlement, a stop produced
-by initialization with the unstarted plan, or a forced transfer containing the
+by initialization, or a forced transfer containing the
 complete unresolved join and residual ownership. These are the only
 initialization-leftover alternatives; none may be dropped or reconstructed.
 This enriches the solution's abbreviated nested outcomes only inside the
 non-production oracle and remains an AA-06 runtime proof obligation.
 
-Initialization and activation share only `WorkerStopping`, whose
-shutdown-result/stop law is identical. Their outer shutdown state is not one
-generic product: initialization has no pending domain value, whereas activation
-owns a real waiting-for-start or running value. A unit, marker, ignored field,
-or fabricated initialization token may not be introduced to make those shapes
-appear substitutable. Each concrete state must store only the exact work and
-worker-return values that remain current.
+Initialization and ready-worker drain share `WorkerStopping`, whose
+shutdown-result/stop law is identical. Each concrete state stores only the
+exact work and worker-return values that remain current.
 
 For initialization, the current work value is exactly
 `Option<WorkerInitializationRetirement>`: absence means the result has not
@@ -515,15 +443,13 @@ reserved, stored, emitted, compared, and retired as one private product. No
 field is inferred from the other; no optional field, address inference, or
 timing decides which provenance is present.
 
-The lifecycle host, not `Initializing`, owns the linear `InitSettlement` and
-`ActivationPlan` while initialization work is unresolved. The proxy owns only
-`InitAttempt`. A matching `InitResult` transfers the exact permit/plan,
-failure-classification/plan, or stopped/plan product back once while the host
-retains the complete rejected or corrupt settlement for retirement. This is an intentional
-falsification-model clarification of the solution's shorthand
-`Initializing { initialization_settlement, activation_plan }`; AA-02 and
-AA-06 must prove a concrete locked-boundary realization before that shorthand
-can become Rust state.
+The lifecycle host, not `Initializing`, owns the linear `InitSettlement`
+while initialization work is unresolved. The proxy emits `InitializeWorker` and
+owns only `InitAttempt`. A matching `WorkerInitializationReport` (`Ready`,
+`EffectsRejected`, or `Stopped`) transfers the readiness verdict, failure
+classification, or exact stop back once while the host retains the complete
+rejected or corrupt settlement for retirement. Asynchronous pre-birth worker
+preparation runs separately in `PrepareWorkers` (`WorkerSource`).
 
 ## Authorized readiness chain
 
@@ -531,61 +457,36 @@ Readiness is valid only if all of this chain is realized through the locked
 `Behavior -> Actions` boundary:
 
 1. Fresh creation commits one exact installed incarnation, closed to service.
-2. Initialization actions settle successfully for that incarnation.
-3. Settlement issues the one-shot `ActivationPermit` tied to that incarnation.
-4. The proxy reserves a fresh `ActivationAttempt` and, in the same fold,
-   consumes the permit and concrete plan into an explicit `BeginActivation`
-   action.
-5. The activation interpreter accepts or rejects that complete action. If
-   accepted, it—not a test harness or arbitrary client—owns the in-flight work
-   and the unique authority able to produce the result.
-6. Only `Ready { worker, attempt, proof }` from that
-   accepted work can enter `Ready`.
-7. Rejection, stop, cancellation, a foreign incarnation, a wrong attempt, a
-   duplicate, or a late result cannot publish readiness.
+2. In the commit fold, the proxy emits one affine `InitializeWorker` request
+   carrying the exact worker target, `WorkerAttempt`, and fresh `InitAttempt`.
+3. Initialization actions settle in the child lifecycle host for that
+   incarnation.
+4. The child lifecycle host consumes `InitializeWorker` once via
+   `InitializeWorker::resolve` to produce `WorkerInitializationReport`.
+5. Only `WorkerInitializationReport::Ready { worker, initialization }` matching
+   both the current `WorkerAttempt` and `InitAttempt` with no prior stop can
+   enter `Ready`.
+6. Rejection, stop, shutdown, a foreign incarnation, a wrong initialization
+   attempt, a duplicate, or a late result cannot publish readiness.
 
-Who produces `Ready`: the concrete immediate or asynchronous activation
-interpreter designated by the consumed permit and plan. Who authorizes it: the
-exact one-shot permit obtained from successful initialization settlement. What
-starts asynchronous work: the real `BeginActivation` item in `Actions`. What
-correlates it: both exact incarnation and fresh activation attempt. Who owns it
-while in flight: the lifecycle host's exact activation settlement record,
-while the proxy owns the corresponding semantic waiting state.
-
-The concrete capability representation and interpreter integration remain
-open for AA-03 and AA-06. If they cannot be expressed without changing locked
-foundations, that is a falsification result. This section must not be replaced
-by a helper that mints `Ready` directly.
+Who produces `Ready`: the child lifecycle host resolving the exact affine
+`InitializeWorker` item emitted in `Actions`. What correlates it: both exact
+worker attempt and fresh initialization attempt. Who owns the initialization
+settlement while in flight: the child lifecycle host, while the proxy owns the
+corresponding semantic `Initializing` state.
 
 ## Required falsification-model effect product
 
-The governing solution currently names these six proxy lanes:
+`StableProxy`'s concrete effect product (`ProxyEffects`) names six send lanes:
 
 ```text
+worker_observations: ObserveChild
+worker_initializations: InitializeWorker
+worker_shutdowns: ShutdownEstablished
 worker_deliveries
-worker_creations
-worker_creation_observations
-worker_stop_observations
-worker_shutdowns
-parent_reports
-```
-
-That product is insufficient for this model because the proxy itself emits two
-activation operations and must continue after rejecting lifecycle facts. The
-minimum model product therefore adds three concrete typed send lanes:
-
-```text
-activation_begin_requests: BeginActivation
-activation_cancel_requests: CancelActivation
+owner_outcomes: ProxyOutcome
 diagnostics: ProxyDiagnostic
 ```
-
-The resulting nine-lane product is a non-production falsification requirement,
-not an amendment to design authority. It records a focused disagreement with
-the historical solution's six-lane product. Before changing activation,
-reconcile this requirement with the current owner source and independent tests, or
-an existing named lane is proven to own the same exact operation without
-reinterpretation.
 
 The fold returns the real `Actions`, including its next behavior or
 termination decision. That decision is not an extra effect lane.
@@ -594,13 +495,11 @@ and is not an ambient behavior effect.
 
 An emitted item transfers its complete value to action settlement. State
 retains only correlation and ownership that legitimately coexist with the
-emitted item. Creations still precede dependent observations and sends. The
-relative order of the independent named send lanes remains an interpreter
-obligation; AA-06 must prove the selected order rather than infer it from
-product position.
+emitted item. Creations still precede dependent observations and sends.
 
 Creation must commit before same-action sends or observations that depend on
-the new child. Initialization settlement precedes `BeginActivation`.
+the new child. Committed creation emits `InitializeWorker`, and only its
+`Ready` report opens service delivery.
 Replacement shutdown precedes successor creation because the successor
 definition remains in `StoppingForReplacement` until the predecessor's exact
 worker exit. No row emits both service delivery and unavailability.
@@ -609,13 +508,11 @@ worker exit. No row emits both service delivery and unavailability.
 
 | Value | Owned before acceptance | Owned after action emission | On rejection or final settlement |
 |---|---|---|---|
-| Initial/replacement definition and plan | incoming owner-control value, or `StoppingForReplacement` while predecessor drains | complete staged creation item/settlement | returned complete by typed control or creation rejection; never reconstructed |
+| Initial/replacement definition | incoming owner-control value, or `StoppingForReplacement` while predecessor drains | complete staged creation item/settlement | returned complete by typed control or creation rejection; never reconstructed |
 | Child reservation | proxy state and matching birth/exit observation contracts | the attempt and creator-local route travel as one private product | consumed once by matching result; a mismatched attempt or route is rejected complete and neither is inferred |
 | Worker incarnation | interpreter host after committed birth; proxy stores the worker capability | delivery/stop actions borrow no second ownership claim; host retains lifecycle ownership | moves through a drain until exact exit settlement; never inferred from a nonce |
 | Initialization actions | committed initialization settlement | concrete worker environment | every item is accepted, rejected, or not attempted; the exact settlement transfers through runtime retirement and never enters proxy state |
-| Activation plan before initialization settles | staged birth settlement, then lifecycle-host initialization work | proxy stores only `InitAttempt`; the matching result returns the same plan with a permit, failure classification, or stop | host rejection returns it with prepared initialization; effects rejection retains it through exit drain; it is never reconstructed or silently dropped |
-| Activation permit and initialized plan | exact `Initialized` result | consumed together by `BeginActivation`, or by a typed not-activated shutdown/early-stop settlement | start rejection returns the complete unaccepted request; accepted work remains host-owned |
-| Activation attempt and result authority | reserved by proxy; authority minted only by accepted activation interpretation | host owns in-flight authority, proxy owns matching waiting correlation | exact result consumes once; cancellation closes publication but does not fabricate physical cancellation |
+| `InitializeWorker` handshake | emitted on committed worker birth | child lifecycle host owns the affine request while proxy stores `InitAttempt` | consumed once into `WorkerInitializationReport` (`Ready`, `EffectsRejected`, or `Stopped`) |
 | Service sender and command | incoming `Service` value | exact worker delivery only in `Ready`, otherwise complete `Unavailable` parent report | delivery rejection belongs to the lifecycle host; proxy does not replay implicitly |
 | Replacement definition | incoming `Replace`, then `StoppingForReplacement` | moves to creation only after exact predecessor stop | overlap returns it complete; shutdown settles it without creating a successor |
 | Worker-exit observation | lifecycle host under the child reservation or worker incarnation | remains host-owned while the proxy stores correlation; one authoritative init stop or observed exit yields `ExitSettlement` | satisfied exactly once, or transferred to residual lifecycle ownership; a later result is diagnostic |
@@ -635,7 +532,7 @@ The total matrix uses these cells:
 - `R1`: accept replacement from `EmptyAfter`; reserve the complete successor
   product and enter
   `Creating(Replacement { replaces })` and emit creation.
-- `C-`: reject control with the complete submitted definition/plan and current
+- `C-`: reject control with the complete submitted definition and current
   phase. Repeated shutdown is handled by `S=` instead.
 - `D+`: deliver the untouched command once to the exact `Ready` incarnation.
 - `U`: emit one `Unavailable` report with untouched sender, command, and phase.
@@ -643,15 +540,15 @@ The total matrix uses these cells:
 - `S1`: close admission and enter the corresponding drain variant without
   duplicating an already-emitted action.
 - `S=`: shutdown is already in progress; remain in the same drain state and
-  emit no duplicate child shutdown or cancellation.
-- `BR`, `IR`, `AS`, `AR`, `WE`: apply the matching-result rules below.
+  emit no duplicate child shutdown.
+- `BR`, `IR`, `WE`: apply the matching-result rules below.
 - `F-`: keep the same semantic state and emit exactly one
   `ProxyDiagnostic` on `diagnostics`; every other action lane is empty
   and the next decision is `Continue`.
 - `NA`: the event is not admitted because `Stopped` is terminal. Late
   settlements are owned by the lifecycle host, not a stopped mailbox.
 
-All `BR`, `IR`, `AS`, `AR`, and `WE` cells mean “matching exact correlation
+All `BR`, `IR`, and `WE` cells mean “matching exact correlation
 only”; every mismatch is `F-`.
 
 `F-` is a continuing diagnostic law, not `Behavior::Error`. The concrete
@@ -673,24 +570,21 @@ emits creation and never replaces an existing binding.
 
 ## Total state/event matrix
 
-| State | Install | Replace | Service | Shutdown | Birth result | Init result | Activation start | Activation result | Worker exit |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Dormant` | I0 | C- | U | S0 | F- | F- | F- | F- | F- |
-| `Creating` | C- | C- | U | S1 | BR | F- | F- | F- | WE |
-| `Initializing` | C- | C- | U | S1 | F- | IR | F- | F- | WE |
-| `Starting` | C- | C- | U | S1 | F- | F- | AS | AR | WE |
-| `Ready` | C- | R0 | D+ | S1 | F- | F- | F- | F- | WE |
-| `EmptyInitial` | C- | C- | U | S0 | F- | F- | F- | F- | F- |
-| `EmptyAfter` | C- | R1 | U | S0 | F- | F- | F- | F- | F- |
-| `StoppingForReplacement` | C- | C- | U | S1 | F- | F- | F- | F- | WE |
-| `DrainingCreation` | C- | C- | U | S= | BR | F- | F- | F- | WE |
-| `DrainingCreationAfterExit` | C- | C- | U | S= | BR | F- | F- | F- | F- |
-| `DrainingInitFailure` | C- | C- | U | S1/S= | F- | F- | F- | F- | WE |
-| `DrainingInit` | C- | C- | U | S= | F- | IR | F- | F- | WE |
-| `DrainingActivationFailure` | C- | C- | U | S1/S= | F- | F- | F- | F- | WE |
-| `DrainingActivation` | C- | C- | U | S= | F- | F- | AS | AR | WE |
-| `DrainingWorker` | C- | C- | U | S= | F- | F- | F- | F- | WE |
-| `Stopped` | NA | NA | NA | NA | NA | NA | NA | NA | NA |
+| State | Install | Replace | Service | Shutdown | Birth result | Init result | Worker exit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Dormant` | I0 | C- | U | S0 | F- | F- | F- |
+| `Creating` | C- | C- | U | S1 | BR | F- | WE |
+| `Initializing` | C- | C- | U | S1 | F- | IR | WE |
+| `Ready` | C- | R0 | D+ | S1 | F- | F- | WE |
+| `EmptyInitial` | C- | C- | U | S0 | F- | F- | F- |
+| `EmptyAfter` | C- | R1 | U | S0 | F- | F- | F- |
+| `StoppingForReplacement` | C- | C- | U | S1 | F- | F- | WE |
+| `DrainingCreation` | C- | C- | U | S= | BR | F- | WE |
+| `DrainingCreationAfterExit` | C- | C- | U | S= | BR | F- | F- |
+| `DrainingInitFailure` | C- | C- | U | S1/S= | F- | F- | WE |
+| `DrainingInit` | C- | C- | U | S= | F- | IR | WE |
+| `DrainingWorker` | C- | C- | U | S= | F- | F- | WE |
+| `Stopped` | NA | NA | NA | NA | NA | NA | NA |
 
 The matrix is exhaustive over the complete input categories. Nested outcome
 rules below make each matching cell exhaustive over its result sum.
@@ -706,22 +600,17 @@ rules below make each matching cell exhaustive over its result sum.
 - `Initializing` with no stop becomes `DrainingInit(AwaitingBoth)` and initiates
   exact worker drain. With a stop it uses `ExitObserved` and emits no duplicate
   worker shutdown.
-- `Starting` becomes `DrainingActivation`, preserving its `ActivationPhase`
-  in `AwaitingBoth` when no stop is present, logically closes readiness
-  publication, and emits the exact cancellation/drain actions. With a stop it
-  preserves the exit in `ExitObserved` and emits no duplicate worker shutdown.
 - `Ready` becomes `DrainingWorker` and emits one exact worker shutdown plus
   its worker-exit observation.
 - `StoppingForReplacement` settles the still-local replacement definition as
   a nested `ReplacementOutcome::CancelledBeforeBirth`, becomes
   `DrainingWorker` for the predecessor, and does not create the successor.
-- Shutdown in `DrainingInitFailure` or `DrainingActivationFailure` changes
-  `DrainCompletion` from
+- Shutdown in `DrainingInitFailure` changes `DrainCompletion` from
   `ReturnToEmpty` to `StopProxy`. It does not lose the complete failure and
   emits no duplicate child drain (`S1`). If the completion is already
   `StopProxy`, shutdown is `S=`.
 - All shutdown-owned drain states use `S=`. They retain their exact state and
-  emit no duplicate cancellation, shutdown, or observation.
+  emit no duplicate shutdown or observation.
 
 ## Matching-result rules
 
@@ -752,98 +641,59 @@ creation is never reclassified as rejected because later initialization fails.
 ### Init result (`IR`)
 
 - In `Initializing` without a stop, only a result matching both worker and
-  `InitAttempt` is admissible. `Initialized` reserves a fresh
-  activation attempt and, in the same fold, emits the exact `BeginActivation`
-  action and enters
-  `Starting` with `AwaitingStartSettlement`. `EffectsRejected` enters
-  `DrainingInitFailure` with both proxy-owned values returned by the result—the
-  closed failure classification and still-unstarted activation plan—then
-  initiates exact drain. `Stopped` settles its returned plan as never
-  activated and satisfies the outstanding stop observation with that same
-  authoritative result. Its `exit` field must be
-  `ExitEvidence::FromInitialization`. It emits `StoppedBeforeReady` carrying
-  `PreReadyStop::DuringInit` plus the corresponding `ExitSettlement::Observed`,
-  then enters `EmptyAfter { previous: worker }`.
+  `InitAttempt` is admissible. `Ready` enters `Ready` and emits the
+  initial/replacement readiness outcome (or holds it behind an unsettled
+  predecessor shutdown during replacement). `EffectsRejected` enters
+  `DrainingInitFailure` with the closed failure classification, then initiates
+  exact worker drain. `Stopped` with the exact worker's child ID satisfies the
+  outstanding stop observation with its exact child stop, emits the
+  `StoppedBeforeReady` / `InitializationStopped` outcome, and enters
+  `EmptyAfter { previous: worker }`. Because `InitializeWorker::resolve`
+  consumes the affine request by value, an authentic `Stopped` report matching
+  both worker and `InitAttempt` whose nested `ChildStopped` names a different
+  child cannot be followed by another report: it emits one
+  `UnexpectedWorkerInitialization` diagnostic, classifies the spent startup as
+  `WorkerInitializationFailure::InterpreterCorrupt`, and enters
+  `DrainingInitFailure` so exact worker drain settles the unavailable outcome.
 - In `Initializing` with a stop, every outcome settles initialization without
-  beginning activation. Only the exact initialization attempt is admissible.
-  `Initialized` emits `PreReadyStop::InitializedAfterExit` carrying
-  its returned permit/plan and the already-satisfied worker-exit observation.
-  `Stopped` reconciles its exact stop with the stored exit and
-  requires `exit = ExitEvidence::FromObserver`, then emits `DuringInit` with
-  the corresponding `Observed` settlement;
-  it does not settle the observation twice.
-  `EffectsRejected` combines its failure classification and returned plan with
-  the same exit settlement. The lifecycle host retains the complete action
-  settlement. None can emit `Ready`; all enter
-  `EmptyAfter { previous: worker }`.
+  publishing readiness. Only the exact initialization attempt is admissible.
+  `Ready` emits `PreReadyStop::ReadyAfterExit` carrying the worker attempt and
+  the already-satisfied worker-exit observation. `Stopped` with the exact
+  worker's child ID reconciles its exact stop with the stored exit without
+  settling the observation twice. An authentic `Stopped` report naming a
+  different child emits one `UnexpectedWorkerInitialization` diagnostic and
+  settles the already-stopped startup immediately as
+  `ProxyDrain::InitializationRejected` (`InterpreterCorrupt`, `shutdown: None`).
+  `EffectsRejected` combines its failure classification with the same exit
+  settlement. The lifecycle host retains the complete action settlement. None
+  can emit `Ready`; all enter `EmptyAfter { previous: worker }`.
 - `DrainingInitFailure` already owns a settled rejection. It waits
-  only for the exact worker exit. With `ReturnToEmpty`, it emits one
-  `InitEffectsRejected` parent outcome carrying the failure classification,
-  unstarted plan, and exit settlement. With `StopProxy`, it transfers
-  exactly `InitDrainResult::FailureAndExit` instead.
-  Shutdown changes only that completion and never discards either value.
+  only for the exact worker exit and shutdown settlement. With `ReturnToEmpty`,
+  it emits one `InitializationRejected` parent outcome carrying the failure
+  classification and exit settlement. With `StopProxy`, it transfers
+  `InitDrainResult::FailureAndExit` into terminal proxy retirement custody
+  (emitting `RetainedByProxy` for a supervised initial startup or any retained
+  replacement startup). Shutdown changes only that completion and never
+  discards either value.
 - In `DrainingInit`, an exact init result changes `AwaitingBoth` to
-  `InitSettled` and stores one exhaustive `InitDrainWork`, including the permit/plan or
-  failure-classification/plan pair. From `ExitObserved`, the same result closes
-  the join by transferring `WorkAndExit` to the lifecycle host and enters
-  `Stopped`. `InitResult::Stopped` closes directly as `StoppedDuringInit`: from
-  `AwaitingBoth` it satisfies and retires
-  the exact outstanding observation with the same authoritative stop; from
-  `ExitObserved` it reconciles the already-satisfied observation and does
-  not settle it twice. A separate worker exit changes `AwaitingBoth` to
-  `ExitObserved`, or closes `InitSettled` as `WorkAndExit`. A foreign
-  correlation emits `ProxyDiagnostic`; two
-  authoritative inputs with the same correlation but conflicting stop data emit
-  the atomic `Contradiction` retaining both. No live state represents both
-  obligations settled.
+  `InitSettled` and stores one exhaustive `InitDrainWork` (`Ready` or
+  `EffectsRejected`). From `ExitObserved`, the same result closes
+  the join into terminal retirement custody and enters
+  `Stopped`. `InitResult::Stopped` with the exact worker's child ID records or
+  reconciles the worker exit while still awaiting any outstanding worker
+  shutdown settlement before entering `Stopped`. An authentic `Stopped` report
+  naming a different child emits one `UnexpectedWorkerInitialization` diagnostic
+  and records `EffectsRejected { failure: InterpreterCorrupt }` (or closes
+  `ExitObserved` into terminal retirement custody and enters `Stopped`), so
+  shutdown never waits for a spent `InitializeWorker` request. A separate worker
+  exit changes `AwaitingBoth` to `ExitObserved`, or closes `InitSettled` once
+  shutdown has settled. A foreign `(WorkerAttempt, InitAttempt)` correlation
+  emits `ProxyDiagnostic` and leaves proxy state unchanged; no live state
+  represents all obligations settled.
 
 The exact host ordering used to interpret and settle initialization actions is
 an open foundational realization. These rules state the ownership constraint;
 they do not claim that AA-01 implements it.
-
-### Activation start (`AS`) and result (`AR`)
-
-- In `Starting(AwaitingStartSettlement)` without a stop, exact start acceptance changes
-  only `phase` to `InFlight`; the host then owns work and result authority.
-  Exact start rejection enters `DrainingActivationFailure` with the complete
-  unaccepted request and initiates exact drain.
-- An activation result is authorized only in `Starting(InFlight)`. Exact
-  `Ready` enters `Ready` and emits the initial/replacement readiness outcome.
-  Exact rejection enters `DrainingActivationFailure`, retains the complete
-  rejection, and initiates exact drain. A result received before start
-  acceptance is `F-`; the activation interpreter must causally publish
-  acceptance before releasing its result authority. Cancellation-qualified
-  results in a non-cancelling state are `F-` and cannot be reinterpreted.
-- In `Starting` with a stop, exact start acceptance changes `phase` to
-  `InFlight`; exact start rejection emits its complete atomic outcome with the
-  retained stop. An authorized exact result in `InFlight` emits
-  `PreReadyStop::ReadyAfterExit` for `Ready`, carrying the
-  attempt, authority proof, and worker-exit settlement. A
-  rejection emits the complete activation-rejection outcome with the same
-  exit settlement. Every case enters
-  `EmptyAfter { previous: worker }`; none publishes readiness.
-- `DrainingActivationFailure` already owns a settled activation failure. It
-  waits only for the exact worker exit, then emits the complete failure
-  outcome. Shutdown changes its drain completion to `Stopped` without
-  discarding failure provenance.
-- In `DrainingActivation`, matching start acceptance changes the activation
-  phase inside `AwaitingBoth` or `ExitObserved` from
-  `AwaitingStartSettlement` to `InFlight`. Matching start rejection changes
-  `AwaitingBoth` to `ActivationSettled`, or closes `ExitObserved` and
-  stops. An exact late result from `InFlight` follows the same two
-  transitions. Neither ordinary `Ready` racing with cancellation nor
-  `ReadyAfterCancel` is published. A result before start acceptance is
-  `F-` under the causal interpreter policy; a result after
-  `ActivationSettled` is a duplicate. Ordinary `Ready`/`Rejected` racing the
-  logical close are normalized into the corresponding after-cancel
-  settlement without publishing availability. An exact stop changes
-  `AwaitingBoth` to `ExitObserved`, or closes `ActivationSettled` and stops. No live state
-  represents both obligations settled.
-
-The causal acceptance-before-result rule is an explicit Bombay interpreter
-policy and an AA-06 proof obligation, not a general actor-model guarantee. If
-the real boundary cannot enforce it, AA-03 must replace `ActivationPhase`
-with a truthful closed out-of-order join before production code exists.
 
 ### Worker exit (`WE`)
 
@@ -856,15 +706,15 @@ with a truthful closed out-of-order join before production code exists.
   provenance on this ingress is wrong-kind and follows `F-`. An accepted exit
   is stored or emitted only after wrapping that delivered value in
   `ExitSettlement::Observed`.
-- `Initializing` and `Starting` with no stop accept only `AfterBirth` with
-  their worker incarnation and store that exact stop. A second stop is `F-`.
+- `Initializing` with no stop accepts only `AfterBirth` with its worker
+  incarnation and stores that exact stop. A second stop is `F-`.
 - `Ready` emits one complete `WorkerStopped` report and enters
   `EmptyAfter { previous: worker }`.
 - `StoppingForReplacement` emits the predecessor stop report and, in the same
   fold, transfers the retained successor through the already-reserved complete
   attempt/route product into the fresh creation action, entering
   `Creating(Replacement { replaces })` with that same reservation.
-- In any `DrainingInit*`, `DrainingActivation*`, or `DrainingWorker` state,
+- In any `DrainingInit*` or `DrainingWorker` state,
   only `AfterBirth` with the owned worker incarnation can advance. It
   either completes the failure drain, records `ExitObserved`, or closes a
   shutdown join whose work is already settled. A second stop is `F-`. Final
@@ -876,21 +726,20 @@ with a truthful closed out-of-order join before production code exists.
 ## Overlap, stale input, and outcome laws
 
 - A second install or an install after `Dormant` is a typed rejection that
-  returns its complete definition and plan.
+  returns its complete definition.
 - A replacement is accepted only in `Ready` or `EmptyAfter`. Every overlap
   returns the complete submitted successor.
 - Every non-ready service command produces exactly one complete `Unavailable`
   report. No retry or implicit replay is promised.
 - A lifecycle fact can advance only the state owning its exact worker and
   attempt and expecting that fact kind. Wrong-kind facts are not reinterpreted.
-- Duplicate stop, creation, initialization, activation-start, activation
-  result, and readiness inputs preserve proxy state and emit exactly one closed
-  `ProxyDiagnostic` retaining the complete input.
+- Duplicate stop, creation, and initialization inputs preserve proxy state and
+  emit exactly one closed `ProxyDiagnostic` retaining the complete input.
 - Parent-report delivery rejection never rewinds the transition. The lifecycle
   host settles the complete rejected report.
 - A pre-readiness failure after committed installation is not reported as
-  final until the exact incarnation and all transferred initialization or
-  activation work are settled or transferred to terminal residual ownership.
+  final until the exact incarnation and all transferred initialization
+  work are settled or transferred to terminal residual ownership.
 
 ## First-slice non-features and proof obligations
 
@@ -899,8 +748,6 @@ AA-01 intentionally does not provide:
 - Rust proxy types, a fold, an executable local algebra, or test helpers;
 - the real initialization fold/settlement implementation and its exact host
   ordering;
-- a selected Rust representation for `ActivationPermit`, result authority,
-  out-of-order activation joins, or asynchronous work;
 - accepted and rejected interpreter traces;
 - delivery settlement/rejection realization for service or parent reports;
 - deadline expiry, forced retirement, root residual settlement, or leak-free

@@ -50,59 +50,21 @@ pub struct DeliveryOutcomes<Deliveries, OutcomeSends> {
     pub outcomes: OutcomeSends,
 }
 
-mod acknowledgements;
 mod batcher;
-mod buffer;
 mod circuit_breaker;
-mod correlator;
-mod deduplicator;
-mod order_gate;
-mod priority_queue;
 mod rate_limiter;
-mod router;
-mod sequencer;
-mod work_queue;
 
-pub use acknowledgements::{
-    AcknowledgementError, AcknowledgementInput, AcknowledgementMessage, AcknowledgementOutcome,
-    AcknowledgementRecord, AcknowledgementState, Acknowledgements,
-};
+pub use crate::composition::DiscardOutcome;
 pub use batcher::{
     Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle, BatcherMessage,
     BatcherOutcome, BatcherRejection, BatcherSends, FlushCause,
 };
-pub use buffer::{
-    Buffer, BufferConfigError, BufferConfiguration, BufferMessage, BufferOutcome, BufferRejection,
-    BufferState, Buffered, OverflowPolicy,
-};
 pub use circuit_breaker::{
-    BreakerAttempt, BreakerCompletion, BreakerConfigError, BreakerError, BreakerMessage,
-    BreakerOutcome, BreakerPhase, BreakerRejection, BreakerSends, CircuitBreaker, ClosedPhase,
-    ProbePhase,
-};
-pub use correlator::{
-    CorrelationResult, CorrelationState, Correlator, CorrelatorError, CorrelatorMessage,
-};
-pub use deduplicator::{
-    Deduplicator, DeduplicatorConfigError, DeduplicatorMessage, DeduplicatorOutcome,
-    DeduplicatorState,
-};
-pub use order_gate::{OrderGate, OrderGateMessage, OrderGateOutcome, OrderGateState};
-pub use priority_queue::{
-    PriorityQueue, PriorityQueueConfigError, PriorityQueueMessage, PriorityQueueOutcome,
-    PriorityQueueRejection, PriorityQueueState,
+    BreakerAttempt, BreakerConfigError, BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase,
+    BreakerPolicy, BreakerRejection, BreakerReport, BreakerSends, CircuitBreaker, ClosedPhase,
+    PartitionedBreakerMessage, PartitionedCircuitBreaker, ProbePhase, STANDARD_ATTEMPT_LEASE,
 };
 pub use rate_limiter::{
     RateLimiter, RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
-};
-pub use router::{
-    ConsistentHash, LeastLoaded, Load, LoadEvidence, LoadObservation, LoadVersion,
-    MemberEvidenceError, MemberToken, MemberTokenEvidence, MemberTokenObservation,
-    MemberTokenVersion, RendezvousHash, RoundRobin, RouteKey, Router, RouterError, RouterMessage,
-    RoutingObservationRejection, RoutingStrategy,
-};
-pub use sequencer::{Sequence, Sequencer, SequencerMessage, SequencerOutcome, SequencerState};
-pub use work_queue::{
-    WorkQueue, WorkQueueMessage, WorkQueueOutcome, WorkQueueRejection, WorkQueueSends,
-    WorkQueueState,
+    RateTracker,
 };

@@ -12,36 +12,36 @@ use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    ActionItemResult, Address, Behavior, ChildCreationOutcome, ChildHead, ChildReport,
-    CommittedChild, CreateChild, CreationId, CreationSettlement, CreationsSettled, Delivery,
-    EndpointAddress, EstablishedActor, EstablishedDelivery, InterpreterFault, InterpreterRequests,
-    ItemSettlement, MessageProtocol, Never, Protocol, Recipient, SettledItem, Step,
+    ActionItem, ActionItemResult, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
+    ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreateChild, CreationId,
+    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, EstablishedDelivery,
+    EstablishedRecipient, InterpretationProgress, InterpreterFault, InterpreterRequests,
+    ItemSettlement, MessageProtocol, Never, NoBirths, Protocol, Recipient, ReportToParent,
+    SettledItem, Step, User,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
+use behavior_actors::pool::fifo::{
     self, AssignedReturnReason, FifoCommand, FifoEvent, FifoOutcome, FifoOutcomeKind, FifoPool,
     QueuedReturnReason,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, KeyRetentionPolicy, KeyedAdmissionRejection, KeyedAssignedReturnReason,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery,
-    FailOnInterruption, FlowId, InterruptionPolicy, PoolFailureReaction, PoolLifecycle,
-    PoolLifecycleEvent, PoolRecovery, QueueDwell, RecoveryPolicy, RetryOnInterruption,
-    SubmissionId, pool_worker,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery, FlowId,
+    PoolFailureReaction, PoolLifecycle, PoolLifecycleEvent, PoolRecovery, QueueDwell,
+    RecoveryPolicy, SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease,
-    StartWorker, StartupLimit, WorkerInitializationOutcome, WorkerInitializationReport,
-    WorkerPreparation, WorkerSource, WorkerStartup, WorkerSubmission,
+    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationOutcome, WorkerInitializationReport, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 use behavior_actors::{
-    Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ReplyDeliveries,
-    ReplyDelivery, ScheduleAfter, ShutdownId, StopOnShutdown, TimerElapsed,
+    Activate as _, Active, ChildStopped, EstablishedShutdownResolved, Exit, ScheduleAfter,
+    ShutdownId, StopOnShutdown, TimerElapsed,
 };
 
 use assignment_delivery::{AssignmentDeliveryHost, accepted_assignment};
@@ -56,6 +56,7 @@ mod assignment_delivery;
 
 const CLIENT: RuntimeAddr = RuntimeAddr(7);
 const CUSTOMER: RuntimeAddr = RuntimeAddr(8);
+const CUSTOMER_ENDPOINT: Endpoint = Endpoint(8);
 const INBOX: RuntimeAddr = RuntimeAddr(9);
 const DWELL: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_nanos(1);
@@ -103,17 +104,36 @@ enum Role {
 
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = u16)]
-impl SearchWorker {
-    fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
-        let result = u16::from(*assignment.payload()) + 100;
-        Ok(behavior::Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<u8>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<u8>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<u16>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = u16::from(*event.message.payload()) + 100;
+        Ok(behavior::Actions::cont().with_send(event.message.complete(result)))
     }
 }
 
 struct SearchSource;
 
-impl WorkerSource<Role, SearchWorker, ImmediateStartup> for SearchSource {
+impl WorkerSource<Role, SearchWorker> for SearchSource {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -121,8 +141,8 @@ impl WorkerSource<Role, SearchWorker, ImmediateStartup> for SearchSource {
 type WorkerProtocol = <SearchWorker as Behavior>::Protocol;
 type Work = AssignWorker<WorkerProtocol, u8>;
 type WorkerCreation = CreateChild<RuntimeAddr, StopOnShutdown<SearchWorker>>;
-type Preparation = PrepareWorkers<SearchSource, Role, SearchWorker, ImmediateStartup>;
-type ReturnedPreparation = WorkerPreparation<SearchSource, Role, SearchWorker, ImmediateStartup>;
+type Preparation = PrepareWorkers<SearchSource, Role, SearchWorker>;
+type ReturnedPreparation = WorkerPreparation<SearchSource, Role, SearchWorker>;
 type Inbox = Recipient<MessageProtocol<RuntimeAddr, PoolLifecycle<Role>>>;
 
 /// Why a waiting job came back.
@@ -158,14 +178,17 @@ impl From<FifoOutcome<Role, u8, u16>> for Told {
             FifoOutcomeKind::Accepted => Self::Accepted(
                 outcome
                     .into_accepted()
-                    .map(|(submission, _)| submission.get())
+                    .map(|(submission, job)| {
+                        assert_eq!(format!("{job:?}"), format!("JobId({})", job.get()));
+                        submission.get()
+                    })
                     .unwrap_or_else(|_| panic!("the outcome is accepted")),
             ),
             FifoOutcomeKind::Rejected => {
                 let (_, payload, reason) = outcome
                     .into_rejected()
                     .unwrap_or_else(|_| panic!("the outcome is rejected"));
-                assert_eq!(reason, queue::AdmissionRejection::BacklogFull);
+                assert_eq!(reason, fifo::AdmissionRejection::BacklogFull);
                 Self::BacklogFull(payload)
             }
             FifoOutcomeKind::Completed => Self::Completed(
@@ -259,8 +282,7 @@ enum Input {
     Submit(u8, Admission),
     Shutdown,
     Created(CreationsSettled<RuntimeAddr, StopOnShutdown<SearchWorker>>),
-    Initialized(WorkerInitializationReport<SearchWorker, ImmediateStartup>),
-    Startup(WorkerStartup<SearchWorker, ImmediateStartup>),
+    Initialized(WorkerInitializationReport<SearchWorker>),
     Stopped(ChildStopped<RuntimeAddr>),
     Completed(ChildReport<Completion<u16>>),
     Assigned(ActionItemResult<Work>),
@@ -275,8 +297,7 @@ struct Turn {
     told: Vec<Told>,
     evicted: Vec<u64>,
     creations: Vec<WorkerCreation>,
-    initializations: Vec<InitializeWorker<SearchWorker, ImmediateStartup>>,
-    startups: Vec<StartWorker<SearchWorker, ImmediateStartup>>,
+    initializations: Vec<InitializeWorker<SearchWorker>>,
     work: Vec<Work>,
     preparations: Vec<Preparation>,
     timers: Vec<ScheduleAfter>,
@@ -308,7 +329,6 @@ macro_rules! read_turn {
                 .collect(),
             creations: actions.creates.into_iter().collect(),
             initializations: sends.worker_initializations.into_requests(),
-            startups: sends.worker_startups.into_requests(),
             work: sends.worker_assignments.into_items(),
             preparations: sends.worker_preparations.into_items(),
             timers: sends.restart_schedules.into_items(),
@@ -330,7 +350,6 @@ macro_rules! apply_input {
             Input::Shutdown => $pool.receive(CLIENT, $shutdown),
             Input::Created(input) => $pool.transition($event::WorkerCreationsSettled(input)),
             Input::Initialized(input) => $pool.transition($event::WorkerInitialization(input)),
-            Input::Startup(input) => $pool.transition($event::WorkerStartupReported(input)),
             Input::Stopped(input) => $pool.transition($event::WorkerStopped(input)),
             Input::Completed(input) => $pool.transition($event::WorkerCompleted(input)),
             Input::Assigned(input) => $pool.transition($event::AssignmentSettled(input)),
@@ -347,46 +366,18 @@ macro_rules! apply_input {
     };
 }
 
-type Fifo<Policy> = FifoPool<
-    Role,
-    SearchWorker,
-    ImmediateStartup,
-    SearchSource,
-    Infallible,
-    u8,
-    u16,
-    MixedReplies,
-    Policy,
-    Inbox,
->;
+type Fifo = FifoPool<Role, SearchWorker, SearchSource, Infallible, u8, u16, Inbox>;
 
-type Keyed<Policy> = KeyedPool<
-    Role,
-    SearchWorker,
-    ImmediateStartup,
-    SearchSource,
-    fn(&u8) -> Role,
-    Infallible,
-    u8,
-    u8,
-    u16,
-    Policy,
-    Inbox,
->;
+type Keyed =
+    KeyedPool<Role, SearchWorker, SearchSource, fn(&u8) -> Role, Infallible, u8, u8, u16, Inbox>;
 
 type QueueCustomer = MessageProtocol<RuntimeAddr, FifoOutcome<Role, u8, u16>>;
 type RouterCustomer = MessageProtocol<RuntimeAddr, KeyedOutcome<u8, Role, u8, u16>>;
 
-fn told_by_queue(
-    outcomes: ReplyDeliveries<Delivery<QueueCustomer>, EstablishedDelivery<QueueCustomer>>,
-) -> Vec<Told> {
+fn told_by_queue(outcomes: Vec<EstablishedDelivery<QueueCustomer>>) -> Vec<Told> {
     outcomes
-        .into_deliveries()
         .into_iter()
-        .map(|delivery| match delivery {
-            ReplyDelivery::Logical(delivery) => Told::from(delivery.message),
-            ReplyDelivery::Established(_) => panic!("the customer route is logical"),
-        })
+        .map(|delivery| Told::from(delivery.message))
         .collect()
 }
 
@@ -409,13 +400,13 @@ trait RunningPool {
     fn apply(&mut self, input: Input) -> Turn;
 }
 
-impl<Policy: InterruptionPolicy<u8>> RunningPool for Active<Fifo<Policy>> {
+impl RunningPool for Active<Fifo> {
     fn apply(&mut self, input: Input) -> Turn {
         let submit = |job: u8, admission| {
             FifoCommand::submit(
                 SubmissionId::new(job.into()),
                 job,
-                Recipient::global(CUSTOMER),
+                EstablishedRecipient::issued(CUSTOMER_ENDPOINT),
                 admission,
             )
         };
@@ -425,7 +416,7 @@ impl<Policy: InterruptionPolicy<u8>> RunningPool for Active<Fifo<Policy>> {
 }
 
 /// Jobs with the same last digit share a key, and so a binding.
-impl<Policy: InterruptionPolicy<u8>> RunningPool for Active<Keyed<Policy>> {
+impl RunningPool for Active<Keyed> {
     fn apply(&mut self, input: Input) -> Turn {
         let submit = |job: u8, admission| {
             KeyedCommand::submit(
@@ -442,18 +433,16 @@ impl<Policy: InterruptionPolicy<u8>> RunningPool for Active<Keyed<Policy>> {
 }
 
 /// What a law selects; every other choice is fixed.
-struct Setup<Policy> {
-    interruption: Policy,
+struct Setup {
     dwell: Option<QueueDwell>,
     recovery: PoolRecovery<SearchSource>,
     backlog: usize,
     bindings: usize,
 }
 
-impl<Policy> Setup<Policy> {
-    fn new(interruption: Policy) -> Self {
+impl Setup {
+    fn new() -> Self {
         Self {
-            interruption,
             dwell: None,
             recovery: PoolRecovery::Temporary {
                 failure: PoolFailureReaction::RetireRole,
@@ -487,15 +476,13 @@ impl<Policy> Setup<Policy> {
 
 /// Select which pool a law runs against.
 trait PoolFamily {
-    type Running<Policy: InterruptionPolicy<u8>>: RunningPool;
+    type Running: RunningPool;
 
-    fn open<Policy: InterruptionPolicy<u8>>(
-        setup: Setup<Policy>,
-    ) -> (Self::Running<Policy>, Vec<WorkerCreation>);
+    fn open(setup: Setup) -> (Self::Running, Vec<WorkerCreation>);
 }
 
-fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker, ImmediateStartup> {
-    WorkerSubmission::immediate(SearchWorker)
+fn prepare_worker(_: &Role) -> WorkerSubmission<SearchWorker> {
+    WorkerSubmission::new(SearchWorker)
 }
 
 fn sole_role() -> OrderedRoles<Role> {
@@ -509,26 +496,22 @@ fn one_startup() -> StartupLimit {
 struct SharedQueue;
 
 impl PoolFamily for SharedQueue {
-    type Running<Policy: InterruptionPolicy<u8>> = Active<Fifo<Policy>>;
+    type Running = Active<Fifo>;
 
-    fn open<Policy: InterruptionPolicy<u8>>(
-        setup: Setup<Policy>,
-    ) -> (Self::Running<Policy>, Vec<WorkerCreation>) {
-        let initialized = queue::new(
+    fn open(setup: Setup) -> (Self::Running, Vec<WorkerCreation>) {
+        let initialized = fifo::new(
             prepare_worker,
             sole_role(),
-            queue::Config {
+            fifo::Config {
                 startup: one_startup(),
                 recovery: setup.recovery,
                 backlog: BacklogCapacity::new(setup.backlog),
                 dwell: setup.dwell,
-                interruption: setup.interruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
         )
         .publish_lifecycle(Inbox::global(INBOX))
-        .replies_by_address()
         .build()
         .unwrap_or_else(|_| panic!("the infallible factory constructs the pool"))
         .initialize()
@@ -543,17 +526,15 @@ impl PoolFamily for SharedQueue {
 struct KeyAffinity;
 
 impl PoolFamily for KeyAffinity {
-    type Running<Policy: InterruptionPolicy<u8>> = Active<Keyed<Policy>>;
+    type Running = Active<Keyed>;
 
-    fn open<Policy: InterruptionPolicy<u8>>(
-        setup: Setup<Policy>,
-    ) -> (Self::Running<Policy>, Vec<WorkerCreation>) {
+    fn open(setup: Setup) -> (Self::Running, Vec<WorkerCreation>) {
         let selector: fn(&u8) -> Role = |_| Role::Search;
-        let initialized = router::new(
+        let initialized = keyed::new(
             prepare_worker,
             sole_role(),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: one_startup(),
                 recovery: setup.recovery,
                 backlog: BacklogCapacity::new(setup.backlog),
@@ -561,7 +542,6 @@ impl PoolFamily for KeyAffinity {
                     .unwrap_or_else(|_| panic!("the binding capacity is positive"))
                     .with_retention(KeyRetentionPolicy::EvictIdleLru),
                 dwell: setup.dwell,
-                interruption: setup.interruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
             },
@@ -593,10 +573,9 @@ struct Session<P> {
 }
 
 impl<P: RunningPool> Session<P> {
-    async fn ready<F, Policy>(setup: Setup<Policy>) -> Self
+    async fn ready<F>(setup: Setup) -> Self
     where
-        F: PoolFamily<Running<Policy> = P>,
-        Policy: InterruptionPolicy<u8>,
+        F: PoolFamily<Running = P>,
     {
         let origin = Instant::now();
         let (pool, creations) = F::open(setup);
@@ -716,15 +695,9 @@ impl<P: RunningPool> Session<P> {
                 .collect(),
             ),
         )));
-        let initialized = self.pool.apply(Input::Initialized(
-            only(created.initializations).resolve(WorkerInitializationOutcome::ReadyForStartup),
-        ));
-        let startup = only(initialized.startups);
-        let started = self.pool.apply(Input::Startup(startup.started()));
-        assert_eq!(started.told, []);
-        let origin = self.origin;
-        self.pool
-            .apply(Input::Startup(startup.start(|| origin).await))
+        self.pool.apply(Input::Initialized(
+            only(created.initializations).resolve(WorkerInitializationOutcome::Ready),
+        ))
     }
 
     /// Prepare the requested replacement and make it ready.
@@ -736,8 +709,7 @@ impl<P: RunningPool> Session<P> {
                 ItemSettlement::Accepted(receipt),
             )));
         assert_eq!(started.told, []);
-        let ControlFlow::Break(returned) =
-            starting.accept(WorkerSubmission::immediate(SearchWorker))
+        let ControlFlow::Break(returned) = starting.accept(WorkerSubmission::new(SearchWorker))
         else {
             panic!("one requested role completes its preparation");
         };
@@ -751,7 +723,7 @@ fn ms(milliseconds: u64) -> Duration {
 }
 
 async fn expired_head_is_returned_and_next_live_job_is_assigned<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling()).await;
+    let mut session = Session::ready::<F>(Setup::new().dwelling()).await;
     let first = session.occupy(1, ms(0));
     let observed = session.submit(2, ms(1)).told;
     assert_eq!(observed, [Told::Accepted(2)]);
@@ -773,7 +745,7 @@ async fn expired_head_is_returned_and_next_live_job_is_assigned<F: PoolFamily>()
 
 async fn dwell_boundary<F: PoolFamily>() {
     let run = async |completed_at: Duration| {
-        let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling()).await;
+        let mut session = Session::ready::<F>(Setup::new().dwelling()).await;
         let first = session.occupy(1, ms(0));
         let observed = session.submit(2, ms(0)).told;
         assert_eq!(observed, [Told::Accepted(2)]);
@@ -797,7 +769,7 @@ async fn dwell_boundary<F: PoolFamily>() {
 }
 
 async fn no_dwell_configured_never_returns_dwell_exceeded<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption)).await;
+    let mut session = Session::ready::<F>(Setup::new()).await;
     let first = session.occupy(1, ms(0));
     let queued = session.submit(2, ms(0));
     assert_eq!(queued.told, [Told::Accepted(2)]);
@@ -814,7 +786,7 @@ async fn no_dwell_configured_never_returns_dwell_exceeded<F: PoolFamily>() {
 /// No submission arrives for longer than the limit, so only the completion can
 /// show the pool that the job is late.
 async fn completion_event_supplies_now<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling()).await;
+    let mut session = Session::ready::<F>(Setup::new().dwelling()).await;
     let first = session.occupy(1, ms(0));
     let observed = session.submit(2, ms(0)).told;
     assert_eq!(observed, [Told::Accepted(2)]);
@@ -832,7 +804,7 @@ async fn completion_event_supplies_now<F: PoolFamily>() {
 }
 
 async fn stuck_workers_still_release_callers<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling()).await;
+    let mut session = Session::ready::<F>(Setup::new().dwelling()).await;
     let _held = session.occupy(1, ms(0));
     let second = session.submit(2, ms(10));
     assert_eq!(second.told, [Told::Accepted(2)]);
@@ -855,7 +827,7 @@ async fn stuck_workers_still_release_callers<F: PoolFamily>() {
 }
 
 async fn timer_is_armed_for_the_earliest_deadline<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling()).await;
+    let mut session = Session::ready::<F>(Setup::new().dwelling()).await;
     let _held = session.occupy(1, ms(0));
 
     let later = only(session.submit(2, ms(30)).timers);
@@ -869,7 +841,7 @@ async fn timer_is_armed_for_the_earliest_deadline<F: PoolFamily>() {
 }
 
 async fn stale_timer_generation_sheds_nothing<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling()).await;
+    let mut session = Session::ready::<F>(Setup::new().dwelling()).await;
     let _held = session.occupy(1, ms(0));
     let superseded = only(session.submit(2, ms(30)).timers);
     let armed = only(session.submit(3, ms(10)).timers);
@@ -886,8 +858,7 @@ async fn stale_timer_generation_sheds_nothing<F: PoolFamily>() {
 /// Job 2 is late by the instant that job 3's submission showed. The shutdown
 /// receipt that frees the queue carries no instant of its own.
 async fn unstamped_trigger_uses_the_latest_shown_instant<F: PoolFamily>() {
-    let mut session =
-        Session::ready::<F, _>(Setup::new(FailOnInterruption).dwelling().replacing()).await;
+    let mut session = Session::ready::<F>(Setup::new().dwelling().replacing()).await;
     let submitted = session.submit(1, ms(0));
     let observed = session.submit(2, ms(0)).told;
     assert_eq!(observed, [Told::Accepted(2)]);
@@ -918,7 +889,7 @@ async fn unstamped_trigger_uses_the_latest_shown_instant<F: PoolFamily>() {
 
 /// A refused delivery hands the pool its only copy of the job.
 async fn requeued_after<F: PoolFamily>(refusal: Refusal) {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).replacing()).await;
+    let mut session = Session::ready::<F>(Setup::new().replacing()).await;
     let submitted = session.submit(1, ms(0));
     let observed = session.submit(11, ms(1)).told;
     assert_eq!(observed, [Told::Accepted(11)]);
@@ -960,7 +931,7 @@ async fn corrupt_assignment_frees_the_worker<F: PoolFamily>() {
 }
 
 async fn interrupted_job_fails_without_payload_under_fail_policy<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(FailOnInterruption).replacing()).await;
+    let mut session = Session::ready::<F>(Setup::new().replacing()).await;
     let _held = session.occupy(1, ms(0));
     let observed = session.submit(2, ms(1)).told;
     assert_eq!(observed, [Told::Accepted(2)]);
@@ -973,26 +944,11 @@ async fn interrupted_job_fails_without_payload_under_fail_policy<F: PoolFamily>(
     assert_eq!(observed, [2]);
 }
 
-async fn interrupted_job_retries_under_retry_policy<F: PoolFamily>() {
-    let mut session = Session::ready::<F, _>(Setup::new(RetryOnInterruption).replacing()).await;
-    let _held = session.occupy(1, ms(0));
-    let observed = session.submit(11, ms(1)).told;
-    assert_eq!(observed, [Told::Accepted(11)]);
-
-    let stopped = session.stop_worker(ms(2));
-    assert_eq!(stopped.told, []);
-
-    let ready = session.replace(only(stopped.preparations)).await;
-    let observed = session.received(ready.work);
-    assert_eq!(observed, [1]);
-}
-
-async fn shutdown_told<F, Policy>(interruption: Policy) -> Vec<Told>
+async fn shutdown_told<F>() -> Vec<Told>
 where
     F: PoolFamily,
-    Policy: InterruptionPolicy<u8>,
 {
-    let mut session = Session::ready::<F, _>(Setup::new(interruption)).await;
+    let mut session = Session::ready::<F>(Setup::new()).await;
     let _held = session.occupy(1, ms(0));
     let observed = session.submit(2, ms(1)).told;
     assert_eq!(observed, [Told::Accepted(2)]);
@@ -1005,17 +961,11 @@ where
 }
 
 async fn shutdown_with_assigned_job<F: PoolFamily>() {
+    let observed = shutdown_told::<F>().await;
     assert_eq!(
-        shutdown_told::<F, _>(FailOnInterruption).await,
+        observed,
         [
             Told::Failed(WorkEnd::PoolShutdown),
-            Told::Waited(2, WaitEnd::PoolShutdown)
-        ]
-    );
-    assert_eq!(
-        shutdown_told::<F, _>(RetryOnInterruption).await,
-        [
-            Told::HandedBack(1, WorkEnd::PoolShutdown),
             Told::Waited(2, WaitEnd::PoolShutdown)
         ]
     );
@@ -1056,15 +1006,14 @@ laws_for_both_pools!(
     unattempted_assignment_frees_the_worker,
     corrupt_assignment_frees_the_worker,
     interrupted_job_fails_without_payload_under_fail_policy,
-    interrupted_job_retries_under_retry_policy,
     shutdown_with_assigned_job,
 );
 
 #[tokio::test]
 async fn eviction_emits_binding_evicted_once() {
-    let mut session = Session::ready::<KeyAffinity, _>(Setup {
+    let mut session = Session::ready::<KeyAffinity>(Setup {
         bindings: 2,
-        ..Setup::new(FailOnInterruption)
+        ..Setup::new()
     })
     .await;
     for job in [1, 2] {
@@ -1087,10 +1036,10 @@ async fn eviction_emits_binding_evicted_once() {
 
 #[tokio::test]
 async fn refused_role_capacity_evicts_nothing() {
-    let mut session = Session::ready::<KeyAffinity, _>(Setup {
+    let mut session = Session::ready::<KeyAffinity>(Setup {
         bindings: 2,
         backlog: 0,
-        ..Setup::new(FailOnInterruption)
+        ..Setup::new()
     })
     .await;
     let held = session.occupy(1, ms(0));
@@ -1115,7 +1064,7 @@ async fn refused_role_capacity_evicts_nothing() {
 /// Two jobs of one flow and one of another: the flows take turns.
 #[tokio::test]
 async fn flows_of_a_shared_queue_take_turns() {
-    let mut session = Session::ready::<SharedQueue, _>(Setup::new(FailOnInterruption)).await;
+    let mut session = Session::ready::<SharedQueue>(Setup::new()).await;
     let mut held = session.occupy(1, ms(0));
     for (job, flow) in [(2, 1), (3, 1), (4, 2)] {
         let admission = Admission {
@@ -1132,4 +1081,33 @@ async fn flows_of_a_shared_queue_take_turns() {
         served.push(*held.payload());
     }
     assert_eq!(served, [2, 4, 3]);
+}
+
+#[tokio::test]
+async fn assign_worker_interpretation_input_requires_unclaimed_delivery_and_empty_reply() {
+    let mut session = Session::ready::<SharedQueue>(Setup::new()).await;
+    let request = only(session.submit(1, ms(0)).work);
+    let mut progress = Some(InterpretationProgress::Original(request));
+    <Work as ActionItem>::prepare_interpretation(&mut progress);
+    let Some(InterpretationProgress::Interpreting(custody)) = &mut progress else {
+        panic!("prepared worker assignment enters interpreting custody");
+    };
+    let taken_delivery = {
+        let Some((input, received)) = <Work as ActionItem>::interpretation_input(custody) else {
+            panic!("fresh interpreting custody exposes its pending delivery");
+        };
+        assert!(received.is_none());
+        input.take().expect("one pending established delivery")
+    };
+    // Once the delivery slot is empty and before any reply is recorded, `(None, None)`
+    // must expose no second interpretation input.
+    let empty_slot = <Work as ActionItem>::interpretation_input(custody);
+    assert!(empty_slot.is_none());
+
+    // Likewise, if a reply is already present while an input slot is populated,
+    // `(Some, Some)` must expose no duplicate interpretation input.
+    custody.1.0 = Some(taken_delivery);
+    custody.1.1 = Some(ItemSettlement::Accepted(()));
+    let settled_slot = <Work as ActionItem>::interpretation_input(custody);
+    assert!(settled_slot.is_none());
 }

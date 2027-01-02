@@ -1,7 +1,10 @@
 use super::installed_control::InstalledControl;
-use behavior::{Actions, Address, EndpointAddress, Never, Protocol};
-use behavior_actors::pool::{Assignment, pool_worker};
-use behavior_actors::worker::{ImmediateStartup, WorkerSubmission};
+use behavior::{
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, EndpointAddress,
+    InterpreterRequests, Never, NoBirths, Protocol, ReportToParent, User,
+};
+use behavior_actors::pool::{Assignment, Completion};
+use behavior_actors::worker::WorkerSubmission;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RuntimeAddr(pub(super) u64);
@@ -56,20 +59,39 @@ pub(super) struct SearchResult(pub(super) u16);
 
 pub(super) struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = SearchResult)]
 impl SearchWorker {
     fn process(&mut self, job: &SearchJob) -> SearchResult {
         SearchResult(u16::from(job.0) + 100)
     }
+}
 
-    fn transition(&mut self, assignment: Assignment<SearchJob>) -> WorkerActed<Self> {
-        let result = self.process(assignment.payload());
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<SearchJob>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
     }
 }
 
-pub(super) fn prepare_worker(
-    _: &SearchRole,
-) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<SearchJob>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<SearchResult>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = self.process(event.message.payload());
+        Ok(Actions::cont().with_send(event.message.complete(result)))
+    }
+}
+
+pub(super) fn prepare_worker(_: &SearchRole) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }

@@ -5,7 +5,7 @@
 //! boundary attacks covering:
 //! 1. `discovery::PubSub`
 //! 2. `pool` (`KeyedPool` `EvictIdleLru`, `FifoPool`/`KeyedPool` `DwellExceeded`,
-//!    Nagle `FairQueue`, `FailOnInterruption` + `Assignment::take_payload` +
+//!    Nagle `FairQueue`, authoritative fail-on-interruption + `Assignment::take_payload` +
 //!    `KeyedCommand::into_payload` with non-`Clone` payloads)
 //! 3. `routing::Batcher`
 //! 4. `routing::RateLimiter`
@@ -30,24 +30,24 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
-    AdmissionRejection, AssignedReturnReason, Config as FifoConfig, FifoCancelReply, FifoCommand,
-    FifoEvent, FifoOutcome, FifoOutcomeKind, QueuedReturnReason, new as fifo_new,
+use behavior_actors::pool::fifo::{
+    AdmissionRejection, AssignedReturnReason, Config as FifoConfig, FifoCommand, FifoEvent,
+    FifoOutcome, FifoOutcomeKind, QueuedReturnReason, new as fifo_new,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingExpectation, BindingGeneration, BindingReply, BindingRequestId,
     Config as KeyedConfig, KeyRetentionPolicy, KeyedAdmissionRejection, KeyedAssignedReturnReason,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason, new as keyed_new,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery,
-    FailOnInterruption, FlowId, InterruptionPolicy, JobId, PoolFailureReaction, PoolLifecycle,
-    PoolLifecycleEvent, PoolRecovery, QueueDwell, RecoveryPolicy, RetryOnInterruption,
-    SubmissionId, ZeroDwell,
+    Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery, FlowId,
+    JobId, PoolFailureReaction, PoolLifecycle, PoolLifecycleEvent, PoolRecovery, QueueDwell,
+    RecoveryPolicy, SubmissionId, ZeroDwell,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
-    StartupPlan, WorkerInitializationOutcome, WorkerPreparation, WorkerSource, WorkerSubmission,
+    OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationFailure, WorkerInitializationOutcome, WorkerPreparation, WorkerSource,
+    WorkerSubmission,
 };
 use behavior_actors::{
     Activate, Active, Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle,
@@ -55,7 +55,7 @@ use behavior_actors::{
     EstablishedShutdownResolved, Exit, FlushCause, ObservationAuthority, ObservePeer,
     OfferedPublication, PeerStopped, PruneReason, PubSub, PubSubEvent, PubSubLifecycle,
     PubSubLimit, PubSubLimits, PubSubMessage, PubSubOutcome, Publication, RateLimiter,
-    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy, ReplyDelivery,
+    RateLimiterConfigError, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
     ScheduleAfterRejection, ShutdownId, ShutdownRejection, SlowSubscriber, Stash, StashRoute,
     StashStatus, StopOnShutdown, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
     UnlimitedStash, UnwatchPeer,
@@ -1684,8 +1684,8 @@ impl<Job: Send + 'static, Res: Send + 'static> Behavior for SimWorker<Job, Res> 
 
 struct SimWorkerSource;
 
-impl<Role, Job: Send + 'static, Res: Send + 'static>
-    WorkerSource<Role, SimWorker<Job, Res>, ImmediateStartup> for SimWorkerSource
+impl<Role, Job: Send + 'static, Res: Send + 'static> WorkerSource<Role, SimWorker<Job, Res>>
+    for SimWorkerSource
 {
     type WorkerRejection = Never;
     type SourceRejection = Never;
@@ -1731,26 +1731,23 @@ fn settle_assign_worker<Job: Send + 'static, Res: Send + 'static>(
 }
 
 /// Complete sans-IO driver for `KeyedPool` supporting `EvictIdleLru`, `DwellExceeded`,
-/// `FairQueue`, `FailOnInterruption`, `RetryOnInterruption`, and non-`Clone` payloads.
-struct KeyedPoolHarness<Key, Job, Res, Policy>
+/// `FairQueue`, authoritative fail-on-interruption, and non-`Clone` payloads.
+struct KeyedPoolHarness<Key, Job, Res>
 where
     Key: Clone + Eq + std::hash::Hash + Send + 'static,
     Job: Send + 'static,
     Res: Send + 'static,
-    Policy: InterruptionPolicy<Job> + 'static,
 {
     pool: Active<
         KeyedPool<
             usize,
             SimWorker<Job, Res>,
-            ImmediateStartup,
             SimWorkerSource,
             fn(&Key) -> usize,
             std::convert::Infallible,
             Key,
             Job,
             Res,
-            Policy,
             Recipient<MessageProtocol<SimAddr, PoolLifecycle<usize>>>,
         >,
     >,
@@ -1771,8 +1768,7 @@ where
     /// Collected worker shutdown request IDs emitted during orderly shutdown
     pending_shutdowns: Vec<ShutdownId>,
     /// Deferred worker preparations when `defer_preparations` is active
-    held_preparations:
-        VecDeque<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>>,
+    held_preparations: VecDeque<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>>>,
     /// Whether worker preparations should pause before completing
     defer_preparations: bool,
     /// When set, reject the next schedule whose TimerId != dwell timer (or any timer)
@@ -1783,12 +1779,11 @@ where
     reject_next_assignment: bool,
 }
 
-impl<Key, Job, Res, Policy> KeyedPoolHarness<Key, Job, Res, Policy>
+impl<Key, Job, Res> KeyedPoolHarness<Key, Job, Res>
 where
     Key: Clone + Eq + std::hash::Hash + Send + 'static,
     Job: Send + 'static,
     Res: Send + 'static,
-    Policy: InterruptionPolicy<Job> + 'static,
 {
     fn start(
         role_count: usize,
@@ -1796,7 +1791,6 @@ where
         backlog: usize,
         bindings: BindingCapacity,
         dwell: Option<QueueDwell>,
-        interruption: Policy,
         recovery: PoolRecovery<SimWorkerSource>,
         now: Instant,
     ) -> Self {
@@ -1807,13 +1801,12 @@ where
             backlog: BacklogCapacity::new(backlog),
             dwell,
             bindings,
-            interruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         };
         let lifecycle_dest = logical_recipient::<PoolLifecycle<usize>>(900);
         let pool_def = keyed_new(
-            |_role: &usize| WorkerSubmission::immediate(SimWorker::<Job, Res>::new()),
+            |_role: &usize| WorkerSubmission::new(SimWorker::<Job, Res>::new()),
             roles,
             selector,
             config,
@@ -1852,14 +1845,12 @@ where
             <KeyedPool<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 SimWorkerSource,
                 fn(&Key) -> usize,
                 std::convert::Infallible,
                 Key,
                 Job,
                 Res,
-                Policy,
                 Recipient<MessageProtocol<SimAddr, PoolLifecycle<usize>>>,
             > as Behavior>::Sends,
             behavior::Births<StopOnShutdown<SimWorker<Job, Res>>>,
@@ -1869,14 +1860,11 @@ where
             KeyedEvent<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 Key,
                 Job,
                 Res,
-                ActionItemResult<
-                    PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
-                >,
-                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
+                ActionItemResult<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>>>,
+                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>>,
             >,
         > = VecDeque::new();
 
@@ -1896,14 +1884,12 @@ where
             <KeyedPool<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 SimWorkerSource,
                 fn(&Key) -> usize,
                 std::convert::Infallible,
                 Key,
                 Job,
                 Res,
-                Policy,
                 Recipient<MessageProtocol<SimAddr, PoolLifecycle<usize>>>,
             > as Behavior>::Sends,
             behavior::Births<StopOnShutdown<SimWorker<Job, Res>>>,
@@ -1912,14 +1898,11 @@ where
             KeyedEvent<
                 usize,
                 SimWorker<Job, Res>,
-                ImmediateStartup,
                 Key,
                 Job,
                 Res,
-                ActionItemResult<
-                    PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
-                >,
-                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>, ImmediateStartup>,
+                ActionItemResult<PrepareWorkers<SimWorkerSource, usize, SimWorker<Job, Res>>>,
+                WorkerPreparation<SimWorkerSource, usize, SimWorker<Job, Res>>,
             >,
         >,
     ) {
@@ -1958,17 +1941,8 @@ where
 
         // 2. Worker initializations
         for init_req in actions.sends.worker_initializations.into_requests() {
-            let report = init_req.resolve(WorkerInitializationOutcome::ReadyForStartup);
+            let report = init_req.resolve(WorkerInitializationOutcome::Ready);
             queue.push_back(KeyedEvent::WorkerInitialization(report));
-        }
-
-        // 3. Worker startups
-        for start_req in actions.sends.worker_startups.into_requests() {
-            let started = start_req.started();
-            let (_permit, _plan, grant) = start_req.into_parts();
-            let ready = grant.resolve(Ok(()), self.now);
-            queue.push_back(KeyedEvent::WorkerStartupReported(started));
-            queue.push_back(KeyedEvent::WorkerStartupReported(ready));
         }
 
         // 4. Customer outcomes
@@ -1983,12 +1957,8 @@ where
         }
 
         // 5. Binding replies
-        for reply in actions.sends.binding_replies.into_deliveries() {
-            let msg = match reply {
-                ReplyDelivery::Logical(d) => d.message,
-                ReplyDelivery::Established(d) => d.message,
-            };
-            self.binding_replies.push(msg);
+        for reply in actions.sends.binding_replies {
+            self.binding_replies.push(reply.message);
         }
 
         // 6. Worker assignments
@@ -2019,11 +1989,10 @@ where
                 queue.push_back(KeyedEvent::WorkerPreparationStarted(
                     SettledItem::Attempted(ItemSettlement::Accepted(started)),
                 ));
-                let finished = match starting.accept(WorkerSubmission::immediate(SimWorker::new()))
-                {
+                let finished = match starting.accept(WorkerSubmission::new(SimWorker::new())) {
                     std::ops::ControlFlow::Break(done) => done,
                     std::ops::ControlFlow::Continue(mut pending) => loop {
-                        match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+                        match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                             std::ops::ControlFlow::Break(done) => break done,
                             std::ops::ControlFlow::Continue(next) => pending = next,
                         }
@@ -2084,14 +2053,14 @@ where
     }
 
     fn unbind(&mut self, req_id: u64, key: Key, expected: BindingExpectation) {
-        let reply = ReplyRoute::logical(logical_recipient(501));
+        let reply = exact_recipient(501, 1);
         let cmd = KeyedCommand::unbind(BindingRequestId::new(req_id), key, expected, reply);
         let acted = self.pool.receive(SimAddr(1), cmd).expect("unbind");
         self.process_actions(acted);
     }
 
     fn rebalance(&mut self, req_id: u64, key: Key, expected: BindingExpectation, target: usize) {
-        let reply = ReplyRoute::logical(logical_recipient(501));
+        let reply = exact_recipient(501, 1);
         let cmd =
             KeyedCommand::rebalance(BindingRequestId::new(req_id), key, expected, target, reply);
         let acted = self.pool.receive(SimAddr(1), cmd).expect("rebalance");
@@ -2193,8 +2162,7 @@ where
     }
 }
 
-/// Sans-IO driver state paired with an inferred `Active<FifoPool<...>>` (since
-/// `ExactReplies` / `ReplyRoutes` are sealed internal marker types).
+/// Sans-IO driver state paired with an `Active<FifoPool<...>>`.
 struct FifoState<Job, Res> {
     now: Instant,
     next_endpoint_id: u64,
@@ -2202,7 +2170,6 @@ struct FifoState<Job, Res> {
     in_flight: BTreeMap<SimAddr, (behavior::CreationId, Assignment<Job>)>,
     timers: BTreeMap<u64, (TimerId, TimerGeneration, Instant)>,
     outcomes: Vec<FifoOutcome<usize, Job, Res>>,
-    cancel_replies: Vec<FifoCancelReply>,
     lifecycle: Vec<PoolLifecycle<usize>>,
     last_step: Step<Never, Stopped>,
     reject_next_schedule: bool,
@@ -2218,7 +2185,6 @@ impl<Job, Res> FifoState<Job, Res> {
             in_flight: BTreeMap::new(),
             timers: BTreeMap::new(),
             outcomes: Vec::new(),
-            cancel_replies: Vec::new(),
             lifecycle: Vec::new(),
             last_step: Step::Continue,
             reject_next_schedule: false,
@@ -2228,10 +2194,6 @@ impl<Job, Res> FifoState<Job, Res> {
 
     fn drain_outcomes(&mut self) -> Vec<FifoOutcome<usize, Job, Res>> {
         std::mem::take(&mut self.outcomes)
-    }
-
-    fn drain_cancel_replies(&mut self) -> Vec<FifoCancelReply> {
-        std::mem::take(&mut self.cancel_replies)
     }
 }
 
@@ -2269,24 +2231,12 @@ macro_rules! fifo_process {
                 }
 
                 for init_req in actions.sends.worker_initializations.into_requests() {
-                    let report = init_req.resolve(WorkerInitializationOutcome::ReadyForStartup);
+                    let report = init_req.resolve(WorkerInitializationOutcome::Ready);
                     queue.push_back(FifoEvent::WorkerInitialization(report));
-                }
-
-                for start_req in actions.sends.worker_startups.into_requests() {
-                    let started = start_req.started();
-                    let (_permit, _plan, grant) = start_req.into_parts();
-                    let ready = grant.resolve(Ok(()), $state.now);
-                    queue.push_back(FifoEvent::WorkerStartupReported(started));
-                    queue.push_back(FifoEvent::WorkerStartupReported(ready));
                 }
 
                 for delivery in actions.sends.customer_outcomes {
                     $state.outcomes.push(delivery.message);
-                }
-
-                for cancel in actions.sends.cancel_replies {
-                    $state.cancel_replies.push(cancel.message);
                 }
 
                 for assign in actions.sends.worker_assignments.into_items() {
@@ -2308,12 +2258,10 @@ macro_rules! fifo_process {
                     queue.push_back(FifoEvent::WorkerPreparationStarted(SettledItem::Attempted(
                         ItemSettlement::Accepted(started),
                     )));
-                    let finished = match starting
-                        .accept(WorkerSubmission::immediate(SimWorker::new()))
-                    {
+                    let finished = match starting.accept(WorkerSubmission::new(SimWorker::new())) {
                         std::ops::ControlFlow::Break(done) => done,
                         std::ops::ControlFlow::Continue(mut pending) => loop {
-                            match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+                            match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                                 std::ops::ControlFlow::Break(done) => break done,
                                 std::ops::ControlFlow::Continue(next) => pending = next,
                             }
@@ -2360,7 +2308,7 @@ macro_rules! fifo_process {
 }
 
 macro_rules! fifo_start {
-    ($job:ty, $res:ty, $workers:expr, $backlog:expr, $dwell:expr, $policy:expr, $recovery:expr, $now:expr) => {{
+    ($job:ty, $res:ty, $workers:expr, $backlog:expr, $dwell:expr, $recovery:expr, $now:expr) => {{
         let worker_count: usize = $workers;
         let roles = OrderedRoles::consecutive(NonZeroUsize::new(worker_count).unwrap());
         let config = FifoConfig {
@@ -2368,13 +2316,12 @@ macro_rules! fifo_start {
             recovery: $recovery,
             backlog: BacklogCapacity::new($backlog),
             dwell: $dwell,
-            interruption: $policy,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         };
         let lifecycle_dest = logical_recipient::<PoolLifecycle<usize>>(901);
         let pool_def = fifo_new(
-            |_role: &usize| WorkerSubmission::immediate(SimWorker::<$job, $res>::new()),
+            |_role: &usize| WorkerSubmission::new(SimWorker::<$job, $res>::new()),
             roles,
             config,
         )
@@ -2399,15 +2346,6 @@ macro_rules! fifo_submit {
         let customer = exact_recipient(600, 1);
         let cmd = FifoCommand::submit(SubmissionId::new($sid), $payload, customer, adm);
         let acted = $pool.receive(SimAddr(1), cmd).expect("fifo submit");
-        fifo_process!($pool, $state, acted);
-    }};
-}
-
-macro_rules! fifo_cancel {
-    ($pool:expr, $state:expr, $job:expr) => {{
-        let reply_to = exact_recipient(601, 1);
-        let cmd = FifoCommand::cancel($job, reply_to);
-        let acted = $pool.receive(SimAddr(1), cmd).expect("fifo cancel");
         fifo_process!($pool, $state, acted);
     }};
 }
@@ -2604,7 +2542,7 @@ proptest! {
             _ => select_mod_3,
         };
         let t0 = Instant::now();
-        let mut harness = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+        let mut harness = KeyedPoolHarness::<u16, u64, u64>::start(
             role_count,
             selector,
             backlog,
@@ -2612,8 +2550,7 @@ proptest! {
                 .unwrap()
                 .with_retention(KeyRetentionPolicy::EvictIdleLru),
             None,
-            RetryOnInterruption,
-            PoolRecovery::permanent(
+        PoolRecovery::permanent(
                 SimWorkerSource,
                 RecoveryPolicy {
                     limit: RestartLimit::new(5, Duration::from_secs(60)),
@@ -2875,7 +2812,7 @@ proptest! {
 fn keyed_pool_evict_idle_lru_adversarial_edge_cases() {
     let t0 = Instant::now();
     // 2 roles: key % 2. Capacity = 2, backlog = 1.
-    let mut harness = KeyedPoolHarness::<u16, AffineJob, u64, FailOnInterruption>::start(
+    let mut harness = KeyedPoolHarness::<u16, AffineJob, u64>::start(
         2,
         select_mod_2,
         1,
@@ -2883,7 +2820,6 @@ fn keyed_pool_evict_idle_lru_adversarial_edge_cases() {
             .unwrap()
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
         Some(QueueDwell::new(Duration::from_millis(100)).unwrap()),
-        FailOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3067,7 +3003,7 @@ fn keyed_pool_evict_idle_lru_unknown_role_evicts_nothing_and_dwell_clears_active
         if *key == 99 { 7 } else { 0 }
     }
     let t0 = Instant::now();
-    let mut harness = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut harness = KeyedPoolHarness::<u16, u64, u64>::start(
         1,
         bad_for_99,
         2,
@@ -3075,7 +3011,6 @@ fn keyed_pool_evict_idle_lru_unknown_role_evicts_nothing_and_dwell_clears_active
             .unwrap()
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
         Some(QueueDwell::new(Duration::from_millis(50)).unwrap()),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3170,7 +3105,6 @@ fn pool_dwell_exceeded_exact_threshold_fifo_and_keyed() {
         1,
         4,
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3302,13 +3236,12 @@ fn pool_dwell_exceeded_exact_threshold_fifo_and_keyed() {
     assert_eq!((p7, r7), (700, QueuedReturnReason::DwellExceeded));
 
     // --- 3. KeyedPool: exact `<` vs `>=` boundary & multi-role earliest-deadline rescheduling ---
-    let mut keyed = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         4,
         BindingCapacity::new(8).unwrap(),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3384,7 +3317,6 @@ fn pool_dwell_ignores_stale_timers_after_normal_expiry() {
         1,
         1,
         Some(QueueDwell::new(limit).unwrap()),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3476,7 +3408,6 @@ fn fifo_pool_nagle_fair_queue_100_noisy_vs_4_quiet() {
         1,
         150,
         None,
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3627,13 +3558,12 @@ fn keyed_pool_per_binding_fair_queue_50_noisy_vs_4_quiet() {
     // 1 shared role (select_always_0), capacity 8, backlog 80.
     // All keys pass Admission::at(t0) (FlowId::SHARED) — KeyedPool MUST ignore admission.flow
     // and enforce per-binding Nagle fairness!
-    let mut keyed = KeyedPoolHarness::<u16, (u16, u64), (u16, u64), RetryOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, (u16, u64), (u16, u64)>::start(
         1,
         select_always_0,
         80,
         BindingCapacity::new(8).unwrap(),
         None,
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -3691,7 +3621,6 @@ fn keyed_pool_per_binding_fair_queue_50_noisy_vs_4_quiet() {
 enum FairQueueOp {
     Submit { flow: u64, delay_ms: u64 },
     Complete { delay_ms: u64 },
-    Cancel { queued_index: usize },
     AdvanceTimers { delay_ms: u64 },
 }
 
@@ -3699,7 +3628,6 @@ fn fair_queue_strategy() -> impl Strategy<Value = (usize, Option<u64>, Vec<FairQ
     let op = prop_oneof![
         5 => (0u64..5, 0u64..15).prop_map(|(flow, delay_ms)| FairQueueOp::Submit { flow, delay_ms }),
         4 => (0u64..15).prop_map(|delay_ms| FairQueueOp::Complete { delay_ms }),
-        2 => (0usize..8).prop_map(|queued_index| FairQueueOp::Cancel { queued_index }),
         2 => (1u64..35).prop_map(|delay_ms| FairQueueOp::AdvanceTimers { delay_ms }),
     ];
     (
@@ -3802,20 +3730,6 @@ impl ModelFairQueue {
         }
         expired
     }
-
-    fn nth_queued(&self, idx: usize) -> Option<JobId> {
-        let all: Vec<JobId> = self
-            .ring
-            .iter()
-            .flat_map(|f| self.per_flow.get(f).into_iter().flat_map(|q| q.iter()))
-            .map(|e| e.job_id.clone())
-            .collect();
-        if all.is_empty() {
-            None
-        } else {
-            Some(all[idx % all.len()].clone())
-        }
-    }
 }
 
 proptest! {
@@ -3834,8 +3748,7 @@ proptest! {
             1,
             backlog,
             dwell,
-            RetryOnInterruption,
-            PoolRecovery::permanent(
+        PoolRecovery::permanent(
                 SimWorkerSource,
                 RecoveryPolicy {
                     limit: RestartLimit::new(2, Duration::from_secs(60)),
@@ -3993,31 +3906,6 @@ proptest! {
                         }
                     }
                 }
-                FairQueueOp::Cancel { queued_index } => {
-                    // Cancel freely at any elapsed wall-clock offset!
-                    if let Some(target_jid) = model_q.nth_queued(queued_index) {
-                        fifo_cancel!(fifo_pool, harness, target_jid.clone());
-                        let replies = harness.drain_cancel_replies();
-                        let outcomes = harness.drain_outcomes();
-                        let removed = model_q.remove_by_job_id(&target_jid).unwrap();
-                        prop_assert_eq!(
-                            replies,
-                            vec![FifoCancelReply::Removed { job: target_jid.clone() }]
-                        );
-                        prop_assert_eq!(outcomes.len(), 1);
-                        let (oj, op, or) = outcomes
-                            .into_iter()
-                            .next()
-                            .unwrap()
-                            .into_returned_queued()
-                            .ok()
-                            .expect("cancelled");
-                        prop_assert_eq!(
-                            (oj, op, or),
-                            (target_jid, removed.payload, QueuedReturnReason::Cancelled)
-                        );
-                    }
-                }
                 FairQueueOp::AdvanceTimers { delay_ms } => {
                     now += Duration::from_millis(delay_ms);
                     fifo_fire_due_timers!(fifo_pool, harness, now);
@@ -4060,7 +3948,7 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         7,
         BindingExpectation::Absent,
         0,
-        ReplyRoute::logical(logical_recipient(11)),
+        exact_recipient(11, 1),
     );
     let rebal_extracted = rebal_cmd.into_payload();
     assert_eq!(rebal_extracted, None);
@@ -4069,7 +3957,7 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         BindingRequestId::new(3),
         7,
         BindingExpectation::Absent,
-        ReplyRoute::logical(logical_recipient(11)),
+        exact_recipient(11, 1),
     );
     let unbind_extracted = unbind_cmd.into_payload();
     assert_eq!(unbind_extracted, None);
@@ -4085,7 +3973,6 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
         1,
         4,
         None,
-        FailOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -4212,13 +4099,12 @@ fn pool_fail_on_interruption_take_payload_and_into_payload_non_clone() {
 
     // 4. Shutdown while worker holds an assigned non-Clone job -> AssignedFailed(PoolShutdown)
     // and queued non-Clone job -> ReturnedQueued(PoolShutdown)
-    let mut keyed = KeyedPoolHarness::<u16, AffineJob, String, FailOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, AffineJob, String>::start(
         1,
         select_always_0,
         2,
         BindingCapacity::new(4).unwrap(),
         None,
-        FailOnInterruption,
         PoolRecovery::Temporary {
             failure: PoolFailureReaction::RetireRole,
         },
@@ -4258,8 +4144,8 @@ type BatchReplyProto = MessageProtocol<SimAddr, BatcherOutcome<u64>>;
 enum BatcherOp {
     Add { partition: u16, item: u64 },
     DoneValid { partition: u16 },
-    DoneStaleWrongPartition { partition: u16 },
-    DoneStaleOldToken { partition: u16 },
+    DoneStaleLingeringToken,
+    DoneStaleOldToken,
     LingerElapsedValid { partition: u16 },
     LingerElapsedStale,
     SettleBatch { pick_newest: bool, reject: bool },
@@ -4373,8 +4259,8 @@ fn batcher_strategy() -> impl Strategy<Value = (BatchLimits, Vec<BatcherOp>)> {
     let op = prop_oneof![
         6 => (0u16..6, 1u64..100_000).prop_map(|(partition, item)| BatcherOp::Add { partition, item }),
         4 => (0u16..6).prop_map(|partition| BatcherOp::DoneValid { partition }),
-        1 => (0u16..6).prop_map(|partition| BatcherOp::DoneStaleWrongPartition { partition }),
-        1 => (0u16..6).prop_map(|partition| BatcherOp::DoneStaleOldToken { partition }),
+        1 => Just(BatcherOp::DoneStaleLingeringToken),
+        1 => Just(BatcherOp::DoneStaleOldToken),
         3 => (0u16..6).prop_map(|partition| BatcherOp::LingerElapsedValid { partition }),
         1 => Just(BatcherOp::LingerElapsedStale),
         3 => (any::<bool>(), prop::bool::weighted(0.25))
@@ -4591,13 +4477,7 @@ proptest! {
                         .and_then(|p| p.in_flight.as_ref().map(|(t, items)| (*t, items.len())))
                     {
                         let acted = batcher
-                            .receive(
-                                SimAddr(1),
-                                BatcherMessage::Done {
-                                    partition,
-                                    token: tok,
-                                },
-                            )
+                            .receive(SimAddr(1), BatcherMessage::Done { token: tok })
                             .expect("infallible");
                         prop_assert!(acted.sends.lifecycle.is_empty());
                         model.total_completed += items_len;
@@ -4630,53 +4510,74 @@ proptest! {
                         }
                     }
                 }
-                BatcherOp::DoneStaleWrongPartition { partition } => {
-                    // Use an active token from a DIFFERENT partition (or a retired token)
-                    let foreign_tok = model
+                BatcherOp::DoneStaleLingeringToken => {
+                    // A lingering partition's token is NOT in flight yet; sending Done for it must emit StaleDone!
+                    let lingering_gen = model
                         .partitions
-                        .iter()
-                        .find(|(p, state)| **p != partition && state.in_flight.is_some())
-                        .and_then(|(_, state)| state.in_flight.as_ref().map(|(t, _)| *t));
-                    if let Some(tok) = foreign_tok {
-                        let acted = batcher
-                            .receive(
-                                SimAddr(1),
-                                BatcherMessage::Done {
-                                    partition,
-                                    token: tok,
+                        .values()
+                        .find_map(|state| state.linger_timer.map(|(_, tgen)| tgen.0));
+                    if let Some(raw_tok) = lingering_gen {
+                        if raw_tok <= 32 {
+                            let mut mint = Batcher::<
+                                u16,
+                                u64,
+                                Recipient<BatchTargetProto>,
+                                Recipient<BatchReplyProto>,
+                            >::new(
+                                BatchLimits {
+                                    max_items: NonZeroUsize::MIN,
+                                    max_pending: NonZeroUsize::MIN,
+                                    max_partitions: NonZeroUsize::MIN,
+                                    linger: None,
                                 },
+                                Recipient::global(SimAddr(799)),
                             )
-                            .expect("infallible");
-                        prop_assert!(acted.sends.batches.is_empty());
-                        prop_assert_eq!(acted.sends.lifecycle.len(), 1);
-                        prop_assert_eq!(
-                            &acted.sends.lifecycle[0].message,
-                            &BatcherLifecycle::StaleDone {
-                                partition,
-                                token: tok,
+                            .initialize()
+                            .unwrap()
+                            .behavior;
+                            let mut forged = None;
+                            for _ in 0..raw_tok {
+                                let ha = mint
+                                    .receive(
+                                        SimAddr(1),
+                                        BatcherMessage::Add {
+                                            partition: 0,
+                                            item: 0,
+                                            reply_to,
+                                        },
+                                    )
+                                    .unwrap();
+                                let tok = ha.sends.batches.into_items()[0].message.token;
+                                drop(
+                                    mint.receive(SimAddr(1), BatcherMessage::Done { token: tok })
+                                        .expect("infallible"),
+                                );
+                                forged = Some(tok);
                             }
-                        );
+                            if let Some(tok) = forged {
+                                let acted = batcher
+                                    .receive(SimAddr(1), BatcherMessage::Done { token: tok })
+                                    .expect("infallible");
+                                prop_assert!(acted.sends.batches.is_empty());
+                                prop_assert_eq!(acted.sends.lifecycle.len(), 1);
+                                prop_assert_eq!(
+                                    &acted.sends.lifecycle[0].message,
+                                    &BatcherLifecycle::StaleDone { token: tok }
+                                );
+                            }
+                        }
                     }
                 }
-                BatcherOp::DoneStaleOldToken { partition } => {
+                BatcherOp::DoneStaleOldToken => {
                     if let Some(&old_tok) = model.retired_tokens.last() {
                         let acted = batcher
-                            .receive(
-                                SimAddr(1),
-                                BatcherMessage::Done {
-                                    partition,
-                                    token: old_tok,
-                                },
-                            )
+                            .receive(SimAddr(1), BatcherMessage::Done { token: old_tok })
                             .expect("infallible");
                         prop_assert!(acted.sends.batches.is_empty());
                         prop_assert_eq!(acted.sends.lifecycle.len(), 1);
                         prop_assert_eq!(
                             &acted.sends.lifecycle[0].message,
-                            &BatcherLifecycle::StaleDone {
-                                partition,
-                                token: old_tok,
-                            }
+                            &BatcherLifecycle::StaleDone { token: old_tok }
                         );
                     }
                 }
@@ -4924,13 +4825,7 @@ fn batcher_adversarial_edge_cases_and_5000_partition_churn() {
         match p % 3 {
             0 => {
                 let done = batcher
-                    .receive(
-                        SimAddr(1),
-                        BatcherMessage::Done {
-                            partition: p,
-                            token: tok,
-                        },
-                    )
+                    .receive(SimAddr(1), BatcherMessage::Done { token: tok })
                     .unwrap();
                 assert!(done.sends.lifecycle.is_empty());
             }
@@ -5037,7 +4932,6 @@ fn batcher_adversarial_edge_cases_and_5000_partition_churn() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d2.message.token,
             },
         )
@@ -6356,7 +6250,7 @@ fn stash_release_stays_unready_and_refusal_limit_and_mid_replay_stop() {
 fn keyed_pool_rebalance_while_active_and_evict_idle_lru_and_multi_role_dwell_timer() {
     let t0 = Instant::now();
     // 2 roles, capacity = 2, backlog = 2, EvictIdleLru, dwell = 100ms
-    let mut keyed = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         2,
@@ -6364,7 +6258,6 @@ fn keyed_pool_rebalance_while_active_and_evict_idle_lru_and_multi_role_dwell_tim
             .unwrap()
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
         Some(QueueDwell::new(Duration::from_millis(100)).unwrap()),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -6434,13 +6327,12 @@ fn keyed_pool_rebalance_while_active_and_evict_idle_lru_and_multi_role_dwell_tim
     // 2. Multi-role earlier-deadline timer shortening:
     // Occupy both roles, queue a LATER deadline on role 0, then an EARLIER deadline on role 1 ->
     // firing timers at the earlier deadline MUST expire role 1's job promptly (not wait for role 0's deadline)!
-    let mut keyed2 = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut keyed2 = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         2,
         BindingCapacity::new(4).unwrap(),
         Some(QueueDwell::new(Duration::from_millis(100)).unwrap()),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -6606,22 +6498,21 @@ fn batcher_established_target_no_lifecycle_and_lingering_edge_cases() {
     let p2_sched = p2_add.sends.linger_timers.into_items().pop().unwrap();
     assert!(p2_add.sends.batches.is_empty());
 
-    // Sending Done on lingering partition 2 (with partition 1's token) MUST emit StaleDone
-    // and leave partition 2's lingering item untouched!
+    // Sending Done with lingering partition 2's not-yet-in-flight token number (BatchToken(2),
+    // matching d2.message.token) MUST emit StaleDone and leave both partition 1 in flight and
+    // partition 2's lingering item untouched!
     let stale_done = b_ling
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 2,
-                token: d_p1.message.token,
+                token: d2.message.token,
             },
         )
         .unwrap();
     assert_eq!(
         stale_done.sends.lifecycle[0].message,
         BatcherLifecycle::StaleDone {
-            partition: 2,
-            token: d_p1.message.token,
+            token: d2.message.token,
         }
     );
     assert!(stale_done.sends.batches.is_empty());
@@ -7077,7 +6968,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d1.message.token,
             },
         )
@@ -7121,7 +7011,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d2.message.token,
             },
         )
@@ -7162,7 +7051,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
         .receive(
             SimAddr(1),
             BatcherMessage::Done {
-                partition: 1,
                 token: d3.message.token,
             },
         )
@@ -7201,7 +7089,6 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
             .receive(
                 SimAddr(1),
                 BatcherMessage::Done {
-                    partition: p,
                     token: db.message.token,
                 },
             )
@@ -7281,13 +7168,7 @@ fn batcher_linger_timer_release_prevents_stale_timer_premature_flush() {
     };
     {
         let _done = dp_batcher
-            .receive(
-                SimAddr(1),
-                BatcherMessage::Done {
-                    partition: DropCountingKey::new(7, &part_drops),
-                    token: tok_dp,
-                },
-            )
+            .receive(SimAddr(1), BatcherMessage::Done { token: tok_dp })
             .unwrap();
     }
     assert_eq!(dp_batcher.definition().partitions(), 0);
@@ -7421,13 +7302,12 @@ fn pool_dwell_clock_schedule_routing_lifecycle_eq_and_backward_clock() {
 
     // 1. Pool with BOTH dwell timer AND delayed restart timer (`RestartRelease::delayed(20ms)`):
     //    Verifies DwellClock::accept_schedule separates dwell timer from restart timer!
-    let mut keyed = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         4,
         BindingCapacity::new(8).unwrap(),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -7511,7 +7391,6 @@ fn pool_dwell_clock_schedule_routing_lifecycle_eq_and_backward_clock() {
         1,
         4,
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -7562,13 +7441,12 @@ fn pool_dwell_clock_schedule_routing_lifecycle_eq_and_backward_clock() {
 
     // 3. Settle Accepted(DWELL_TIMER) while a delayed restart schedule R is STILL pending settlement!
     //    Kills `scheduled.id == Self::TIMER -> false` if restart scheduler rejects foreign Accepted!
-    let mut r_pool = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut r_pool = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         4,
         BindingCapacity::new(8).unwrap(),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -7609,10 +7487,10 @@ fn pool_dwell_clock_schedule_routing_lifecycle_eq_and_backward_clock() {
             ))
             .unwrap();
         assert_eq!(prep_started.become_, Step::Continue);
-        let finished = match starting.accept(WorkerSubmission::immediate(SimWorker::new())) {
+        let finished = match starting.accept(WorkerSubmission::new(SimWorker::new())) {
             std::ops::ControlFlow::Break(done) => done,
             std::ops::ControlFlow::Continue(mut pending) => loop {
-                match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+                match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                     std::ops::ControlFlow::Break(done) => break done,
                     std::ops::ControlFlow::Continue(next) => pending = next,
                 }
@@ -7653,13 +7531,12 @@ fn pool_dwell_clock_schedule_routing_lifecycle_eq_and_backward_clock() {
 #[test]
 fn pool_recovery_source_restore_and_waiting_claim_multi_crash() {
     let t0 = Instant::now();
-    let mut keyed = KeyedPoolHarness::<u16, u64, u64, FailOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         4,
         BindingCapacity::new(8).unwrap(),
         None,
-        FailOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -7701,10 +7578,10 @@ fn pool_recovery_source_restore_and_waiting_claim_multi_crash() {
         ))
         .unwrap();
     keyed.process_actions(a_start);
-    let finished0 = match starting0.accept(WorkerSubmission::immediate(SimWorker::new())) {
+    let finished0 = match starting0.accept(WorkerSubmission::new(SimWorker::new())) {
         std::ops::ControlFlow::Break(done) => done,
         std::ops::ControlFlow::Continue(mut pending) => loop {
-            match pending.accept(WorkerSubmission::immediate(SimWorker::new())) {
+            match pending.accept(WorkerSubmission::new(SimWorker::new())) {
                 std::ops::ControlFlow::Break(done) => break done,
                 std::ops::ControlFlow::Continue(next) => pending = next,
             }
@@ -7802,13 +7679,12 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
     let t0 = Instant::now();
 
     // --- Part A & B: 3-role KeyedPool with FailOnInterruption + non-zero worker crashes + stale completion ---
-    let mut keyed = KeyedPoolHarness::<u16, AffineJob, String, FailOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, AffineJob, String>::start(
         3,
         select_mod_3,
         4,
         BindingCapacity::new(8).unwrap(),
         None,
-        FailOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -8012,10 +7888,9 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
         "pool must complete shutdown cleanly after all 3 workers settle and stop!"
     );
 
-    // --- Part D: RetryOnInterruption ReturnedAssigned on retiring role crash (kills `return_assigned -> ()`!) ---
-    // Plus BindingTable::retire_role, drain (DropCountingKey), Debug, BindingRequestId::get!
+    // --- Part D: AssignedFailed on retiring role crash + BindingTable::retire_role, drain (DropCountingKey), Debug, BindingRequestId::get! ---
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut bpool = KeyedPoolHarness::<DropCountingKey, u64, u64, RetryOnInterruption>::start(
+    let mut bpool = KeyedPoolHarness::<DropCountingKey, u64, u64>::start(
         2,
         select_drop_key_mod_2,
         4,
@@ -8023,7 +7898,6 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
             .unwrap()
             .with_retention(KeyRetentionPolicy::RejectWhenFull),
         None,
-        RetryOnInterruption,
         PoolRecovery::Temporary {
             failure: PoolFailureReaction::RetireRole,
         },
@@ -8058,8 +7932,8 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
         other => panic!("expected Bound, got {:?}", std::mem::discriminant(other)),
     };
 
-    // Submit an in-flight job on Role 0 (key 0) so crashing Role 0 exercises `return_assigned`
-    // under `RetryOnInterruption` + `RetireRole`!
+    // Submit an in-flight job on Role 0 (key 0) so crashing Role 0 exercises fail-on-interruption
+    // alongside `RetireRole`!
     bpool.submit(1, DropCountingKey::new(0, &drops), 777, t0);
     let _ = bpool.drain_outcomes();
 
@@ -8084,7 +7958,7 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
 
     // Crash Role 0 (Temporary + RetireRole) while job 777 is assigned to Role 0!
     // Must:
-    //  1. Emit `KeyedOutcome::ReturnedAssigned { payload: 777, reason: WorkerStopped }` (kills `return_assigned -> ()`!)
+    //  1. Emit `KeyedOutcome::AssignedFailed { reason: WorkerStopped }`
     //  2. Drop ONLY key 0 from BindingTable, keep key 1 on Role 1, and free a slot for key 3!
     let drops_before_retire = drops.load(Ordering::SeqCst);
     assert!(bpool.crash_worker(bw[0], t0 + Duration::from_millis(5)));
@@ -8092,14 +7966,13 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
     assert_eq!(
         retire_outcomes.len(),
         1,
-        "crashing retiring role 0 under RetryOnInterruption must emit ReturnedAssigned!"
+        "crashing retiring role 0 must emit AssignedFailed!"
     );
     assert!(matches!(
         &retire_outcomes[0],
-        KeyedOutcome::ReturnedAssigned {
+        KeyedOutcome::AssignedFailed {
             binding,
-            payload: 777,
-            reason: KeyedAssignedReturnReason::RolePermanentlyUnavailable,
+            reason: KeyedAssignedReturnReason::WorkerStopped,
             ..
         } if *binding.role() == 0
     ));
@@ -8147,13 +8020,12 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
 
     // --- Part B2: Forged cross-worker WorkerCompleted (same JobId/attempt, WRONG CreationId!) ---
     // Kills `completion_position` match guard `current.attempt.creation() == completion.child -> true`!
-    let mut cross_pool = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut cross_pool = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         4,
         BindingCapacity::new(4).unwrap(),
         None,
-        RetryOnInterruption,
         PoolRecovery::Temporary {
             failure: PoolFailureReaction::RetireRole,
         },
@@ -8182,7 +8054,7 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
         cross_pool.drain_outcomes().is_empty(),
         "forged cross-worker WorkerCompleted (Role 0 reporting Role 1's JobId!) MUST NOT complete Role 1's job!"
     );
-    // Verify Role 1's job is STILL in flight by crashing Role 1 -> must return Role 1's payload (200)!
+    // Verify Role 1's job is STILL in flight by crashing Role 1 -> must fail Role 1's active job!
     assert!(cross_pool.crash_worker(cw[1], t0 + Duration::from_millis(6)));
     let after_forged = cross_pool.drain_outcomes();
     assert_eq!(
@@ -8193,34 +8065,23 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
     );
     assert!(matches!(
         &after_forged[0],
-        KeyedOutcome::ReturnedAssigned {
-            payload: 200,
-            reason: KeyedAssignedReturnReason::RolePermanentlyUnavailable,
+        KeyedOutcome::AssignedFailed {
+            binding,
+            reason: KeyedAssignedReturnReason::WorkerStopped,
             ..
-        }
+        } if *binding.role() == 1
     ));
 
-    // --- Part E: Operating-state worker startup failure & worker_shutdown_position (roles 0, 1, 2!) ---
+    // --- Part E: Operating-state worker initialization failure & worker_shutdown_position (roles 0, 1, 2!) ---
     // Kills ALL 4 `KeyedOperating::worker_shutdown_position` mutants (`None`, `Some(0)`, `Some(1)`, `!=`)
     // AND `KeyedOperating::worker_id_position` (`==` -> `!=`)!
-    struct SimFallibleStartup;
-    impl StartupPlan for SimFallibleStartup {
-        type Ready = ();
-        type Rejection = &'static str;
-        fn start(
-            self,
-        ) -> impl std::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send
-        {
-            std::future::ready(Ok(()))
-        }
-    }
     struct SimFallibleSource;
-    impl WorkerSource<usize, SimWorker<u64, u64>, SimFallibleStartup> for SimFallibleSource {
+    impl WorkerSource<usize, SimWorker<u64, u64>> for SimFallibleSource {
         type WorkerRejection = Never;
         type SourceRejection = Never;
     }
 
-    // Helper closure running a 3-role fallible-startup pool where `fail_roles` fail startup
+    // Scenario closure running a 3-role fallible-initialization pool where `fail_roles` fail initialization
     // while the other roles succeed, verifying exact per-role WorkerShutdownSettled & RoleRetired!
     let run_fallible_startup = |fail_roles: &[usize], reverse_settle: bool| {
         let roles = OrderedRoles::consecutive(NonZeroUsize::new(3).unwrap());
@@ -8232,15 +8093,12 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
             backlog: BacklogCapacity::new(4),
             dwell: None,
             bindings: BindingCapacity::new(8).unwrap(),
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         };
         let lc_dest = logical_recipient::<PoolLifecycle<usize>>(915);
         let init = keyed_new(
-            |_role: &usize| {
-                WorkerSubmission::with_startup(SimWorker::<u64, u64>::new(), SimFallibleStartup)
-            },
+            |_role: &usize| WorkerSubmission::new(SimWorker::<u64, u64>::new()),
             roles,
             select_mod_3 as fn(&u16) -> usize,
             cfg,
@@ -8283,31 +8141,25 @@ fn keyed_pool_multi_role_crash_stale_completion_shutdown_and_binding_lifecycle()
             CreationSettlement::Settled(settled.into_iter().collect::<Creations<_>>()),
         )));
 
-        let mut start_idx = 0usize;
+        let mut init_idx = 0usize;
         while let Some(ev) = q.pop_front() {
             let act = pool.transition(ev).unwrap();
             assert_eq!(
                 act.become_,
                 Step::Continue,
-                "operating pool must not terminate on startup failure!"
+                "operating pool must not terminate on initialization failure!"
             );
             for init_req in act.sends.worker_initializations.into_requests() {
-                q.push_back(KeyedEvent::WorkerInitialization(
-                    init_req.resolve(WorkerInitializationOutcome::ReadyForStartup),
-                ));
-            }
-            for start_req in act.sends.worker_startups.into_requests() {
-                let role = start_idx;
-                start_idx += 1;
-                let started = start_req.started();
-                let (_permit, _plan, grant) = start_req.into_parts();
-                let result = if fail_roles.contains(&role) {
-                    Err("startup-rejected")
+                let role = init_idx;
+                init_idx += 1;
+                let outcome = if fail_roles.contains(&role) {
+                    WorkerInitializationOutcome::EffectsRejected(
+                        WorkerInitializationFailure::EffectsRejected,
+                    )
                 } else {
-                    Ok(())
+                    WorkerInitializationOutcome::Ready
                 };
-                q.push_back(KeyedEvent::WorkerStartupReported(started));
-                q.push_back(KeyedEvent::WorkerStartupReported(grant.resolve(result, t0)));
+                q.push_back(KeyedEvent::WorkerInitialization(init_req.resolve(outcome)));
             }
             for shut in act.sends.worker_shutdowns {
                 pending_shutdowns.push((pending_shutdowns.len(), shut.id));
@@ -8461,7 +8313,7 @@ fn RED_WITNESS_pubsub_topics_introduction_order_corrupted_on_second_subscribe() 
     );
 }
 
-/// RED_WITNESS #2a (`pool::queue::FifoPool`):
+/// RED_WITNESS #2a (`pool::fifo::FifoPool`):
 /// `Admission::submitted_at` advances the pool's clock lower bound (proved because a subsequent
 /// `WorkerCompleted` at an earlier instant expires waiting jobs), yet `FifoCommand::Submit`
 /// fails to sweep dwell-exceeded jobs before checking `BacklogCapacity`. Consequently, an
@@ -8481,7 +8333,6 @@ fn RED_WITNESS_fifo_pool_submit_fails_to_sweep_dwell_exceeded_before_backlog_ful
         1,
         1, // backlog = 1
         Some(QueueDwell::new(limit).unwrap()),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -8516,7 +8367,7 @@ fn RED_WITNESS_fifo_pool_submit_fails_to_sweep_dwell_exceeded_before_backlog_ful
     );
 }
 
-/// RED_WITNESS #2b (`pool::router::KeyedPool`):
+/// RED_WITNESS #2b (`pool::keyed::KeyedPool`):
 /// Same dwell-sweep omission in `KeyedPool`: when a role's backlog is full of jobs whose
 /// `QueueDwell` has already expired relative to an incoming `KeyedCommand::submit`'s
 /// `Admission::submitted_at`, `KeyedPool` fails to expire them and falsely rejects the new
@@ -8529,13 +8380,12 @@ fn RED_WITNESS_fifo_pool_submit_fails_to_sweep_dwell_exceeded_before_backlog_ful
 fn RED_WITNESS_keyed_pool_submit_fails_to_sweep_dwell_exceeded_before_role_backlog_full() {
     let limit = Duration::from_millis(50);
     let t0 = Instant::now();
-    let mut keyed = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, u64, u64>::start(
         1,
         select_always_0,
         1, // role backlog = 1
         BindingCapacity::new(4).unwrap(),
         Some(QueueDwell::new(limit).unwrap()),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -8755,108 +8605,6 @@ fn RED_WITNESS_rate_limiter_throttled_request_extends_partition_eviction_lock() 
     );
 }
 
-/// RED_WITNESS #5 (`pool::queue::FifoPool`):
-/// Because `FifoCommand::Cancel` carries no `Instant` and `FifoPool` re-arms its dwell timer
-/// using relative `ScheduleAfter(next_expires - stale_pool_now)` when the earliest-deadline job
-/// is cancelled, cancelling one job just before the timer fires pushes the remaining queued jobs'
-/// dwell timer far into the future (`wall_clock + dwell`)! Repeating cancels stretches a 50ms
-/// `QueueDwell` unboundedly (`> 3x` dwell = 150ms+ with just 3 cancellations!) while the worker
-/// is stuck, violating `QueueDwell`'s contract ("Every waiting customer is released by a timer,
-/// so the limit holds while all workers are busy or stuck").
-#[test]
-#[allow(
-    non_snake_case,
-    reason = "RED_WITNESS prefix mandated by Red-Team verification protocol"
-)]
-fn RED_WITNESS_fifo_pool_cancel_stretches_remaining_dwell_timer_unboundedly() {
-    let dwell_limit = Duration::from_millis(50);
-    let t0 = Instant::now();
-    let (mut fifo_pool, mut fifo) = fifo_start!(
-        u64,
-        u64,
-        1,
-        5,
-        Some(QueueDwell::new(dwell_limit).unwrap()),
-        RetryOnInterruption,
-        PoolRecovery::permanent(
-            SimWorkerSource,
-            RecoveryPolicy {
-                limit: RestartLimit::new(2, Duration::from_secs(60)),
-                delay: RestartRelease::immediate(),
-                failure: PoolFailureReaction::RetireRole,
-            },
-        ),
-        t0
-    );
-
-    // Job 1 occupies the stuck worker forever.
-    fifo_submit!(fifo_pool, fifo, 1, 10, Admission::at(t0));
-    // Jobs 2..=5 queue at t0 + 0ms..3ms (all must expire by t0 + 53ms!).
-    fifo_submit!(fifo_pool, fifo, 2, 20, Admission::at(t0));
-    fifo_submit!(
-        fifo_pool,
-        fifo,
-        3,
-        30,
-        Admission::at(t0 + Duration::from_millis(1))
-    );
-    fifo_submit!(
-        fifo_pool,
-        fifo,
-        4,
-        40,
-        Admission::at(t0 + Duration::from_millis(2))
-    );
-    fifo_submit!(
-        fifo_pool,
-        fifo,
-        5,
-        50,
-        Admission::at(t0 + Duration::from_millis(3))
-    );
-    let adm = fifo.drain_outcomes();
-    let mut jids = adm
-        .into_iter()
-        .map(|o| o.into_accepted().ok().expect("accepted").1);
-    let _j1 = jids.next().unwrap();
-    let j2 = jids.next().unwrap();
-    let j3 = jids.next().unwrap();
-    let j4 = jids.next().unwrap();
-
-    // Advance wall clock to t0 + 49ms (no timer due yet), then cancel J2.
-    fifo_fire_due_timers!(fifo_pool, fifo, t0 + Duration::from_millis(49));
-    assert!(fifo.drain_outcomes().is_empty());
-    fifo_cancel!(fifo_pool, fifo, j2);
-    let _ = fifo.drain_outcomes();
-    let _ = fifo.drain_cancel_replies();
-
-    // Advance wall clock to t0 + 96ms (Job 5 is ALREADY 43ms past its 50ms dwell!), then cancel J3.
-    fifo_fire_due_timers!(fifo_pool, fifo, t0 + Duration::from_millis(96));
-    let mut expired_by_96ms = fifo.drain_outcomes();
-    fifo_cancel!(fifo_pool, fifo, j3);
-    let _ = fifo.drain_outcomes();
-    let _ = fifo.drain_cancel_replies();
-
-    // Advance wall clock to t0 + 144ms (Job 5 has waited 141ms on a 50ms QueueDwell!), then cancel J4.
-    fifo_fire_due_timers!(fifo_pool, fifo, t0 + Duration::from_millis(144));
-    expired_by_96ms.extend(fifo.drain_outcomes());
-    fifo_cancel!(fifo_pool, fifo, j4);
-    let _ = fifo.drain_outcomes();
-    let _ = fifo.drain_cancel_replies();
-
-    // Job 5 (submitted at t0 + 3ms, dwell = 50ms, deadline = t0 + 53ms) MUST have expired well before t0 + 144ms!
-    let job5_expired = expired_by_96ms.into_iter().any(|o| {
-        o.kind() == FifoOutcomeKind::ReturnedQueued
-            && o.into_returned_queued()
-                .ok()
-                .is_some_and(|(_, p, r)| p == 50 && r == QueuedReturnReason::DwellExceeded)
-    });
-    assert!(
-        job5_expired,
-        "Job 5 (50ms QueueDwell, deadline t0+53ms) STILL had not expired at t0+144ms because Cancel replaced the dwell timer using stale pool_now with relative ScheduleAfter!"
-    );
-}
-
 /// RED_WITNESS #6 (`pool::dwell::DwellClock` / `KeyedPool` & `FifoPool`):
 /// When the runtime rejects the pool's `QueueDwell` `ScheduleAfter` request (e.g.,
 /// `ScheduleAfterRejection::DeadlineOverflow`), `DwellClock::accept_schedule` silently swallows
@@ -8871,13 +8619,12 @@ fn RED_WITNESS_fifo_pool_cancel_stretches_remaining_dwell_timer_unboundedly() {
 fn RED_WITNESS_pool_rejected_dwell_schedule_strands_queued_jobs_without_timer() {
     let t0 = Instant::now();
     let dwell = QueueDwell::new(Duration::from_millis(50)).unwrap();
-    let mut keyed = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut keyed = KeyedPoolHarness::<u16, u64, u64>::start(
         1,
         select_always_0,
         4,
         BindingCapacity::new(4).unwrap(),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -9157,7 +8904,6 @@ fn loop2_reattack_fifo_pool_submit_presweep_full_vs_nonfull_and_rearm() {
         1,
         2, // backlog = 2 (FULL!)
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -9242,7 +8988,6 @@ fn loop2_reattack_fifo_pool_submit_presweep_full_vs_nonfull_and_rearm() {
         1,
         3, // backlog = 3 (NON-FULL when 2 jobs queued)
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -9303,7 +9048,7 @@ fn loop2_reattack_keyed_pool_submit_presweep_evict_idle_lru_single_role() {
     let dwell = QueueDwell::new(Duration::from_millis(50)).unwrap();
     let t0 = Instant::now();
     // --- Attack B1: KeyedPool Submit pre-sweep when BindingTable (EvictIdleLru) is FULL (single role)! ---
-    let mut kb1 = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut kb1 = KeyedPoolHarness::<u16, u64, u64>::start(
         1,
         select_always_0,
         2,
@@ -9311,7 +9056,6 @@ fn loop2_reattack_keyed_pool_submit_presweep_evict_idle_lru_single_role() {
             .unwrap()
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -9358,7 +9102,7 @@ fn loop2_reattack_keyed_pool_submit_presweep_evict_idle_lru_cross_role() {
     // Capacity = 3 (Keys 0, 1, 3 all bound!). At t0+60ms, brand-new Key 2 (targets Role 0!) submits.
     // Even though Key 2 targets Role 0, sweeping expired jobs across roles makes Key 3 (on Role 1)
     // idle so EvictIdleLru can evict Key 3 and admit Key 2 instead of BindingCapacityExhausted!
-    let mut kb2 = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut kb2 = KeyedPoolHarness::<u16, u64, u64>::start(
         2,
         select_mod_2,
         2,
@@ -9366,7 +9110,6 @@ fn loop2_reattack_keyed_pool_submit_presweep_evict_idle_lru_cross_role() {
             .unwrap()
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -9400,118 +9143,6 @@ fn loop2_reattack_keyed_pool_submit_presweep_evict_idle_lru_cross_role() {
 }
 
 #[test]
-fn loop2_reattack_fifo_pool_cancel_rearm_exact_deadlines() {
-    let dwell = QueueDwell::new(Duration::from_millis(50)).unwrap();
-    let t0 = Instant::now();
-    // --- Attack C: FifoPool Cancel followed by DwellElapsed re-arming for remaining queued items ---
-    let (mut fc, mut fcs) = fifo_start!(
-        u64,
-        u64,
-        1,
-        5,
-        Some(dwell),
-        RetryOnInterruption,
-        PoolRecovery::permanent(
-            SimWorkerSource,
-            RecoveryPolicy {
-                limit: RestartLimit::new(2, Duration::from_secs(60)),
-                delay: RestartRelease::immediate(),
-                failure: PoolFailureReaction::RetireRole,
-            },
-        ),
-        t0
-    );
-    fifo_submit!(fc, fcs, 1, 100, Admission::at(t0)); // stuck worker
-    fifo_submit!(fc, fcs, 2, 200, Admission::at(t0)); // deadline t0+50ms
-    fifo_submit!(
-        fc,
-        fcs,
-        3,
-        300,
-        Admission::at(t0 + Duration::from_millis(10))
-    ); // deadline t0+60ms
-    fifo_submit!(
-        fc,
-        fcs,
-        4,
-        400,
-        Admission::at(t0 + Duration::from_millis(20))
-    ); // deadline t0+70ms
-    let mut jids = fcs
-        .drain_outcomes()
-        .into_iter()
-        .map(|o| o.into_accepted().ok().expect("accepted").1);
-    let _j1 = jids.next().unwrap();
-    let j2 = jids.next().unwrap();
-    let _j3 = jids.next().unwrap();
-    let _j4 = jids.next().unwrap();
-
-    // Cancel earliest job j2 at wall-clock t0+40ms
-    fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(40));
-    assert!(fcs.drain_outcomes().is_empty());
-    fifo_cancel!(fc, fcs, j2.clone());
-    assert_eq!(
-        fcs.drain_cancel_replies(),
-        vec![FifoCancelReply::Removed { job: j2 }]
-    );
-    let cancel_out = fcs.drain_outcomes();
-    assert_eq!(cancel_out.len(), 1);
-    let cancel_reason = cancel_out
-        .into_iter()
-        .next()
-        .unwrap()
-        .into_returned_queued()
-        .ok()
-        .expect("cancelled")
-        .2;
-    assert_eq!(cancel_reason, QueuedReturnReason::Cancelled);
-
-    // At t0+50ms (original j2 timer fires!) and t0+59ms -> NEITHER j3 nor j4 expires early!
-    fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(50));
-    assert!(
-        fcs.drain_outcomes().is_empty(),
-        "j3 (deadline t0+60ms) must NOT expire at t0+50ms!"
-    );
-    fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(59));
-    assert!(
-        fcs.drain_outcomes().is_empty(),
-        "j3 (deadline t0+60ms) must NOT expire at t0+59ms!"
-    );
-
-    // At t0+60ms -> EXACTLY j3 expires!
-    fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(60));
-    let out_60 = fcs.drain_outcomes();
-    assert_eq!(
-        out_60.len(),
-        1,
-        "j3 must expire at exact deadline t0+60ms after j2 cancel!"
-    );
-    let out_60_payload = out_60
-        .into_iter()
-        .next()
-        .unwrap()
-        .into_returned_queued()
-        .ok()
-        .expect("j3 dwell")
-        .1;
-    assert_eq!(out_60_payload, 300);
-
-    // At t0+70ms -> EXACTLY j4 expires!
-    fifo_fire_due_timers!(fc, fcs, t0 + Duration::from_millis(70));
-    let out_70 = fcs.drain_outcomes();
-    assert_eq!(out_70.len(), 1, "j4 must expire at exact deadline t0+70ms!");
-    let out_70_payload = out_70
-        .into_iter()
-        .next()
-        .unwrap()
-        .into_returned_queued()
-        .ok()
-        .expect("j4 dwell")
-        .1;
-    assert_eq!(out_70_payload, 400);
-}
-
-#[test]
 fn loop2_reattack_pool_rejected_dwell_schedule_and_rearm_zero_double_return() {
     let dwell = QueueDwell::new(Duration::from_millis(50)).unwrap();
     let t0 = Instant::now();
@@ -9523,7 +9154,6 @@ fn loop2_reattack_pool_rejected_dwell_schedule_and_rearm_zero_double_return() {
         1,
         4,
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {
@@ -9587,13 +9217,12 @@ fn loop2_reattack_pool_rejected_dwell_schedule_and_rearm_zero_double_return() {
     assert_eq!(shut_out.len(), 2);
 
     // (2) Re-arm dwell schedule rejected in KeyedPool after Job 2 expires -> Job 3 cleanly returned, ZERO double-return!
-    let mut kr = KeyedPoolHarness::<u16, u64, u64, RetryOnInterruption>::start(
+    let mut kr = KeyedPoolHarness::<u16, u64, u64>::start(
         1,
         select_always_0,
         4,
         BindingCapacity::new(4).unwrap(),
         Some(dwell),
-        RetryOnInterruption,
         PoolRecovery::permanent(
             SimWorkerSource,
             RecoveryPolicy {

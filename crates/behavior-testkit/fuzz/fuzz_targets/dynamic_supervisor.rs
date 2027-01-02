@@ -4,7 +4,6 @@
 pub(super) mod installed_control;
 
 use behavior_actors::proxy::{ProxyInputResult, ProxyOperation, StableProxy};
-use behavior_actors::worker::ImmediateStartup;
 use behavior_core::{
     ActiveTurn, Address, Behavior, BehaviorActed, ChildCreationOutcome, CreateChild, CreationId,
     CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement, Never,
@@ -41,7 +40,7 @@ impl EndpointAddress for RuntimeAddress {
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
-        installed.endpoint().clone()
+        *installed.endpoint()
     }
 
     fn address<P>(_: &WorkerEndpoint) -> Self
@@ -74,10 +73,10 @@ impl Behavior for Worker {
 }
 
 pub(super) fn committed_proxy(
-    created: CreateChild<RuntimeAddress, StableProxy<Worker, ImmediateStartup>>,
+    created: CreateChild<RuntimeAddress, StableProxy<Worker>>,
 ) -> (
     CreationId,
-    CreationsSettled<RuntimeAddress, StableProxy<Worker, ImmediateStartup>>,
+    CreationsSettled<RuntimeAddress, StableProxy<Worker>>,
 ) {
     let (creation, _proxy, kind) = created.into_parts();
     let settlement = SettledItem::Attempted(ItemSettlement::Accepted(
@@ -98,8 +97,8 @@ pub(super) fn committed_proxy(
 }
 
 pub(super) fn accepted_proxy_input<Source>(
-    operation: ProxyOperation<Source, Worker, ImmediateStartup>,
-) -> ProxyInputResult<Source, Worker, ImmediateStartup> {
+    operation: ProxyOperation<Source, Worker>,
+) -> ProxyInputResult<Source, Worker> {
     let (_, _, receipt) = admit_proxy_operation(
         operation,
         EstablishedActor::issued(installed_control::InstalledControl::new(WorkerEndpoint)),

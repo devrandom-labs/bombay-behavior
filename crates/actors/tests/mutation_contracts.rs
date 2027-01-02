@@ -6,12 +6,15 @@
 
 use behavior::{
     Acted, Actions, CreationSequence, EventLayer, Here, InjectEvent, Inside, InterpreterRequests,
-    MailAddr, Never, Recipient, SendEffects, SendLayer, User, UserEvent,
+    MailAddr, Never, Recipient, SendEffects, SendLayer, User, UserEvent, delegate_transition,
+    initialize,
 };
 use behavior_actors::{
-    ChildStopped, Exit, ObservePeer, PeerStopped, ScheduleAfter, ScheduleAt, ShutdownEvent,
-    ShutdownRequested, TimedEvent, TimerElapsed, TimerGeneration, TimerId, UnwatchPeer, WatchEvent,
+    ChildStopped, Exit, FinalizeOnShutdown, InputRetention, ObservePeer, PeerStopped,
+    ScheduleAfter, ScheduleAt, ShutdownEvent, ShutdownRequested, StashRoute, StashStatus as _,
+    TimedEvent, TimerElapsed, TimerGeneration, TimerId, UnlimitedStash, UnwatchPeer,
 };
+use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -112,7 +115,10 @@ fn structural_paths_select_owners_without_forwarding_lists() {
     let nested_timer = <ShutdownEvent<Lane> as InjectEvent<_, Inside<Here>>>::inject_at(elapsed());
     assert!(matches!(nested_timer, EventLayer::Inner(Lane::Time(_))));
 
-    let watched = <WatchEvent<Lane> as InjectEvent<_, Inside<Here>>>::inject_at(child());
+    let watched =
+        <EventLayer<PeerStopped<MailAddr>, Lane> as InjectEvent<_, Inside<Here>>>::inject_at(
+            child(),
+        );
     assert!(matches!(watched, EventLayer::Inner(Lane::Child(_))));
 }
 
@@ -175,4 +181,32 @@ fn service_send_views_and_iterators_preserve_every_request() {
     assert_eq!(owned, vec![3, 5, 8]);
     let borrowed = (&sends).into_iter().copied().collect::<Vec<_>>();
     assert_eq!(borrowed, vec![3, 5, 8]);
+}
+
+#[test]
+fn unbounded_retention_and_finalizing_shutdown_preserve_stashed_count() {
+    let mut held = VecDeque::new();
+    let retention_sends =
+        <() as InputRetention<MailAddr, u8>>::hold(&(), &mut held, User::user(MailAddr(3), 11));
+    assert!(retention_sends.is_empty());
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].from, MailAddr(3));
+    assert_eq!(held[0].message, 11);
+
+    let stash = UnlimitedStash::new(Quiet, |_, _| StashRoute::Stash);
+    let mut finalizing = FinalizeOnShutdown::new(stash, |_, _| Actions::cont());
+    let initialized = initialize(&mut finalizing).expect("finalizing stash initializes");
+    assert!(initialized.creates.is_empty());
+    assert_eq!(finalizing.stashed_messages(), 0);
+
+    for payload in [1_u8, 2_u8] {
+        let actions = delegate_transition(
+            &mut finalizing,
+            EventLayer::Inner(User::user(MailAddr(5), payload)),
+        )
+        .expect("stashing through FinalizeOnShutdown succeeds");
+        assert!(actions.creates.is_empty());
+        assert_eq!(actions.become_, behavior::Step::Continue);
+    }
+    assert_eq!(finalizing.stashed_messages(), 2);
 }

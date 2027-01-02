@@ -1,15 +1,13 @@
 mod installed_control;
 
 use core::num::NonZeroUsize;
-use std::time::Instant;
 
 use behavior::{
     Address, Behavior, BehaviorActed, EndpointAddress, MessageProtocol, Never, NoBirths, NoSends,
     Protocol, User,
 };
 use behavior_actors::ChildStopped;
-use behavior_actors::composition::replies::MixedReplies;
-use behavior_actors::supervisor::roster::{FixedDiagnostic, RecoveryDenialReason, RecoveryDenied};
+use behavior_actors::supervisor::fixed::{FixedDiagnostic, RecoveryDenialReason, RecoveryDenied};
 use behavior_actors::worker::RestartReleaseFailure;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -53,7 +51,6 @@ impl EndpointAddress for RuntimeAddr {
 
 struct SearchRole;
 struct SearchWorker;
-struct SearchPlan;
 struct SearchSource;
 
 impl Behavior for SearchWorker {
@@ -69,18 +66,7 @@ impl Behavior for SearchWorker {
     }
 }
 
-impl behavior_actors::worker::StartupPlan for SearchPlan {
-    type Ready = ();
-    type Rejection = Never;
-
-    fn start(
-        self,
-    ) -> impl core::future::Future<Output = Result<Self::Ready, Self::Rejection>> + Send {
-        core::future::ready(Ok(()))
-    }
-}
-
-impl behavior_actors::worker::WorkerSource<SearchRole, SearchWorker, SearchPlan> for SearchSource {
+impl behavior_actors::worker::WorkerSource<SearchRole, SearchWorker> for SearchSource {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -100,9 +86,6 @@ fn inspect(denied: &RecoveryDenied<SearchRole, SearchWorker>) {
         } => {
             let _: (&u32, &NonZeroUsize, &u32) = (active, requested, maximum);
         }
-        RecoveryDenialReason::ClockRegressed { previous, observed } => {
-            let _: (&Instant, &Instant) = (previous, observed);
-        }
         RecoveryDenialReason::RecoveryCountExhausted { admitted } => {
             let _: &u32 = admitted;
         }
@@ -119,16 +102,6 @@ fn accepts_inspector(_: fn(&RecoveryDenied<SearchRole, SearchWorker>)) {}
 fn diagnostic_route_names_only_domain_types() {
     accepts_inspector(inspect);
     let _diagnostic_route: behavior::EstablishedRecipient<
-        MessageProtocol<
-            RuntimeAddr,
-            FixedDiagnostic<
-                SearchRole,
-                SearchWorker,
-                SearchPlan,
-                SearchSource,
-                MixedReplies,
-                MixedReplies,
-            >,
-        >,
+        MessageProtocol<RuntimeAddr, FixedDiagnostic<SearchRole, SearchWorker, SearchSource>>,
     > = behavior::EstablishedRecipient::issued(Endpoint);
 }

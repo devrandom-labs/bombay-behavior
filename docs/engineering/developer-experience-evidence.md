@@ -6,7 +6,7 @@ Current implementation additions are tracked in the owning PRD's single
 checklist. Published Behavior/Actors0.29.0 and macros0.16.0 are verified at
 [55dbac2](https://github.com/devrandom-labs/bombay-behavior/commit/55dbac2d1068b29907498b3a7fa32b3080e0cd30).
 Merged [PR114](https://github.com/devrandom-labs/bombay-behavior/pull/114) supplies
-finite admission and replay-panic custody in stash/{queue,limit}.rs, with owner
+finite admission and replay-panic custody in `stash.rs`, with owner
 tests in stash.rs/stash_limits.rs and real Bombay retirement witnesses. Merged
 [PR113](https://github.com/devrandom-labs/bombay-behavior/pull/113) supplies
 generic send insertion and private-parameter naming. All228 shipped Rust files

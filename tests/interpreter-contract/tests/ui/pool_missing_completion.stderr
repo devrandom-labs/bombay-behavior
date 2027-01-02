@@ -1,7 +1,7 @@
 error[E0277]: the trait bound `Vec<Delivery<Audits>>: SendInput<ReportToParent<Completion<_>>, Own>` is not satisfied
-  --> tests/ui/pool_missing_completion.rs:54:6
+  --> tests/ui/pool_missing_completion.rs:51:6
    |
-54 |     .build();
+51 |     .build();
    |      ^^^^^ the trait `SendInput<ReportToParent<Completion<_>>, Own>` is not implemented for `Vec<Delivery<Audits>>`
    |
 help: the trait `SendInput<ReportToParent<Completion<_>>, Own>` is not implemented for `Vec<Delivery<Audits>>`
@@ -12,20 +12,20 @@ help: the trait `SendInput<ReportToParent<Completion<_>>, Own>` is not implement
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: for that trait implementation, expected `Delivery<Audits>`, found `ReportToParent<Completion<_>>`
 note: required for `ClerkSends` to implement `SendInput<ReportToParent<Completion<_>>, ClerkSendsAudits>`
-  --> tests/ui/pool_missing_completion.rs:28:1
+  --> tests/ui/pool_missing_completion.rs:26:1
    |
-28 | / #[behavior::behavior(addr = RuntimeAddr, message = Assignment<u64>, sends = {
-29 | | audits: Vec<Delivery<Audits>>,
-30 | | })]
+26 | / #[behavior::behavior(addr = RuntimeAddr, message = Assignment<u64>, sends = {
+27 | | audits: Vec<Delivery<Audits>>,
+28 | | })]
    | |___^ unsatisfied trait bound introduced here
-31 |   impl Clerk {
+29 |   impl Clerk {
    |        ^^^^^
-note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Replies, Policy, Lifecycle>::build`
-  --> $BEHAVIOR_ACTORS/src/templates/pool/queue/config.rs
+note: required by a bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Lifecycle, CustomerChoice>::build`
+  --> $BEHAVIOR_ACTORS/src/pool/fifo/config.rs
    |
-   |     pub fn build<W, P, Preparation, Job, WorkerResult, Path>(
+   |     pub fn build<W, Preparation, Job, WorkerResult, Path>(
    |            ----- required by a bound in this associated function
 ...
    |             behavior::SendInput<behavior::ReportToParent<super::Completion<WorkerResult>>, Path>,
-   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Replies, Policy, Lifecycle>::build`
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FifoBuilder::<Factory, Role, Source, DiagnosticRoute, Lifecycle, CustomerChoice>::build`
    = note: this error originates in the attribute macro `behavior::behavior` (in Nightly builds, run with -Z macro-backtrace for more info)

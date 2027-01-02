@@ -1,8 +1,37 @@
 //! Pure behavior folds from one typed event to explicit transition actions.
 
-use crate::actor::{Address, BirthMode, BirthNodeLogicalHosts, BirthProtocolProduct};
-use crate::effects::{Acted, Actions, LogicalDeliveryProtocols, SendEffects};
+use crate::actor::{Address, BirthMode};
+use crate::effects::{Acted, Actions, SendEffects};
 use crate::user_event::UserEvent;
+
+/// The uninhabited type with two structural jobs. As a phase menu,
+/// `Step<Never>` has no constructible `Goto` — a plain actor is a one-phase
+/// machine. As an outbound/offspring menu, it proves a layer sends or creates
+/// nothing. The law is the type, not a convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Never {}
+
+/// The behavior has designated termination as its next state.
+///
+/// This marker deliberately carries no lifecycle, supervision, collection, or
+/// runtime-failure provenance. Those facts are typed observations owned by
+/// actor compositions and the Bombay runtime, not part of the behavior
+/// algebra's termination decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped;
+
+/// A generic next-state verdict. Bombay Behavior pins `R` to [`Stopped`], so
+/// actor-specific lifecycle data cannot enter the `become` seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step<Ph = Never, R = Never> {
+    /// Keep the current behavior; poll for the next event.
+    Continue,
+    /// Transition to another phase from the menu (no-op when already there).
+    Goto(Ph),
+    /// Select a terminal result. In [`crate::Become`] this is the payload-free
+    /// [`Stopped`] marker.
+    Stop(R),
+}
 
 /// Reusable zero-state protocol identity for messages `M` addressed by `A`.
 ///
@@ -59,7 +88,7 @@ pub struct InitializationTurn {
 }
 
 impl InitializationTurn {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self { private: () }
     }
 }
@@ -73,7 +102,7 @@ pub struct ActiveTurn {
 }
 
 impl ActiveTurn {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self { private: () }
     }
 }
@@ -84,7 +113,7 @@ impl ActiveTurn {
 ///
 /// The public protocol must exactly match the address and user-message lane:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0271
 /// struct Wrong;
 /// impl behavior::Protocol for Wrong {
 ///     type Addr = behavior::MailAddr;
@@ -154,36 +183,6 @@ pub trait Behavior {
     {
         BehaviorLayer::layer(&layer, self)
     }
-}
-
-/// Complete static logical-host requirement of one composed behavior.
-///
-/// The product is derived from the behavior's concrete sends algebra and from
-/// every behavior reachable through its transitive birth algebra. Only
-/// intentional logical [`Delivery`](crate::Delivery) lanes and interpreter
-/// requests with logical recipients contribute a protocol. Exact established
-/// recipients and creator-local children and inputs do not. Repeated protocol
-/// occurrences are retained in the existing structural birth-protocol
-/// product; this trait performs no normalization or runtime lookup.
-///
-/// A generic application owner can consume `LogicalHosts` recursively and
-/// require its own concrete `Hosts<P>` proof for every element. The product is
-/// evidence only: it creates no actor space and does not alter [`Actions`].
-pub trait LogicalHostRequirements: Behavior {
-    /// Ordered, duplicate-preserving protocols requiring logical hosting.
-    type LogicalHosts: BirthProtocolProduct;
-}
-
-impl<B> LogicalHostRequirements for B
-where
-    B: Behavior,
-    B::Sends: LogicalDeliveryProtocols,
-    <B::Birth as BirthMode>::Child: BirthNodeLogicalHosts,
-{
-    type LogicalHosts =
-        <<B::Sends as LogicalDeliveryProtocols>::Protocols as BirthProtocolProduct>::Append<
-            <<B::Birth as BirthMode>::Child as BirthNodeLogicalHosts>::LogicalHosts,
-        >;
 }
 
 /// Static construction from one concrete behavior to another.

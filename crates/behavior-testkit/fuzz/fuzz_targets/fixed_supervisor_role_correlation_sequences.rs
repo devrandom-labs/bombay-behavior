@@ -5,9 +5,9 @@
 )]
 //! Three simultaneous recoveries preserve exact role ownership under noisy returns.
 
+#[path = "fixed_supervisor/fixed.rs"]
+mod fixed;
 mod proxy_control;
-#[path = "fixed_supervisor/roster.rs"]
-mod roster;
 mod stable_proxy;
 
 use core::convert::Infallible;
@@ -15,49 +15,47 @@ use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use behavior_actors::composition::replies::MixedReplies;
+use behavior_actors::Active;
 use behavior_actors::diagnostic::DiagnosticAction;
 use behavior_actors::proxy::{ProxyControl, ProxyInputReceipt, ProxyOutcome, StableProxy};
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, FixedCommand, FixedDiagnostic, FixedSupervisor, FixedSupervisorEvent,
     Recovery, RecoveryPolicy, Strategy, UnavailablePhase,
 };
-use behavior_actors::worker::WorkerSource;
 use behavior_actors::worker::{
-    ImmediateStartup, RestartLimit, RestartRelease, WorkerAttempt, WorkerSubmission,
+    RestartLimit, RestartRelease, WorkerAttempt, WorkerSource, WorkerSubmission,
 };
-use behavior_actors::{Active, ReplyDelivery};
 use behavior_core::{
     ActionItemResult, ChildReport, CreationId, EstablishedActor, EstablishedRecipient,
-    ItemSettlement, MessageProtocol, Never, Recipient, SettledItem, Step,
+    ItemSettlement, MessageProtocol, Never, SettledItem, Step,
 };
+use fixed::{ReadyMember, Role, ready_three_role_roster};
 use libfuzzer_sys::fuzz_target;
 use proxy_control::admit_proxy_operation;
-use roster::{ReadyMember, Role, ready_three_role_roster};
 use stable_proxy::{RuntimeAddress, Worker, WorkerEndpoint, start_ready_worker, worker_stopped};
 
 const ROLES: [Role; 3] = [Role::Search, Role::Index, Role::Spellcheck];
 
 struct Workshop;
 
-impl WorkerSource<Role, Worker, ImmediateStartup> for Workshop {
+impl WorkerSource<Role, Worker> for Workshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
 
 struct PendingRecovery {
     proxy_id: CreationId,
-    proxy: Active<StableProxy<Worker, ImmediateStartup>>,
+    proxy: Active<StableProxy<Worker>>,
     previous: WorkerAttempt,
     work: ReplacementWork,
 }
 
 enum ReplacementWork {
     AwaitingDelivery {
-        control: ProxyControl<Worker, ImmediateStartup>,
-        receipt: ProxyInputReceipt<Worker, ImmediateStartup>,
+        control: ProxyControl<Worker>,
+        receipt: ProxyInputReceipt<Worker>,
     },
-    AwaitingReport(ProxyOutcome<Worker, ImmediateStartup>),
+    AwaitingReport(ProxyOutcome<Worker>),
     Ready,
 }
 
@@ -128,24 +126,11 @@ fn begin_recovery(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     mut member: ReadyMember,
@@ -185,7 +170,7 @@ fn begin_recovery(
         ))
         .unwrap_or_else(|_| panic!("the exact preparation start is accepted"));
     assert!(started.creates.is_empty());
-    let preparation = match starting.accept(WorkerSubmission::immediate(Worker::new(successor))) {
+    let preparation = match starting.accept(WorkerSubmission::new(Worker::new(successor))) {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => panic!("one selected role needs one worker submission"),
     };
@@ -207,7 +192,7 @@ fn begin_recovery(
     };
     let (route, control, receipt) = admit_proxy_operation(
         operation,
-        EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
+        EstablishedActor::<StableProxy<Worker>>::issued(
             stable_proxy::installed_control::InstalledControl::new(WorkerEndpoint),
         ),
     );
@@ -241,24 +226,11 @@ fn assert_capabilities(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     recoveries: &BTreeMap<Role, PendingRecovery>,
@@ -269,10 +241,9 @@ fn assert_capabilities(
                 RuntimeAddress,
                 FixedCommand::capability(
                     role,
-                    Recipient::<MessageProtocol<
-                        RuntimeAddress,
-                        CapabilityResult<Role, Worker>,
-                    >>::global(RuntimeAddress),
+                    EstablishedRecipient::<
+                        MessageProtocol<RuntimeAddress, CapabilityResult<Role, Worker>>,
+                    >::issued(WorkerEndpoint),
                 ),
             )
             .unwrap_or_else(|_| panic!("capability lookup is total for each declared role"));
@@ -281,12 +252,9 @@ fn assert_capabilities(
         let reply = queried
             .sends
             .capability_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("one capability reply is emitted");
-        let ReplyDelivery::Logical(reply) = reply else {
-            panic!("the logical query route stays logical")
-        };
         match (
             expected_capability(
                 recoveries
@@ -321,24 +289,11 @@ fn return_receipt(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     mut recovery: PendingRecovery,
@@ -365,24 +320,11 @@ fn return_report(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     mut recovery: PendingRecovery,
@@ -408,24 +350,11 @@ fn return_cross_report(
         FixedSupervisor<
             Role,
             Worker,
-            ImmediateStartup,
             Workshop,
             EstablishedRecipient<
-                MessageProtocol<
-                    RuntimeAddress,
-                    FixedDiagnostic<
-                        Role,
-                        Worker,
-                        ImmediateStartup,
-                        Workshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
-                >,
+                MessageProtocol<RuntimeAddress, FixedDiagnostic<Role, Worker, Workshop>>,
             >,
             Infallible,
-            MixedReplies,
-            MixedReplies,
         >,
     >,
     source_proxy: CreationId,
@@ -479,7 +408,7 @@ fn exercise(inputs: &[u8]) {
     }
     assert_capabilities(&mut supervisor, &recoveries);
 
-    for bytes in inputs.chunks_exact(3) {
+    for bytes in inputs.as_chunks::<3>().0 {
         match RecoveryInput::from_bytes(bytes) {
             RecoveryInput::ReturnReceipt(role) => {
                 let recovery = recoveries

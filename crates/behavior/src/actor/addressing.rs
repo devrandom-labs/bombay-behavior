@@ -3,8 +3,8 @@
 use core::marker::PhantomData;
 
 use crate::{
-    ActionItem, Behavior, BirthProtocol, InterpretationProgress, ItemSettlement, MessageProtocol,
-    Never, NoBirthProtocols, OwnedItem, Protocol, SourceAction, finish_item, prepare_item,
+    Behavior, BirthProtocol, MessageProtocol, Never, NoBirthProtocols, OwnedItem, Protocol,
+    SourceAction,
 };
 
 /// A pure logical actor-address namespace.
@@ -207,7 +207,7 @@ where
     P: Protocol,
     P::Addr: RecipientAddress,
 {
-    pub(crate) endpoint: <P::Addr as RecipientAddress>::Established<P>,
+    pub(super) endpoint: <P::Addr as RecipientAddress>::Established<P>,
 }
 
 impl<P> EstablishedRecipient<P>
@@ -640,43 +640,10 @@ where
 {
 }
 
-impl<P> ActionItem for Delivery<P>
+impl<P> OwnedItem for Delivery<P>
 where
-    P: Protocol,
-    P::Addr: Send,
-    P::Msg: Send,
+    P: Protocol<Addr: Send, Msg: Send>,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = LogicalDeliveryReason;
     type Prerequisite = Never;
@@ -790,44 +757,11 @@ where
 {
 }
 
-impl<P> ActionItem for EstablishedDelivery<P>
+impl<P> OwnedItem for EstablishedDelivery<P>
 where
-    P: Protocol,
-    P::Addr: RecipientAddress,
+    P: Protocol<Addr: RecipientAddress, Msg: Send>,
     <P::Addr as RecipientAddress>::Established<P>: Send,
-    P::Msg: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ExactDeliveryReason;
     type Prerequisite = Never;

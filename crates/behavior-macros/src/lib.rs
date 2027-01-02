@@ -10,9 +10,8 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::visit::Visit;
 use syn::{
-    Data, DeriveInput, Error, Fields, FnArg, GenericArgument, GenericParam, Generics, Ident,
-    ImplItem, ItemImpl, PathArguments, Result, ReturnType, Token, Type, Visibility, braced,
-    parse_macro_input, parse_quote,
+    Data, DeriveInput, Error, Fields, FnArg, GenericParam, Generics, Ident, ImplItem, ItemImpl,
+    Result, ReturnType, Token, Type, Visibility, braced, parse_macro_input, parse_quote,
 };
 
 fn crate_path(found: FoundCrate) -> TokenStream2 {
@@ -59,61 +58,6 @@ fn behavior_crate() -> Result<TokenStream2> {
         Span::call_site(),
         "could not resolve `bombay-behavior` directly or through `bombay-rs`",
     ))
-}
-
-fn actors_crate() -> Result<TokenStream2> {
-    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("bombay-behavior-actors") {
-        return if std::env::var("CARGO_CRATE_NAME").as_deref() == Ok("behavior_actors") {
-            Ok(quote!(crate))
-        } else {
-            Ok(quote!(::behavior_actors))
-        };
-    }
-    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("bombay-rs") {
-        return Ok(quote!(::bombay));
-    }
-    // The Bombay facade owns the Actors catalogue its expansion sites compile
-    // against. A consumer may carry both the facade and a direct foundational
-    // actors dependency, and the two resolve to different revisions whenever
-    // the facade pins its own: generated paths must then agree with the
-    // facade-path imports the consumer actually writes (`bombay::pool`), so
-    // the facade wins. The foundational crate remains the fallback when no
-    // facade is present.
-    if let Ok(found) = crate_name("bombay-rs") {
-        return Ok(crate_path(found));
-    }
-    if let Ok(found) = crate_name("bombay-behavior-actors") {
-        return Ok(crate_path(found));
-    }
-    Err(Error::new(
-        Span::call_site(),
-        "could not resolve `bombay-behavior-actors` through `bombay-rs` or directly",
-    ))
-}
-
-#[cfg(test)]
-mod crate_resolution_tests {
-    use super::*;
-
-    #[test]
-    fn package_library_names_and_explicit_renames_resolve_distinctly() {
-        assert_eq!(
-            crate_path(FoundCrate::Name("bombay_rs".to_owned())).to_string(),
-            ":: bombay"
-        );
-        assert_eq!(
-            crate_path(FoundCrate::Name("bombay_behavior".to_owned())).to_string(),
-            ":: behavior"
-        );
-        assert_eq!(
-            crate_path(FoundCrate::Name("bombay_behavior_actors".to_owned())).to_string(),
-            ":: behavior_actors"
-        );
-        assert_eq!(
-            crate_path(FoundCrate::Name("runtime".to_owned())).to_string(),
-            ":: runtime"
-        );
-    }
 }
 
 struct NamedField {
@@ -186,39 +130,6 @@ struct BehaviorArgs {
     births: Option<BirthsSpec>,
     creation_settlements: Option<CreationSettlementDisposition>,
     error: Option<Type>,
-}
-
-struct PoolWorkerArgs {
-    addr: Type,
-    result: Type,
-}
-
-impl Parse for PoolWorkerArgs {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let mut addr = None;
-        let mut result = None;
-        while !input.is_empty() {
-            let key: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            match key.to_string().as_str() {
-                "addr" if addr.is_none() => addr = Some(input.parse()?),
-                "result" if result.is_none() => result = Some(input.parse()?),
-                "addr" | "result" => {
-                    return Err(Error::new_spanned(key, "duplicate pool worker argument"));
-                }
-                _ => return Err(Error::new_spanned(key, "unknown pool worker argument")),
-            }
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            } else if !input.is_empty() {
-                return Err(input.error("expected `,` between pool worker arguments"));
-            }
-        }
-        Ok(Self {
-            addr: addr.ok_or_else(|| input.error("missing `addr`"))?,
-            result: result.ok_or_else(|| input.error("missing `result`"))?,
-        })
-    }
 }
 
 impl Parse for BehaviorArgs {
@@ -336,128 +247,6 @@ fn validate_receiver(method: &syn::ImplItemFn) -> Result<()> {
     Ok(())
 }
 
-fn validate_pool_worker_output(output: &ReturnType) -> Result<()> {
-    let ReturnType::Type(_, output) = output else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    let Type::Path(output) = output.as_ref() else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    if output.qself.is_some() || output.path.segments.len() != 1 {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    }
-    let segment = output
-        .path
-        .segments
-        .first()
-        .ok_or_else(|| Error::new_spanned(output, "missing pool worker return type"))?;
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    let mut arguments = arguments.args.iter();
-    let Some(GenericArgument::Type(Type::Path(self_type))) = arguments.next() else {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    };
-    let self_segment = self_type.path.segments.first();
-    if segment.ident != "WorkerActed"
-        || arguments.next().is_some()
-        || self_type.qself.is_some()
-        || self_type.path.segments.len() != 1
-        || !matches!(self_segment, Some(segment) if segment.ident == "Self" && matches!(segment.arguments, PathArguments::None))
-    {
-        return Err(Error::new_spanned(
-            output,
-            "pool worker transition must return WorkerActed<Self>",
-        ));
-    }
-    Ok(())
-}
-
-fn pool_worker_assignment(method: &syn::ImplItemFn) -> Result<Type> {
-    let Some(FnArg::Receiver(receiver)) = method.sig.inputs.first() else {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must begin with &mut self",
-        ));
-    };
-    if !matches!(receiver.kind, syn::ReceiverKind::Reference(_, _, Some(_))) {
-        return Err(Error::new_spanned(
-            receiver,
-            "pool worker transition must begin with &mut self",
-        ));
-    }
-    if method.sig.constness.is_some()
-        || method.sig.asyncness.is_some()
-        || matches!(method.sig.safety, syn::Safety::Unsafe(_))
-        || method.sig.abi.is_some()
-        || method.sig.variadic.is_some()
-        || !method.sig.generics.params.is_empty()
-    {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must be synchronous, safe, and non-generic",
-        ));
-    }
-    if method.sig.inputs.len() != 2 {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must accept exactly &mut self and one Assignment<Job>",
-        ));
-    }
-    validate_pool_worker_output(&method.sig.output)?;
-
-    let Some(FnArg::Typed(assignment)) = method.sig.inputs.iter().nth(1) else {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "pool worker transition must accept one Assignment<Job>",
-        ));
-    };
-    let Type::Path(assignment_path) = assignment.ty.as_ref() else {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    };
-    let Some(segment) = assignment_path.path.segments.last() else {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    };
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    };
-    let mut arguments = arguments.args.iter();
-    if segment.ident != "Assignment"
-        || !matches!(arguments.next(), Some(GenericArgument::Type(_)))
-        || arguments.next().is_some()
-    {
-        return Err(Error::new_spanned(
-            &assignment.ty,
-            "pool worker transition input must be Assignment<Job>",
-        ));
-    }
-    Ok(assignment.ty.as_ref().clone())
-}
-
 fn pascal_name(field: &Ident) -> String {
     field
         .to_string()
@@ -531,6 +320,23 @@ fn product_generics(item: &ItemImpl, fields: &[NamedField]) -> Generics {
     generics
 }
 
+fn generics_with_bounds<'a>(
+    base: &Generics,
+    params: impl IntoIterator<Item = GenericParam>,
+    extra_predicates: impl IntoIterator<Item = syn::WherePredicate>,
+    field_types: impl IntoIterator<Item = &'a Type>,
+    field_bound: impl Fn(&Type) -> syn::WherePredicate,
+) -> Generics {
+    let mut generics = base.clone();
+    generics.params.extend(params);
+    let predicates = &mut generics.make_where_clause().predicates;
+    predicates.extend(extra_predicates);
+    for field_ty in field_types {
+        predicates.push(field_bound(field_ty));
+    }
+    generics
+}
+
 fn named_send_interpretation(
     loans: &[&Ident],
     field_types: &[&Type],
@@ -542,10 +348,10 @@ fn named_send_interpretation(
     let turns = loans.iter().zip(field_types).enumerate().map(|(index, (loan, field_ty))| {
         let current_loan = loans.iter().enumerate().map(|(position, retained)| {
             if position == index { quote!(#retained) } else { quote!(_) }
-        }).collect::<Vec<_>>();
+        });
         let remaining_loans = loans.iter().enumerate().map(|(position, retained)| {
             if position >= index { quote!(#retained) } else { quote!(_) }
-        }).collect::<Vec<_>>();
+        });
         let later_loans = &loans[index + 1..];
         let later_types = &field_types[index + 1..];
         quote! {
@@ -561,19 +367,18 @@ fn named_send_interpretation(
             {
                 let ::core::option::Option::Some(#behavior::InterpretationProgress::Interpreting(custody)) = progress else { return; };
                 let (#(#remaining_loans,)*) = custody;
-                <#field_ty as #behavior::SendSettlements>::finish_interpretation(#loan);
-                match #loan {
-                    ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(#behavior::Interpretation::Complete(_))) => {},
-                    ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(#behavior::Interpretation::Corrupt(_))) => {
+                match #behavior::advance_send_lane::<#field_ty>(#loan) {
+                    #behavior::LaneAdvance::Continue => {},
+                    #behavior::LaneAdvance::Corrupt => {
                         #(<#later_types as #behavior::SendSettlements>::unattempted(#later_loans);)*
                         <Self as #behavior::SendSettlements>::finish_interpretation(progress);
                         return;
                     }
-                    _ => return,
+                    #behavior::LaneAdvance::Incomplete => return,
                 }
             }
         }
-    }).collect::<Vec<_>>();
+    });
     quote! {
         <Self as #behavior::SendSettlements>::prepare_interpretation(progress);
         #(#turns)*
@@ -609,43 +414,44 @@ fn named_settlement_contract(
     let settlement_host = uses.fresh("__BombaySettlementHost");
     let settlement_event = uses.fresh("__BombaySettlementEvent");
     let settlement_prefix = uses.fresh("__BombaySettlementPrefix");
-    let mut classification_generics = generics.clone();
-    let mut custody_generics = generics.clone();
-    custody_generics.params.push(parse_quote!(#settlement_host));
-    custody_generics
-        .params
-        .push(parse_quote!(#settlement_event));
+    let classification_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types,
+        |field_ty| parse_quote!(#field_ty: #behavior::ClassifySettlement),
+    );
     // Every named lane shares the product's own event position, so each field
     // receives the same source prefix as the product.
-    custody_generics
-        .params
-        .push(parse_quote!(#settlement_prefix: #behavior::EventPath));
-    custody_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#settlement_host: ::core::marker::Send));
-    let mut combined_status = quote!(#behavior::SettlementStatus::Accepted);
-    for (field, field_ty) in fields.iter().zip(field_types) {
-        classification_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::ClassifySettlement));
-        custody_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(
+    let custody_generics = generics_with_bounds(
+        generics,
+        [
+            parse_quote!(#settlement_host),
+            parse_quote!(#settlement_event),
+            parse_quote!(#settlement_prefix: #behavior::EventPath),
+        ],
+        [parse_quote!(#settlement_host: ::core::marker::Send)],
+        field_types,
+        |field_ty| {
+            parse_quote!(
                 #field_ty: #behavior::SourceSettlementCustody<
                     #settlement_host,
                     #settlement_event,
                     #settlement_prefix,
                 > + ::core::marker::Send
-            ));
-        combined_status = quote! {
-            (#combined_status).combine(
-                #behavior::ClassifySettlement::settlement_status(&self.#field)
             )
-        };
-    }
+        },
+    );
+    let combined_status = fields.iter().fold(
+        quote!(#behavior::SettlementStatus::Accepted),
+        |status, field| {
+            quote! {
+                (#status).combine(
+                    #behavior::ClassifySettlement::settlement_status(&self.#field)
+                )
+            }
+        },
+    );
     let (classification_impl, _, classification_where) = classification_generics.split_for_impl();
     let (custody_impl, _, custody_where) = custody_generics.split_for_impl();
     let source_settlements = field_types.iter().map(|ty| quote!(#ty)).collect::<Vec<_>>();
@@ -680,12 +486,7 @@ fn named_settlement_contract(
                 // The concrete Core tuple prepare only decomposes; it calls no child method.
                 let mut product = ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_input));
                 <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::prepare_source(&mut product);
-                *progress = match product {
-                    ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_output)) => ::core::option::Option::Some(#behavior::SourceProgress::Original(#name { #(#fields,)* })),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)) => ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply)) => ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply.map(|#source_output| #name { #(#fields,)* }))),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                };
+                *progress = product.map(|product| product.map_settlement(|#source_output| #name { #(#fields,)* }));
             }
             fn offer_next_to_source(custody: &mut Self::Custody, host: &mut #settlement_host) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send {
                 <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::offer_next_to_source(custody, host)
@@ -697,15 +498,9 @@ fn named_settlement_contract(
                 };
                 let mut product = ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody));
                 <#source_product as #behavior::SourceSettlementCustody<#settlement_host, #settlement_event, #settlement_prefix>>::finish_source(&mut product);
-                *progress = match product {
-                    ::core::option::Option::Some(#behavior::SourceProgress::Original(#source_output)) => ::core::option::Option::Some(#behavior::SourceProgress::Original(#name { #(#fields,)* })),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)) => ::core::option::Option::Some(#behavior::SourceProgress::Offering(custody)),
-                    ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply)) => ::core::option::Option::Some(#behavior::SourceProgress::Completed(reply.map(|#source_output| #name { #(#fields,)* }))),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                };
+                *progress = product.map(|product| product.map_settlement(|#source_output| #name { #(#fields,)* }));
             }
         }
-
     }
 }
 
@@ -733,64 +528,66 @@ fn named_send_contract(
     let root_event = uses.fresh("__BombayRootEvent");
     let path = uses.fresh("__BombayPath");
     let (_, type_generics, _) = generics.split_for_impl();
-    let mut effects_generics = generics.clone();
-    let mut logical_generics = generics.clone();
-    let mut settlement_generics = generics.clone();
-    let mut lawful_generics = generics.clone();
-    lawful_generics.params.push(parse_quote!(#event));
-    let mut interpretation_generics = generics.clone();
-    interpretation_generics
-        .params
-        .push(parse_quote!(#interpreter));
-    interpretation_generics
-        .params
-        .push(parse_quote!(#root_event));
-    interpretation_generics.params.push(parse_quote!(#path));
-    interpretation_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#interpreter: ::core::marker::Send));
-    interpretation_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#name #type_generics: ::core::marker::Send));
-    let mut logical_protocols = quote!(#behavior::NoBirthProtocols);
-    for field_ty in field_types {
-        effects_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::SendEffects));
-        logical_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::LogicalDeliveryProtocols));
-        settlement_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::SendSettlements));
-        lawful_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#field_ty: #behavior::SendsFor<#event>));
-        interpretation_generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(
-                #field_ty: #behavior::InterpretSends<
-                    #interpreter,
-                    #root_event,
-                    #path,
+    let effects_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::SendEffects),
+    );
+    let logical_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::LogicalDeliveryProtocols),
+    );
+    let settlement_generics = generics_with_bounds(
+        generics,
+        [],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::SendSettlements),
+    );
+    let lawful_generics = generics_with_bounds(
+        generics,
+        [parse_quote!(#event)],
+        [],
+        field_types.iter().copied(),
+        |field_ty| parse_quote!(#field_ty: #behavior::SendsFor<#event>),
+    );
+    let interpretation_generics = generics_with_bounds(
+        generics,
+        [
+            parse_quote!(#interpreter),
+            parse_quote!(#root_event),
+            parse_quote!(#path),
+        ],
+        [
+            parse_quote!(#interpreter: ::core::marker::Send),
+            parse_quote!(#name #type_generics: ::core::marker::Send),
+            parse_quote!(
+                <#name #type_generics as #behavior::SendSettlements>::InterpretationCustody:
+                    ::core::marker::Send
+            ),
+        ],
+        field_types.iter().copied(),
+        |field_ty| {
+            parse_quote!(
+                #field_ty: #behavior::InterpretSends<#interpreter, #root_event, #path>
+            )
+        },
+    );
+    let logical_protocols = field_types.iter().fold(
+        quote!(#behavior::NoBirthProtocols),
+        |protocols, field_ty| {
+            quote!(
+                <#protocols as #behavior::BirthProtocolProduct>::Append<
+                    <#field_ty as #behavior::LogicalDeliveryProtocols>::Protocols
                 >
-            ));
-        logical_protocols = quote!(
-            <#logical_protocols as #behavior::BirthProtocolProduct>::Append<
-                <#field_ty as #behavior::LogicalDeliveryProtocols>::Protocols
-            >
-        );
-    }
-    interpretation_generics.make_where_clause().predicates.push(parse_quote!(
-        <#name #type_generics as #behavior::SendSettlements>::InterpretationCustody: ::core::marker::Send
-    ));
+            )
+        },
+    );
     let (effects_impl, _, effects_where) = effects_generics.split_for_impl();
     let (logical_impl, _, logical_where) = logical_generics.split_for_impl();
     let (settlement_impl, _, settlement_where) = settlement_generics.split_for_impl();
@@ -808,8 +605,6 @@ fn named_send_contract(
         })
         .collect::<Vec<_>>();
     let loan_fields = interpretation_loans.iter().collect::<Vec<_>>();
-    let remaining_interpretations =
-        Ident::new("__bombay_remaining_interpretations", Span::mixed_site());
     let interpretation = named_send_interpretation(
         &loan_fields,
         field_types,
@@ -827,34 +622,24 @@ fn named_send_contract(
         .map(|ty| quote!(<#ty as #behavior::SendSettlements>::SourceCustody))
         .collect::<Vec<_>>();
     let (_, source_owner) = source_product_custody(&source_settlements, &source_custody, behavior);
-    let interpretation_custody = field_types
-        .iter()
-        .map(|ty| {
-            quote!(
-                ::core::option::Option<#behavior::InterpretationProgress<
-                    #ty,
-                    <#ty as #behavior::SendSettlements>::InterpretationCustody,
-                    <#ty as #behavior::SendSettlements>::Settlements,
-                >>
-            )
-        })
-        .collect::<Vec<_>>();
-    let completed_controls = fields.iter().map(|_| quote!(::core::option::Option::Some(#behavior::InterpretationProgress::Completed(_)))).collect::<Vec<_>>();
+    let interpretation_custody = field_types.iter().map(|ty| {
+        quote!(
+            ::core::option::Option<#behavior::InterpretationProgress<
+                #ty,
+                <#ty as #behavior::SendSettlements>::InterpretationCustody,
+                <#ty as #behavior::SendSettlements>::Settlements,
+            >>
+        )
+    });
     let completed_fields = loan_fields
         .iter()
         .rev()
-        .fold(quote!(()), |later, field| quote!((#field,#later)));
-    let mut combine = quote!(#behavior::Interpretation::Complete(()));
-    // This pure structural fold invokes no field/user method and crosses no await.
-    for field in loan_fields.iter().rev() {
-        combine = quote! {
-            match (#field,#combine) {
-                (#behavior::Interpretation::Complete(#field),#behavior::Interpretation::Complete(#remaining_interpretations)) => #behavior::Interpretation::Complete((#field,#remaining_interpretations)),
-                (#behavior::Interpretation::Complete(#field) | #behavior::Interpretation::Corrupt(#field), #behavior::Interpretation::Corrupt(#remaining_interpretations)) |
-                (#behavior::Interpretation::Corrupt(#field),#behavior::Interpretation::Complete(#remaining_interpretations)) => #behavior::Interpretation::Corrupt((#field,#remaining_interpretations)),
-            }
-        };
-    }
+        .fold(quote!(()), |later, field| quote!((#field, #later)));
+    // This pure structural zip invokes no field/user method and crosses no await.
+    let combine = loan_fields.iter().rev().fold(
+        quote!(#behavior::Interpretation::Complete(())),
+        |later, field| quote!(#behavior::Interpretation::zip(#field, #later)),
+    );
 
     quote! {
         impl #effects_impl #behavior::SendEffects for #name #type_generics #effects_where {
@@ -902,18 +687,13 @@ fn named_send_contract(
                 }
             }
             fn finish_interpretation(progress: &mut ::core::option::Option<#behavior::InterpretationProgress<Self,Self::InterpretationCustody,Self::Settlements>>) {
-                let ::core::option::Option::Some(#behavior::InterpretationProgress::Interpreting(custody)) = progress else { return; };
-                let (#(#loan_fields,)*) = custody;
-                if !matches!((#(&*#loan_fields,)*), (#(#completed_controls,)*)) { return; }
                 match progress.take() {
                     ::core::option::Option::Some(#behavior::InterpretationProgress::Interpreting((
                         #(::core::option::Option::Some(#behavior::InterpretationProgress::Completed(#loan_fields)),)*
                     ))) => {
-                        let completed = #combine;
-                        *progress = ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(match completed {
-                            #behavior::Interpretation::Complete(#completed_fields) => #behavior::Interpretation::Complete(#settlement_name { #(#fields: #loan_fields,)* }),
-                            #behavior::Interpretation::Corrupt(#completed_fields) => #behavior::Interpretation::Corrupt(#settlement_name { #(#fields: #loan_fields,)* }),
-                        }));
+                        *progress = ::core::option::Option::Some(#behavior::InterpretationProgress::Completed(
+                            (#combine).map(|#completed_fields| #settlement_name { #(#fields: #loan_fields,)* }),
+                        ));
                     }
                     retained => *progress = retained,
                 }
@@ -1624,118 +1404,6 @@ pub fn behavior(args: TokenStream, item: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Derive one pool worker's ordinary actor protocol and behavior from its
-/// assignment transition.
-///
-/// This attribute owns syntax only. The generated send product is the existing
-/// typed parent request carrying the opaque completion produced by
-/// `Assignment::complete`; assignment authority and delivery remain owned by
-/// the Behavior Actors pool protocol and the runtime interpreter.
-#[proc_macro_attribute]
-pub fn pool_worker(args: TokenStream, item: TokenStream) -> TokenStream {
-    let PoolWorkerArgs { addr, result } = parse_macro_input!(args as PoolWorkerArgs);
-    let mut item = parse_macro_input!(item as ItemImpl);
-
-    if item.trait_.is_some() {
-        return Error::new_spanned(
-            &item,
-            "#[pool_worker] applies to an inherent impl, not a trait impl",
-        )
-        .to_compile_error()
-        .into();
-    }
-
-    let self_ty = item.self_ty.clone();
-    if !matches!(self_ty.as_ref(), Type::Path(path) if path.qself.is_none()) {
-        return Error::new_spanned(&self_ty, "#[pool_worker] requires a nominal worker type")
-            .to_compile_error()
-            .into();
-    }
-
-    let actors = match actors_crate() {
-        Ok(actors) => actors,
-        Err(error) => return error.to_compile_error().into(),
-    };
-    let behavior = match behavior_crate() {
-        Ok(behavior) => behavior,
-        Err(error) => return error.to_compile_error().into(),
-    };
-    let assignment = {
-        let mut transitions = item.items.iter_mut().filter_map(|item| match item {
-            ImplItem::Fn(method) if method.sig.ident == "transition" => Some(method),
-            _ => None,
-        });
-        let Some(transition) = transitions.next() else {
-            return Error::new_spanned(
-                &self_ty,
-                "#[pool_worker] requires transition(&mut self, Assignment<Job>)",
-            )
-            .to_compile_error()
-            .into();
-        };
-        if let Some(duplicate) = transitions.next() {
-            return Error::new_spanned(
-                &duplicate.sig,
-                "#[pool_worker] accepts exactly one transition method",
-            )
-            .to_compile_error()
-            .into();
-        }
-        let assignment = match pool_worker_assignment(transition) {
-            Ok(assignment) => assignment,
-            Err(error) => return error.to_compile_error().into(),
-        };
-        transition.attrs.push(parse_quote! {
-            #[allow(
-                clippy::needless_pass_by_value,
-                clippy::unnecessary_wraps,
-                clippy::unused_self,
-                reason = "pool worker transitions implement the uniform Behavior signature"
-            )]
-        });
-        transition.sig.output = parse_quote!(-> #behavior::BehaviorActed<Self>);
-        assignment
-    };
-    let (impl_generics, _, where_clause) = item.generics.split_for_impl();
-
-    quote! {
-        #item
-
-        impl #impl_generics #behavior::Protocol for #self_ty #where_clause {
-            type Addr = #addr;
-            type Msg = #assignment;
-        }
-
-        impl #impl_generics #behavior::Behavior for #self_ty #where_clause {
-            type Protocol = Self;
-            type Event = #behavior::User<#addr, #assignment>;
-            type Sends = #behavior::InterpreterRequests<
-                #behavior::ReportToParent<#actors::pool::Completion<#result>>
-            >;
-            type Ph = #behavior::Never;
-            type Error = #behavior::Never;
-            type Birth = #behavior::NoBirths;
-
-            fn transition(
-                &mut self,
-                _: #behavior::ActiveTurn,
-                event: Self::Event,
-            ) -> #behavior::BehaviorActed<Self> {
-                <#self_ty>::transition(self, event.message)
-            }
-        }
-
-        impl #impl_generics #behavior::BehaviorBase for #self_ty #where_clause {
-            type Base = Self;
-
-            fn base(&self) -> &Self {
-                self
-            }
-        }
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1805,70 +1473,29 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod crate_resolution_tests {
+    use super::*;
 
     #[test]
-    fn pool_worker_arguments_require_one_address_and_result() {
-        for valid in [
-            "addr = u64, result = String",
-            "result = String, addr = u64,",
-        ] {
-            syn::parse_str::<PoolWorkerArgs>(valid)
-                .unwrap_or_else(|error| panic!("failed to parse `{valid}`: {error}"));
-        }
-        for invalid in [
-            "addr = u64",
-            "result = String",
-            "addr = u64, result = String, addr = u32",
-            "addr = u64, result = String, result = u8",
-            "addr = u64, result = String, message = u8",
-        ] {
-            assert!(
-                syn::parse_str::<PoolWorkerArgs>(invalid).is_err(),
-                "invalid pool worker arguments parsed: `{invalid}`"
-            );
-        }
-    }
-
-    #[test]
-    fn pool_worker_transition_requires_the_domain_source_shape() {
-        let valid: ItemImpl = syn::parse_str(
-            "impl Worker { fn transition(&mut self, assignment: Assignment<Job>) \
-             -> WorkerActed<Self> { result() } }",
-        )
-        .expect("valid inherent worker declaration parses");
-        let method = valid
-            .items
-            .iter()
-            .find_map(|item| match item {
-                ImplItem::Fn(method) => Some(method),
-                _ => None,
-            })
-            .expect("fixture declares one method");
-        let assignment = pool_worker_assignment(method)
-            .unwrap_or_else(|error| panic!("valid worker transition rejected: {error}"));
-        assert_eq!(quote!(#assignment).to_string(), "Assignment < Job >");
-
-        for invalid in [
-            "impl Worker { fn transition(self, assignment: Assignment<Job>) -> WorkerActed<Self> { result() } }",
-            "impl Worker { async fn transition(&mut self, assignment: Assignment<Job>) -> WorkerActed<Self> { result() } }",
-            "impl Worker { fn transition(&mut self, job: Job) -> WorkerActed<Self> { result() } }",
-            "impl Worker { fn transition(&mut self, assignment: Assignment<Job>) -> WorkerActed<Job> { result() } }",
-            "impl Worker { fn transition(&mut self, assignment: Assignment<Job>) -> Result<(), ()> { result() } }",
-        ] {
-            let declaration: ItemImpl = syn::parse_str(invalid)
-                .unwrap_or_else(|error| panic!("invalid fixture did not parse: {error}"));
-            let method = declaration
-                .items
-                .iter()
-                .find_map(|item| match item {
-                    ImplItem::Fn(method) => Some(method),
-                    _ => None,
-                })
-                .expect("fixture declares one method");
-            assert!(
-                pool_worker_assignment(method).is_err(),
-                "invalid pool worker transition was accepted: `{invalid}`"
-            );
-        }
+    fn package_library_names_and_explicit_renames_resolve_distinctly() {
+        assert_eq!(
+            crate_path(FoundCrate::Name("bombay_rs".to_owned())).to_string(),
+            ":: bombay"
+        );
+        assert_eq!(
+            crate_path(FoundCrate::Name("bombay_behavior".to_owned())).to_string(),
+            ":: behavior"
+        );
+        assert_eq!(
+            crate_path(FoundCrate::Name("bombay_behavior_actors".to_owned())).to_string(),
+            ":: behavior_actors"
+        );
+        assert_eq!(
+            crate_path(FoundCrate::Name("runtime".to_owned())).to_string(),
+            ":: runtime"
+        );
     }
 }

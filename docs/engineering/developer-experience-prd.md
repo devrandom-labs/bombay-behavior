@@ -224,8 +224,8 @@ the same guide. Do not add a second worker facade solely to shorten its import.
 Advanced implementation ports remain available where they own a real contract;
 they are not competing beginner recipes.
 
-For standalone families, use the owning `supervisor::roster::new`,
-`supervisor::directory::new`, `pool::queue::new`, `pool::router::new` and
+For standalone families, use the owning `supervisor::fixed::new`,
+`supervisor::dynamic::new`, `pool::fifo::new`, `pool::keyed::new` and
 `proxy::StableProxy::new` constructors. Policy-heavy constructors take their
 owning `Config`; automatic recovery takes the owning `RecoveryPolicy`. These
 consume real choices into existing actor storage. No parallel builder or
@@ -953,8 +953,8 @@ unique lanes infer; missing, duplicate and aliased lanes remain E0277/E0283.
 Private generated parameters avoid caller names, raw spellings and occupied
 fallbacks without exporting more authority.
 
-Owning modules are supervisor/roster, supervisor/directory, pool/queue,
-pool/router, proxy and worker. Config groups simultaneous explicit policies
+Owning modules are supervisor/fixed, supervisor/dynamic, pool/fifo,
+pool/keyed, proxy and worker. Config groups simultaneous explicit policies
 into existing storage; recovery owns real strategy/limit/delay choices.
 Temporary recovery needs no replacement source; immediate workers need no
 unused startup plan. Constructor-local borrowed-role inference is published;
@@ -2120,7 +2120,7 @@ not defer SDK privacy or the selected local developer-experience programme.
 DX02/08/10 require an exact external recipient to need no fabricated logical
 host. Core0.31 reuses the existing sealed `ReplyRoutes`, `ExactReplies` and
 `MixedReplies`, as fixed supervision and FIFO already do. Ordinary
-`directory::new(config)` selects exact replies; pass `client.recipient()`
+`dynamic::new(config)` selects exact replies; pass `client.recipient()`
 directly. Logical users select `.logical_replies()`. Explicit directory command,
 event and supervisor types append the existing reply family. Lifecycle and
 diagnostic routes remain independent.

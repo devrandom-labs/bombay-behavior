@@ -10,12 +10,11 @@ use core::ops::ControlFlow;
 use std::time::Duration;
 
 use behavior_actors::diagnostic::DiagnosticAction;
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, FixedDiagnostic, FixedSupervisorEvent, Recovery, RecoveryPolicy, Strategy,
     UnavailablePhase,
 };
-use behavior_actors::worker::WorkerSource;
-use behavior_actors::worker::{ImmediateStartup, RestartLimit, RestartRelease, WorkerSubmission};
+use behavior_actors::worker::{RestartLimit, RestartRelease, WorkerSource, WorkerSubmission};
 use behavior_actors::{
     ScheduleAfterRejection, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
 };
@@ -27,7 +26,7 @@ use stable_proxy::Worker;
 
 struct DelayedWorkshop;
 
-impl WorkerSource<Role, Worker, ImmediateStartup> for DelayedWorkshop {
+impl WorkerSource<Role, Worker> for DelayedWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -93,7 +92,7 @@ fn exercise(inputs: &[u8]) {
     let mut supervisor = recovering.supervisor;
     let proxy_actor = recovering.proxy;
     let proxy_id = recovering.proxy_id;
-    drop(recovering.previous);
+    let _ = recovering.previous;
     let (receipt, starting) = recovering.preparation.start();
     let started = supervisor
         .transition(FixedSupervisorEvent::WorkerPreparationStarted(
@@ -101,7 +100,7 @@ fn exercise(inputs: &[u8]) {
         ))
         .unwrap_or_else(|_| panic!("the exact preparation start is accepted"));
     assert!(started.creates.is_empty());
-    let preparation = match starting.accept(WorkerSubmission::immediate(Worker::new(1))) {
+    let preparation = match starting.accept(WorkerSubmission::new(Worker::new(1))) {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => panic!("one role needs one worker submission"),
     };
@@ -143,7 +142,7 @@ fn exercise(inputs: &[u8]) {
     assert_eq!(schedule.after, delay);
     let NoSends = scheduled.sends.lifecycle;
     assert!(scheduled.sends.status_replies.as_slice().is_empty());
-    let capabilities = scheduled.sends.capability_replies.into_deliveries();
+    let capabilities = scheduled.sends.capability_replies;
     assert!(capabilities.is_empty());
     assert!(scheduled.sends.diagnostics.is_empty());
     assert!(matches!(scheduled.become_, Step::Continue));
@@ -324,7 +323,8 @@ fn exercise(inputs: &[u8]) {
                         }
                         _ => panic!("the diagnostic must retain the complete timer input"),
                     },
-                    FixedDiagnostic::ProxyOutcomeFailed(_)
+                    FixedDiagnostic::ProxyCreationRejected(_)
+                    | FixedDiagnostic::ProxyOutcomeFailed(_)
                     | FixedDiagnostic::ProxyInputRejected(_)
                     | FixedDiagnostic::WorkerPreparationFailed(_)
                     | FixedDiagnostic::RecoveryDenied(_)

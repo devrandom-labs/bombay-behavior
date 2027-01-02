@@ -1,4 +1,3 @@
-use actors::pool::Assignment;
 use core_behavior::{
     Actions, BehaviorActed, Delivery, MailAddr, MessageProtocol, Recipient, SendEffects,
 };
@@ -39,13 +38,4 @@ impl Direct {
 
 fn facade_is_also_present() -> bombay::behavior::MailAddr {
     bombay::behavior::MailAddr(0)
-}
-
-struct DirectWorker;
-
-#[actors::pool::pool_worker(addr = MailAddr, result = u16)]
-impl DirectWorker {
-    fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
-        Ok(Actions::cont().with_send(assignment.complete(7)))
-    }
 }

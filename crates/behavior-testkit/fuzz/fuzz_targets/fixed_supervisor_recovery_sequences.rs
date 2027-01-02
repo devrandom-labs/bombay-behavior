@@ -10,11 +10,10 @@ use core::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use behavior_actors::proxy::{ProxyOutcome, StableProxy};
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, FixedSupervisorEvent, Recovery, RecoveryPolicy, Strategy, UnavailablePhase,
 };
-use behavior_actors::worker::WorkerSource;
-use behavior_actors::worker::{ImmediateStartup, RestartLimit, RestartRelease, WorkerSubmission};
+use behavior_actors::worker::{RestartLimit, RestartRelease, WorkerSource, WorkerSubmission};
 use behavior_core::{
     ActionItemResult, ChildReport, CreationSequence, EstablishedActor, ItemSettlement, Never,
     NoSends, SettledItem, Step,
@@ -27,7 +26,7 @@ use stable_proxy::{Worker, WorkerEndpoint, start_ready_worker, worker_stopped};
 
 struct Workshop;
 
-impl WorkerSource<Role, Worker, ImmediateStartup> for Workshop {
+impl WorkerSource<Role, Worker> for Workshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -117,7 +116,7 @@ fn exercise(inputs: &[u8]) {
         ))
         .unwrap_or_else(|_| panic!("the exact preparation start is accepted"));
     assert!(started.creates.is_empty());
-    let preparation = match starting.accept(WorkerSubmission::immediate(Worker::new(1))) {
+    let preparation = match starting.accept(WorkerSubmission::new(Worker::new(1))) {
         ControlFlow::Break(preparation) => preparation,
         ControlFlow::Continue(_) => panic!("one role needs one worker submission"),
     };
@@ -139,7 +138,7 @@ fn exercise(inputs: &[u8]) {
     };
     let (route, control, receipt) = admit_proxy_operation(
         replacement,
-        EstablishedActor::<StableProxy<Worker, ImmediateStartup>>::issued(
+        EstablishedActor::<StableProxy<Worker>>::issued(
             stable_proxy::installed_control::InstalledControl::new(WorkerEndpoint),
         ),
     );

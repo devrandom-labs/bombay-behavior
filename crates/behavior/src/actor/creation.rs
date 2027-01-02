@@ -6,10 +6,9 @@ use core::num::NonZeroU64;
 use std::time::Instant;
 
 use super::addressing::{Address, EndpointAddress, EstablishedActor, EstablishedRecipient};
-use crate::next::Never;
+use crate::transition::Never;
 use crate::{
-    ActionItem, Actions, Behavior, BehaviorAddr, BehaviorBase, InterpretationProgress,
-    ItemSettlement, Protocol, SettledItem, finish_item, prepare_item,
+    Actions, Behavior, BehaviorAddr, BehaviorBase, ItemSettlement, OwnedItem, Protocol, SettledItem,
 };
 
 /// Correlation for one staged creation within a static child occurrence.
@@ -88,7 +87,7 @@ impl CreationKind {
 /// Behavior-owned intent. Replacement at an existing address is deliberately
 /// absent; stable identity is derived with a proxy actor.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// let mut creations = behavior::CreationSequence::new();
 /// let id = creations.issue().expect("the first child ID exists");
 /// let _ = behavior::CreateChild::<behavior::MailAddr, ()>::new(
@@ -107,7 +106,7 @@ pub struct CreateChild<A: Address, New> {
 
 impl<A: Address, New> CreateChild<A, New> {
     #[must_use]
-    pub(crate) const fn from_parts(id: CreationId, child: New, kind: CreationKind) -> Self {
+    const fn from_parts(id: CreationId, child: New, kind: CreationKind) -> Self {
         Self {
             id,
             child,
@@ -317,7 +316,7 @@ pub struct StructuralChildOccurrence<Position>(PhantomData<fn() -> Position>);
 /// A wrapper that replaces its base role's child cannot silently reuse that
 /// role:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0271
 ///
 /// struct ActorProtocol;
 /// impl behavior::Protocol for ActorProtocol {
@@ -492,43 +491,12 @@ pub enum CreationRejection {
 #[error("the creator child namespace is exhausted")]
 pub struct ChildNamespaceExhausted;
 
-impl<A, New> ActionItem for Creations<CreateChild<A, New>>
+impl<A, New> OwnedItem for Creations<CreateChild<A, New>>
 where
     A: Address,
     A::Nonce: Send,
     New: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = Creations<RoutedCreation<A, New>>;
     type Rejection = ChildNamespaceExhausted;
     type Prerequisite = Never;
@@ -1096,83 +1064,20 @@ where
     }
 }
 
-impl<P, Occurrence> ActionItem for ChildDelivery<P, Occurrence>
+impl<P, Occurrence> OwnedItem for ChildDelivery<P, Occurrence>
 where
-    P: Protocol,
-    P::Msg: Send,
+    P: Protocol<Msg: Send>,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ChildDeliveryReason;
     type Prerequisite = CreationCorrelation<P, Occurrence>;
 }
 
-impl<Child, Source, Input, Occurrence> ActionItem for ChildInput<Child, Source, Input, Occurrence>
+impl<Child, Source, Input, Occurrence> OwnedItem for ChildInput<Child, Source, Input, Occurrence>
 where
     Child: Behavior,
     Input: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ChildInputReason;
     type Prerequisite = CreationCorrelation<Child::Protocol, Occurrence>;
@@ -1457,7 +1362,7 @@ pub struct ChildTail<Position>(PhantomData<fn() -> Position>);
 /// choice, perform creation, or select a child through runtime inspection.
 /// A role cannot claim a position occupied by a different child:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// struct CacheWorker;
 /// struct QueueWorker;
 /// struct Parent;
@@ -1519,128 +1424,6 @@ where
     Child: Behavior,
     Position: ChildPosition<Tail, Child>,
 {
-}
-
-/// Append one closed direct-child algebra after another.
-///
-/// `Self` remains the structural prefix, so every child occurrence already
-/// valid in that prefix retains both its child type and its position. `Tail`
-/// begins only after the prefix's final position. The two injection functions
-/// change only the closed sum containing a child; [`append_creations`](Self::append_creations)
-/// additionally preserves every creation's ID, kind, and batch order while
-/// placing all prefix creations before all appended creations.
-///
-/// This is a static composition of Bombay's existing staged-creation
-/// capability, not another actor effect and not an allocation operation. The
-/// interpreter remains solely responsible for establishing and binding the child.
-///
-/// A generic topology owner can therefore retain an inner behavior's exact
-/// creation effects and append children whose concrete types were inferred
-/// from value construction:
-///
-/// ```
-/// type Combined = <behavior::Never as behavior::BirthNodeAppend<behavior::Never>>::Output;
-/// let _: core::marker::PhantomData<Combined> = core::marker::PhantomData;
-/// ```
-pub trait BirthNodeAppend<Tail>: sealed::BirthNode + Sized
-where
-    Tail: sealed::BirthNode,
-{
-    /// Closed child algebra containing the complete prefix followed by the
-    /// complete appended tail.
-    type Output: sealed::BirthNode;
-
-    /// Inject one child from the existing prefix without changing its
-    /// structural occurrence.
-    fn append_prefix(self) -> Self::Output;
-
-    /// Inject one child from the appended tail after every prefix occurrence.
-    fn append_tail(tail: Tail) -> Self::Output;
-
-    /// Preserve and concatenate two ordered creation batches.
-    #[must_use]
-    fn append_creations<A: Address>(
-        prefix: Creations<CreateChild<A, Self>>,
-        tail: Creations<CreateChild<A, Tail>>,
-    ) -> Creations<CreateChild<A, Self::Output>> {
-        let mut combined = Vec::with_capacity(prefix.len() + tail.len());
-        combined.extend(prefix.into_iter().map(|creation| {
-            let (id, child, kind) = creation.into_parts();
-            CreateChild::from_parts(id, Self::append_prefix(child), kind)
-        }));
-        combined.extend(tail.into_iter().map(|creation| {
-            let (id, child, kind) = creation.into_parts();
-            CreateChild::from_parts(id, Self::append_tail(child), kind)
-        }));
-        Creations::from_items(combined)
-    }
-}
-
-impl<Tail> BirthNodeAppend<Tail> for Never
-where
-    Tail: sealed::BirthNode,
-{
-    type Output = Tail;
-
-    fn append_prefix(self) -> Self::Output {
-        match self {}
-    }
-
-    fn append_tail(tail: Tail) -> Self::Output {
-        tail
-    }
-}
-
-impl<Node> BirthNodeAppend<Never> for Node
-where
-    Node: sealed::NonEmptyBirthNode,
-{
-    type Output = Node;
-
-    fn append_prefix(self) -> Self::Output {
-        self
-    }
-
-    fn append_tail(tail: Never) -> Self::Output {
-        match tail {}
-    }
-}
-
-impl<Child, Tail> BirthNodeAppend<Tail> for Child
-where
-    Child: Behavior,
-    Tail: sealed::NonEmptyBirthNode,
-{
-    type Output = ChildChoice<Child, Tail>;
-
-    fn append_prefix(self) -> Self::Output {
-        ChildChoice::Head(self)
-    }
-
-    fn append_tail(tail: Tail) -> Self::Output {
-        ChildChoice::Tail(tail)
-    }
-}
-
-impl<Head, Rest, Tail> BirthNodeAppend<Tail> for ChildChoice<Head, Rest>
-where
-    Head: Behavior,
-    Rest: sealed::BirthNode + BirthNodeAppend<Tail>,
-    Tail: sealed::NonEmptyBirthNode,
-    Rest::Output: sealed::BirthNode,
-{
-    type Output = ChildChoice<Head, Rest::Output>;
-
-    fn append_prefix(self) -> Self::Output {
-        match self {
-            ChildChoice::Head(head) => ChildChoice::Head(head),
-            ChildChoice::Tail(rest) => ChildChoice::Tail(rest.append_prefix()),
-        }
-    }
-
-    fn append_tail(tail: Tail) -> Self::Output {
-        ChildChoice::Tail(Rest::append_tail(tail))
-    }
 }
 
 impl<Parent: Behavior> ChildOccurrence<Parent> for ChildHead {
@@ -1968,19 +1751,9 @@ mod sealed {
 
     pub trait BirthNode {}
 
-    pub trait NonEmptyBirthNode: BirthNode {}
-
     impl<Child: Behavior> BirthNode for Child {}
-    impl<Child: Behavior> NonEmptyBirthNode for Child {}
 
     impl<Head, Tail> BirthNode for ChildChoice<Head, Tail>
-    where
-        Head: Behavior,
-        Tail: BirthNode,
-    {
-    }
-
-    impl<Head, Tail> NonEmptyBirthNode for ChildChoice<Head, Tail>
     where
         Head: Behavior,
         Tail: BirthNode,
@@ -2079,7 +1852,7 @@ pub struct Children<A: Address, Product = NoChildren> {
 /// Closed recursive conversion implemented only by Bombay child products.
 pub trait ChildProduct<A: Address>: sealed::ChildProduct + Sized {
     /// Closed sum containing exactly the concrete child behavior types.
-    type Choice: BirthNodeAppend<Never>;
+    type Choice: sealed::BirthNode;
 
     #[doc(hidden)]
     fn stage(self) -> Vec<CreateChild<A, Self::Choice>>;
@@ -2353,26 +2126,6 @@ pub struct BirthProtocol<P: Protocol, Tail> {
     tail: PhantomData<fn() -> Tail>,
 }
 
-/// Structural position selecting the current projected birth protocol.
-pub struct BirthProtocolHead;
-
-/// Structural position selecting inside the remaining protocol projection.
-pub struct BirthProtocolTail<Position>(PhantomData<fn() -> Position>);
-
-/// Static membership evidence for one occurrence in a birth-protocol product.
-pub trait BirthProtocolAt<P: Protocol, Position> {}
-
-impl<P: Protocol, Tail> BirthProtocolAt<P, BirthProtocolHead> for BirthProtocol<P, Tail> {}
-
-impl<Head, Tail, P, Position> BirthProtocolAt<P, BirthProtocolTail<Position>>
-    for BirthProtocol<Head, Tail>
-where
-    Head: Protocol,
-    P: Protocol,
-    Tail: BirthProtocolAt<P, Position>,
-{
-}
-
 /// Closed product operation used by the structural birth projection.
 pub trait BirthProtocolProduct {
     type Append<Tail: BirthProtocolProduct>: BirthProtocolProduct;
@@ -2388,88 +2141,6 @@ where
     Rest: BirthProtocolProduct,
 {
     type Append<Tail: BirthProtocolProduct> = BirthProtocol<P, Rest::Append<Tail>>;
-}
-
-/// Closed static projection of a behavior's own protocol and every protocol
-/// reachable through its transitive staged-birth algebra.
-///
-/// This is structural information derived from [`Behavior::Birth`]. It makes
-/// no hosting or allocation decision and does not inspect send destinations.
-pub trait BirthProtocols: Behavior {
-    type Protocols: BirthProtocolProduct;
-}
-
-impl<B> BirthProtocols for B
-where
-    B: Behavior,
-    B::Birth: BirthModeProtocols,
-{
-    type Protocols = BirthProtocol<B::Protocol, <B::Birth as BirthModeProtocols>::Protocols>;
-}
-
-#[doc(hidden)]
-pub trait BirthModeProtocols {
-    type Protocols: BirthProtocolProduct;
-}
-
-impl<M> BirthModeProtocols for M
-where
-    M: BirthMode,
-    M::Child: BirthNodeProtocols,
-{
-    type Protocols = <M::Child as BirthNodeProtocols>::Protocols;
-}
-
-#[doc(hidden)]
-pub trait BirthNodeProtocols {
-    type Protocols: BirthProtocolProduct;
-}
-
-impl<B> BirthNodeProtocols for B
-where
-    B: BirthProtocols,
-{
-    type Protocols = B::Protocols;
-}
-
-impl<Head, Tail> BirthNodeProtocols for ChildChoice<Head, Tail>
-where
-    Head: BirthNodeProtocols,
-    Tail: BirthNodeProtocols,
-{
-    type Protocols = <Head::Protocols as BirthProtocolProduct>::Append<Tail::Protocols>;
-}
-
-impl BirthNodeProtocols for Never {
-    type Protocols = NoBirthProtocols;
-}
-
-/// Structural logical-destination projection for one closed birth node.
-///
-/// This implementation detail is public only because its associated product
-/// participates in the blanket [`crate::LogicalHostRequirements`] interface.
-#[doc(hidden)]
-pub trait BirthNodeLogicalHosts {
-    type LogicalHosts: BirthProtocolProduct;
-}
-
-impl<B> BirthNodeLogicalHosts for B
-where
-    B: crate::LogicalHostRequirements,
-{
-    type LogicalHosts = B::LogicalHosts;
-}
-
-impl<Head, Tail> BirthNodeLogicalHosts for ChildChoice<Head, Tail>
-where
-    Head: BirthNodeLogicalHosts,
-    Tail: BirthNodeLogicalHosts,
-{
-    type LogicalHosts = <Head::LogicalHosts as BirthProtocolProduct>::Append<Tail::LogicalHosts>;
-}
-
-impl BirthNodeLogicalHosts for Never {
-    type LogicalHosts = NoBirthProtocols;
 }
 
 /// This behavior cannot emit child births.
@@ -2506,7 +2177,8 @@ impl<C> BirthMode for RetirementBirths<C> {
 mod tests {
     use super::*;
     use crate::{
-        Actions, BehaviorActed, ChildInputIngress, EventLayer, Interpretation, NoBirths, User,
+        ActionItem, Actions, BehaviorActed, ChildInputIngress, EventLayer, Interpretation,
+        InterpretationProgress, NoBirths, User,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2884,16 +2556,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn birth_protocol_projection_recurses_without_inspecting_send_lanes() {
-        type Protocols = <Primary as BirthProtocols>::Protocols;
-        type Expected = BirthProtocol<SharedProtocol, BirthProtocol<Child, NoBirthProtocols>>;
-
-        trait Same<T> {}
-        impl<T> Same<T> for T {}
-        fn exact<T: Same<Expected>>() {}
-        exact::<Protocols>();
-    }
     fn child_request_loan_is_affine<Item, Observation>(
         request: Item,
         duplicate: Item,

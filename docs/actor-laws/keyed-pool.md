@@ -105,7 +105,7 @@ The model must falsify designs that make any of these claims false:
 
 “Atomic” means one local `Behavior` transition commits one keyed-pool state and its
 complete `Actions`. It does not claim atomic delivery, creation, worker
-execution, external activation, or customer observation across actors.
+execution, initialization, or customer observation across actors.
 
 ## Model vocabulary
 
@@ -150,7 +150,7 @@ UnbindCommand = {
 }
 ManagementCommand = Rebalance(RebalanceCommand) | Unbind(UnbindCommand)
 RecoveryTicket = fresh non-reused correlation for one role recovery
-ActivationTicket = fresh non-reused authorization occupancy correlation
+StartupTicket = fresh non-reused startup occupancy correlation
 ```
 
 `BindingGeneration`, like every other correlation above, is not an actor
@@ -190,14 +190,12 @@ KeyedPoolDefinition = {
     initial_factory,
     roles: NonEmptyOrderedUnique<Role>,
     selector: one concrete SelectRole<Key, Role>,
-    activation: ActivationContract,
-    activation_limit: PositiveMaximum,
+    startup_limit: PositiveMaximum,
     recovery: RecoveryPolicy,
     backlog_capacity_per_role: NonNegativeMaximum,
     binding_capacity: PositiveMaximum,
     binding_retention: RejectWhenFull | EvictIdleLru,
     queue_dwell: None | Some(PositiveDuration),
-    interruption: FailOnInterruption | RetryOnInterruption,
     actor_drain: ActorDrainPolicy,
     diagnostics: DeliverTo { route } | Terminate,
 }
@@ -207,7 +205,7 @@ ActorDrainPolicy =
   | RetireActorGraphAfter { deadline }
 ```
 
-Construction fails for an empty or duplicate roster, zero activation limit,
+Construction fails for an empty or duplicate roster, zero startup limit,
 zero binding capacity, invalid drain deadline, missing selector or policy, or
 a worker protocol that cannot accept the exact assignment product. Backlog
 capacity is non-negative because zero is immediate-assignment-only. There is
@@ -229,7 +227,7 @@ KeyedPoolState =
         definition,
         roles: OrderedRoleTable,
         bindings: BoundedBindingMap,
-        activation: ActivationCapacity,
+        startup: StartupCapacity,
         budget: RestartBudget,
         allocators,
     }
@@ -278,7 +276,7 @@ Each role partition owns one queue with its own full
 of one binding stay first-in, first-out, and bindings with waiting jobs take
 turns. A job admitted to role `R` can inhabit only `R`'s
 queue or active assignment state. It cannot consume the queue budget of role
-`S`, even when `S` is idle. A refused or retried job is reinserted within the
+`S`, even when `S` is idle. A job whose assignment delivery was refused is reinserted within the
 same role and binding by immutable admission ordinal rather than unconditional
 front insertion.
 
@@ -299,12 +297,10 @@ CustomerObligation = {
 QueuedJob = {
     obligation: CustomerObligation,
     payload,
-    origin: NeverAssigned | Retried { interruption },
 }
 
 AssignedJob = {
     obligation: CustomerObligation,
-    retained: InterruptionPolicy::Retained,
     assignment: AssignmentId,
     completion: CompletionCorrelation,
     worker: CurrentWorker,
@@ -316,10 +312,8 @@ exactly one per-role queue, exact member assignment, or terminal settlement.
 The admitted-binding evidence is historical correlation data; it neither owns
 the key nor preserves or recreates a removed binding. The caller's
 `RequestCorrelation` is moved into the emitted `Accepted` admission outcome
-and is not retained in actor state. Assignment moves the payload to the worker.
-`RetryOnInterruption` keeps a copy meanwhile, but that represents one semantic
-obligation and explicitly at-least-once execution, not exactly-once external
-side effects.
+and is not retained in actor state. Assignment moves the payload to the worker without retaining a hidden copy, so
+interrupted active work fails authoritatively rather than re-executing.
 
 ## Total admission target eligibility
 
@@ -337,10 +331,8 @@ AssignableNow = ReadyIdle
 BacklogAdmissible =
     Prepared
   | Creating
+  | WaitingForStartup
   | Initializing
-  | WaitingForActivationAuthorization
-  | StartupRequested
-  | Starting
   | ReadyBusy
   | RecoveryAdmitted
   | DrainingPreReady { after_drain: ResumeRecovery }
@@ -378,10 +370,8 @@ ManagementTargetEligibility =
 Bindable =
     Prepared
   | Creating
+  | WaitingForStartup
   | Initializing
-  | WaitingForActivationAuthorization
-  | StartupRequested
-  | Starting
   | ReadyIdle
   | ReadyBusy
   | RecoveryAdmitted
@@ -491,10 +481,8 @@ RoleCell = {
 KeyedMember =
     Prepared { submission, reservation, kind }
   | Creating { reservation, kind, prior_stop }
-  | Initializing { worker, kind, init_attempt }
-  | WaitingForActivationAuthorization { worker, kind, permit, plan }
-  | StartupRequested { worker, kind, ticket, begin_attempt }
-  | Starting { worker, kind, ticket, activation_attempt }
+  | WaitingForStartup { worker, kind }
+  | Initializing { worker, kind, ticket, init_attempt }
   | DrainingPreReady { worker, outstanding, cause, after_drain }
   | Idle { worker }
   | Busy { worker, assigned: AssignedJob, join: AssignmentJoin }
@@ -512,20 +500,20 @@ is assignable. A worker becoming ready first inspects its own role queue and
 commits directly to `Busy` when work exists; it commits `Idle` only when that
 queue is empty.
 
-The direct-worker creation, initialization, activation, and exact-stop law is
+The direct-worker creation, initialization, and exact-stop law is
 identical to AA-30: fresh creation commits before initialization settlement;
-the lifecycle host owns affine initialization and activation work while the
-actor retains exact correlations; readiness requires committed birth,
-successful initialization, accepted activation, and exact readiness proof;
+the lifecycle host owns affine initialization work while the
+actor retains exact correlations; readiness requires committed birth and
+successful `InitializeWorker` settlement (`Ready`);
 post-commit failure drains before recovery or retirement. This document uses
 that shared value law but does not embed FIFO aggregate state, cursor, or global
 queue behavior.
 
-Activation occupancy is derived from `StartupRequested` and `Starting`.
-Waiting roles are released in immutable roster order. Reserving a ticket,
-moving permit and plan to the activation action, and storing the dispatched
-phase are one transition. Ticket failure drains the installed worker with the
-complete activation ownership; it never strands a silent worker.
+Startup occupancy (`StartupLimit`) is derived from `Initializing`.
+Waiting roles (`WaitingForStartup`) are released in immutable roster order. Reserving a ticket,
+emitting `InitializeWorker`, and storing the `Initializing`
+phase are one transition. Ticket failure drains the installed worker;
+it never strands a silent worker.
 
 ## Recovery sum
 
@@ -553,9 +541,11 @@ worker-source request as AA-30. Bombay executes the request outside `Behavior`;
 the keyed pool alone interprets the returned submission or rejection.
 
 Temporary recovery preserves every binding to the role. A terminal recovery
-decision enters permanent role unavailability below. Factory, budget, clock,
-release, timer, reservation, creation, initialization, or activation failure
-cannot silently shrink ownership or fabricate a ready worker.
+decision enters permanent role unavailability below. An observed stop timestamp
+earlier than the latest recorded restart charge is clamped monotonically to
+that latest charge. Factory, budget, release, timer, reservation, creation, or
+initialization failure cannot silently shrink ownership or fabricate a ready
+worker.
 
 ## Admission protocol and outcomes
 
@@ -567,8 +557,6 @@ KeyedPoolInput =
   | Shutdown
   | WorkerBirthResolved(WorkerBirthResolution)
   | InitializationSettled(InitializationSettlement)
-  | ActivationBeginSettled(ActivationBeginSettlement)
-  | WorkerReady(WorkerReady)
   | WorkerStopped(WorkerStopped)
   | AssignmentSettled(AssignmentSettlement)
   | WorkerCompleted { child: ChildRouteNonce, completion: CompletionEvidence }
@@ -659,10 +647,8 @@ admitted role, exact worker birth, and active phase. Binding-table contents are
 not part of completion matching and cannot retarget accepted work.
 
 Matching completion emits one `Completed` outcome and fills only the admitted
-role's next queued job. Matching exit after accepted delivery applies the
-interruption policy once: `FailOnInterruption` emits `AssignedFailed` without a
-payload, and `RetryOnInterruption` keeps the admitted role and reinserts its copy
-by ordinal in that same role. An unattempted or corrupt assignment follows the
+role's next queued job. Matching exit after accepted delivery emits
+`AssignedFailed` without a payload. An unattempted or corrupt assignment follows the
 rejected branch, because the request comes back with its payload; a corrupt one
 is also diagnosed. Assignment rejection must reunite the returned affine authority
 with the retained half before the proven-unaccepted job can requeue. Mismatch
@@ -689,9 +675,7 @@ QueuedReturnReason =
 
 AssignedReturnReason =
     PoolShutdown
-  | RolePermanentlyUnavailable
   | WorkerStopped
-  | RetryPreparationRejected
   | ContradictoryAssignmentSettlement
 ```
 
@@ -719,10 +703,9 @@ In that transition:
 1. admission and management projection for the role becomes unavailable;
 2. every queued obligation is extracted in admission order and moved to one
    `ReturnedQueued` outcome;
-3. an active assignment loses retry authority and moves with its complete join
+3. an active assignment moves with its complete join
    to terminal assignment settlement; it produces completion if completion had
-   already lawfully won, otherwise exactly one `AssignedFailed`, or
-   `ReturnedAssigned` when the interruption policy retained a copy;
+   already lawfully won, otherwise `AssignedFailed`;
 4. every binding whose role matches is removed from the table, releasing
    capacity immediately;
 5. each complete removed `Binding` moves to one diagnostic containing its key,
@@ -744,8 +727,7 @@ KeyedPoolActions = {
     worker_creations,
     worker_creation_observations,
     worker_stop_observations,
-    activation_begins,
-    activation_cancellations,
+    worker_initializations,
     role_assignments,
     worker_shutdowns,
     restart_schedules,
@@ -786,22 +768,20 @@ verdict. These are Bombay policies, not actor-model guarantees.
 | `Draining` | reject unchanged | reject unchanged | idempotent | settle drain only | settle drain only | settle cancelled work | settle exact deadline |
 | `Stopped` | not admitted | not admitted | not admitted | host-owned late input | host-owned late input | host-owned late input | host-owned late input |
 
-| Member phase | Birth | Init | Activation settlement | Ready | Stop | Assignment settlement | Completion | Restart timer |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Prepared`/`Creating` | exact birth join | reject | reject | reject | exact pre-birth join | reject | reject | reject |
-| `Initializing` | reject | accept exact | reject | reject | exact drain | reject | reject | reject |
-| waiting authorization | reject | reject | reject | reject | exact drain | reject | reject | reject |
-| `StartupRequested` | reject | reject | accept exact | reject | exact join | reject | reject | reject |
-| `Starting` | reject | reject | reject | accept exact | exact join | reject | reject | reject |
-| `DrainingPreReady` | settle only | settle only | settle only | stale | drain | reject | reject | settle only |
-| `Idle` | reject | reject | reject | reject | interrupt/recover | reject | stale | reject |
-| busy delivery pending | reject | reject | reject | reject | join | join | join | reject |
-| busy completion-first | reject | reject | reject | reject | join | join | duplicate | reject |
-| busy stop-first | reject | reject | reject | reject | duplicate | join | retain stale/contradictory | reject |
-| busy delivery accepted | reject | reject | reject | reject | interrupt/recover | reject | complete | reject |
-| `Recovering` | only after exact creation emission | reject | reject | reject | reject | reject | stale | settle exact |
-| `Stopping`/retirement drain | settle only | settle only | settle only | stale | drain | settle only | stale | settle only |
-| `Retired` | reject | reject | reject | reject | reject | reject | reject | reject |
+| Member phase | Birth | Init | Stop | Assignment settlement | Completion | Restart timer |
+|---|---:|---:|---:|---:|---:|---:|
+| `Prepared`/`Creating` | exact birth join | reject | exact pre-birth join | reject | reject | reject |
+| `WaitingForStartup` | reject | reject | exact drain | reject | reject | reject |
+| `Initializing` | reject | accept exact | exact drain | reject | reject | reject |
+| `DrainingPreReady` | settle only | settle only | drain | reject | reject | settle only |
+| `Idle` | reject | reject | interrupt/recover | reject | stale | reject |
+| busy delivery pending | reject | reject | join | join | join | reject |
+| busy completion-first | reject | reject | join | join | duplicate | reject |
+| busy stop-first | reject | reject | duplicate | join | retain stale/contradictory | reject |
+| busy delivery accepted | reject | reject | interrupt/recover | reject | complete | reject |
+| `Recovering` | only after exact creation emission | reject | reject | reject | stale | settle exact |
+| `Stopping`/retirement drain | settle only | settle only | drain | settle only | stale | settle only |
+| `Retired` | reject | reject | reject | reject | reject | reject |
 
 Every cell means exact role, reservation or worker birth, generation where
 applicable, operation kind, assignment, worker-birth evidence, and phase.
@@ -819,12 +799,11 @@ The first `Shutdown` atomically:
 3. extracts every per-role queue in role order and FIFO order and emits one
    `ReturnedQueued { PoolShutdown }` per obligation;
 4. removes the customer right from every active assignment and emits exactly
-   one `AssignedFailed { PoolShutdown }`, or `ReturnedAssigned { PoolShutdown }`
-   when the interruption policy retained a copy; any retained completion becomes
+   one `AssignedFailed { PoolShutdown }`; any retained completion becomes
    stale diagnostic ownership and the remaining affine delivery join moves to
    drain;
 5. disables dispatch, retry, recovery admission, and readiness publication;
-6. retains pending creation, initialization, activation, assignment, timer,
+6. retains pending creation, initialization, assignment, timer,
    and shutdown settlement ownership in one exact drain role;
 7. emits at most one shutdown per committed direct worker; and
 8. reserves and emits one exact deadline request for deadline policy.
@@ -860,7 +839,7 @@ settlement owner.
 - Key equality alone never matches a management input after generation changes.
 - A role alone never identifies a worker or assignment input.
 - Binding expectation comparison precedes target validation and mutation.
-- Birth, initialization, activation, stop, recovery, assignment, and completion
+- Birth, initialization, stop, recovery, assignment, and completion
   inputs advance only exact retained correlations and phases.
 - Rebalance, unbind, recovery, replacement, and retry never retarget accepted
   work.
@@ -889,7 +868,7 @@ permanently unavailable roles retain no binding
 
 | Requirement family | Model evidence |
 |---|---|
-| `KP-BUILD` | construction domain, concrete selector, direct-worker protocol, distinct positive binding and activation limits |
+| `KP-BUILD` | construction domain, concrete selector, direct-worker protocol, distinct positive binding and startup limits |
 | `KP-AFFINITY` | atomic absent binding plus job, exact eligibility, per-role capacity, immutable admitted role |
 | `KP-REBALANCE` | generation expectations, same-role unchanged, fresh role-changing generation, complete command recovery |
 | `KP-END` | complete direct-worker lifecycle, assignment join, permanent role extraction, shutdown and drain |
@@ -920,13 +899,16 @@ the retained keyed semantic oracle; production lowering must reuse those
 contracts rather than reopen or duplicate them.
 
 The retained production startup checkpoint uses one passive direct-worker
-transition owner for both AA-30 and AA-40 successful creation, initialization,
-activation start, and readiness. AA-40 alone locates the role, applies activation
+transition owner for both AA-30 and AA-40 successful creation, initialization
+authorization, and readiness. AA-40 alone locates the role, applies startup
 capacity, and drains that role's queue. A Primary job queued before readiness is
 not consumed when Replica becomes ready; the deliberate cross-role inversion
 fails at that exact assertion. Foreign worker identity, wrong creation kind,
-foreign initialization, foreign activation, and duplicate activation start all
-retain the selected role and move the complete input to diagnostics. Assignment
+and foreign initialization attempts all
+retain the selected role and move the complete input to diagnostics; an
+authentic `InitializeWorker` report naming another child's stop consumes that
+affine request, diagnoses the contradictory report, and settles or drains the
+unready worker. Assignment
 reunion, recovery, permanent role extraction, and shutdown now have clean-room
 production witnesses. Catalogue-wide compatibility, Bombay runtime lowering,
 and the final fixed-point audits remain open; this document does not claim those

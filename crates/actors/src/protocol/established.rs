@@ -2,14 +2,14 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use std::sync::Arc;
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use behavior::{
-    ActionItem, Behavior, CreationId, EndpointAddress, EstablishedActor, EstablishedRecipient,
-    Ingress, InjectEvent, InterpretEstablished, InterpretInstalledActor, InterpretationProgress,
-    InterpreterRequest, ItemSettlement, Never, Protocol, RecipientAddress, ReturnsToEmitter,
-    finish_item, prepare_item,
+    Behavior, CreationId, EndpointAddress, EstablishedActor, EstablishedRecipient, Ingress,
+    InjectEvent, InterpretEstablished, InterpretInstalledActor, InterpreterRequest, ItemSettlement,
+    Never, OwnedItem, Protocol, RecipientAddress, ReturnsToEmitter,
 };
 
 use super::ShutdownRequested;
@@ -73,131 +73,53 @@ where
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<C, Occurrence> ActionItem for ObserveEstablishedCreation<C, Occurrence>
+impl<C, Occurrence> OwnedItem for ObserveEstablishedCreation<C, Occurrence>
 where
     C: Behavior,
     behavior::BehaviorAddr<C>: EndpointAddress,
     <behavior::BehaviorAddr<C> as behavior::Address>::Nonce: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = Never;
     type Prerequisite = behavior::CreationCorrelation<C::Protocol, Occurrence>;
 }
 
-/// Both capabilities established by one committed named-child creation.
+static NEXT_OBSERVATION_PROVENANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Unforgeable capability provenance for one [`ObserveEstablished`] request.
 ///
-/// `creation` remains relative to the creating actor and selects its private
-/// child binding together with the static occurrence. `actor` is the stronger
-/// exact installed capability used by exact delivery, observation, or
-/// [`ShutdownEstablished`].
-pub struct EstablishedChild<C, Occurrence>
-where
-    C: Behavior,
-    behavior::BehaviorAddr<C>: EndpointAddress,
-{
-    creation: CreationId,
-    actor: EstablishedActor<C>,
-    occurrence: PhantomData<fn() -> Occurrence>,
-}
+/// The inner counter cannot be constructed outside [`ObserveEstablished::new`],
+/// and [`fmt::Debug`] omits it so capability logs stay opaque.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct ObservationProvenance(NonZeroU64);
 
-impl<C, Occurrence> EstablishedChild<C, Occurrence>
-where
-    C: Behavior,
-    behavior::BehaviorAddr<C>: EndpointAddress,
-{
-    /// Return the creator-local ID of this child.
-    #[must_use]
-    pub const fn creation(&self) -> CreationId {
-        self.creation
-    }
-
-    /// Clone the exact installed-actor capability.
-    #[must_use]
-    pub fn actor(&self) -> EstablishedActor<C> {
-        self.actor.clone()
-    }
-
-    /// Select this child in an existing heterogeneous shutdown target sum.
-    ///
-    /// `Parent` restores the namespace in which `Occurrence` was declared;
-    /// the compiler then selects the role's exact structural position. No
-    /// role value, address reconstruction, or runtime protocol choice is
-    /// required after creation has committed.
-    #[must_use]
-    pub fn shutdown_target<Parent, Targets>(&self) -> Targets
-    where
-        Parent: Behavior,
-        Occurrence: behavior::ChildRole<Parent, Child = C>,
-        Targets: crate::ShutdownTargetAt<C, <Occurrence as behavior::ChildRole<Parent>>::Position>,
-    {
-        Targets::shutdown_target_at(self.creation)
-    }
-
-    /// Consume the product into its local and exact capabilities.
-    #[must_use]
-    pub fn into_parts(self) -> (CreationId, EstablishedActor<C>) {
-        (self.creation, self.actor)
+impl fmt::Debug for ObservationProvenance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ObservationProvenance")
+            .finish_non_exhaustive()
     }
 }
 
-/// Strengthen one successful named-child creation report without losing either
-/// of its routing capabilities.
-///
-/// `Role` must be the occurrence declared by `Parent`, so the returned exact
-/// actor proves the concrete child behavior while the returned ID retains
-/// creator-local correlation. This is an Actors-level
-/// construction over existing Behavior capabilities, not another creation
-/// operation or an allocation shortcut.
-///
-/// # Errors
-///
-/// Returns the creation's typed [`behavior::CreationRejection`] and produces
-/// no actor capability when installation did not commit.
-pub fn established_child<Parent, Role>(
-    report: behavior::EstablishedCreation<behavior::RoleChild<Parent, Role>, Role>,
-) -> Result<EstablishedChild<behavior::RoleChild<Parent, Role>, Role>, behavior::CreationRejection>
-where
-    Parent: Behavior,
-    Role: behavior::ChildRole<Parent>,
-    behavior::BehaviorAddr<behavior::RoleChild<Parent, Role>>: EndpointAddress,
-{
-    let (creation, _, actor) = report.into_committed()?.into_parts();
-    Ok(EstablishedChild {
-        creation,
-        actor,
-        occurrence: PhantomData,
-    })
+impl ObservationProvenance {
+    fn issue_from(counter: &AtomicU64) -> Self {
+        // Memory ordering: `Relaxed` RMW is sufficient because `ObservationProvenance`
+        // publishes no shared memory state; it requires only global uniqueness of each
+        // issued `NonZeroU64` capability token across threads.
+        let issued = counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("observation provenance counter exhausted"));
+        let Some(provenance) = NonZeroU64::new(issued) else {
+            panic!("observation provenance counter wrapped to zero");
+        };
+        Self(provenance)
+    }
+
+    fn issue() -> Self {
+        Self::issue_from(&NEXT_OBSERVATION_PROVENANCE)
+    }
 }
 
 /// Behavior-owned correlation for one observation relationship.
@@ -236,7 +158,8 @@ pub struct ObservationId(pub u64);
 /// }
 /// ```
 pub struct ObservationRelationship<P: Protocol> {
-    identity: Arc<ObservationId>,
+    id: ObservationId,
+    provenance: ObservationProvenance,
     protocol: PhantomData<fn(P) -> P>,
 }
 
@@ -244,31 +167,29 @@ impl<P: Protocol> fmt::Debug for ObservationRelationship<P> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ObservationRelationship")
-            .field("id", &self.id())
+            .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
 
 impl<P: Protocol> ObservationRelationship<P> {
     #[must_use]
-    pub fn id(&self) -> ObservationId {
-        *self.identity
+    pub const fn id(&self) -> ObservationId {
+        self.id
     }
 
-    /// Borrow the strong accepted identity for exact runtime membership checks.
-    ///
-    /// Reading or cloning this Arc confers no cancellation permission and
-    /// cannot reconstruct or rebrand a relationship.
+    /// Unforgeable provenance shared with the originating [`ObserveEstablished`] request.
     #[must_use]
-    pub fn identity(&self) -> &Arc<ObservationId> {
-        &self.identity
+    pub const fn provenance(&self) -> ObservationProvenance {
+        self.provenance
     }
 }
 
 impl<P: Protocol> Clone for ObservationRelationship<P> {
     fn clone(&self) -> Self {
         Self {
-            identity: self.identity.clone(),
+            id: self.id,
+            provenance: self.provenance,
             protocol: PhantomData,
         }
     }
@@ -276,7 +197,7 @@ impl<P: Protocol> Clone for ObservationRelationship<P> {
 
 impl<P: Protocol> PartialEq for ObservationRelationship<P> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.identity, &other.identity)
+        self.provenance == other.provenance
     }
 }
 
@@ -338,13 +259,15 @@ impl<P: Protocol> ObservationAuthority<P> {
         P::Addr: RecipientAddress,
     {
         let ObserveEstablished {
-            correlation,
+            id,
+            provenance,
             recipient,
         } = request;
         drop(recipient);
         Self {
             relationship: ObservationRelationship {
-                identity: correlation,
+                id,
+                provenance,
                 protocol: PhantomData,
             },
         }
@@ -353,10 +276,6 @@ impl<P: Protocol> ObservationAuthority<P> {
     #[must_use]
     pub fn relationship(&self) -> &ObservationRelationship<P> {
         &self.relationship
-    }
-
-    pub(crate) fn matches_request(&self, correlation: &Arc<ObservationId>) -> bool {
-        Arc::ptr_eq(self.relationship.identity(), correlation)
     }
 
     /// Discharge permission and retain the exact non-authorizing relationship.
@@ -409,14 +328,15 @@ impl<P: Protocol> ObservationAuthority<P> {
 /// pub fn new_request<P>(relationship: behavior_actors::ObservationRelationship<P>, recipient: behavior::EstablishedRecipient<P>) -> behavior_actors::ObserveEstablished<P> where P: behavior::Protocol, P::Addr: behavior::RecipientAddress { behavior_actors::ObserveEstablished::new(relationship.id(), recipient) }
 /// ```
 /// ```compile_fail,E0451
-/// pub fn old_request<P>(relationship: behavior_actors::ObservationRelationship<P>, recipient: behavior::EstablishedRecipient<P>) -> behavior_actors::ObserveEstablished<P> where P: behavior::Protocol, P::Addr: behavior::RecipientAddress { behavior_actors::ObserveEstablished { correlation: relationship.identity().clone(), recipient } }
+/// pub fn old_request<P>(relationship: behavior_actors::ObservationRelationship<P>, recipient: behavior::EstablishedRecipient<P>) -> behavior_actors::ObserveEstablished<P> where P: behavior::Protocol, P::Addr: behavior::RecipientAddress { behavior_actors::ObserveEstablished { id: relationship.id(), provenance: todo!(), recipient } }
 /// ```
 pub struct ObserveEstablished<P>
 where
     P: Protocol,
     P::Addr: RecipientAddress,
 {
-    correlation: Arc<ObservationId>,
+    id: ObservationId,
+    provenance: ObservationProvenance,
     recipient: EstablishedRecipient<P>,
 }
 
@@ -430,27 +350,35 @@ where
     /// Issue the request outside Behavior folds, then transfer the whole
     /// original into its owning Actions lane. A never-accepted rejected
     /// original may be transferred again; new construction has fresh identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the process-wide `u64` observation provenance counter is
+    /// exhausted.
     #[must_use]
     pub fn new(id: ObservationId, recipient: EstablishedRecipient<P>) -> Self {
         Self {
-            correlation: Arc::new(id),
+            id,
+            provenance: ObservationProvenance::issue(),
             recipient,
         }
     }
 
     #[must_use]
-    pub fn id(&self) -> ObservationId {
-        *self.correlation
+    pub const fn id(&self) -> ObservationId {
+        self.id
     }
 
-    pub(crate) fn correlation(&self) -> &Arc<ObservationId> {
-        &self.correlation
+    /// Unforgeable provenance transferred into [`ObservationAuthority`] upon issuance.
+    #[must_use]
+    pub const fn provenance(&self) -> ObservationProvenance {
+        self.provenance
     }
 
     /// Discharge this request correlation and recover the original inputs.
     #[must_use]
     pub fn into_inputs(self) -> (ObservationId, EstablishedRecipient<P>) {
-        (*self.correlation, self.recipient)
+        (self.id, self.recipient)
     }
 
     pub fn interpret<I>(self, interpreter: &mut I) -> I::Output
@@ -482,43 +410,11 @@ where
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<P> ActionItem for ObserveEstablished<P>
+impl<P> OwnedItem for ObserveEstablished<P>
 where
-    P: Protocol,
-    P::Addr: RecipientAddress,
+    P: Protocol<Addr: RecipientAddress>,
     <P::Addr as RecipientAddress>::Established<P>: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = Never;
     type Prerequisite = Never;
@@ -599,41 +495,10 @@ where
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<P: Protocol> ActionItem for CancelObservation<P>
+impl<P: Protocol> OwnedItem for CancelObservation<P>
 where
     P::Addr: RecipientAddress,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = Never;
     type Prerequisite = Never;
@@ -908,44 +773,13 @@ where
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<B, TargetPath> ActionItem for ShutdownEstablished<B, TargetPath>
+impl<B, TargetPath> OwnedItem for ShutdownEstablished<B, TargetPath>
 where
     B: Behavior,
     behavior::BehaviorAddr<B>: EndpointAddress,
     B::Event: InjectEvent<ShutdownRequested, TargetPath>,
     EstablishedActor<B>: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ShutdownId;
     type Rejection = ShutdownRejection;
     type Prerequisite = Never;
@@ -1040,13 +874,16 @@ where
 
 #[cfg(test)]
 mod observation_request_ownership {
+    use core::sync::atomic::AtomicU64;
+    use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
 
     use behavior::{
         Address, EstablishedRecipient, InterpretEstablished, Protocol, RecipientAddress,
     };
 
-    use super::{ObservationAuthority, ObservationId, ObserveEstablished};
+    use super::{ObservationAuthority, ObservationId, ObservationProvenance, ObserveEstablished};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ObservationAddr(u64);
@@ -1094,24 +931,93 @@ mod observation_request_ownership {
         let id = ObservationId(92);
         let recipient = EstablishedRecipient::<ObservedProtocol>::issued(Arc::new(vec![17]));
         let first = ObserveEstablished::new(id, recipient.clone());
-        let second = ObserveEstablished::new(id, recipient.clone());
-        let original_correlation = first.correlation().clone();
-        let foreign_correlation = second.correlation().clone();
+        let second = ObserveEstablished::new(id, recipient);
+        let original_provenance = first.provenance();
+        let foreign_provenance = second.provenance();
+        assert_ne!(original_provenance, foreign_provenance);
         let original_authority = ObservationAuthority::issued(first);
         let foreign_authority = ObservationAuthority::issued(second);
-        assert!(original_authority.matches_request(&original_correlation));
-        assert!(!original_authority.matches_request(&foreign_correlation));
+        assert_eq!(
+            original_authority.relationship().provenance(),
+            original_provenance
+        );
+        assert_ne!(
+            original_authority.relationship().provenance(),
+            foreign_provenance
+        );
+        assert_eq!(original_authority.relationship().id(), id);
+        assert_eq!(
+            original_authority.relationship(),
+            &original_authority.relationship().clone()
+        );
         assert_ne!(
             original_authority.relationship(),
             foreign_authority.relationship()
         );
-        assert!(Arc::ptr_eq(
-            original_authority.relationship().identity(),
-            &original_correlation
-        ));
-        assert!(Arc::ptr_eq(
-            foreign_authority.relationship().identity(),
-            &foreign_correlation
-        ));
+        assert!(
+            format!("{:?}", original_authority.relationship())
+                .contains("ObservationRelationship { id: ObservationId(92)")
+        );
+        assert!(format!("{original_authority:?}").contains("ObservationAuthority { relationship:"));
+    }
+
+    #[test]
+    fn provenance_counter_advances_and_refuses_exhaustion_or_zero_without_wrapping() {
+        let counter = AtomicU64::new(1);
+        let first = ObservationProvenance::issue_from(&counter);
+        let second = ObservationProvenance::issue_from(&counter);
+        assert_ne!(first, second);
+
+        let near_exhaustion = AtomicU64::new(u64::MAX - 1);
+        let last = ObservationProvenance::issue_from(&near_exhaustion);
+        assert_eq!(last.0.get(), u64::MAX - 1);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| ObservationProvenance::issue_from(
+                &near_exhaustion
+            )))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| ObservationProvenance::issue_from(
+                &near_exhaustion
+            )))
+            .is_err()
+        );
+
+        let zero = AtomicU64::new(0);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| ObservationProvenance::issue_from(
+                &zero
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn observation_provenance_correlates_request_and_relationship_with_hash_and_opaque_debug() {
+        let id = ObservationId(77);
+        let recipient = EstablishedRecipient::<ObservedProtocol>::issued(Arc::new(vec![7]));
+        let first = ObserveEstablished::new(id, recipient.clone());
+        let second = ObserveEstablished::new(id, recipient);
+        let first_provenance = first.provenance();
+        let second_provenance = second.provenance();
+        assert_ne!(first_provenance, second_provenance);
+        assert_eq!(
+            format!("{first_provenance:?}"),
+            "ObservationProvenance { .. }"
+        );
+
+        let authority = ObservationAuthority::issued(first);
+        assert_eq!(authority.relationship().provenance(), first_provenance);
+        assert_ne!(authority.relationship().provenance(), second_provenance);
+
+        let mut table = HashMap::new();
+        table.insert(first_provenance, "first");
+        table.insert(second_provenance, "second");
+        assert_eq!(
+            table.get(&authority.relationship().provenance()),
+            Some(&"first")
+        );
+        assert_eq!(table.get(&second_provenance), Some(&"second"));
     }
 }

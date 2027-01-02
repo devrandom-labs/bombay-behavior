@@ -6,24 +6,26 @@ pure `Behavior`, optional named send product, and optional closed child product
 that a careful user could write by hand.
 
 ```rust,ignore
-use behavior::{Actions, BehaviorActed, Delivery, MailAddr};
-
 struct QueryPoolProtocol;
 struct QueryStarter;
 
 #[behavior::behavior(
-    addr = MailAddr,
+    addr = behavior::MailAddr,
     message = behavior::Never,
     sends = {
-        query_pool: Vec<Delivery<QueryPoolProtocol>>,
+        query_pool: Vec<behavior::Delivery<QueryPoolProtocol>>,
     },
 )]
 impl QueryStarter {
-    fn init(&mut self) -> BehaviorActed<Self> {
-        Ok(Actions::cont().send_query_pool(/* typed delivery */))
+    fn init(&mut self) -> behavior::BehaviorActed<Self> {
+        Ok(behavior::Actions::cont().send_query_pool(/* typed delivery */))
     }
 
-    fn receive(&mut self, _: MailAddr, message: behavior::Never) -> BehaviorActed<Self> {
+    fn receive(
+        &mut self,
+        _: behavior::MailAddr,
+        message: behavior::Never,
+    ) -> behavior::BehaviorActed<Self> {
         match message {}
     }
 }

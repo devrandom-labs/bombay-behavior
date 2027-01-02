@@ -14,7 +14,7 @@ matrix is owned only by
 
 `StableProxy` owns one stable service identity and at most one current worker.
 It owns initial worker start, replacement, unavailability, exact worker exit,
-creation, initialization, activation, worker return, and structural-owner
+creation, initialization, worker return, and structural-owner
 outcomes and diagnostics.
 
 It does not own restart strategy, restart budgets, fixed membership, dynamic
@@ -24,29 +24,28 @@ control remain private to the structural owner.
 
 Fresh worker creation is the actor-model law. Stable service identity across
 successive workers is a derived proxy construction. Creation-before-dependent-
-operation ordering, owner-only control, activation admission, and lifecycle
+operation ordering, owner-only control, initialization readiness settlement, and lifecycle
 publication are Bombay policies.
 
 ## One aggregate, separated concerns
 
-`StableProxy<W, P>` is the only Behavior in this family. Its six files have
+`StableProxy<W>` is the only Behavior in this family. Its six files have
 one domain owner each:
 
 - `mod.rs` owns the aggregate, every state transition, construction, and the
   sole `Behavior` implementation;
-- `state.rs` passively owns the complete current and terminal state sums;
-- `protocol.rs` owns commands, events, outcomes, diagnostics, and returned
-  terminal data;
-- `effects.rs` owns the seven named action lanes and their declared order;
+- `state.rs` passively owns the complete current and terminal state sums,
+  pending and current worker values, creation correlation, and shutdown/stop
+  correlation;
+- `protocol.rs` owns commands, events, outcomes, diagnostics, returned
+  terminal data, and the six named action lanes;
 - `operation.rs` owns the parent request, receipt, rejection, and settlement
-  contract;
-- `worker/mod.rs` owns the proxy's pending and current worker values, creation
-  correlation, and shutdown/stop correlation.
+  contract.
 
-The shared `templates/worker/initialization.rs` and
-`templates/worker/startup.rs` modules own the worker-host request and result
-protocol used by every atomic aggregate. They are not StableProxy child files.
-The pending proxy worker stores only creation and activation values; the
+The shared `worker` module owns the worker-host
+initialization request and result protocol used by every atomic aggregate. It
+is not a StableProxy child file.
+The pending proxy worker stores only creation correlation values; the
 emitted `CreateChild` owns the concrete worker until settlement, so no worker
 type marker exists in proxy state.
 
@@ -74,24 +73,23 @@ Dormant
 Starting {
     Creating { stopped: Option<exact stop> }
   | Initializing { stopped: Option<exact stop> }
-  | Starting { progress: WaitingForStart | Running, stopped: Option<exact stop> }
   | ReturningWorker(WorkerStopping)
 }
 Ready
 EmptyInitial | EmptyAfter
 Replacing { ReturningPredecessor | SuccessorResultAwaitingShutdown }
-ShuttingDownCreation | ShuttingDownInitialization | ShuttingDownActivation
+ShuttingDownCreation | ShuttingDownInitialization
 ShuttingDownWorker | ShuttingDownReplacement
 Stopped(complete private retirement values)
 ```
 
-H77 corrects the initial literal state lowering. Creation, initialization, and
-activation remain different phases, but each owns the same exact current truth:
+H77 corrects the initial literal state lowering. Creation and initialization
+remain different phases, and each owns the same exact current truth:
 the correlated stop is absent or has arrived once. One `Option<ChildStopped<_>>`
 directly represents that invariant; separate `*AfterStop` phase and result sums
-would store arrival history and duplicate transitions. Activation separately
-owns `WaitingForStart | Running`. Its stop presence remains visible to the exact
-readiness transition, so stop-before-ready still cannot publish availability.
+would store arrival history and duplicate transitions. Stop presence remains
+visible to the exact initialization readiness transition, so stop-before-ready
+still cannot publish availability.
 No phase is represented by coordinated flags or several correlated optional
 fields.
 
@@ -99,20 +97,17 @@ An accepted start issues one checked `CreationId`, enters `Creating`, and emits
 the complete worker submission in `CreateChild` in that same transition. The proxy
 does not wait for a route result and stores no runtime nonce. Bombay either
 routes the complete creation batch or returns it unchanged with
-`ChildNamespaceExhausted`; the proxy then returns the complete worker and
-activation policy through generic creation settlement. A foreign or stale
+`ChildNamespaceExhausted`; the proxy then returns the complete worker through
+generic creation settlement. A foreign or stale
 creation result cannot replace the pending submission.
 
 Every staged worker creation emits one exact `ObserveChild` request in the same
-`Actions`. A committed worker emits one `InitializeWorker` request.
-Successful initialization returns the original activation plan and one
-non-cloneable `StartupPermit`; only those values can construct
-`StartWorker`. Bombay admits `Started` before polling the plan. Only a
-matching `Ready` received after matching `Started` opens service routing.
+`Actions`. A committed worker emits one `InitializeWorker` request, which is
+the single post-birth readiness handshake. Only a matching
+`WorkerInitializationOutcome::Ready` opens service routing.
 
-Readiness arriving before `Started` is returned unchanged as a diagnostic. A
-foreign worker, initialization, activation, shutdown result, or worker stop is
-also returned unchanged and cannot advance state. `WorkerAttempt` carries
+A foreign worker, initialization report, shutdown result, or worker stop is
+returned unchanged as a diagnostic and cannot advance state. `WorkerAttempt` carries
 opaque issued evidence; its ordinal is diagnostic data and cannot prove
 identity. Two proxies' first attempts therefore remain distinct. Address reuse,
 timing, and adjacency prove nothing.
@@ -121,36 +116,34 @@ Service input in `Ready` becomes one `EstablishedDelivery` to the exact current
 worker. Service input in every other phase becomes one `Unavailable` owner
 outcome containing the original sender and command.
 
-An initialization-effects rejection, activation-start rejection, or accepted
-activation rejection begins exact orderly shutdown of the committed worker.
-For initialization, Bombay retains the complete concrete action settlement in
+An initialization-effects rejection begins exact orderly shutdown of the
+committed worker. Bombay retains the complete concrete action settlement in
 the worker environment and returns only the closed
-`WorkerInitializationFailure` classification plus the affine activation plan.
+`WorkerInitializationFailure` classification.
 The proxy reports the terminal owner result only after both shutdown resolution
 and exact worker stop arrive. Either arrival order retains all proxy-owned
-values. If the worker stopped earlier, later initialization or activation input
+values. If the worker stopped earlier, later initialization input
 consumes the stored exact stop without reopening service. If readiness arrives
 first, the worker becomes ready and a later stop follows the ordinary
 ready-worker law; H77 deliberately preserves this ordering distinction.
 
 `WorkerStartResult` has three decisions: creation rejected, worker ready, or
 committed worker unavailable. `WorkerCreationRejection` owns the exact
-pre-commit cause. `ProxyDrain<W, P>` owns the exact committed-worker cause and
+pre-commit cause. `ProxyDrain<W>` owns the exact committed-worker cause and
 retained values. The outer result never repeats those nested causes as another
 alternative. Its ready and unavailable alternatives carry the opaque worker
 attempt, not a worker actor or route.
 
 `WorkerCreationRejection::Unavailable { id, kind }` retains a failed creation's
 exact correlation and provenance when no worker definition survived. The
-interpreter separately retains its native cause. The proxy still returns its
-original activation plan and any earlier stop; it neither emits a successful
+interpreter separately retains its native cause. The proxy still returns any
+earlier stop; it neither emits a successful
 restart nor fabricates a worker to satisfy rejection custody. Pools apply their
 configured failure reaction and retain each affected job, customer and binding.
 
-`ProxyDrain<W, P>` is a visible ownership result. Its six alternatives name current worker
-outcomes: initialization rejected, stopped, or completed after an observed
-stop; and activation start rejected, activation rejected, or activation
-completed after an observed stop. A rejection that may follow an emitted
+`ProxyDrain<W>` is a visible ownership result. Its alternatives name current
+committed-worker initialization outcomes: initialization rejected, stopped, or
+ready after an observed stop. A rejection that may follow an emitted
 worker-shutdown request owns `Option` of its exact shutdown receipt. `None`
 means no request was emitted because the worker had already stopped; it does
 not encode which transition function ran. Initialization-returned and
@@ -162,13 +155,13 @@ runtime value follows Bombay's typed environment-retirement path. This keeps
 proxy and supervisor types independent of the worker's concrete send and birth
 products without erasing or discarding them.
 The unexpected-initialization diagnostic owns the complete
-`WorkerInitializationReport<W, P>` directly. That typed input exposes no runtime action
+`WorkerInitializationReport<W>` directly. That typed input exposes no runtime action
 product in ordinary application syntax and needs no second custody wrapper.
 
 H124 normalizes all unexpected worker inputs to the same ownership equation.
 Each `ProxyDiagnostic` alternative owns the complete returned input and the
 copyable current `ProxyPhase`. The exact expected creation, worker attempt,
-initialization, activation, or shutdown authority remains solely in proxy
+initialization, or shutdown authority remains solely in proxy
 state. It is neither cloned into the diagnostic nor moved out while correct
 admission is still possible.
 
@@ -208,23 +201,25 @@ unchanged. It owns no start, replacement, supervisor, pool, or runtime policy.
 
 Owner shutdown is total in every implemented live phase. It closes stable
 service admission immediately and never emits the same worker shutdown twice.
-When owner shutdown interrupts an admitted initial startup or the worker's
-departure after startup rejection, the terminal action carries one initial
-outcome with an unavailable worker. The report owns the exact startup result,
-shutdown settlement when requested, and worker exit. The retired proxy retains
-the installed worker capability.
+When owner shutdown retires a worker start whose outcome has not yet been
+published—including an interrupted initial startup, worker departure after
+initialization rejection, or a replacement start withheld behind an unsettled
+predecessor shutdown—the retained start values and installed worker capability
+stay inside the stopped proxy's terminal retirement custody. On that terminal
+transition, a supervised initial startup emits
+`InitialWorkerOutcome::RetainedByProxy {}` on `owner_outcomes` (a direct-owner
+initial startup emits no owner report), and any retained replacement startup
+emits `ReplacementOutcome::RetainedByProxy { replaces }` once the predecessor's
+shutdown has also settled.
 An uncreated successor is returned through the
 existing replacement-cancellation outcome and is never created. Pending
 creation still settles because its worker has already moved into the emitted
-action. Initialization and activation results remain owned but cannot publish
+action. Initialization results remain owned but cannot publish
 readiness.
 
-Initialization and activation each retain only their own exact unfinished work
-and worker-return values during owner shutdown. They share `WorkerStopping`
-for the shutdown-result/stop reunion, but no generic outer return product: an
-initializing worker has no pending domain value corresponding to activation's
-real waiting/running value. Introducing a unit or marker merely to share that
-outer product is forbidden. A ready successor waiting for its predecessor
+Initialization retains its exact unfinished work and worker-return values
+during owner shutdown, sharing `WorkerStopping` for the shutdown-result/stop
+reunion. A ready successor waiting for its predecessor
 result is returned before the proxy stops. Both the predecessor result and
 successor departure
 remain owned regardless of arrival order. A rejected or already stopped
@@ -243,8 +238,8 @@ initializer's stop is already the enclosing worker stop. There is no
 `StoppedAfterObservation` alternative because that would preserve arrival order
 instead of current ownership.
 
-Once the worker has stopped, each shutdown join stores one current product:
-the worker, the exact stop, the initialization or activation value still being
+Once the worker has stopped, the shutdown join stores one current product:
+the worker, the exact stop, the initialization value still being
 awaited or returned, and `Option<EstablishedShutdownResolved<_>>`. A receipt is
 present only when the proxy emitted and settled a shutdown request; it is absent
 when the worker had already stopped and no request was emitted. There are no
@@ -265,7 +260,6 @@ lanes in stable order:
 ```text
 worker observations
 worker initializations
-worker activations
 worker shutdowns
 worker deliveries
 owner outcomes
@@ -289,12 +283,12 @@ prefix and exact untouched suffix under
 
 ## Bombay realization
 
-Bombay owns concrete child hosts, initialization action settlements, activation
-work, task retention, mailboxes,
+Bombay owns concrete child hosts, initialization action settlements, task
+retention, mailboxes,
 observation, and retirement. The exact single-Driver changes required for
-initialization, activation, parent/root custody, and retirement residuals are
+initialization, parent/root custody, and retirement residuals are
 normative in
-[`atomic-runtime-settlement.md`](atomic-runtime-settlement.md#exact-bombay-changes-for-worker-initialization-and-activation).
+[`atomic-runtime-settlement.md`](atomic-runtime-settlement.md#exact-bombay-changes-for-worker-initialization).
 Bombay production remains read-only in this campaign; no Behavior-side runtime
 substitute is permitted.
 

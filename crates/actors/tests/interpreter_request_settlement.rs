@@ -243,15 +243,11 @@ impl InterpretEstablishedObservation<ProbeProtocol> for ObservationCapture {
         request: ObserveEstablished<ProbeProtocol>,
         endpoint: ProbeEndpoint,
     ) -> Self::Output {
-        let id = request.id();
-        drop(request);
-        CapturedObservation::Started(id, endpoint)
+        CapturedObservation::Started(request.id(), endpoint)
     }
 
     fn cancel(&mut self, request: CancelObservation<ProbeProtocol>) -> Self::Output {
-        let id = request.id();
-        drop(request);
-        CapturedObservation::Cancelled(id)
+        CapturedObservation::Cancelled(request.id())
     }
 }
 
@@ -264,15 +260,13 @@ impl InterpretEstablishedObservation<ProbeProtocol> for ObservationSettlementCap
     type Output = ();
 
     fn observe(&mut self, request: ObserveEstablished<ProbeProtocol>, endpoint: ProbeEndpoint) {
-        let id = request.id();
-        drop(request);
-        self.calls.push(CapturedObservation::Started(id, endpoint));
+        self.calls
+            .push(CapturedObservation::Started(request.id(), endpoint));
     }
 
     fn cancel(&mut self, request: CancelObservation<ProbeProtocol>) {
-        let id = request.id();
-        drop(request);
-        self.calls.push(CapturedObservation::Cancelled(id));
+        self.calls
+            .push(CapturedObservation::Cancelled(request.id()));
     }
 }
 

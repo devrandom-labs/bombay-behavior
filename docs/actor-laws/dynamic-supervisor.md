@@ -747,21 +747,21 @@ that fails either check is always `F`.
 | `Ready` | F | A | F | F | F | A | A | F |
 | `Empty` | F | A | F | F | F | F | A | F |
 | `Replacing::WaitingForAuthorization` | F | A | F | F | F | A | A | F |
-| `Replacing::AwaitingInputReceipt` | F | A | A | F | F | F | A | F |
-| `Replacing::AwaitingOutcome` | F | A | F | F | A | F | A | F |
+| `Replacing::AwaitingInputReceipt` | F | A | A | F | F | A | A | F |
+| `Replacing::AwaitingOutcome` | F | A | F | F | A | A | A | F |
 | `Stopping` | A or F by origin | J | D | D | D | D | A | J |
 | `Cancelling` | D | D | D | D | D | D | A | D |
 | `Retiring` | D | D | D | D | D | D | A | D |
 | global `DrainEntry` | D | D | D | D | D | D | D | D |
 
-`WorkerStopped` while replacement still waits for authorization changes a
-`WasReady` base into the exact empty predecessor; it does not open an
-unexpected-exit policy decision or a second operation because the accepted
-replacement already owns the service mutation. For `WasEmpty`, another stop is
-`F`. After replacement input transfer, StableProxy consumes predecessor stop
-privately and emits only the completed replacement outcome. A later
-`WorkerStopped` report can describe only the successor selected by that completed
-outcome and is processed after the replacement result.
+`WorkerStopped` for the exact `WasReady` predecessor during any `Replacing`
+phase (`WaitingForAuthorization`, `AwaitingInputReceipt`, or `AwaitingOutcome`)
+is accepted quietly and changes the `WasReady` base into the exact empty
+predecessor; it does not open an unexpected-exit policy decision or a second
+operation because the accepted replacement already owns the service mutation.
+For `WasEmpty`, or for any non-matching worker attempt, another stop is `F`.
+After the replacement completes, a later `WorkerStopped` report can describe
+only the successor selected by that completed outcome.
 
 `Stopping` accepts proxy birth only when its origin still owns the matching
 pending proxy creation. Input and outcome values in stopping/cancelling/

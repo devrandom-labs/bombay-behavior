@@ -6,10 +6,10 @@ use behavior_actors::Activate as _;
 
 use super::{
     ActorDrainPolicy, BacklogCapacity, ChildStopped, DiagnosticDisposition,
-    EstablishedShutdownResolved, Exit, FailOnInterruption, FifoCommand, FifoEvent, ItemSettlement,
-    Never, OrderedRoles, PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection,
-    SearchWorker, SettledItem, StartupLimit, Step, TimerElapsed, TimerScheduled,
-    WorkerInitializationOutcome, WorkerSubmission, created_worker, queue,
+    EstablishedShutdownResolved, Exit, FifoCommand, FifoEvent, ItemSettlement, Never, OrderedRoles,
+    PoolFailureReaction, PoolRecovery, RuntimeAddr, ScheduleAfterRejection, SearchWorker,
+    SettledItem, StartupLimit, Step, TimerElapsed, TimerScheduled, WorkerInitializationOutcome,
+    WorkerSubmission, created_worker, fifo,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -281,25 +281,23 @@ const FIRING_ORDERS: [[DeskInput; 4]; 12] = [
 ];
 
 async fn compare_sequence(sequence: &[DeskInput]) {
-    let role_owner = Arc::new(());
+    let role_owner = Arc::new(0_u8);
     let roles = OrderedRoles::new(Arc::clone(&role_owner), [])
         .unwrap_or_else(|_| panic!("one role is a valid FIFO roster"));
-    let pool = queue::new(
-        |_: &Arc<()>| Ok::<_, Never>(WorkerSubmission::immediate(SearchWorker)),
+    let pool = fifo::new(
+        |_: &Arc<u8>| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid policy")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::RetireActorGraphAfter {
                 deadline: Duration::from_secs(2),
             },
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the infallible worker declaration constructs the pool"));
     let initialized = pool
@@ -322,22 +320,9 @@ async fn compare_sequence(sequence: &[DeskInput]) {
         .pop()
         .unwrap_or_else(|| panic!("created worker awaits initialization"));
     let mut worker = Some(initialization.worker().creation());
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .unwrap_or_else(|| panic!("initialized worker begins startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("startup start failed: {error}"));
-    assert!(activation_started.sends.worker_assignments.is_empty());
     let ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(ready.sends.worker_assignments.is_empty());
 
     let draining = pool
@@ -347,7 +332,6 @@ async fn compare_sequence(sequence: &[DeskInput]) {
     assert!(draining.creates.is_empty());
     assert!(draining.sends.worker_observations.is_empty());
     assert!(draining.sends.worker_initializations.is_empty());
-    assert!(draining.sends.worker_startups.is_empty());
     assert!(draining.sends.customer_outcomes.as_slice().is_empty());
     assert!(draining.sends.worker_assignments.is_empty());
     assert!(draining.sends.worker_preparations.is_empty());
@@ -428,7 +412,6 @@ async fn compare_sequence(sequence: &[DeskInput]) {
         assert!(acted.creates.is_empty());
         assert!(acted.sends.worker_observations.is_empty());
         assert!(acted.sends.worker_initializations.is_empty());
-        assert!(acted.sends.worker_startups.is_empty());
         assert!(acted.sends.customer_outcomes.as_slice().is_empty());
         assert!(acted.sends.worker_assignments.is_empty());
         assert!(acted.sends.worker_preparations.is_empty());

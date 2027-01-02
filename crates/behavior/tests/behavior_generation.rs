@@ -131,7 +131,7 @@ impl Bootstrap {
 
 #[test]
 fn generated_send_product_owner_exposes_its_exact_logical_destinations() {
-    type Actual = <Bootstrap as behavior::LogicalHostRequirements>::LogicalHosts;
+    type Actual = <BootstrapSends as behavior::LogicalDeliveryProtocols>::Protocols;
     type Expected =
         BirthProtocol<FirstDestination, BirthProtocol<SecondDestination, NoBirthProtocols>>;
 

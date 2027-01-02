@@ -899,7 +899,7 @@ on. Adding a requirement appends a new ordinal; existing IDs are not reused.
 - Rejected assignment delivery returns the exact worker command. A typed
   reunion consumes its affine completion authority with pool-retained evidence
   once before ordered reinsertion, then quarantines the exact worker for
-  drain/recovery. This is safe return, not an at-least-once interruption;
+  drain/recovery. This is safe return of a proven-unaccepted delivery;
   delivery settlement, completion, and worker stop may arrive in any order and
   join without a second job disposition.
 
@@ -931,20 +931,7 @@ on. Adding a requirement appends a new ordinal; existing IDs are not reused.
 - A worker stop matching an idle worker makes only that exact worker
   unavailable and enters recovery.
 - A worker stop matching a busy worker first resolves ownership of its exact
-  assignment.
-- `Fail` returns the interrupted job exactly once with a typed interruption
-  outcome.
-- `Retry` retains the complete job for at-least-once execution and reinserts it
-  by its immutable admission ordinal. Queue metadata retains prior role and a
-  semantic interruption classification, never a second copy of the
-  authoritative stop fact.
-- Retry is explicitly at-least-once processing: the worker may have performed
-  application work before stopping, so the pool does not claim exactly-once
-  execution or side effects.
-- Clone preparation needed to retain a retry copy occurs before state commit.
-  If cloning unwinds, no new pool state or `Actions` commit exists; the design
-  makes no promise that Rust unwind restores caller ownership or prevents the
-  actor from failing.
+  assignment and emits `AssignedFailed` once without re-executing the job.
 - Worker stop, assignment settlement, completion, and worker creation facts
   that can arrive in different orders join exactly once without losing,
   duplicating, or prematurely failing the assignment.
@@ -1001,11 +988,11 @@ requirement is inherited implicitly.
 |---|---|---|
 | Direct workers | Fresh direct-worker creation, exact readiness, one active assignment per worker, and complete lifecycle/drain ownership apply. | Each worker has one immutable semantic role; no proxy or supervisor state is reused. |
 | Customer ownership | One authoritative obligation, correlated admission outcome, opaque completion authority, typed assignment-delivery settlement, and one terminal customer outcome apply. | Accepted work additionally retains non-authorizing admitted-binding evidence `{ generation, role }`; it does not retain or clone the submitted key. |
-| Queue order | Immutable admission ordinal and retry reinsertion by that ordinal apply. | There is one FIFO queue per role. A role's retry may add at most its one formerly active assignment beyond that role's admission bound, for an absolute per-role bound of `capacity + 1`. There is no global retry-overflow equation. |
+| Queue order | Immutable admission ordinal and rejected-delivery reinsertion by that ordinal apply. | There is one FIFO queue per role. Rejected delivery of an active assignment may return that assignment beyond the role's admission bound, for an absolute per-role bound of `capacity + 1`. |
 | Dispatch eligibility | Only exact ready-idle workers are immediately assignable, and readiness cannot leave older serviceable work queued. | The retained role selects the only candidate worker. The no-serviceable-backlog invariant is scoped to that role; another idle role cannot serve it. |
 | Worker selection | None. | There is no circular worker cursor or cross-worker scan. Binding/selection chooses a role before dispatch. |
 | Capacity | Zero backlog means immediate assignment only. | Backlog capacity is per role, and binding-table capacity is a separate positive bound. There is no global backlog capacity. |
-| Recovery and interruption | Recovery eligibility, exact lifecycle correlation, `Fail`, explicit at-least-once `Retry`, and complete stranded-work return apply as value laws. | Recovery and retry preserve the admitted role. Rebalance cannot retarget accepted work. |
+| Recovery and interruption | Recovery eligibility, exact lifecycle correlation, fail-on-interruption conservation, and complete stranded-work return apply as value laws. | Recovery preserves the admitted role. Rebalance cannot retarget accepted work. |
 | Shutdown and settlement | Admission closes, every accepted job settles once, workers drain exactly once, and action/rejection settlement remains explicit. | Every role partition is extracted, all bindings are removed, and late keyed management/completion facts are generation-classified. |
 
 ### [KP-BUILD] Definition and selector

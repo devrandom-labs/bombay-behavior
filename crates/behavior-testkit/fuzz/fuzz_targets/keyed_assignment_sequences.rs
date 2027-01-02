@@ -4,25 +4,23 @@
 #[path = "installed_control.rs"]
 mod installed_control;
 
-use behavior_actors::pool::router;
-use core::future::Future;
-use core::task::{Context, Poll, Waker};
+use behavior_actors::pool::keyed;
 use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::time::Instant;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingEvidence, BindingGeneration, KeyedAssignedReturnReason, KeyedCommand,
     KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
     Admission, AssignWorker, Assignment, AssignmentReceipt, BacklogCapacity, Completion,
-    CustomerDelivery, FailOnInterruption, PoolFailureReaction, PoolRecovery, SubmissionId,
+    CustomerDelivery, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{
     Activate as _, Active, ChildStopped, Crash, EstablishedShutdownResolved, ShutdownId,
@@ -69,7 +67,7 @@ impl EndpointAddress for RuntimeAddress {
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
-        installed.endpoint().clone()
+        *installed.endpoint()
     }
 
     fn address<P>(_: &WorkerEndpoint) -> Self
@@ -93,18 +91,7 @@ struct Account(u8);
 struct SearchWorker;
 
 type SearchPool = Active<
-    KeyedPool<
-        Role,
-        SearchWorker,
-        ImmediateStartup,
-        Never,
-        fn(&Account) -> Role,
-        Infallible,
-        Account,
-        u8,
-        u16,
-        FailOnInterruption,
-    >,
+    KeyedPool<Role, SearchWorker, Never, fn(&Account) -> Role, Infallible, Account, u8, u16>,
 >;
 
 impl Protocol for SearchWorker {
@@ -134,8 +121,8 @@ impl Behavior for SearchWorker {
     }
 }
 
-fn prepare_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+fn prepare_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 fn selected_role(_: &Account) -> Role {
@@ -164,17 +151,16 @@ fn created_worker(
 }
 
 fn ready_pool() -> (SearchPool, CreationId) {
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         OrderedRoles::new(Role::Search, core::iter::empty()).expect("one role is a valid roster"),
         selected_role as fn(&Account) -> Role,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).expect("one startup is valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             bindings: BindingCapacity::new(1).expect("one binding is valid"),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -200,28 +186,9 @@ fn ready_pool() -> (SearchPool, CreationId) {
         .pop()
         .expect("created worker awaits initialization");
     let worker = initialization.worker().creation();
-    let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("worker initialization commits"));
-    let startup = initialized_worker
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("initialized worker begins startup");
-    let started = pool
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("worker startup starts"));
-    assert!(started.sends.worker_assignments.is_empty());
-    let mut future = core::pin::pin!(startup.start(Instant::now));
-    let mut context = Context::from_waker(Waker::noop());
-    let ready = match future.as_mut().poll(&mut context) {
-        Poll::Ready(ready) => ready,
-        Poll::Pending => panic!("immediate startup cannot remain pending"),
-    };
     let activated = pool
-        .on(ready)
-        .unwrap_or_else(|_| panic!("worker startup commits"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|_| panic!("worker initialization commits"));
     assert!(activated.sends.worker_assignments.is_empty());
     (pool, worker)
 }
@@ -564,7 +531,6 @@ impl Scenario {
         assert!(acted.creates.is_empty());
         assert!(acted.sends.worker_observations.is_empty());
         assert!(acted.sends.worker_initializations.is_empty());
-        assert!(acted.sends.worker_startups.is_empty());
         assert!(acted.sends.binding_replies.as_slice().is_empty());
         assert!(acted.sends.worker_assignments.is_empty());
         assert!(acted.sends.worker_preparations.is_empty());
@@ -625,9 +591,7 @@ impl Scenario {
                     assert!(matches!(
                         reason,
                         KeyedAssignedReturnReason::PoolShutdown
-                            | KeyedAssignedReturnReason::RolePermanentlyUnavailable
                             | KeyedAssignedReturnReason::WorkerStopped
-                            | KeyedAssignedReturnReason::RetryPreparationRejected
                             | KeyedAssignedReturnReason::ContradictoryAssignmentSettlement
                     ));
                     job.get()

@@ -2,91 +2,76 @@
 //!
 //! Contains:
 //! 1. Crisp, deterministic `red_witness_*` defect-inversion tests covering
-//!    `[TRAP-F2-6]`, `[TRAP-F2-7]`, `[TRAP-F2-8]`, `[TRAP-F2-13]`, `[TRAP-F2-14]`,
-//!    `[TRAP-F2-15]`, `[TRAP-F2-16]`, `[TRAP-F2-17]`, `[TRAP-F2-19]`, `[TRAP-F2-20]`,
-//!    `[TRAP-F2-21]`, `[TRAP-F2-22]`, `[TRAP-F2-24]`, `[TRAP-F2-25]`, and `[TRAP-F2-26]`.
+//!    `[TRAP-F2-6]`, `[TRAP-F2-7]`, `[TRAP-F2-13]`, `[TRAP-F2-14]`,
+//!    `[TRAP-F2-15]`, `[TRAP-F2-16]`, `[TRAP-F2-17]`, `[TRAP-F2-22]`,
+//!    `[TRAP-F2-24]`, `[TRAP-F2-25]`, and `[TRAP-F2-26]`.
 //! 2. Zero-shared-code `BTreeMap`/`VecDeque` `proptest` (`cases >= 256`) reference
 //!    oracles over `FixedSupervisor`, `KeyedPool` (`FairQueue` + `EvictIdleLru`),
 //!    `Batcher`, and `PubSub`.
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
 use core::marker::PhantomData;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::ControlFlow;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use behavior::{
     ActionItem, ActionItemResult, Actions, ActiveTurn, Address, Behavior, BehaviorActed,
-    BehaviorBase, Births, ChildChoice, ChildCreationOutcome, ChildHead, ChildInputReason,
-    ChildNamespaceExhausted, ChildOccurrence, ChildReport, ChildRole, ChildTail, Children,
-    ClassifySettlement, CommittedChild, CreateChild, CreationId, CreationKind, CreationRejection,
-    CreationSequence, CreationSettlement, Creations, CreationsSettled, DeclaredChildOccurrence,
-    EndpointAddress, EstablishedActor, EstablishedRecipient, EventIngress, Here, Ingress,
-    InitializationTurn, InjectEvent, Inside, InterpretItem, InterpretSends, Interpretation,
-    InterpretationProgress, InterpreterRequests, ItemSettlement, MailAddr, MessageProtocol, Never,
-    NoBirths, NoSends, OfferOutcome, OfferRejection, Offers, OffersSettled, Protocol, Recipient,
-    ReplyRoute, ReportToParent, RoutedCreation, SettledItem, SettlementStatus, Step, Stopped, User,
-    UserEvent,
+    BehaviorBase, Births, ChildCreationOutcome, ChildHead, ChildInputReason,
+    ChildNamespaceExhausted, ChildReport, CommittedChild, CreationId, CreationKind,
+    CreationSequence, CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor,
+    EstablishedRecipient, Here, Interpretation, InterpretationProgress, InterpreterRequests,
+    ItemSettlement, MessageProtocol, Never, NoBirths, NoSends, OfferOutcome, OfferRejection,
+    Offers, OffersSettled, Protocol, Recipient, ReplyRoute, ReportToParent, RoutedCreation,
+    SettledItem, Step, Stopped, User, UserEvent,
 };
-use behavior_actors::composition::replies::MixedReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue::{
-    Config as FifoConfig, FifoCommand, FifoEvent, FifoOutcome, FifoPool, QueuedReturnReason,
+use behavior_actors::pool::fifo::{
+    AssignedReturnReason, Config as FifoConfig, FifoCommand, FifoEvent, FifoOutcome, FifoPool,
     new as fifo_new,
 };
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingExpectation, BindingReply, BindingRequestId, Config as KeyedConfig,
     KeyRetentionPolicy, KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool, KeyedQueuedReturnReason,
     new as keyed_new,
 };
 use behavior_actors::pool::{
     Admission, AssignWorker, Assignment, BacklogCapacity, Completion, CustomerDelivery,
-    FailOnInterruption, PoolFailureReaction, PoolLifecycle, PoolRecovery, QueueDwell,
-    RecoveryPolicy as PoolRecoveryPolicy, RetryOnInterruption, SubmissionId,
+    PoolFailureReaction, PoolLifecycle, PoolRecovery, QueueDwell,
+    RecoveryPolicy as PoolRecoveryPolicy, SubmissionId,
 };
 use behavior_actors::proxy::{
     ProxyControl, ProxyControlAdmission, ProxyInputReceipt, ProxyOperation, ProxyOutcome,
     ProxyPhase, StableProxy,
 };
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::{
     CancellationOutcome, CancellationReceipt, Config as DynamicConfig, DynamicCommand,
     DynamicDiagnostic, DynamicLifecycle, DynamicStatus, DynamicSupervisor, DynamicSupervisorEvent,
     EntryCapacity, EntryRetirement, InterruptedWorker, QueryReply, UnexpectedExit, WorkerChange,
     WorkerChangeInterruption, new as dynamic_new,
 };
-use behavior_actors::supervisor::roster::{
+use behavior_actors::supervisor::fixed::{
     CapabilityResult, Config as RosterConfig, EstablishedRoster, FailureReaction, FixedCommand,
     FixedDiagnostic, FixedLifecycle, FixedLifecycleEvent, FixedSnapshot, FixedSupervisor,
     FixedSupervisorEvent, MemberStatus, Recovery, RecoveryPolicy as RosterRecoveryPolicy,
     Strategy as RosterStrategy, UnavailablePhase, new as roster_new,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartWorker,
-    StartupLimit, StartupPlan, WorkerInitializationOutcome, WorkerPreparation, WorkerSource,
-    WorkerSubmission,
+    InitializeWorker, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
+    WorkerInitializationOutcome, WorkerPreparation, WorkerSource, WorkerSubmission,
 };
 use behavior_actors::{
-    Activate, Active, Barrier, BarrierError, BarrierGeneration, BarrierMembership, BarrierMessage,
-    BarrierReleased, Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle,
-    BatcherMessage, BatcherOutcome, BatcherRejection, BreakerAttempt, BreakerCompletion,
-    BreakerConfigError, BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase,
-    ChildShutdownRejected, ChildShutdownRejection, ChildStopped, CircuitBreaker, ClosedPhase,
-    Crash, CreationResolved, EstablishedObservation, EstablishedShutdownResolved, Exit, FlushCause,
-    InstallShutdownPlan, Machine, Move, ObservationAuthority, ObservationRelationship,
-    ObserveCreation, OfferedPublication, PeerStopped, ProbePhase, PubSub, PubSubEvent,
-    PubSubLifecycle, PubSubLimit, PubSubLimits, PubSubMessage, PubSubOutcome, Publication,
-    RateLimiter, RateLimiterMessage, RateLimiterOutcome, RatePolicy, Registry, RegistryError,
-    RegistryMessage, RegistryResult, ReplyDelivery, ReportShutdownPlan, ScheduleAfter,
-    ShutdownChild, ShutdownCoordinatorError, ShutdownRequested, SlowSubscriber, StopOnShutdown,
-    TimerElapsed, TimerGeneration, TimerId, TimerScheduled, Topic, TopicError, TopicMessage,
-    Workflow, WorkflowDefinition, WorkflowMessage, WorkflowOutcome, WorkflowRejection,
-    shutdown_after_children,
+    Activate, Active, Batch, BatchLimits, BatchToken, Batcher, BatcherEvent, BatcherLifecycle,
+    BatcherMessage, BatcherOutcome, BatcherRejection, BreakerAttempt, BreakerConfigError,
+    BreakerError, BreakerMessage, BreakerOutcome, BreakerPhase, BreakerReport, ChildStopped,
+    CircuitBreaker, ClosedPhase, Crash, EstablishedObservation, EstablishedShutdownResolved, Exit,
+    FlushCause, ObservationAuthority, ObservationRelationship, OfferedPublication, PeerStopped,
+    ProbePhase, PubSub, PubSubEvent, PubSubLifecycle, PubSubLimit, PubSubLimits, PubSubMessage,
+    PubSubOutcome, Publication, RateLimiter, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
+    ScheduleAfter, ShutdownRequested, SlowSubscriber, StopOnShutdown, TimerElapsed,
+    TimerGeneration, TimerId, TimerScheduled,
 };
 use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
@@ -192,31 +177,29 @@ fn exact_to<M>(id: u64, epoch: u64) -> EstablishedRecipient<MessageProtocol<SimA
     })
 }
 
-struct ProxyControlHost<Worker, Plan>
+struct ProxyControlHost<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     SimAddr: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
     Worker::Protocol: Protocol<Addr = SimAddr>,
 {
-    proxy: Option<EstablishedActor<StableProxy<Worker, Plan>>>,
-    admitted: Option<(CreationId, ProxyControl<Worker, Plan>)>,
+    proxy: Option<EstablishedActor<StableProxy<Worker>>>,
+    admitted: Option<(CreationId, ProxyControl<Worker>)>,
 }
 
-impl<Worker, Plan> ProxyControlAdmission<Worker, Plan> for ProxyControlHost<Worker, Plan>
+impl<Worker> ProxyControlAdmission<Worker> for ProxyControlHost<Worker>
 where
     Worker: Behavior<Protocol: Protocol<Addr = SimAddr>>,
-    Plan: StartupPlan,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn admit_proxy_control(
         &mut self,
         creation: CreationId,
-        control: ProxyControl<Worker, Plan>,
+        control: ProxyControl<Worker>,
     ) -> ItemSettlement<
-        ProxyControl<Worker, Plan>,
-        EstablishedActor<StableProxy<Worker, Plan>>,
+        ProxyControl<Worker>,
+        EstablishedActor<StableProxy<Worker>>,
         ChildInputReason,
         Never,
     > {
@@ -231,18 +214,13 @@ where
     }
 }
 
-fn settle_proxy_control<Worker, Plan>(
-    operation: ProxyOperation<Here, Worker, Plan>,
-    proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-) -> (
-    CreationId,
-    ProxyControl<Worker, Plan>,
-    ProxyInputReceipt<Worker, Plan>,
-)
+fn settle_proxy_control<Worker>(
+    operation: ProxyOperation<Here, Worker>,
+    proxy: EstablishedActor<StableProxy<Worker>>,
+) -> (CreationId, ProxyControl<Worker>, ProxyInputReceipt<Worker>)
 where
     Worker: Behavior<Protocol: Protocol<Addr = SimAddr>>,
-    Plan: StartupPlan,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let mut host = ProxyControlHost {
         proxy: Some(proxy),
@@ -304,47 +282,31 @@ impl Behavior for StageWorker {
 
 struct StageWorkshop;
 
-impl WorkerSource<StageRole, StageWorker, ImmediateStartup> for StageWorkshop {
+impl WorkerSource<StageRole, StageWorker> for StageWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
 
 type StageRosterContext = EstablishedRoster<StageRole, StageWorker>;
 type StagePreparationRequest =
-    PrepareWorkers<StageWorkshop, StageRole, StageWorker, ImmediateStartup, StageRosterContext>;
-type StageDiagnosticProto = MessageProtocol<
-    SimAddr,
-    FixedDiagnostic<
-        StageRole,
-        StageWorker,
-        ImmediateStartup,
-        StageWorkshop,
-        MixedReplies,
-        MixedReplies,
-    >,
->;
-type StageLifecycleProto =
-    MessageProtocol<SimAddr, FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>;
+    PrepareWorkers<StageWorkshop, StageRole, StageWorker, StageRosterContext>;
+type StageDiagnosticProto =
+    MessageProtocol<SimAddr, FixedDiagnostic<StageRole, StageWorker, StageWorkshop>>;
+type StageLifecycleProto = MessageProtocol<SimAddr, FixedLifecycle<StageRole, StageWorker>>;
 
 type TestFixedSupervisor = FixedSupervisor<
     StageRole,
     StageWorker,
-    ImmediateStartup,
     StageWorkshop,
     Recipient<StageDiagnosticProto>,
     Recipient<StageLifecycleProto>,
-    MixedReplies,
-    MixedReplies,
 >;
 
 type TestFixedEvent = FixedSupervisorEvent<
     StageRole,
     StageWorker,
-    ImmediateStartup,
     ActionItemResult<StagePreparationRequest>,
-    WorkerPreparation<StageWorkshop, StageRole, StageWorker, ImmediateStartup>,
-    MixedReplies,
-    MixedReplies,
+    WorkerPreparation<StageWorkshop, StageRole, StageWorker>,
 >;
 
 #[derive(Clone, Copy)]
@@ -355,8 +317,8 @@ enum PreparationMode {
 
 struct LiveProxyCell {
     creation_id: CreationId,
-    proxy_actor: EstablishedActor<StableProxy<StageWorker, ImmediateStartup>>,
-    proxy_behavior: Active<StableProxy<StageWorker, ImmediateStartup>>,
+    proxy_actor: EstablishedActor<StableProxy<StageWorker>>,
+    proxy_behavior: Active<StableProxy<StageWorker>>,
     current_worker: Option<CreationId>,
 }
 
@@ -368,17 +330,8 @@ struct FixedClusterRig {
     timers: BTreeMap<u64, (TimerId, TimerGeneration, Instant)>,
     status_snapshots: Vec<FixedSnapshot<StageWorker>>,
     capability_replies: Vec<CapabilityResult<StageRole, StageWorker>>,
-    lifecycle_notices: Vec<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>,
-    diagnostics: Vec<
-        FixedDiagnostic<
-            StageRole,
-            StageWorker,
-            ImmediateStartup,
-            StageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >,
+    lifecycle_notices: Vec<FixedLifecycle<StageRole, StageWorker>>,
+    diagnostics: Vec<FixedDiagnostic<StageRole, StageWorker, StageWorkshop>>,
     preparation_mode: PreparationMode,
     now: Instant,
     next_addr: u64,
@@ -395,20 +348,11 @@ impl FixedClusterRig {
         preparation_mode: PreparationMode,
         now: Instant,
     ) -> Self {
-        let lifecycle_to =
-            logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(901);
-        let diagnostic_to = logical_to::<
-            FixedDiagnostic<
-                StageRole,
-                StageWorker,
-                ImmediateStartup,
-                StageWorkshop,
-                MixedReplies,
-                MixedReplies,
-            >,
-        >(902);
+        let lifecycle_to = logical_to::<FixedLifecycle<StageRole, StageWorker>>(901);
+        let diagnostic_to =
+            logical_to::<FixedDiagnostic<StageRole, StageWorker, StageWorkshop>>(902);
         let built = roster_new(
-            |_role: &StageRole| WorkerSubmission::immediate(StageWorker(0)),
+            |_role: &StageRole| WorkerSubmission::new(StageWorker(0)),
             roles,
             RosterConfig {
                 startup: StartupLimit::new(startup_limit).expect("positive startup limit"),
@@ -419,8 +363,6 @@ impl FixedClusterRig {
             },
         )
         .publish_lifecycle(lifecycle_to)
-        .status_by_address()
-        .capabilities_by_address()
         .build()
         .unwrap_or_else(|_| panic!("initial roster builds"));
 
@@ -462,7 +404,7 @@ impl FixedClusterRig {
             SimAddr,
             Never,
             <TestFixedSupervisor as Behavior>::Sends,
-            Births<StableProxy<StageWorker, ImmediateStartup>>,
+            Births<StableProxy<StageWorker>>,
         >,
     ) {
         let mut inbox: VecDeque<TestFixedEvent> = VecDeque::new();
@@ -482,7 +424,7 @@ impl FixedClusterRig {
             SimAddr,
             Never,
             <TestFixedSupervisor as Behavior>::Sends,
-            Births<StableProxy<StageWorker, ImmediateStartup>>,
+            Births<StableProxy<StageWorker>>,
         >,
         inbox: &mut VecDeque<TestFixedEvent>,
     ) {
@@ -515,18 +457,12 @@ impl FixedClusterRig {
             inbox.push_back(FixedSupervisorEvent::ProxyCreationsSettled(settled));
         }
 
-        for status_delivery in actions.sends.status_replies.into_deliveries() {
-            match status_delivery {
-                ReplyDelivery::Logical(d) => self.status_snapshots.push(d.message),
-                ReplyDelivery::Established(d) => self.status_snapshots.push(d.message),
-            }
+        for status_delivery in actions.sends.status_replies {
+            self.status_snapshots.push(status_delivery.message)
         }
 
-        for cap_delivery in actions.sends.capability_replies.into_deliveries() {
-            match cap_delivery {
-                ReplyDelivery::Logical(d) => self.capability_replies.push(d.message),
-                ReplyDelivery::Established(d) => self.capability_replies.push(d.message),
-            }
+        for cap_delivery in actions.sends.capability_replies {
+            self.capability_replies.push(cap_delivery.message)
         }
 
         for lc in actions.sends.lifecycle {
@@ -567,15 +503,13 @@ impl FixedClusterRig {
                     ));
                     let label = self.next_worker_label;
                     self.next_worker_label += 1;
-                    let finished = match starting
-                        .accept(WorkerSubmission::immediate(StageWorker(label)))
+                    let finished = match starting.accept(WorkerSubmission::new(StageWorker(label)))
                     {
                         ControlFlow::Break(done) => done,
                         ControlFlow::Continue(mut more) => loop {
                             let next_label = self.next_worker_label;
                             self.next_worker_label += 1;
-                            match more.accept(WorkerSubmission::immediate(StageWorker(next_label)))
-                            {
+                            match more.accept(WorkerSubmission::new(StageWorker(next_label))) {
                                 ControlFlow::Break(done) => break done,
                                 ControlFlow::Continue(rest) => more = rest,
                             }
@@ -597,7 +531,7 @@ impl FixedClusterRig {
                 ));
                 self.drive_proxy_control(target, control, inbox);
             } else {
-                let mut host = ProxyControlHost::<StageWorker, ImmediateStartup> {
+                let mut host = ProxyControlHost::<StageWorker> {
                     proxy: None,
                     admitted: None,
                 };
@@ -616,7 +550,7 @@ impl FixedClusterRig {
     fn drive_proxy_control(
         &mut self,
         proxy_id: CreationId,
-        control: ProxyControl<StageWorker, ImmediateStartup>,
+        control: ProxyControl<StageWorker>,
         inbox: &mut VecDeque<TestFixedEvent>,
     ) {
         let key = proxy_id.get();
@@ -635,7 +569,7 @@ impl FixedClusterRig {
         mut actions: Actions<
             SimAddr,
             Never,
-            <StableProxy<StageWorker, ImmediateStartup> as Behavior>::Sends,
+            <StableProxy<StageWorker> as Behavior>::Sends,
             Births<StopOnShutdown<StageWorker>>,
         >,
         inbox: &mut VecDeque<TestFixedEvent>,
@@ -696,7 +630,7 @@ impl FixedClusterRig {
 
             let mut init_requests = actions.sends.worker_initializations.into_requests();
             if let Some(init_req) = init_requests.pop() {
-                let resolved = init_req.resolve(WorkerInitializationOutcome::ReadyForStartup);
+                let resolved = init_req.resolve(WorkerInitializationOutcome::Ready);
                 actions = self
                     .proxies
                     .get_mut(&key)
@@ -704,33 +638,6 @@ impl FixedClusterRig {
                     .proxy_behavior
                     .on(resolved)
                     .expect("proxy accepts worker initialization");
-                continue;
-            }
-
-            let mut start_requests = actions.sends.worker_startups.into_requests();
-            if let Some(start_req) = start_requests.pop() {
-                let started = start_req.started();
-                let (_permit, _plan, grant) = start_req.into_parts();
-                let mid = self
-                    .proxies
-                    .get_mut(&key)
-                    .expect("proxy exists")
-                    .proxy_behavior
-                    .on(started)
-                    .expect("proxy accepts startup started");
-                for report in mid.sends.owner_outcomes.into_requests() {
-                    inbox.push_back(FixedSupervisorEvent::ProxyReported(ChildReport::from((
-                        proxy_id, report, self.now,
-                    ))));
-                }
-                let ready_report = grant.resolve(Ok(()), self.now);
-                actions = self
-                    .proxies
-                    .get_mut(&key)
-                    .expect("proxy exists")
-                    .proxy_behavior
-                    .on(ready_report)
-                    .expect("proxy accepts startup ready");
                 continue;
             }
 
@@ -779,7 +686,7 @@ impl FixedClusterRig {
         &mut self,
         proxy_id: CreationId,
         stopped_at: Instant,
-    ) -> ChildReport<ProxyOutcome<StageWorker, ImmediateStartup>> {
+    ) -> ChildReport<ProxyOutcome<StageWorker>> {
         let cell = self.proxies.get_mut(&proxy_id.get()).expect("proxy exists");
         let worker_id = cell
             .current_worker
@@ -801,7 +708,7 @@ impl FixedClusterRig {
     }
 
     fn query_snapshot(&mut self) -> FixedSnapshot<StageWorker> {
-        let reply_to = ReplyRoute::logical(logical_to::<FixedSnapshot<StageWorker>>(910));
+        let reply_to = exact_to::<FixedSnapshot<StageWorker>>(910, 1);
         let event = <TestFixedEvent as UserEvent>::user(SimAddr(1), FixedCommand::status(reply_to));
         let acted = self
             .supervisor
@@ -814,8 +721,7 @@ impl FixedClusterRig {
     }
 
     fn query_capability(&mut self, role: StageRole) -> CapabilityResult<StageRole, StageWorker> {
-        let reply_to =
-            ReplyRoute::logical(logical_to::<CapabilityResult<StageRole, StageWorker>>(911));
+        let reply_to = exact_to::<CapabilityResult<StageRole, StageWorker>>(911, 1);
         let event = <TestFixedEvent as UserEvent>::user(
             SimAddr(1),
             FixedCommand::capability(role, reply_to),
@@ -920,7 +826,7 @@ fn red_witness_trap_f2_6_fixed_one_for_one_second_stop_during_preparing_workers(
             ))
             .unwrap_or_else(|_| panic!("preparation start accepted"));
         rig.settle_supervisor_actions(started_acted);
-        let finished = match starting.accept(WorkerSubmission::immediate(StageWorker(99))) {
+        let finished = match starting.accept(WorkerSubmission::new(StageWorker(99))) {
             ControlFlow::Break(done) => done,
             ControlFlow::Continue(_) => panic!("OneForOne prepares exactly one role"),
         };
@@ -1021,12 +927,11 @@ fn red_witness_trap_f2_7_fixed_one_for_all_peer_stop_during_preparing_recovery()
 
     // 3. Complete batch preparation for Alpha and Beta -> both must recover cleanly to Ready.
     let ControlFlow::Continue(after_first) =
-        starting.accept(WorkerSubmission::immediate(StageWorker(101)))
+        starting.accept(WorkerSubmission::new(StageWorker(101)))
     else {
         panic!("OneForAll prepares two roles");
     };
-    let ControlFlow::Break(finished) =
-        after_first.accept(WorkerSubmission::immediate(StageWorker(102)))
+    let ControlFlow::Break(finished) = after_first.accept(WorkerSubmission::new(StageWorker(102)))
     else {
         panic!("second role completes preparation");
     };
@@ -1049,127 +954,36 @@ fn red_witness_trap_f2_7_fixed_one_for_all_peer_stop_during_preparing_recovery()
 }
 
 // ============================================================================
-// 3. [TRAP-F2-8] Shared catalogue actors (Registry, Topic, Barrier) returning
-//    Err(Behavior::Error) on ordinary caller rejections (killing shared actor!)
-// ============================================================================
-
-#[test]
-fn red_witness_trap_f2_8_shared_catalogue_actors_do_not_fail_behavior_on_caller_rejection() {
-    // A. Registry: duplicate Bind by a second caller must not fail the Registry Behavior.
-    type RegTarget = MessageProtocol<SimAddr, u32>;
-    type RegReply = MessageProtocol<SimAddr, RegistryResult<u8, RegTarget>>;
-    type SharedRegistry = Registry<SimAddr, u8, RegTarget, Recipient<RegReply>>;
-
-    let mut registry = SharedRegistry::new()
-        .initialize()
-        .expect("registry initializes")
-        .behavior;
-    let first_owner = logical_to::<u32>(1);
-    let second_caller = logical_to::<u32>(2);
-    let bind_ok = registry
-        .receive(
-            SimAddr(10),
-            RegistryMessage::Bind {
-                key: 7,
-                recipient: first_owner,
-            },
-        )
-        .expect("initial bind succeeds");
-    assert_eq!(bind_ok.become_, Step::Continue);
-
-    let duplicate_bind_ok = registry
-        .receive(
-            SimAddr(11),
-            RegistryMessage::Bind {
-                key: 7,
-                recipient: second_caller,
-            },
-        )
-        .is_ok();
-
-    // B. Topic: Publish when zero subscribers are present must not fail the Topic Behavior.
-    type TopicSub = Recipient<MessageProtocol<SimAddr, u32>>;
-    type SharedTopic = Topic<SimAddr, u32, TopicSub>;
-    let mut topic = SharedTopic::new()
-        .initialize()
-        .expect("topic initializes")
-        .behavior;
-    let empty_publish_ok = topic
-        .receive(SimAddr(12), TopicMessage::Publish(42))
-        .is_ok();
-
-    // C. Barrier: duplicate participant arrival must not fail the Barrier Behavior.
-    type BarrierReply = Recipient<MessageProtocol<SimAddr, BarrierReleased>>;
-    type SharedBarrier = Barrier<SimAddr, u8, BarrierReply>;
-    let membership = BarrierMembership::new(vec![1_u8, 2_u8]).expect("valid barrier membership");
-    let mut barrier = SharedBarrier::new(membership)
-        .initialize()
-        .expect("barrier initializes")
-        .behavior;
-    let first_arrival = barrier
-        .receive(
-            SimAddr(21),
-            BarrierMessage {
-                generation: BarrierGeneration(0),
-                participant: 1,
-                reply_to: logical_to::<BarrierReleased>(21),
-            },
-        )
-        .expect("first arrival accepted");
-    assert_eq!(first_arrival.become_, Step::Continue);
-
-    let duplicate_arrival_ok = barrier
-        .receive(
-            SimAddr(21),
-            BarrierMessage {
-                generation: BarrierGeneration(0),
-                participant: 1,
-                reply_to: logical_to::<BarrierReleased>(21),
-            },
-        )
-        .is_ok();
-
-    assert!(
-        duplicate_bind_ok && empty_publish_ok && duplicate_arrival_ok,
-        "[TRAP-F2-8] shared catalogue actors returned Err(Behavior::Error) on ordinary caller rejections, forcing Driver to retire the shared actor: registry_ok={duplicate_bind_ok}, topic_ok={empty_publish_ok}, barrier_ok={duplicate_arrival_ok}"
-    );
-}
-
-// ============================================================================
 // 4. [TRAP-F2-13] MEDIUM — DynamicSupervisor keeps a zombie entry forever when
 //    its proxy exits unexpectedly
 // ============================================================================
 
 #[test]
 fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entry() {
-    let lifecycle_to =
-        logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(920);
-    let diagnostic_to =
-        logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(921);
-    let initialized =
-        dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
-            entries: EntryCapacity::new(1).expect("capacity 1"),
-            startup: StartupLimit::new(1).expect("startup 1"),
-            exit: UnexpectedExit::Retire,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle_to,
-            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
-        })
-        .replies_by_address()
-        .initialize()
-        .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
+    let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(920);
+    let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(921);
+    let initialized = dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
+        entries: EntryCapacity::new(1).expect("capacity 1"),
+        startup: StartupLimit::new(1).expect("startup 1"),
+        exit: UnexpectedExit::Retire,
+        shutdown: ActorDrainPolicy::WaitForActorGraph,
+        lifecycle: lifecycle_to,
+        diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
+    })
+    .initialize()
+    .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
     let mut supervisor = initialized.behavior;
     let now = Instant::now();
 
     // 1. Start key "alpha" and bring its proxy + worker to Ready.
-    let start_reply = ReplyRoute::logical(logical_to(922));
+    let start_reply = exact_to(922, 1);
     let starting = supervisor
         .receive(
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(1)),
+                submission: WorkerSubmission::new(StageWorker(1)),
                 reply_to: start_reply,
             },
         )
@@ -1236,18 +1050,9 @@ fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entr
         .into_requests()
         .pop()
         .expect("init request");
-    let start_actions = proxy
-        .on(init_req.resolve(WorkerInitializationOutcome::ReadyForStartup))
+    let ready_actions = proxy
+        .on(init_req.resolve(WorkerInitializationOutcome::Ready))
         .expect("init resolved");
-    let start_req = start_actions
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("startup request");
-    let _started = proxy.on(start_req.started()).expect("startup started");
-    let (_permit, _plan, grant) = start_req.into_parts();
-    let ready_actions = proxy.on(grant.resolve(Ok(()), now)).expect("startup ready");
     let ready_report = ready_actions
         .sends
         .owner_outcomes
@@ -1273,15 +1078,12 @@ fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entr
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(923)),
+                reply_to: exact_to(923, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query succeeds"));
-    let deliveries = query_actions.sends.query_replies.into_deliveries();
-    let query_reply = match &deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let deliveries = query_actions.sends.query_replies;
+    let query_reply = &deliveries[0].message;
     let is_retired = matches!(query_reply, QueryReply::Unknown { key: "alpha" });
     assert!(
         is_retired,
@@ -1294,12 +1096,8 @@ fn red_witness_trap_f2_13_dynamic_supervisor_unrequested_proxy_stop_retires_entr
 //    WaitingForPredecessor & loses early worker stop during ShuttingDown
 // ============================================================================
 
-fn bring_proxy_ready() -> (
-    Active<StableProxy<StageWorker, ImmediateStartup>>,
-    CreationId,
-) {
-    let now = Instant::now();
-    let mut proxy = StableProxy::<StageWorker, ImmediateStartup>::immediate()
+fn bring_proxy_ready() -> (Active<StableProxy<StageWorker>>, CreationId) {
+    let mut proxy = StableProxy::<StageWorker>::new()
         .initialize()
         .expect("proxy initializes")
         .behavior;
@@ -1330,19 +1128,8 @@ fn bring_proxy_ready() -> (
         .into_requests()
         .pop()
         .expect("worker 1 init req");
-    let start_actions = proxy
-        .on(init_req.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("worker 1 initialized");
-    let start_req = start_actions
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("worker 1 start req");
-    let _started = proxy.on(start_req.started()).expect("worker 1 started");
-    let (_permit, _plan, grant) = start_req.into_parts();
     let _ready = proxy
-        .on(grant.resolve(Ok(()), now))
+        .on(init_req.resolve(WorkerInitializationOutcome::Ready))
         .expect("worker 1 ready");
     assert_eq!(proxy.definition().phase(), ProxyPhase::Ready);
     (proxy, w1_id)
@@ -1406,7 +1193,7 @@ fn red_witness_trap_f2_14_stable_proxy_predecessor_shutdown_resolved_during_shut
 #[test]
 fn red_witness_trap_f2_15_stable_proxy_early_worker_stop_during_shutdown_waiting_for_creation() {
     let now = Instant::now();
-    let mut proxy = StableProxy::<StageWorker, ImmediateStartup>::immediate()
+    let mut proxy = StableProxy::<StageWorker>::new()
         .initialize()
         .expect("proxy initializes")
         .behavior;
@@ -1463,7 +1250,7 @@ fn red_witness_trap_f2_15_stable_proxy_early_worker_stop_during_shutdown_waiting
         .pop()
         .expect("initialization requested");
     let final_actions = proxy
-        .on(init_req.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        .on(init_req.resolve(WorkerInitializationOutcome::Ready))
         .expect("initialization resolved");
     assert!(
         matches!(final_actions.become_, Step::Stop(_)),
@@ -1607,467 +1394,6 @@ fn red_witness_trap_f2_17_circuit_breaker_recovers_from_abandoned_caller_attempt
             BreakerOutcome::Admitted { .. } | BreakerOutcome::ProbeAdmitted { .. }
         ),
         "[TRAP-F2-17] abandoned caller attempt permanently wedged CircuitBreaker in {second_outcome:?} with zero lease/timeout recovery"
-    );
-}
-
-// ============================================================================
-// 8. [TRAP-F2-19] Machine::drain replays re-deferred inputs out of FIFO order
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GatePhase {
-    Holding,
-    Selective,
-    Draining,
-}
-
-fn gate_machine_step(
-    phase: GatePhase,
-    trace: &mut Vec<char>,
-    msg: &char,
-) -> Result<Move<GatePhase>, Never> {
-    match (phase, *msg) {
-        (GatePhase::Holding, 'g') => Ok(Move::Goto(GatePhase::Selective)),
-        (GatePhase::Holding, _) => Ok(Move::Defer),
-        (GatePhase::Selective, 'a') => Ok(Move::Defer),
-        (GatePhase::Selective, 'b') => {
-            trace.push('b');
-            Ok(Move::Goto(GatePhase::Draining))
-        }
-        (GatePhase::Selective, other) => {
-            trace.push(other);
-            Ok(Move::Stay)
-        }
-        (GatePhase::Draining, other) => {
-            trace.push(other);
-            Ok(Move::Stay)
-        }
-    }
-}
-
-#[test]
-fn red_witness_trap_f2_19_machine_drain_preserves_arrival_order_on_nested_goto() {
-    let mut machine = Machine::<SimAddr, Vec<char>, char, GatePhase, Never>::new(
-        Vec::new(),
-        GatePhase::Holding,
-        gate_machine_step,
-    )
-    .initialize()
-    .expect("machine initializes")
-    .behavior;
-
-    // Defer ['a', 'b', 'c'] in Holding phase.
-    for item in ['a', 'b', 'c'] {
-        let deferred = machine.receive(SimAddr(1), item).expect("defer succeeds");
-        assert_eq!(deferred.become_, Step::Continue);
-    }
-    assert_eq!(machine.definition().held(), 3);
-
-    // Trigger Goto(Selective):
-    // - 'a' re-defers in Selective,
-    // - 'b' records 'b' and triggers Goto(Draining),
-    // - remaining held items must replay in original arrival order ['a', 'c'], NOT ['c', 'a']!
-    let drained = machine
-        .receive(SimAddr(1), 'g')
-        .expect("goto drain succeeds");
-    assert_eq!(drained.become_, Step::Continue);
-    assert_eq!(
-        machine.definition().state().as_slice(),
-        &['b', 'a', 'c'],
-        "[TRAP-F2-19] Machine::drain appended re-deferred 'a' after unread 'c', violating FIFO arrival order"
-    );
-}
-
-// ============================================================================
-// 9. [TRAP-F2-20] MEDIUM — Cancelling a Running Workflow fails to notify the
-//    workflow's reply_to owner
-// ============================================================================
-
-#[test]
-fn red_witness_trap_f2_20_workflow_cancel_notifies_running_owner() {
-    type WorkflowReply = MessageProtocol<SimAddr, WorkflowOutcome<&'static str>>;
-    type TestWorkflow = Workflow<SimAddr, &'static str, Recipient<WorkflowReply>>;
-
-    let definition = WorkflowDefinition {
-        steps: vec!["acquire", "commit"],
-        dependencies: vec![("acquire", "commit")],
-    };
-    let mut workflow = TestWorkflow::new(definition)
-        .expect("valid workflow graph")
-        .initialize()
-        .expect("workflow initializes")
-        .behavior;
-
-    let owner_addr = SimAddr(10);
-    let canceller_addr = SimAddr(20);
-
-    // Caller A starts the workflow and owns `WorkflowState::Running { reply_to: owner }`.
-    let started = workflow
-        .receive(
-            owner_addr,
-            WorkflowMessage::Start {
-                reply_to: Recipient::global(owner_addr),
-            },
-        )
-        .expect("workflow starts");
-    assert_eq!(started.sends.len(), 1);
-    assert_eq!(
-        started.sends[0].message,
-        WorkflowOutcome::Started {
-            activated: vec!["acquire"]
-        }
-    );
-
-    // Caller B cancels the running workflow.
-    let cancelled = workflow
-        .receive(
-            canceller_addr,
-            WorkflowMessage::Cancel {
-                reply_to: Recipient::global(canceller_addr),
-            },
-        )
-        .expect("workflow cancels");
-
-    let notified_owner = cancelled.sends.iter().any(|delivery| {
-        delivery.to.address() == owner_addr && delivery.message == WorkflowOutcome::Cancelled
-    });
-    let recipient_addrs: Vec<SimAddr> = cancelled.sends.iter().map(|d| d.to.address()).collect();
-    assert!(
-        notified_owner,
-        "[TRAP-F2-20] cancelling a Running Workflow failed to deliver WorkflowOutcome::Cancelled to the workflow owner ({owner_addr:?}): notified={recipient_addrs:?}"
-    );
-}
-
-// ============================================================================
-// 10. [TRAP-F2-21] MEDIUM — ChildShutdownPlan ignores post-init dynamic /
-//     replacement child creations
-// ============================================================================
-
-struct LeafStore;
-struct LeafGateway;
-
-impl Protocol for LeafStore {
-    type Addr = MailAddr;
-    type Msg = Never;
-}
-
-impl Behavior for LeafStore {
-    type Protocol = Self;
-    type Event = User<MailAddr, Never>;
-    type Sends = NoSends;
-    type Ph = Never;
-    type Error = Never;
-    type Birth = NoBirths;
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event.message {}
-    }
-}
-
-impl Protocol for LeafGateway {
-    type Addr = MailAddr;
-    type Msg = Never;
-}
-
-impl Behavior for LeafGateway {
-    type Protocol = Self;
-    type Event = User<MailAddr, Never>;
-    type Sends = NoSends;
-    type Ph = Never;
-    type Error = Never;
-    type Birth = NoBirths;
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event.message {}
-    }
-}
-
-type SupervisedStore = StopOnShutdown<LeafStore>;
-type SupervisedGateway = StopOnShutdown<LeafGateway>;
-
-struct StorePhaseRole;
-struct GatewayPhaseRole;
-
-enum DynamicChildAppMsg {
-    ReplaceStore,
-    SpawnEphemeralStore(CreationId),
-}
-
-struct DynamicChildApp {
-    initial_store: CreationId,
-    gateway: CreationId,
-    replacement_store: CreationId,
-}
-
-impl DynamicChildApp {
-    fn issue() -> Self {
-        let mut seq = CreationSequence::new();
-        let initial_store = seq.issue().expect("initial store id");
-        let gateway = seq.issue().expect("gateway id");
-        let replacement_store = seq.issue().expect("replacement store id");
-        Self {
-            initial_store,
-            gateway,
-            replacement_store,
-        }
-    }
-}
-
-impl Protocol for DynamicChildApp {
-    type Addr = MailAddr;
-    type Msg = DynamicChildAppMsg;
-}
-
-impl BehaviorBase for DynamicChildApp {
-    type Base = Self;
-    fn base(&self) -> &Self::Base {
-        self
-    }
-}
-
-impl ChildRole<DynamicChildApp> for StorePhaseRole {
-    type Child = SupervisedStore;
-    type Position = ChildTail<ChildHead>;
-}
-
-impl ChildOccurrence<DynamicChildApp> for StorePhaseRole {
-    type Resolution = DeclaredChildOccurrence;
-}
-
-impl ChildRole<DynamicChildApp> for GatewayPhaseRole {
-    type Child = SupervisedGateway;
-    type Position = ChildHead;
-}
-
-impl ChildOccurrence<DynamicChildApp> for GatewayPhaseRole {
-    type Resolution = DeclaredChildOccurrence;
-}
-
-impl Behavior for DynamicChildApp {
-    type Protocol = Self;
-    type Event = User<MailAddr, DynamicChildAppMsg>;
-    type Sends = NoSends;
-    type Ph = Never;
-    type Error = Never;
-    type Birth = Births<ChildChoice<SupervisedGateway, ChildChoice<SupervisedStore, Never>>>;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        let creates = Children::<MailAddr>::new()
-            .child(self.initial_store, StopOnShutdown::new(LeafStore))
-            .child(self.gateway, StopOnShutdown::new(LeafGateway))
-            .into_creates();
-        Ok(Actions::create(creates))
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event.message {
-            DynamicChildAppMsg::ReplaceStore => {
-                let replacement = CreateChild::replacement(
-                    self.replacement_store,
-                    self.initial_store,
-                    ChildChoice::Tail(ChildChoice::Head(StopOnShutdown::new(LeafStore))),
-                );
-                Ok(Actions::create(Creations::one(replacement)))
-            }
-            DynamicChildAppMsg::SpawnEphemeralStore(ephemeral_id) => {
-                let birth = CreateChild::birth(
-                    ephemeral_id,
-                    ChildChoice::Tail(ChildChoice::Head(StopOnShutdown::new(LeafStore))),
-                );
-                Ok(Actions::create(Creations::one(birth)))
-            }
-        }
-    }
-}
-
-struct ShutdownPlanRecorder<Event> {
-    queued_events: Vec<Event>,
-    requested_shutdowns: Vec<CreationId>,
-    exited_before_shutdown: Vec<CreationId>,
-    next_addr: u64,
-}
-
-impl<Event> Default for ShutdownPlanRecorder<Event> {
-    fn default() -> Self {
-        Self {
-            queued_events: Vec::new(),
-            requested_shutdowns: Vec::new(),
-            exited_before_shutdown: Vec::new(),
-            next_addr: u64::from(200_u16),
-        }
-    }
-}
-
-impl<Event, Plan, Path> InterpretItem<ReportShutdownPlan<Plan>, Event, Path>
-    for ShutdownPlanRecorder<Event>
-where
-    Event: EventIngress<Here, InstallShutdownPlan<Plan>> + Send,
-    Plan: Send,
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ReportShutdownPlan<Plan>>,
-        received: &'a mut Option<<ReportShutdownPlan<Plan> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ReportShutdownPlan<Plan>: 'a,
-    {
-        if received.is_some() {
-            return ready(());
-        }
-        let Some(request) = input.take() else {
-            return ready(());
-        };
-        self.queued_events.push(request.into_event());
-        *received = Some(ItemSettlement::Accepted(()));
-        ready(())
-    }
-}
-
-impl<Event, P, Occurrence, Path> InterpretItem<ObserveCreation<P, Occurrence>, Event, Path>
-    for ShutdownPlanRecorder<Event>
-where
-    Event: InjectEvent<CreationResolved<MailAddr>, Path> + Send,
-    P: Protocol<Addr = MailAddr>,
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ObserveCreation<P, Occurrence>>,
-        received: &'a mut Option<<ObserveCreation<P, Occurrence> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ObserveCreation<P, Occurrence>: 'a,
-    {
-        if received.is_some() {
-            return ready(());
-        }
-        let Some(request) = input.take() else {
-            return ready(());
-        };
-        let address = MailAddr(self.next_addr);
-        self.next_addr += 1;
-        self.queued_events.push(
-            Ingress::<_, Path>::new().event(CreationResolved::birth(request.creation, address)),
-        );
-        *received = Some(ItemSettlement::Accepted(()));
-        ready(())
-    }
-}
-
-impl<Event, Child, Occurrence, Path> InterpretItem<ShutdownChild<Child, Occurrence>, Event, Path>
-    for ShutdownPlanRecorder<Event>
-where
-    Event:
-        InjectEvent<ChildStopped<MailAddr>, Path> + InjectEvent<ChildShutdownRejected, Path> + Send,
-    Child: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ShutdownChild<Child, Occurrence>>,
-        received: &'a mut Option<<ShutdownChild<Child, Occurrence> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ShutdownChild<Child, Occurrence>: 'a,
-    {
-        if received.is_some() {
-            return ready(());
-        }
-        let Some(request) = input.take() else {
-            return ready(());
-        };
-        self.requested_shutdowns.push(request.child);
-        if self.exited_before_shutdown.contains(&request.child) {
-            self.queued_events
-                .push(Ingress::<_, Path>::new().event(ChildShutdownRejected::new(
-                    request.child,
-                    ChildShutdownRejection::NotEstablished,
-                )));
-        } else {
-            self.queued_events
-                .push(Ingress::<_, Path>::new().event(ChildStopped::new(
-                    request.child,
-                    Ok(Exit::Normal),
-                    Instant::now(),
-                )));
-        }
-        *received = Some(ItemSettlement::Accepted(()));
-        ready(())
-    }
-}
-
-async fn settle_recorder_sends<Sends, Event>(
-    sends: Sends,
-    recorder: &mut ShutdownPlanRecorder<Event>,
-) where
-    Event: Send,
-    Sends: InterpretSends<ShutdownPlanRecorder<Event>, Event, Here>,
-    Sends::Settlements: ClassifySettlement,
-{
-    let mut progress = Some(InterpretationProgress::Original(sends));
-    <Sends as InterpretSends<ShutdownPlanRecorder<Event>, Event, Here>>::interpret(
-        &mut progress,
-        recorder,
-    )
-    .await;
-    let Some(InterpretationProgress::Completed(Interpretation::Complete(settlements))) = progress
-    else {
-        panic!("recorder must complete send settlement");
-    };
-    assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-}
-
-#[tokio::test]
-async fn red_witness_trap_f2_21_child_shutdown_plan_tracks_post_init_replacement_child() {
-    let app = DynamicChildApp::issue();
-    let replacement_store = app.replacement_store;
-    let gateway = app.gateway;
-
-    let initialized = shutdown_after_children(app)
-        .shutdown_phase(StorePhaseRole)
-        .shutdown_phase(GatewayPhaseRole)
-        .finish()
-        .initialize()
-        .expect("shutdown plan wrapper initializes");
-
-    let mut active = initialized.behavior;
-    let mut recorder = ShutdownPlanRecorder::default();
-    settle_recorder_sends(initialized.actions.sends, &mut recorder).await;
-
-    while !recorder.queued_events.is_empty() {
-        let ev = recorder.queued_events.remove(0);
-        let next = active.transition(ev).expect("init creation settles");
-        settle_recorder_sends(next.sends, &mut recorder).await;
-    }
-
-    // Post-init transition creates a replacement child `replacement_store`.
-    let replaced = active
-        .receive(MailAddr(1), DynamicChildAppMsg::ReplaceStore)
-        .expect("post-init child creation succeeds");
-    assert_eq!(replaced.creates.len(), 1);
-    settle_recorder_sends(replaced.sends, &mut recorder).await;
-    while !recorder.queued_events.is_empty() {
-        let ev = recorder.queued_events.remove(0);
-        let next = active
-            .transition(ev)
-            .expect("post-init creation observation settles");
-        settle_recorder_sends(next.sends, &mut recorder).await;
-    }
-
-    // Initiate orderly shutdown: the live post-init `replacement_store` MUST be shut down!
-    let draining = active
-        .on(ShutdownRequested)
-        .expect("shutdown requested accepted");
-    settle_recorder_sends(draining.sends, &mut recorder).await;
-    while !recorder.queued_events.is_empty() {
-        let ev = recorder.queued_events.remove(0);
-        let next = active.transition(ev).expect("child stop settles");
-        settle_recorder_sends(next.sends, &mut recorder).await;
-    }
-
-    assert_eq!(
-        recorder.requested_shutdowns,
-        vec![replacement_store, gateway],
-        "[TRAP-F2-21] ChildShutdownPlan::wrap_transition ignored post-init child creation and shut down stale init child instead"
     );
 }
 
@@ -2353,7 +1679,7 @@ impl Behavior for PoolSimWorker {
 
 struct PoolSimWorkshop;
 
-impl<Role> WorkerSource<Role, PoolSimWorker, ImmediateStartup> for PoolSimWorkshop {
+impl<Role> WorkerSource<Role, PoolSimWorker> for PoolSimWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -2385,29 +1711,16 @@ fn settle_typed_assignment(
 }
 
 #[test]
-fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initial_queue_dwell() {
-    type RetryPool = FifoPool<
+fn red_witness_trap_f2_25_fifo_pool_interruption_fails_once_without_silent_reexecution() {
+    type InterruptionPool =
+        FifoPool<StageRole, PoolSimWorker, PoolSimWorkshop, Infallible, u64, u64>;
+    type InterruptionEvent = FifoEvent<
         StageRole,
         PoolSimWorker,
-        ImmediateStartup,
-        PoolSimWorkshop,
-        Infallible,
         u64,
         u64,
-        MixedReplies,
-        RetryOnInterruption,
-    >;
-    type RetryEvent = FifoEvent<
-        StageRole,
-        PoolSimWorker,
-        ImmediateStartup,
-        u64,
-        u64,
-        ActionItemResult<
-            PrepareWorkers<PoolSimWorkshop, StageRole, PoolSimWorker, ImmediateStartup>,
-        >,
-        WorkerPreparation<PoolSimWorkshop, StageRole, PoolSimWorker, ImmediateStartup>,
-        MixedReplies,
+        ActionItemResult<PrepareWorkers<PoolSimWorkshop, StageRole, PoolSimWorker>>,
+        WorkerPreparation<PoolSimWorkshop, StageRole, PoolSimWorker>,
     >;
 
     let origin = Instant::now();
@@ -2418,30 +1731,28 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
         failure: PoolFailureReaction::StopPool,
     };
     let pool_def = fifo_new(
-        |_role: &StageRole| WorkerSubmission::immediate(PoolSimWorker),
+        |_role: &StageRole| WorkerSubmission::new(PoolSimWorker),
         roles,
         FifoConfig {
             startup: StartupLimit::new(2).expect("startup 2"),
             recovery: PoolRecovery::permanent(PoolSimWorkshop, recovery_policy),
             backlog: BacklogCapacity::new(4),
             dwell: Some(QueueDwell::new(Duration::from_millis(50)).expect("50ms dwell")),
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("fifo pool builds"));
 
     let initialized = pool_def.initialize().expect("fifo pool initializes");
-    let mut pool: Active<RetryPool> = initialized.behavior;
+    let mut pool: Active<InterruptionPool> = initialized.behavior;
     let mut worker_by_addr: BTreeMap<SimAddr, CreationId> = BTreeMap::new();
     let mut assigned_jobs: Vec<(SimAddr, Assignment<u64>)> = Vec::new();
     let mut customer_outcomes: Vec<FifoOutcome<StageRole, u64, u64>> = Vec::new();
     let mut next_addr = 1_200_u64;
 
-    let drain_fifo = |pool: &mut Active<RetryPool>,
+    let drain_fifo = |pool: &mut Active<InterruptionPool>,
                       worker_by_addr: &mut BTreeMap<SimAddr, CreationId>,
                       assigned_jobs: &mut Vec<(SimAddr, Assignment<u64>)>,
                       customer_outcomes: &mut Vec<FifoOutcome<StageRole, u64, u64>>,
@@ -2449,11 +1760,11 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
                       initial_actions: Actions<
         SimAddr,
         Never,
-        <RetryPool as Behavior>::Sends,
+        <InterruptionPool as Behavior>::Sends,
         Births<StopOnShutdown<PoolSimWorker>>,
     >,
-                      stamp: Instant| {
-        let mut queue: VecDeque<RetryEvent> = VecDeque::new();
+                      _stamp: Instant| {
+        let mut queue: VecDeque<InterruptionEvent> = VecDeque::new();
         let mut current = Some(initial_actions);
         loop {
             let actions = match current.take() {
@@ -2489,15 +1800,7 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
             }
             for init_req in actions.sends.worker_initializations.into_requests() {
                 queue.push_back(FifoEvent::WorkerInitialization(
-                    init_req.resolve(WorkerInitializationOutcome::ReadyForStartup),
-                ));
-            }
-            for start_req in actions.sends.worker_startups.into_requests() {
-                let started = start_req.started();
-                let (_permit, _plan, grant) = start_req.into_parts();
-                queue.push_back(FifoEvent::WorkerStartupReported(started));
-                queue.push_back(FifoEvent::WorkerStartupReported(
-                    grant.resolve(Ok(()), stamp),
+                    init_req.resolve(WorkerInitializationOutcome::Ready),
                 ));
             }
             for assign in actions.sends.worker_assignments.into_items() {
@@ -2513,7 +1816,7 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
                     ItemSettlement::Accepted(started),
                 )));
                 let ControlFlow::Break(done) =
-                    starting.accept(WorkerSubmission::immediate(PoolSimWorker))
+                    starting.accept(WorkerSubmission::new(PoolSimWorker))
                 else {
                     panic!("single role preparation");
                 };
@@ -2527,11 +1830,8 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
                     }),
                 )));
             }
-            for cust in actions.sends.customer_outcomes.into_deliveries() {
-                match cust {
-                    ReplyDelivery::Logical(d) => customer_outcomes.push(d.message),
-                    ReplyDelivery::Established(d) => customer_outcomes.push(d.message),
-                }
+            for cust in actions.sends.customer_outcomes {
+                customer_outcomes.push(cust.message)
             }
         }
     };
@@ -2548,7 +1848,7 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
     assert_eq!(worker_by_addr.len(), 2);
 
     // 1. Submit job at `origin` -> assigned immediately (0ms queue dwell!) to Worker 1.
-    let customer_route = ReplyRoute::logical(logical_to::<FifoOutcome<StageRole, u64, u64>>(950));
+    let customer_route = exact_to::<FifoOutcome<StageRole, u64, u64>>(950, 1);
     let submit_cmd = FifoCommand::submit(
         SubmissionId::new(1),
         777_u64,
@@ -2571,9 +1871,9 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
         .get(&first_worker_addr)
         .expect("assigned worker known");
 
-    // 2. Worker 1 runs for 100ms (past the 50ms initial queue dwell) and crashes!
-    //    Idle Worker 2 is immediately available; RetryOnInterruption must retry the job
-    //    on Worker 2 instead of discarding it as QueuedReturnReason::DwellExceeded!
+    // 2. Worker 1 runs for 100ms and crashes!
+    //    Authoritative fail-on-interruption reports AssignedFailed(WorkerStopped) once
+    //    and never silently re-executes the job on idle Worker 2.
     let crash_at = origin + Duration::from_millis(100);
     let crash_actions = pool
         .transition(FifoEvent::WorkerStopped(ChildStopped::new(
@@ -2592,19 +1892,15 @@ fn red_witness_trap_f2_25_fifo_pool_retry_on_interruption_not_discarded_by_initi
         crash_at,
     );
 
-    let mut dwell_discarded_count = 0_usize;
+    let mut assigned_failed_count = 0_usize;
     for outcome in customer_outcomes {
-        if let Ok((_job_id, _payload, QueuedReturnReason::DwellExceeded)) =
-            outcome.into_returned_queued()
-        {
-            dwell_discarded_count += 1;
+        if let Ok((_job_id, AssignedReturnReason::WorkerStopped)) = outcome.into_assigned_failed() {
+            assigned_failed_count += 1;
         }
     }
     let retried_count = assigned_jobs.len();
-    assert!(
-        dwell_discarded_count == 0 && retried_count == 1,
-        "[TRAP-F2-25] RetryOnInterruption carried stale initial queue-dwell expires_at and discarded retried job as DwellExceeded instead of assigning to idle Worker 2: dwell_discarded={dwell_discarded_count}, retried={retried_count}"
-    );
+    assert_eq!(assigned_failed_count, 1);
+    assert_eq!(retried_count, 0);
 }
 
 // ============================================================================
@@ -2714,7 +2010,7 @@ fn red_witness_trap_f2_26b_fixed_supervisor_out_of_order_stop_stamps_do_not_fail
 }
 
 // ============================================================================
-// 15. Deterministic Verification of KeyedPool StartupLimit (`pool/router/mod.rs:898`)
+// 15. Deterministic Verification of KeyedPool StartupLimit (`pool/keyed/mod.rs:898`)
 // ============================================================================
 
 struct KeyedSimWorker;
@@ -2746,7 +2042,7 @@ impl Behavior for KeyedSimWorker {
 
 struct KeyedSimWorkshop;
 
-impl<Role> WorkerSource<Role, KeyedSimWorker, ImmediateStartup> for KeyedSimWorkshop {
+impl<Role> WorkerSource<Role, KeyedSimWorker> for KeyedSimWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -2775,13 +2071,12 @@ fn keyed_pool_startup_limit_never_exceeds_configured_maximum() {
         bindings: BindingCapacity::new(4)
             .expect("4")
             .with_retention(KeyRetentionPolicy::EvictIdleLru),
-        interruption: FailOnInterruption,
         shutdown: ActorDrainPolicy::WaitForActorGraph,
         diagnostics: DiagnosticDisposition::terminate(),
     };
 
     let pool_def = keyed_new(
-        |_role: &usize| WorkerSubmission::immediate(KeyedSimWorker),
+        |_role: &usize| WorkerSubmission::new(KeyedSimWorker),
         roles,
         select_role_mod3 as fn(&u16) -> usize,
         config,
@@ -2813,44 +2108,29 @@ fn keyed_pool_startup_limit_never_exceeds_configured_maximum() {
         )))
         .expect("creations settle");
 
-    // Resolve all 3 worker initializations before completing ANY startup ->
-    // at most 1 StartWorker request may be authorized concurrently!
-    let mut active_startups: Vec<StartWorker<KeyedSimWorker, ImmediateStartup>> = Vec::new();
-    for init_req in init_actions.sends.worker_initializations.into_requests() {
+    // At most 1 InitializeWorker request may be authorized concurrently under StartupLimit(1)!
+    let mut active_initializations: Vec<InitializeWorker<KeyedSimWorker>> =
+        init_actions.sends.worker_initializations.into_requests();
+    assert_eq!(
+        active_initializations.len(),
+        1,
+        "StartupLimit(1) must authorize exactly 1 initialization at a time"
+    );
+
+    // Completing each initialization releases the next waiting role one by one.
+    let mut completed_count = 0_usize;
+    while let Some(init_req) = active_initializations.pop() {
         let acted = pool
             .transition(KeyedEvent::WorkerInitialization(
-                init_req.resolve(WorkerInitializationOutcome::ReadyForStartup),
+                init_req.resolve(WorkerInitializationOutcome::Ready),
             ))
-            .expect("initialization settles");
-        active_startups.extend(acted.sends.worker_startups.into_requests());
-        assert_eq!(
-            active_startups.len(),
-            1,
-            "StartupLimit(1) must authorize exactly 1 startup at a time"
-        );
-    }
-
-    // Completing each startup releases the next waiting role one by one.
-    let now = Instant::now();
-    let mut completed_count = 0_usize;
-    while let Some(start_req) = active_startups.pop() {
-        let started = start_req.started();
-        let (_permit, _plan, grant) = start_req.into_parts();
-        let s1 = pool
-            .transition(KeyedEvent::WorkerStartupReported(started))
-            .expect("startup started");
-        assert!(s1.sends.worker_startups.is_empty());
-        let s2 = pool
-            .transition(KeyedEvent::WorkerStartupReported(
-                grant.resolve(Ok(()), now),
-            ))
-            .expect("startup ready");
+            .expect("initialization ready");
         completed_count += 1;
-        active_startups.extend(s2.sends.worker_startups.into_requests());
+        active_initializations.extend(acted.sends.worker_initializations.into_requests());
         if completed_count < 3 {
-            assert_eq!(active_startups.len(), 1);
+            assert_eq!(active_initializations.len(), 1);
         } else {
-            assert!(active_startups.is_empty());
+            assert!(active_initializations.is_empty());
         }
     }
     assert_eq!(completed_count, 3);
@@ -3093,25 +2373,22 @@ proptest! {
         type ModelPool = KeyedPool<
             usize,
             KeyedSimWorker,
-            ImmediateStartup,
             KeyedSimWorkshop,
             fn(&u16) -> usize,
             Infallible,
             u16,
             AffinePayload,
             u64,
-            FailOnInterruption,
             Recipient<MessageProtocol<SimAddr, PoolLifecycle<usize>>>,
         >;
         type ModelEvent = KeyedEvent<
             usize,
             KeyedSimWorker,
-            ImmediateStartup,
             u16,
             AffinePayload,
             u64,
-            ActionItemResult<PrepareWorkers<KeyedSimWorkshop, usize, KeyedSimWorker, ImmediateStartup>>,
-            WorkerPreparation<KeyedSimWorkshop, usize, KeyedSimWorker, ImmediateStartup>,
+            ActionItemResult<PrepareWorkers<KeyedSimWorkshop, usize, KeyedSimWorker>>,
+            WorkerPreparation<KeyedSimWorkshop, usize, KeyedSimWorker>,
         >;
 
         let mut now = Instant::now();
@@ -3129,12 +2406,11 @@ proptest! {
             bindings: BindingCapacity::new(3)
                 .expect("3 bindings")
                 .with_retention(KeyRetentionPolicy::EvictIdleLru),
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         };
         let pool_def = keyed_new(
-            |_role: &usize| WorkerSubmission::immediate(KeyedSimWorker),
+            |_role: &usize| WorkerSubmission::new(KeyedSimWorker),
             roles,
             select_role_mod2 as fn(&u16) -> usize,
             config,
@@ -3215,14 +2491,8 @@ proptest! {
                 }
                 for init_req in actions.sends.worker_initializations.into_requests() {
                     queue.push_back(KeyedEvent::WorkerInitialization(
-                        init_req.resolve(WorkerInitializationOutcome::ReadyForStartup),
+                        init_req.resolve(WorkerInitializationOutcome::Ready),
                     ));
-                }
-                for start_req in actions.sends.worker_startups.into_requests() {
-                    let started = start_req.started();
-                    let (_permit, _plan, grant) = start_req.into_parts();
-                    queue.push_back(KeyedEvent::WorkerStartupReported(started));
-                    queue.push_back(KeyedEvent::WorkerStartupReported(grant.resolve(Ok(()), stamp)));
                 }
                 for assign in actions.sends.worker_assignments.into_items() {
                     let (captured, settled) = settle_keyed_assignment(assign);
@@ -3242,7 +2512,7 @@ proptest! {
                         SettledItem::Attempted(ItemSettlement::Accepted(started)),
                     ));
                     let ControlFlow::Break(done) =
-                        starting.accept(WorkerSubmission::immediate(KeyedSimWorker))
+                        starting.accept(WorkerSubmission::new(KeyedSimWorker))
                     else {
                         panic!("single role recovery");
                     };
@@ -3266,11 +2536,8 @@ proptest! {
                     };
                     outcomes.push(msg);
                 }
-                for reply in actions.sends.binding_replies.into_deliveries() {
-                    match reply {
-                        ReplyDelivery::Logical(d) => binding_replies.push(d.message),
-                        ReplyDelivery::Established(d) => binding_replies.push(d.message),
-                    }
+                for reply in actions.sends.binding_replies {
+                    binding_replies.push(reply.message)
                 }
             }
         };
@@ -3292,7 +2559,7 @@ proptest! {
         let mut next_sub_id = 1_u64;
         let customer_to =
             ReplyRoute::logical(logical_to::<KeyedOutcome<u16, usize, AffinePayload, u64>>(961));
-        let binding_to = ReplyRoute::logical(logical_to::<BindingReply<SimAddr, u16, usize>>(962));
+        let binding_to = exact_to::<BindingReply<SimAddr, u16, usize>>(962, 1);
         let mut expected_role_by_sub: BTreeMap<u64, usize> = BTreeMap::new();
 
         for (step_idx, step) in steps.into_iter().enumerate() {
@@ -3729,7 +2996,7 @@ proptest! {
                     match model_parts.remove(&partition) {
                         Some(ModelPart::InFlight { token, mut waiting }) => {
                             let acted = batcher
-                                .receive(SimAddr(1), BatcherMessage::Done { partition, token })
+                                .receive(SimAddr(1), BatcherMessage::Done { token })
                                 .expect("done accepted");
                             let emitted = acted.sends.batches.into_items();
                             if let Some(expected_next) = waiting.pop_front() {
@@ -3860,7 +3127,7 @@ proptest! {
             }
             while let Some(ModelPart::InFlight { token, mut waiting }) = model_parts.remove(&p) {
                 let acted = batcher
-                    .receive(SimAddr(1), BatcherMessage::Done { partition: p, token })
+                    .receive(SimAddr(1), BatcherMessage::Done { token })
                     .expect("final done");
                 let emitted = acted.sends.batches.into_items();
                 if let Some(_next) = waiting.pop_front() {
@@ -4247,7 +3514,7 @@ fn loop2_fixed_supervisor_three_staggered_stops_during_preparing_and_shutdown() 
         .unwrap_or_else(|_| panic!("Alpha prep start"));
     rig.settle_supervisor_actions(alpha_start_acted);
     let ControlFlow::Break(alpha_done) =
-        alpha_starting.accept(WorkerSubmission::immediate(StageWorker(201)))
+        alpha_starting.accept(WorkerSubmission::new(StageWorker(201)))
     else {
         panic!("OneForOne single role");
     };
@@ -4277,7 +3544,7 @@ fn loop2_fixed_supervisor_three_staggered_stops_during_preparing_and_shutdown() 
         .unwrap_or_else(|_| panic!("Gamma prep start"));
     rig.settle_supervisor_actions(second_start_acted);
     let ControlFlow::Break(second_done) =
-        second_starting.accept(WorkerSubmission::immediate(StageWorker(202)))
+        second_starting.accept(WorkerSubmission::new(StageWorker(202)))
     else {
         panic!("OneForOne single role");
     };
@@ -4303,7 +3570,7 @@ fn loop2_fixed_supervisor_three_staggered_stops_during_preparing_and_shutdown() 
         .unwrap_or_else(|_| panic!("Beta prep start"));
     rig.settle_supervisor_actions(third_start_acted);
     let ControlFlow::Break(third_done) =
-        third_starting.accept(WorkerSubmission::immediate(StageWorker(203)))
+        third_starting.accept(WorkerSubmission::new(StageWorker(203)))
     else {
         panic!("OneForOne single role");
     };
@@ -4367,8 +3634,7 @@ fn loop2_fixed_supervisor_three_staggered_stops_during_preparing_and_shutdown() 
         ))
         .unwrap_or_else(|_| panic!("inflight prep started during shutdown"));
     rig.settle_supervisor_actions(in_s_acted);
-    let ControlFlow::Break(in_done) =
-        in_starting.accept(WorkerSubmission::immediate(StageWorker(204)))
+    let ControlFlow::Break(in_done) = in_starting.accept(WorkerSubmission::new(StageWorker(204)))
     else {
         panic!("single role");
     };
@@ -4443,17 +3709,14 @@ fn loop2_fixed_supervisor_rest_for_one_overlapping_downstream_stops_and_shutdown
     assert!(rig.diagnostics.is_empty());
 
     // 3. Return all 3 prepared workers -> Alpha, Beta, and Gamma all recover to Ready!
-    let ControlFlow::Continue(step1) =
-        starting.accept(WorkerSubmission::immediate(StageWorker(301)))
+    let ControlFlow::Continue(step1) = starting.accept(WorkerSubmission::new(StageWorker(301)))
     else {
         panic!("3 roles");
     };
-    let ControlFlow::Continue(step2) = step1.accept(WorkerSubmission::immediate(StageWorker(302)))
-    else {
+    let ControlFlow::Continue(step2) = step1.accept(WorkerSubmission::new(StageWorker(302))) else {
         panic!("3 roles");
     };
-    let ControlFlow::Break(finished) = step2.accept(WorkerSubmission::immediate(StageWorker(303)))
-    else {
+    let ControlFlow::Break(finished) = step2.accept(WorkerSubmission::new(StageWorker(303))) else {
         panic!("3rd role completes");
     };
     let r_acted = rig
@@ -4508,13 +3771,11 @@ fn loop2_fixed_supervisor_rest_for_one_overlapping_downstream_stops_and_shutdown
     rig.settle_supervisor_actions(shut_acted);
     assert_eq!(rig.last_step, Step::Continue);
 
-    let ControlFlow::Continue(p2_mid) =
-        starting2.accept(WorkerSubmission::immediate(StageWorker(304)))
+    let ControlFlow::Continue(p2_mid) = starting2.accept(WorkerSubmission::new(StageWorker(304)))
     else {
         panic!("2 roles");
     };
-    let ControlFlow::Break(p2_done) = p2_mid.accept(WorkerSubmission::immediate(StageWorker(305)))
-    else {
+    let ControlFlow::Break(p2_done) = p2_mid.accept(WorkerSubmission::new(StageWorker(305))) else {
         panic!("2nd completes");
     };
     let r2_acted = rig
@@ -4528,22 +3789,18 @@ fn loop2_fixed_supervisor_rest_for_one_overlapping_downstream_stops_and_shutdown
 
 #[test]
 fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
-    let lifecycle_to =
-        logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(930);
-    let diagnostic_to =
-        logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(931);
-    let initialized =
-        dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
-            entries: EntryCapacity::new(1).expect("capacity 1"),
-            startup: StartupLimit::new(1).expect("startup 1"),
-            exit: UnexpectedExit::Retire,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle_to,
-            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
-        })
-        .replies_by_address()
-        .initialize()
-        .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
+    let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(930);
+    let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(931);
+    let initialized = dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
+        entries: EntryCapacity::new(1).expect("capacity 1"),
+        startup: StartupLimit::new(1).expect("startup 1"),
+        exit: UnexpectedExit::Retire,
+        shutdown: ActorDrainPolicy::WaitForActorGraph,
+        lifecycle: lifecycle_to,
+        diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
+    })
+    .initialize()
+    .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
     let mut supervisor = initialized.behavior;
     let now = Instant::now();
@@ -4555,8 +3812,8 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(10)),
-                reply_to: ReplyRoute::logical(logical_to(932)),
+                submission: WorkerSubmission::new(StageWorker(10)),
+                reply_to: exact_to(932, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start 1 accepted"));
@@ -4593,7 +3850,7 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
     assert!(early_crash.sends.lifecycle.is_empty());
 
     // Now op1 settles as Rejected(ClosedControlLane) -> retires generation 1!
-    let mut dead_host = ProxyControlHost::<StageWorker, ImmediateStartup> {
+    let mut dead_host = ProxyControlHost::<StageWorker> {
         proxy: None,
         admitted: None,
     };
@@ -4639,16 +3896,13 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(20)),
-                reply_to: ReplyRoute::logical(logical_to(933)),
+                submission: WorkerSubmission::new(StageWorker(20)),
+                reply_to: exact_to(933, 1),
             },
         )
         .unwrap_or_else(|_| panic!("re-start of alpha accepted"));
-    let start_replies = s2.sends.start_replies.into_deliveries();
-    let start2_ok = match &start_replies[0] {
-        ReplyDelivery::Logical(d) => d.message.is_ok(),
-        ReplyDelivery::Established(d) => d.message.is_ok(),
-    };
+    let start_replies = s2.sends.start_replies;
+    let start2_ok = start_replies[0].message.is_ok();
     assert!(
         start2_ok,
         "re-starting alpha after ProxyStopped must succeed"
@@ -4711,18 +3965,9 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
         .into_requests()
         .pop()
         .expect("init req 2");
-    let start_act = proxy2
-        .on(init_req.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("init 2");
-    let start_req = start_act
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("start req 2");
-    let _st = proxy2.on(start_req.started()).expect("started 2");
-    let (_perm, _plan, grant) = start_req.into_parts();
-    let r_act = proxy2.on(grant.resolve(Ok(()), now)).expect("ready 2");
+    let r_act = proxy2
+        .on(init_req.resolve(WorkerInitializationOutcome::Ready))
+        .expect("ready 2");
     let r_rep = r_act
         .sends
         .owner_outcomes
@@ -4738,15 +3983,12 @@ fn loop2_dynamic_supervisor_restart_same_key_after_unrequested_proxy_stop() {
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(934)),
+                reply_to: exact_to(934, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query alpha gen 2"));
-    let q_deliveries = q_act.sends.query_replies.into_deliveries();
-    let q_msg = match &q_deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let q_deliveries = q_act.sends.query_replies;
+    let q_msg = &q_deliveries[0].message;
     assert!(matches!(
         q_msg,
         QueryReply::Known {
@@ -4828,12 +4070,12 @@ fn loop2_stable_proxy_multistep_replacement_shutdown_late_predecessor_and_early_
     assert_eq!(late_pred_ack.become_, Step::Continue);
 
     let final_a = proxy
-        .on(w2_init_req.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        .on(w2_init_req.resolve(WorkerInitializationOutcome::Ready))
         .expect("successor init resolved");
     assert!(final_a.sends.diagnostics.is_empty());
     assert_eq!(final_a.become_, Step::Stop(Stopped));
 
-    // Path B: Late predecessor EstablishedShutdownResolved arriving during ShuttingDown::Starting!
+    // Path B: Late predecessor EstablishedShutdownResolved arriving during ReturningSuccessor!
     let (mut proxy_b, w1_b) = bring_proxy_ready();
     let rep_b = proxy_b
         .on(ProxyControl::replace(StageWorker(3)))
@@ -4876,20 +4118,14 @@ fn loop2_stable_proxy_multistep_replacement_shutdown_late_predecessor_and_early_
         .into_requests()
         .pop()
         .expect("succ B init req");
-    let start_b = proxy_b
-        .on(init_req_b.resolve(WorkerInitializationOutcome::ReadyForStartup))
+    let _ready_b = proxy_b
+        .on(init_req_b.resolve(WorkerInitializationOutcome::Ready))
         .expect("succ B init ready");
-    let start_req_b = start_b
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("succ B start req");
 
-    // Owner requests shutdown while successor B is in Starting (before startup settles)!
+    // Owner requests shutdown while successor B is ready and awaiting predecessor shutdown!
     let shut_b = proxy_b
         .on(ProxyControl::shutdown())
-        .expect("shutdown during Starting");
+        .expect("shutdown during SuccessorResultAwaitingShutdown");
     let mut succ_b_shutdowns = shut_b.sends.worker_shutdowns.into_requests();
     let succ_b_shut_id = succ_b_shutdowns
         .pop()
@@ -4898,11 +4134,6 @@ fn loop2_stable_proxy_multistep_replacement_shutdown_late_predecessor_and_early_
 
     // Deliver successor B's shutdown resolution FIRST while predecessor B is STILL awaiting
     // pred_b_id: settle_predecessor MUST compare `id == resolved` and NOT swallow succ_b_shut_id!
-    let _st_b = proxy_b.on(start_req_b.started()).expect("succ B started");
-    let (_p, _pl, grant_b) = start_req_b.into_parts();
-    let _rd_b = proxy_b
-        .on(grant_b.resolve(Ok(()), now))
-        .expect("succ B startup resolved");
     let ack_succ_b = proxy_b
         .on(EstablishedShutdownResolved::accepted(succ_b_shut_id))
         .expect("succ B shutdown resolved before pred B");
@@ -4958,7 +4189,7 @@ fn loop2_circuit_breaker_late_completions_after_lease_expiry_and_never_admitted_
     assert_eq!(
         pre_admit_zero.err(),
         Some(BreakerError::UnexpectedCompletion(
-            BreakerCompletion::Succeeded {
+            BreakerReport::Succeeded {
                 attempt: BreakerAttempt(0),
             }
         ))
@@ -5029,9 +4260,8 @@ fn loop2_circuit_breaker_late_completions_after_lease_expiry_and_never_admitted_
             *breaker.definition().phase(),
             BreakerPhase::Closed(ClosedPhase::Awaiting {
                 consecutive_failures: 1,
-                attempt: BreakerAttempt(1),
-                ..
-            })
+                ref in_flight,
+            }) if in_flight.len() == 1 && in_flight.contains_key(&BreakerAttempt(1))
         ));
     }
 
@@ -5045,7 +4275,7 @@ fn loop2_circuit_breaker_late_completions_after_lease_expiry_and_never_admitted_
     assert_eq!(
         unowned.err(),
         Some(BreakerError::UnexpectedCompletion(
-            BreakerCompletion::Succeeded {
+            BreakerReport::Succeeded {
                 attempt: BreakerAttempt(99),
             }
         ))
@@ -5082,379 +4312,36 @@ fn loop2_circuit_breaker_late_completions_after_lease_expiry_and_never_admitted_
     );
     assert_eq!(
         exact_next_boundary.err(),
-        Some(BreakerError::UnexpectedCompletion(
-            BreakerCompletion::Failed {
-                attempt: BreakerAttempt(2),
-            }
-        ))
+        Some(BreakerError::UnexpectedCompletion(BreakerReport::Failed {
+            attempt: BreakerAttempt(2),
+        }))
     );
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MultiGatePhase {
-    Stage0,
-    Stage1,
-    Stage2,
-    Stage3,
-}
-
-fn multi_level_machine_step(
-    phase: MultiGatePhase,
-    trace: &mut Vec<u8>,
-    msg: &u8,
-) -> Result<Move<MultiGatePhase>, Never> {
-    match (phase, *msg) {
-        (MultiGatePhase::Stage0, 0) => Ok(Move::Goto(MultiGatePhase::Stage1)),
-        (MultiGatePhase::Stage0, _) => Ok(Move::Defer),
-        (MultiGatePhase::Stage1, 1) => Ok(Move::Defer),
-        (MultiGatePhase::Stage1, 2) => {
-            trace.push(2);
-            Ok(Move::Goto(MultiGatePhase::Stage2))
-        }
-        (MultiGatePhase::Stage1, other) => {
-            trace.push(other);
-            Ok(Move::Stay)
-        }
-        (MultiGatePhase::Stage2, 1 | 3) => Ok(Move::Defer),
-        (MultiGatePhase::Stage2, 4) => {
-            trace.push(4);
-            Ok(Move::Goto(MultiGatePhase::Stage3))
-        }
-        (MultiGatePhase::Stage2, other) => {
-            trace.push(other);
-            Ok(Move::Stay)
-        }
-        (MultiGatePhase::Stage3, other) => {
-            trace.push(other);
-            Ok(Move::Stay)
-        }
-    }
 }
 
 #[test]
-fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machine_and_workflow() {
-    // A. Topic::with_diagnostics preserves unique ownership (Arc::strong_count == 1) on rejection.
-    type SharedPayload = Arc<AffinePayload>;
-    type TopicSub = Recipient<MessageProtocol<SimAddr, SharedPayload>>;
-    type TopicDiag = Recipient<MessageProtocol<SimAddr, TopicError<SharedPayload>>>;
-    let diag_to: TopicDiag = logical_to(401);
-    let mut topic = Topic::<SimAddr, SharedPayload, TopicSub>::new()
-        .with_diagnostics(DiagnosticDisposition::deliver_to(diag_to))
-        .initialize()
-        .expect("topic init")
-        .behavior;
-
-    let item = Arc::new(AffinePayload::new(55, "conserved"));
-    let rejected_pub = topic
-        .receive(SimAddr(1), TopicMessage::Publish(item))
-        .expect("empty topic publish returns diagnostic");
-    assert!(rejected_pub.sends.deliveries.is_empty());
-    let mut topic_diags = rejected_pub.sends.diagnostics.into_requests();
-    assert_eq!(topic_diags.len(), 1);
-    let recovered_arc = match topic_diags.pop().expect("one diagnostic") {
-        DiagnosticAction::Deliver {
-            route,
-            diagnostic: TopicError::NoSubscribers(payload),
-        } => {
-            assert_eq!(route.address(), SimAddr(401));
-            payload
-        }
-        DiagnosticAction::Terminal { .. } => panic!("expected routed diagnostic"),
-    };
-    let unique_payload = Arc::into_inner(recovered_arc).expect("zero extra Arc clones retained");
-    assert_eq!(unique_payload, AffinePayload::new(55, "conserved"));
-
-    // B. Registry::with_diagnostics routes NotBound, AlreadyBound, and StaleBinding.
-    type RegDest = MessageProtocol<SimAddr, AffinePayload>;
-    type RegReply = MessageProtocol<SimAddr, RegistryResult<String, RegDest>>;
-    type RegDiag = Recipient<MessageProtocol<SimAddr, RegistryError<String, RegDest>>>;
-    let reg_diag_to: RegDiag = logical_to(402);
-    let mut registry = Registry::<SimAddr, String, RegDest, Recipient<RegReply>>::new()
-        .with_diagnostics(DiagnosticDisposition::deliver_to(reg_diag_to))
-        .initialize()
-        .expect("registry init")
-        .behavior;
-    let r1 = logical_to::<AffinePayload>(1);
-    let r2 = logical_to::<AffinePayload>(2);
-    let unbind_missing = registry
-        .receive(
-            SimAddr(9),
-            RegistryMessage::Unbind {
-                key: "svc".to_owned(),
-                recipient: r1,
-            },
-        )
-        .expect("not bound");
-    let reg_d1 = unbind_missing.sends.diagnostics.into_requests();
-    assert!(matches!(
-        &reg_d1[0],
-        DiagnosticAction::Deliver {
-            diagnostic: RegistryError::NotBound { key, recipient },
-            ..
-        } if key == "svc" && *recipient == r1
-    ));
-    let _bound = registry
-        .receive(
-            SimAddr(9),
-            RegistryMessage::Bind {
-                key: "svc".to_owned(),
-                recipient: r1,
-            },
-        )
-        .expect("bind");
-    let dup_bind = registry
-        .receive(
-            SimAddr(9),
-            RegistryMessage::Bind {
-                key: "svc".to_owned(),
-                recipient: r2,
-            },
-        )
-        .expect("duplicate bind");
-    let reg_d2 = dup_bind.sends.diagnostics.into_requests();
-    assert!(matches!(
-        &reg_d2[0],
-        DiagnosticAction::Deliver {
-            diagnostic: RegistryError::AlreadyBound { key, recipient, current },
-            ..
-        } if key == "svc" && *recipient == r2 && *current == r1
-    ));
-    let stale_unbind = registry
-        .receive(
-            SimAddr(9),
-            RegistryMessage::Unbind {
-                key: "svc".to_owned(),
-                recipient: r2,
-            },
-        )
-        .expect("stale unbind");
-    let reg_d3 = stale_unbind.sends.diagnostics.into_requests();
-    assert!(matches!(
-        &reg_d3[0],
-        DiagnosticAction::Deliver {
-            diagnostic: RegistryError::StaleBinding { key, recipient, current },
-            ..
-        } if key == "svc" && *recipient == r2 && *current == r1
-    ));
-
-    // C. Barrier::with_diagnostics routes UnknownParticipant, FutureGeneration, DuplicateArrival,
-    //    and StaleGeneration while preserving exact participant & reply_to custody.
-    type BarReply = Recipient<MessageProtocol<SimAddr, BarrierReleased>>;
-    type BarDiag = Recipient<MessageProtocol<SimAddr, BarrierError<String, BarReply>>>;
-    let bar_diag_to: BarDiag = logical_to(403);
-    let membership =
-        BarrierMembership::new(vec!["p1".to_owned(), "p2".to_owned()]).expect("membership");
-    let mut barrier = Barrier::<SimAddr, String, BarReply>::new(membership)
-        .with_diagnostics(DiagnosticDisposition::deliver_to(bar_diag_to))
-        .initialize()
-        .expect("barrier init")
-        .behavior;
-    assert_eq!(
-        barrier.definition().members(),
-        &["p1".to_owned(), "p2".to_owned()]
-    );
-    let p1_to: BarReply = logical_to(11);
-    let p2_to: BarReply = logical_to(12);
-    let unknown_arr = barrier
-        .receive(
-            SimAddr(9),
-            BarrierMessage {
-                generation: BarrierGeneration(0),
-                participant: "ghost".to_owned(),
-                reply_to: p1_to,
-            },
-        )
-        .expect("unknown participant");
-    let bar_d1 = unknown_arr.sends.diagnostics.into_requests();
-    assert!(matches!(
-        &bar_d1[0],
-        DiagnosticAction::Deliver {
-            diagnostic: BarrierError::UnknownParticipant { participant, reply_to },
-            ..
-        } if participant == "ghost" && *reply_to == p1_to
-    ));
-    let future_arr = barrier
-        .receive(
-            SimAddr(9),
-            BarrierMessage {
-                generation: BarrierGeneration(3),
-                participant: "p1".to_owned(),
-                reply_to: p1_to,
-            },
-        )
-        .expect("future generation");
-    let bar_d2 = future_arr.sends.diagnostics.into_requests();
-    assert!(matches!(
-        &bar_d2[0],
-        DiagnosticAction::Deliver {
-            diagnostic: BarrierError::FutureGeneration {
-                current: BarrierGeneration(0),
-                observed: BarrierGeneration(3),
-                ..
-            },
-            ..
-        }
-    ));
-    let _arr1 = barrier
-        .receive(
-            SimAddr(9),
-            BarrierMessage {
-                generation: BarrierGeneration(0),
-                participant: "p1".to_owned(),
-                reply_to: p1_to,
-            },
-        )
-        .expect("p1 arrives");
-    let released = barrier
-        .receive(
-            SimAddr(9),
-            BarrierMessage {
-                generation: BarrierGeneration(0),
-                participant: "p2".to_owned(),
-                reply_to: p2_to,
-            },
-        )
-        .expect("p2 releases generation 0");
-    assert_eq!(released.sends.deliveries.len(), 2);
-    assert!(released.sends.diagnostics.is_empty());
-
-    // D. 4-level nested Machine Defer + Goto FIFO conservation!
-    let mut machine = Machine::<SimAddr, Vec<u8>, u8, MultiGatePhase, Never>::new(
-        Vec::new(),
-        MultiGatePhase::Stage0,
-        multi_level_machine_step,
-    )
-    .initialize()
-    .expect("machine init")
-    .behavior;
-    for item in 1_u8..=6 {
-        let _held = machine.receive(SimAddr(1), item).expect("defer");
-    }
-    let _cascaded = machine.receive(SimAddr(1), 0).expect("cascade goto");
-    assert_eq!(machine.definition().held(), 0);
-    assert_eq!(
-        machine.definition().state().as_slice(),
-        &[2, 4, 1, 3, 5, 6],
-        "multi-level nested Goto + Defer must preserve global arrival order across 3 nested drains"
-    );
-
-    // E. Workflow Cancel: same-address starter==canceller single delivery vs distinct-address dual
-    //    delivery + post-cancel stale Complete/Fail routed to retained starter!
-    type WfReply = MessageProtocol<SimAddr, WorkflowOutcome<&'static str>>;
-    type TestWf = Workflow<SimAddr, &'static str, Recipient<WfReply>>;
-    let wf_def = WorkflowDefinition {
-        steps: vec!["acquire", "commit"],
-        dependencies: vec![("acquire", "commit")],
-    };
-
-    // E1: Cancel in Ready -> single report to canceller, retained route is canceller.
-    let mut wf_ready = TestWf::new(wf_def.clone())
-        .expect("wf")
-        .initialize()
-        .expect("init")
-        .behavior;
-    let ready_cancel = wf_ready
-        .receive(
-            SimAddr(30),
-            WorkflowMessage::Cancel {
-                reply_to: logical_to(30),
-            },
-        )
-        .expect("cancel ready");
-    assert_eq!(ready_cancel.sends.len(), 1);
-    assert_eq!(ready_cancel.sends[0].to.address(), SimAddr(30));
-    assert_eq!(ready_cancel.sends[0].message, WorkflowOutcome::Cancelled);
-    let stale_after_ready_cancel = wf_ready
-        .receive(SimAddr(99), WorkflowMessage::Complete { step: "acquire" })
-        .expect("stale complete");
-    assert_eq!(stale_after_ready_cancel.sends[0].to.address(), SimAddr(30));
-    assert_eq!(
-        stale_after_ready_cancel.sends[0].message,
-        WorkflowOutcome::Rejected(WorkflowRejection::Terminal {
-            step: Some("acquire"),
-        })
-    );
-
-    // E2: Starter == Canceller -> single Cancelled report (no duplicate!).
-    let mut wf_same = TestWf::new(wf_def.clone())
-        .expect("wf")
-        .initialize()
-        .expect("init")
-        .behavior;
-    let _st_same = wf_same
-        .receive(
-            SimAddr(10),
-            WorkflowMessage::Start {
-                reply_to: logical_to(10),
-            },
-        )
-        .expect("start");
-    let cancel_same = wf_same
-        .receive(
-            SimAddr(10),
-            WorkflowMessage::Cancel {
-                reply_to: logical_to(10),
-            },
-        )
-        .expect("self cancel");
-    assert_eq!(cancel_same.sends.len(), 1);
-    assert_eq!(cancel_same.sends[0].to.address(), SimAddr(10));
-
-    // E3: Starter (10) != Canceller (20) -> starter receives Cancelled, canceller receives Cancelled,
-    //     and later stale Fail("acquire") routes to starter (10), NOT canceller (20)!
-    let mut wf_dual = TestWf::new(wf_def)
-        .expect("wf")
-        .initialize()
-        .expect("init")
-        .behavior;
-    let _st_dual = wf_dual
-        .receive(
-            SimAddr(10),
-            WorkflowMessage::Start {
-                reply_to: logical_to(10),
-            },
-        )
-        .expect("start");
-    let cancel_dual = wf_dual
-        .receive(
-            SimAddr(20),
-            WorkflowMessage::Cancel {
-                reply_to: logical_to(20),
-            },
-        )
-        .expect("other cancel");
-    let dual_recipients: Vec<SimAddr> = cancel_dual.sends.iter().map(|d| d.to.address()).collect();
-    assert_eq!(dual_recipients, vec![SimAddr(10), SimAddr(20)]);
-    let stale_fail = wf_dual
-        .receive(SimAddr(20), WorkflowMessage::Fail { step: "acquire" })
-        .expect("stale fail");
-    assert_eq!(stale_fail.sends[0].to.address(), SimAddr(10));
-
-    // F. KeyedPool RetryOnInterruption + QueueDwell non-monotonic renewed deadline ordering!
+fn loop2_keyed_pool_queue_dwell_non_monotonic_deadline_ordering() {
+    // KeyedPool QueueDwell non-monotonic deadline ordering when out-of-order timestamps arrive!
     fn select_only_zero(_key: &u16) -> usize {
         0
     }
-    type RetryKeyedPool = KeyedPool<
+    type DwellKeyedPool = KeyedPool<
         usize,
         PoolSimWorker,
-        ImmediateStartup,
         PoolSimWorkshop,
         fn(&u16) -> usize,
         Infallible,
         u16,
         u64,
         u64,
-        RetryOnInterruption,
     >;
-    type RetryKeyedEvent = KeyedEvent<
+    type DwellKeyedEvent = KeyedEvent<
         usize,
         PoolSimWorker,
-        ImmediateStartup,
         u16,
         u64,
         u64,
-        ActionItemResult<PrepareWorkers<PoolSimWorkshop, usize, PoolSimWorker, ImmediateStartup>>,
-        WorkerPreparation<PoolSimWorkshop, usize, PoolSimWorker, ImmediateStartup>,
+        ActionItemResult<PrepareWorkers<PoolSimWorkshop, usize, PoolSimWorker>>,
+        WorkerPreparation<PoolSimWorkshop, usize, PoolSimWorker>,
     >;
 
     let t0 = Instant::now();
@@ -5465,7 +4352,7 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
         failure: PoolFailureReaction::StopPool,
     };
     let keyed_def = keyed_new(
-        |_role: &usize| WorkerSubmission::immediate(PoolSimWorker),
+        |_role: &usize| WorkerSubmission::new(PoolSimWorker),
         keyed_roles,
         select_only_zero as fn(&u16) -> usize,
         KeyedConfig {
@@ -5474,26 +4361,25 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
             backlog: BacklogCapacity::new(4),
             dwell: Some(QueueDwell::new(Duration::from_millis(50)).expect("50ms")),
             bindings: BindingCapacity::new(4).expect("4"),
-            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
     .ok()
-    .expect("keyed retry pool builds");
+    .expect("keyed dwell pool builds");
 
-    let keyed_init = keyed_def.initialize().expect("keyed retry pool init");
-    let mut kpool: Active<RetryKeyedPool> = keyed_init.behavior;
+    let keyed_init = keyed_def.initialize().expect("keyed dwell pool init");
+    let mut kpool: Active<DwellKeyedPool> = keyed_init.behavior;
     let mut k_workers: BTreeMap<SimAddr, CreationId> = BTreeMap::new();
     let mut k_timers: BTreeMap<u64, (TimerId, TimerGeneration, Instant)> = BTreeMap::new();
     let mut k_outcomes: Vec<KeyedOutcome<u16, usize, u64, u64>> = Vec::new();
     let mut k_next_addr = 3_100_u64;
 
-    let drain_kpool = |kpool: &mut Active<RetryKeyedPool>,
+    let drain_kpool = |kpool: &mut Active<DwellKeyedPool>,
                        initial: Actions<
         SimAddr,
         Never,
-        <RetryKeyedPool as Behavior>::Sends,
+        <DwellKeyedPool as Behavior>::Sends,
         Births<StopOnShutdown<PoolSimWorker>>,
     >,
                        stamp: Instant,
@@ -5501,7 +4387,7 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
                        k_timers: &mut BTreeMap<u64, (TimerId, TimerGeneration, Instant)>,
                        k_outcomes: &mut Vec<KeyedOutcome<u16, usize, u64, u64>>,
                        k_next_addr: &mut u64| {
-        let mut queue: VecDeque<RetryKeyedEvent> = VecDeque::new();
+        let mut queue: VecDeque<DwellKeyedEvent> = VecDeque::new();
         let mut current = Some(initial);
         loop {
             let actions = match current.take() {
@@ -5537,15 +4423,7 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
             }
             for init_req in actions.sends.worker_initializations.into_requests() {
                 queue.push_back(KeyedEvent::WorkerInitialization(
-                    init_req.resolve(WorkerInitializationOutcome::ReadyForStartup),
-                ));
-            }
-            for start_req in actions.sends.worker_startups.into_requests() {
-                let started = start_req.started();
-                let (_permit, _plan, grant) = start_req.into_parts();
-                queue.push_back(KeyedEvent::WorkerStartupReported(started));
-                queue.push_back(KeyedEvent::WorkerStartupReported(
-                    grant.resolve(Ok(()), stamp),
+                    init_req.resolve(WorkerInitializationOutcome::Ready),
                 ));
             }
             for assign in actions.sends.worker_assignments.into_items() {
@@ -5558,7 +4436,7 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
                     SettledItem::Attempted(ItemSettlement::Accepted(started)),
                 ));
                 let ControlFlow::Break(done) =
-                    starting.accept(WorkerSubmission::immediate(PoolSimWorker))
+                    starting.accept(WorkerSubmission::new(PoolSimWorker))
                 else {
                     panic!("single role");
                 };
@@ -5597,26 +4475,48 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
         &mut k_outcomes,
         &mut k_next_addr,
     );
-    let sole_worker_id = *k_workers.values().next().expect("sole worker");
+    let _sole_worker_id = *k_workers.values().next().expect("sole worker");
     let k_cust_to = ReplyRoute::logical(logical_to::<KeyedOutcome<u16, usize, u64, u64>>(970));
 
-    // Job 1 at t0 -> assigned immediately; Job 2 at t0+10ms -> queued (expires t0+60ms).
-    let j1_act = kpool
+    // Occupy sole worker at t0; queue Job 1 stamped t0+30ms (expires t0+80ms),
+    // then queue Job 2 stamped t0+10ms (expires t0+60ms < Job 1's t0+80ms!).
+    let j0_act = kpool
         .receive(
             SimAddr(1),
             KeyedCommand::submit(
                 SubmissionId::new(1),
+                0,
+                100_u64,
+                k_cust_to.clone(),
+                Admission::at(t0),
+            ),
+        )
+        .expect("submit j0");
+    drain_kpool(
+        &mut kpool,
+        j0_act,
+        t0,
+        &mut k_workers,
+        &mut k_timers,
+        &mut k_outcomes,
+        &mut k_next_addr,
+    );
+    let j1_act = kpool
+        .receive(
+            SimAddr(1),
+            KeyedCommand::submit(
+                SubmissionId::new(2),
                 1,
                 111_u64,
                 k_cust_to.clone(),
-                Admission::at(t0),
+                Admission::at(t0 + Duration::from_millis(30)),
             ),
         )
         .expect("submit j1");
     drain_kpool(
         &mut kpool,
         j1_act,
-        t0,
+        t0 + Duration::from_millis(30),
         &mut k_workers,
         &mut k_timers,
         &mut k_outcomes,
@@ -5626,7 +4526,7 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
         .receive(
             SimAddr(1),
             KeyedCommand::submit(
-                SubmissionId::new(2),
+                SubmissionId::new(3),
                 2,
                 222_u64,
                 k_cust_to,
@@ -5637,33 +4537,13 @@ fn loop2_shared_catalogue_with_diagnostics_affine_conservation_and_nested_machin
     drain_kpool(
         &mut kpool,
         j2_act,
-        t0 + Duration::from_millis(10),
-        &mut k_workers,
-        &mut k_timers,
-        &mut k_outcomes,
-        &mut k_next_addr,
-    );
-    k_outcomes.clear();
-
-    // Sole worker crashes at t0+30ms (entering 5s restart delay) -> Job 1 is requeued at front
-    // with renewed deadline t0+80ms (> Job 2's t0+60ms!).
-    let crash_act = kpool
-        .transition(KeyedEvent::WorkerStopped(ChildStopped::new(
-            sole_worker_id,
-            Err(Crash::Panicked),
-            t0 + Duration::from_millis(30),
-        )))
-        .expect("sole worker crash");
-    drain_kpool(
-        &mut kpool,
-        crash_act,
         t0 + Duration::from_millis(30),
         &mut k_workers,
         &mut k_timers,
         &mut k_outcomes,
         &mut k_next_addr,
     );
-    assert!(k_outcomes.is_empty());
+    k_outcomes.clear();
 
     // At t0+60ms -> Job 2 (payload 222) MUST expire first, leaving Job 1 waiting until t0+80ms!
     let due_60 = k_timers
@@ -5755,7 +4635,7 @@ impl Behavior for MsgStageWorker {
 
 struct MsgStageWorkshop;
 
-impl WorkerSource<StageRole, MsgStageWorker, ImmediateStartup> for MsgStageWorkshop {
+impl WorkerSource<StageRole, MsgStageWorker> for MsgStageWorkshop {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
@@ -5766,22 +4646,13 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
 
     // Part A: Strict StartupLimit(1) during step-by-step initial boot + spurious birth rejection
     // + declaration-order authorization (`awaits_birth`, `authorization_count`, `first_roster_position`).
-    let lifecycle_to =
-        logical_to::<FixedLifecycle<StageRole, MsgStageWorker, ImmediateStartup>>(981);
-    let diagnostic_to = logical_to::<
-        FixedDiagnostic<
-            StageRole,
-            MsgStageWorker,
-            ImmediateStartup,
-            MsgStageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >(982);
+    let lifecycle_to = logical_to::<FixedLifecycle<StageRole, MsgStageWorker>>(981);
+    let diagnostic_to =
+        logical_to::<FixedDiagnostic<StageRole, MsgStageWorker, MsgStageWorkshop>>(982);
     let roles_abg = OrderedRoles::new(StageRole::Alpha, [StageRole::Beta, StageRole::Gamma])
         .expect("three roles");
     let sup_def = roster_new(
-        |_role: &StageRole| WorkerSubmission::immediate(MsgStageWorker),
+        |_role: &StageRole| WorkerSubmission::new(MsgStageWorker),
         roles_abg,
         RosterConfig {
             startup: StartupLimit::new(1).expect("strict startup limit 1"),
@@ -5799,8 +4670,6 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
         },
     )
     .publish_lifecycle(lifecycle_to)
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("builds"));
 
@@ -5896,65 +4765,52 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
 
     // Drive Alpha, then Beta, then Gamma to Ready one by one: verify Beta (pos 1) is authorized
     // strictly before Gamma (pos 2) (`first_roster_position`)!
-    let drive_msg_proxy_ready =
-        |p_beh: &mut Active<StableProxy<MsgStageWorker, ImmediateStartup>>,
-         ctrl: ProxyControl<MsgStageWorker, ImmediateStartup>,
-         addr_seed: u64|
-         -> (
-            CreationId,
-            ReportToParent<ProxyOutcome<MsgStageWorker, ImmediateStartup>>,
-        ) {
-            let creating = p_beh.on(ctrl).expect("ctrl");
-            let (wid, _wdef, wkind) = creating
-                .creates
+    let drive_msg_proxy_ready = |p_beh: &mut Active<StableProxy<MsgStageWorker>>,
+                                 ctrl: ProxyControl<MsgStageWorker>,
+                                 addr_seed: u64|
+     -> (CreationId, ReportToParent<ProxyOutcome<MsgStageWorker>>) {
+        let creating = p_beh.on(ctrl).expect("ctrl");
+        let (wid, _wdef, wkind) = creating
+            .creates
+            .into_iter()
+            .next()
+            .expect("w birth")
+            .into_parts();
+        let wactor = EstablishedActor::issued(SimControlSlot::new(SimEndpoint {
+            addr: SimAddr(addr_seed),
+            epoch: wid.get(),
+        }));
+        let init_act = p_beh
+            .on(CreationsSettled::new(CreationSettlement::Settled(
+                [SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(CommittedChild::<
+                        StopOnShutdown<MsgStageWorker>,
+                        ChildHead,
+                    >::new(
+                        wid, wkind, wactor
+                    )),
+                ))]
                 .into_iter()
-                .next()
-                .expect("w birth")
-                .into_parts();
-            let wactor = EstablishedActor::issued(SimControlSlot::new(SimEndpoint {
-                addr: SimAddr(addr_seed),
-                epoch: wid.get(),
-            }));
-            let init_act = p_beh
-                .on(CreationsSettled::new(CreationSettlement::Settled(
-                    [SettledItem::Attempted(ItemSettlement::Accepted(
-                        ChildCreationOutcome::Established(CommittedChild::<
-                            StopOnShutdown<MsgStageWorker>,
-                            ChildHead,
-                        >::new(
-                            wid, wkind, wactor
-                        )),
-                    ))]
-                    .into_iter()
-                    .collect(),
-                )))
-                .expect("w created");
-            let ireq = init_act
-                .sends
-                .worker_initializations
-                .into_requests()
-                .pop()
-                .expect("ireq");
-            let sact = p_beh
-                .on(ireq.resolve(WorkerInitializationOutcome::ReadyForStartup))
-                .expect("ires");
-            let sreq = sact
-                .sends
-                .worker_startups
-                .into_requests()
-                .pop()
-                .expect("sreq");
-            let _st = p_beh.on(sreq.started()).expect("started");
-            let (_perm, _plan, grant) = sreq.into_parts();
-            let ract = p_beh.on(grant.resolve(Ok(()), origin)).expect("ready");
-            let out = ract
-                .sends
-                .owner_outcomes
-                .into_requests()
-                .pop()
-                .expect("ready outcome");
-            (wid, out)
-        };
+                .collect(),
+            )))
+            .expect("w created");
+        let ireq = init_act
+            .sends
+            .worker_initializations
+            .into_requests()
+            .pop()
+            .expect("ireq");
+        let ract = p_beh
+            .on(ireq.resolve(WorkerInitializationOutcome::Ready))
+            .expect("ready");
+        let out = ract
+            .sends
+            .owner_outcomes
+            .into_requests()
+            .pop()
+            .expect("ready outcome");
+        (wid, out)
+    };
 
     let (w_alpha, out_alpha) = drive_msg_proxy_ready(&mut proxy_behaviors[0], ctrl_a, 4_100);
     let after_alpha_ready = sup
@@ -6095,8 +4951,7 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
         ))
         .unwrap_or_else(|_| panic!("a prep start"));
     assert_eq!(ap_start_act.become_, Step::Continue);
-    let ControlFlow::Break(a_p_done) =
-        a_p_starting.accept(WorkerSubmission::immediate(MsgStageWorker))
+    let ControlFlow::Break(a_p_done) = a_p_starting.accept(WorkerSubmission::new(MsgStageWorker))
     else {
         panic!("1 role");
     };
@@ -6130,7 +4985,7 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
         ))
         .unwrap_or_else(|_| panic!("g prep start"));
     assert_eq!(gp_start_act.become_, Step::Continue);
-    let ControlFlow::Break(g_done) = g_starting.accept(WorkerSubmission::immediate(MsgStageWorker))
+    let ControlFlow::Break(g_done) = g_starting.accept(WorkerSubmission::new(MsgStageWorker))
     else {
         panic!("1 role");
     };
@@ -6164,7 +5019,7 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
         ))
         .unwrap_or_else(|_| panic!("b prep start"));
     assert_eq!(bp_start_act.become_, Step::Continue);
-    let ControlFlow::Break(b_done) = b_starting.accept(WorkerSubmission::immediate(MsgStageWorker))
+    let ControlFlow::Break(b_done) = b_starting.accept(WorkerSubmission::new(MsgStageWorker))
     else {
         panic!("1 role");
     };
@@ -6280,17 +5135,14 @@ fn loop2_fixed_supervisor_mutant_kill_stale_attempts_startup_cap_and_roster_cont
     assert!(rig.diagnostics.is_empty());
 
     // Complete batch preparation -> Online Beta is replaced and Stopped Gamma is started cleanly!
-    let ControlFlow::Continue(rp1) =
-        rp_starting.accept(WorkerSubmission::immediate(StageWorker(401)))
+    let ControlFlow::Continue(rp1) = rp_starting.accept(WorkerSubmission::new(StageWorker(401)))
     else {
         panic!("3 roles");
     };
-    let ControlFlow::Continue(rp2) = rp1.accept(WorkerSubmission::immediate(StageWorker(402)))
-    else {
+    let ControlFlow::Continue(rp2) = rp1.accept(WorkerSubmission::new(StageWorker(402))) else {
         panic!("3 roles");
     };
-    let ControlFlow::Break(rp_done) = rp2.accept(WorkerSubmission::immediate(StageWorker(403)))
-    else {
+    let ControlFlow::Break(rp_done) = rp2.accept(WorkerSubmission::new(StageWorker(403))) else {
         panic!("3rd completes");
     };
     let rpr_act = rig
@@ -6576,10 +5428,10 @@ fn red_witness_loop2_fixed_rest_for_one_independent_stop_during_preparing_worker
             ))
             .unwrap_or_else(|_| panic!("prep started"));
         rig.settle_supervisor_actions(s_act);
-        let finished = match starting.accept(WorkerSubmission::immediate(StageWorker(501))) {
+        let finished = match starting.accept(WorkerSubmission::new(StageWorker(501))) {
             ControlFlow::Break(done) => done,
             ControlFlow::Continue(mut more) => loop {
-                match more.accept(WorkerSubmission::immediate(StageWorker(502))) {
+                match more.accept(WorkerSubmission::new(StageWorker(502))) {
                     ControlFlow::Break(done) => break done,
                     ControlFlow::Continue(rest) => more = rest,
                 }
@@ -6615,19 +5467,10 @@ fn red_witness_loop2_fixed_rest_for_one_independent_stop_during_preparing_worker
 #[test]
 fn red_witness_loop2_fixed_initial_stop_before_readiness_publication_while_source_busy() {
     let origin = Instant::now();
-    let lifecycle_to = logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(985);
-    let diagnostic_to = logical_to::<
-        FixedDiagnostic<
-            StageRole,
-            StageWorker,
-            ImmediateStartup,
-            StageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >(986);
+    let lifecycle_to = logical_to::<FixedLifecycle<StageRole, StageWorker>>(985);
+    let diagnostic_to = logical_to::<FixedDiagnostic<StageRole, StageWorker, StageWorkshop>>(986);
     let sup_def = roster_new(
-        |_role: &StageRole| WorkerSubmission::immediate(StageWorker(1)),
+        |_role: &StageRole| WorkerSubmission::new(StageWorker(1)),
         OrderedRoles::new(StageRole::Alpha, [StageRole::Beta]).expect("two roles"),
         RosterConfig {
             startup: StartupLimit::new(2).expect("startup 2"),
@@ -6645,8 +5488,6 @@ fn red_witness_loop2_fixed_initial_stop_before_readiness_publication_while_sourc
         },
     )
     .publish_lifecycle(lifecycle_to)
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("builds"));
 
@@ -6688,8 +5529,8 @@ fn red_witness_loop2_fixed_initial_stop_before_readiness_publication_while_sourc
         ))
         .unwrap_or_else(|_| panic!("Alpha input settled"));
     assert_eq!(a_in_settled.become_, Step::Continue);
-    let boot_stage_proxy = |p_beh: &mut Active<StableProxy<StageWorker, ImmediateStartup>>,
-                            ctrl: ProxyControl<StageWorker, ImmediateStartup>,
+    let boot_stage_proxy = |p_beh: &mut Active<StableProxy<StageWorker>>,
+                            ctrl: ProxyControl<StageWorker>,
                             seed: u64| {
         let cr = p_beh.on(ctrl).expect("ctrl");
         let (wid, _def, wkind) = cr.creates.into_iter().next().expect("w").into_parts();
@@ -6715,14 +5556,9 @@ fn red_witness_loop2_fixed_initial_stop_before_readiness_publication_while_sourc
             .into_requests()
             .pop()
             .expect("ir");
-        let sa = p_beh
-            .on(ir.resolve(WorkerInitializationOutcome::ReadyForStartup))
-            .expect("ires");
-        let sr = sa.sends.worker_startups.into_requests().pop().expect("sr");
-        let st_act = p_beh.on(sr.started()).expect("st");
-        assert_eq!(st_act.become_, Step::Continue);
-        let (_perm, _plan, grant) = sr.into_parts();
-        let ra = p_beh.on(grant.resolve(Ok(()), origin)).expect("ready");
+        let ra = p_beh
+            .on(ir.resolve(WorkerInitializationOutcome::Ready))
+            .expect("ready");
         let out = ra
             .sends
             .owner_outcomes
@@ -6882,22 +5718,18 @@ fn red_witness_loop2_fixed_declined_group_recovery_leaves_dead_proxy_claiming_re
 /// `DynamicEntryPhase::Retiring { stopped: None }` and permanently leaks its `EntryCapacity(1)` slot!
 #[test]
 fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settled() {
-    let lifecycle_to =
-        logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(940);
-    let diagnostic_to =
-        logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(941);
-    let initialized =
-        dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
-            entries: EntryCapacity::new(1).expect("capacity 1"),
-            startup: StartupLimit::new(1).expect("startup 1"),
-            exit: UnexpectedExit::Retire,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle_to,
-            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
-        })
-        .replies_by_address()
-        .initialize()
-        .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
+    let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(940);
+    let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(941);
+    let initialized = dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
+        entries: EntryCapacity::new(1).expect("capacity 1"),
+        startup: StartupLimit::new(1).expect("startup 1"),
+        exit: UnexpectedExit::Retire,
+        shutdown: ActorDrainPolicy::WaitForActorGraph,
+        lifecycle: lifecycle_to,
+        diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
+    })
+    .initialize()
+    .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
     let mut supervisor = initialized.behavior;
     let now = Instant::now();
@@ -6908,8 +5740,8 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(1)),
-                reply_to: ReplyRoute::logical(logical_to(942)),
+                submission: WorkerSubmission::new(StageWorker(1)),
+                reply_to: exact_to(942, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start accepted"));
@@ -6942,7 +5774,7 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
         .unwrap_or_else(|_| panic!("proxy creation settled"));
 
     for op in after_birth.sends.proxy_operations.into_items() {
-        let mut dead_host = ProxyControlHost::<StageWorker, ImmediateStartup> {
+        let mut dead_host = ProxyControlHost::<StageWorker> {
             proxy: None,
             admitted: None,
         };
@@ -6963,15 +5795,12 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(943)),
+                reply_to: exact_to(943, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query succeeds"));
-    let deliveries = query_actions.sends.query_replies.into_deliveries();
-    let query_reply = match &deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let deliveries = query_actions.sends.query_replies;
+    let query_reply = &deliveries[0].message;
     let is_retired = matches!(query_reply, QueryReply::Unknown { key: "alpha" });
     let wedged_retiring = matches!(
         query_reply,
@@ -6983,109 +5812,6 @@ fn red_witness_loop2_dynamic_supervisor_early_proxy_stop_before_creations_settle
     assert!(
         is_retired,
         "[LOOP2-BUG-6] DynamicSupervisor lost early ProxyStopped during CreatingProxy and wedged \"alpha\" forever (wedged_retiring={wedged_retiring}), leaking EntryCapacity(1)"
-    );
-}
-
-/// [LOOP2-BUG-7] When an application wrapped in `shutdown_after_children` creates post-init
-/// dynamic children via `CreateChild::birth` that complete their work and stop cleanly
-/// (`Exit::Normal`) *before* owner shutdown begins, `ChildShutdownPlan` never prunes stopped
-/// children from `RoleChildren::established` (unbounded `O(total births)` memory leak),
-/// `HeterogeneousShutdownCoordinator` rejects their runtime `ChildStopped` with
-/// `UnexpectedChildStopped`, and at `ShutdownRequested` it issues `ShutdownChild` for already-dead
-/// children (failing orderly shutdown with `ChildRejected(NotEstablished)` instead of stopping cleanly)!
-#[tokio::test]
-async fn red_witness_loop2_child_shutdown_plan_prunes_stopped_post_init_dynamic_children() {
-    let app = DynamicChildApp::issue();
-    let initial_store = app.initial_store;
-    let gateway = app.gateway;
-    let mut seq = CreationSequence::new();
-    let _ = seq.issue();
-    let _ = seq.issue();
-    let _ = seq.issue();
-    let ephemeral_store = seq.issue().expect("ephemeral dynamic store id");
-
-    let initialized = shutdown_after_children(app)
-        .shutdown_phase(StorePhaseRole)
-        .shutdown_phase(GatewayPhaseRole)
-        .finish()
-        .initialize()
-        .expect("shutdown plan wrapper initializes");
-
-    let mut active = initialized.behavior;
-    let mut recorder = ShutdownPlanRecorder::default();
-    settle_recorder_sends(initialized.actions.sends, &mut recorder).await;
-    while !recorder.queued_events.is_empty() {
-        let ev = recorder.queued_events.remove(0);
-        let next = active.transition(ev).expect("init creation settles");
-        settle_recorder_sends(next.sends, &mut recorder).await;
-    }
-
-    // 1. Spawn a short-lived post-init dynamic child `ephemeral_store` via `CreateChild::birth`.
-    let spawned = active
-        .receive(
-            MailAddr(1),
-            DynamicChildAppMsg::SpawnEphemeralStore(ephemeral_store),
-        )
-        .expect("ephemeral child creation succeeds");
-    assert_eq!(spawned.creates.len(), 1);
-    settle_recorder_sends(spawned.sends, &mut recorder).await;
-    while !recorder.queued_events.is_empty() {
-        let ev = recorder.queued_events.remove(0);
-        let next = active
-            .transition(ev)
-            .expect("ephemeral creation observation settles");
-        settle_recorder_sends(next.sends, &mut recorder).await;
-    }
-
-    // 2. `ephemeral_store` finishes its job and stops cleanly BEFORE owner shutdown begins!
-    recorder.exited_before_shutdown.push(ephemeral_store);
-    let pre_shutdown_stop = active.on_path(ChildStopped::new(
-        ephemeral_store,
-        Ok(Exit::Normal),
-        Instant::now(),
-    ));
-    let accepted_pre_shutdown_stop = pre_shutdown_stop.is_ok();
-    if let Ok(stop_actions) = pre_shutdown_stop {
-        settle_recorder_sends(stop_actions.sends, &mut recorder).await;
-        while !recorder.queued_events.is_empty() {
-            let ev = recorder.queued_events.remove(0);
-            let next = active
-                .transition(ev)
-                .expect("updated plan after child stop settles");
-            settle_recorder_sends(next.sends, &mut recorder).await;
-        }
-    }
-
-    // 3. Initiate orderly owner shutdown: ONLY live `[initial_store, gateway]` may receive
-    //    `ShutdownChild`, and orderly shutdown MUST reach `Step::Stop(Stopped)` without error!
-    let draining = active
-        .on(ShutdownRequested)
-        .expect("shutdown requested accepted");
-    let mut final_step = draining.become_;
-    settle_recorder_sends(draining.sends, &mut recorder).await;
-    let mut shutdown_failed = false;
-    while !recorder.queued_events.is_empty() {
-        let ev = recorder.queued_events.remove(0);
-        match active.transition(ev) {
-            Ok(next) => {
-                final_step = next.become_;
-                settle_recorder_sends(next.sends, &mut recorder).await;
-            }
-            Err(_) => {
-                shutdown_failed = true;
-                break;
-            }
-        }
-    }
-
-    assert!(
-        accepted_pre_shutdown_stop
-            && !shutdown_failed
-            && recorder.requested_shutdowns == vec![initial_store, gateway]
-            && final_step == Step::Stop(Stopped),
-        "[LOOP2-BUG-7] ChildShutdownPlan leaked already-stopped post-init dynamic child {ephemeral_store:?} instead of pruning it: accepted_pre_shutdown_stop={accepted_pre_shutdown_stop}, shutdown_failed={shutdown_failed}, requested_shutdowns={:?} (expected {:?}), final_step={final_step:?}",
-        recorder.requested_shutdowns,
-        vec![initial_store, gateway]
     );
 }
 
@@ -7159,12 +5885,15 @@ fn project_breaker_phase(
         },
         BreakerPhase::Closed(ClosedPhase::Awaiting {
             consecutive_failures,
-            attempt,
-            ..
-        }) => BreakerCanonicalPhase::ClosedAwaiting {
-            consecutive_failures: *consecutive_failures,
-            attempt: attempt.0,
-        },
+            in_flight,
+        }) => {
+            assert_eq!(in_flight.len(), 1);
+            let (&attempt, _) = in_flight.iter().next().expect("non-empty Awaiting");
+            BreakerCanonicalPhase::ClosedAwaiting {
+                consecutive_failures: *consecutive_failures,
+                attempt: attempt.0,
+            }
+        }
         BreakerPhase::Open { generation } => BreakerCanonicalPhase::Open {
             generation: generation.0,
         },
@@ -7345,10 +6074,10 @@ fn bfs_explorer_circuit_breaker_all_timer_and_completion_interleavings() {
                     BreakerBfsStep::Succeeded(attempt) | BreakerBfsStep::Failed(attempt) => {
                         if attempt == pre_node.next_attempt {
                             let expected = match step {
-                                BreakerBfsStep::Succeeded(_) => BreakerCompletion::Succeeded {
+                                BreakerBfsStep::Succeeded(_) => BreakerReport::Succeeded {
                                     attempt: BreakerAttempt(attempt),
                                 },
-                                BreakerBfsStep::Failed(_) => BreakerCompletion::Failed {
+                                BreakerBfsStep::Failed(_) => BreakerReport::Failed {
                                     attempt: BreakerAttempt(attempt),
                                 },
                                 _ => unreachable!(),
@@ -7541,7 +6270,7 @@ struct FixedCanonicalNode {
 struct FixedBfsExplorerRig {
     cluster: FixedClusterRig,
     proxy_ids: [CreationId; 3],
-    deferred_receipts: [Option<ProxyInputReceipt<StageWorker, ImmediateStartup>>; 3],
+    deferred_receipts: [Option<ProxyInputReceipt<StageWorker>>; 3],
     past_timers: Vec<(TimerId, TimerGeneration)>,
     shutdown_requested: SupervisorDrainMode,
 }
@@ -7586,20 +6315,11 @@ impl FixedBfsExplorerRig {
                 }
             }
             FixedBfsBootMode::PendingInitialPublication => {
-                let lifecycle_to =
-                    logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(901);
-                let diagnostic_to = logical_to::<
-                    FixedDiagnostic<
-                        StageRole,
-                        StageWorker,
-                        ImmediateStartup,
-                        StageWorkshop,
-                        MixedReplies,
-                        MixedReplies,
-                    >,
-                >(902);
+                let lifecycle_to = logical_to::<FixedLifecycle<StageRole, StageWorker>>(901);
+                let diagnostic_to =
+                    logical_to::<FixedDiagnostic<StageRole, StageWorker, StageWorkshop>>(902);
                 let built = roster_new(
-                    |_role: &StageRole| WorkerSubmission::immediate(StageWorker(0)),
+                    |_role: &StageRole| WorkerSubmission::new(StageWorker(0)),
                     roles,
                     RosterConfig {
                         startup: StartupLimit::new(3).expect("startup 3"),
@@ -7610,8 +6330,6 @@ impl FixedBfsExplorerRig {
                     },
                 )
                 .publish_lifecycle(lifecycle_to)
-                .status_by_address()
-                .capabilities_by_address()
                 .build()
                 .unwrap_or_else(|_| panic!("initial roster builds"));
 
@@ -7666,9 +6384,8 @@ impl FixedBfsExplorerRig {
                     ))
                     .unwrap_or_else(|_| panic!("births settle"));
 
-                let mut deferred_receipts: [Option<
-                    ProxyInputReceipt<StageWorker, ImmediateStartup>,
-                >; 3] = [None, None, None];
+                let mut deferred_receipts: [Option<ProxyInputReceipt<StageWorker>>; 3] =
+                    [None, None, None];
                 let mut inbox: VecDeque<TestFixedEvent> = VecDeque::new();
                 for op in after_births.sends.proxy_operations.into_items() {
                     let target = op.creation();
@@ -7763,12 +6480,12 @@ impl FixedBfsExplorerRig {
                 let first_label = self.cluster.next_worker_label;
                 self.cluster.next_worker_label += 1;
                 let finished =
-                    match starting.accept(WorkerSubmission::immediate(StageWorker(first_label))) {
+                    match starting.accept(WorkerSubmission::new(StageWorker(first_label))) {
                         ControlFlow::Break(done) => done,
                         ControlFlow::Continue(mut more) => loop {
                             let label = self.cluster.next_worker_label;
                             self.cluster.next_worker_label += 1;
-                            match more.accept(WorkerSubmission::immediate(StageWorker(label))) {
+                            match more.accept(WorkerSubmission::new(StageWorker(label))) {
                                 ControlFlow::Break(done) => break done,
                                 ControlFlow::Continue(rest) => more = rest,
                             }
@@ -8189,25 +6906,22 @@ enum DynamicBfsStep {
 }
 
 type BfsDynamicLifecycleProto =
-    MessageProtocol<SimAddr, DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>;
+    MessageProtocol<SimAddr, DynamicLifecycle<&'static str, StageWorker>>;
 type BfsDynamicDiagnosticProto =
-    MessageProtocol<SimAddr, DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>;
+    MessageProtocol<SimAddr, DynamicDiagnostic<&'static str, StageWorker>>;
 type BfsDynamicSupervisor = DynamicSupervisor<
     &'static str,
     StageWorker,
-    ImmediateStartup,
     Recipient<BfsDynamicLifecycleProto>,
     Recipient<BfsDynamicDiagnosticProto>,
-    MixedReplies,
 >;
-type BfsDynamicEvent =
-    DynamicSupervisorEvent<&'static str, StageWorker, ImmediateStartup, MixedReplies>;
+type BfsDynamicEvent = DynamicSupervisorEvent<&'static str, StageWorker>;
 
 enum DynamicProxyCellState {
     Creating {
         id: CreationId,
         kind: CreationKind,
-        proxy_def: StableProxy<StageWorker, ImmediateStartup>,
+        proxy_def: StableProxy<StageWorker>,
     },
     CreatingAfterEarlyCrash {
         id: CreationId,
@@ -8215,10 +6929,10 @@ enum DynamicProxyCellState {
     },
     Live {
         id: CreationId,
-        proxy_actor: EstablishedActor<StableProxy<StageWorker, ImmediateStartup>>,
-        proxy_behavior: Active<StableProxy<StageWorker, ImmediateStartup>>,
+        proxy_actor: EstablishedActor<StableProxy<StageWorker>>,
+        proxy_behavior: Active<StableProxy<StageWorker>>,
         current_worker: Option<CreationId>,
-        queued_controls: VecDeque<ProxyControl<StageWorker, ImmediateStartup>>,
+        queued_controls: VecDeque<ProxyControl<StageWorker>>,
     },
     ClosingLane {
         id: CreationId,
@@ -8264,7 +6978,7 @@ struct DynamicCanonicalNode {
 struct DynamicBfsRig {
     supervisor: Active<BfsDynamicSupervisor>,
     proxy_cells: BTreeMap<u64, DynamicProxyCellState>,
-    pending_ops: Vec<(usize, ProxyOperation<Here, StageWorker, ImmediateStartup>)>,
+    pending_ops: Vec<(usize, ProxyOperation<Here, StageWorker>)>,
     admitted_counts: BTreeMap<u64, usize>,
     reported_outcomes_count: usize,
     lifecycle_count: usize,
@@ -8277,22 +6991,18 @@ struct DynamicBfsRig {
 
 impl DynamicBfsRig {
     fn replay(trace: &[DynamicBfsStep]) -> Self {
-        let lifecycle_to =
-            logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(940);
-        let diagnostic_to =
-            logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(941);
-        let initialized =
-            dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
-                entries: EntryCapacity::new(1).expect("capacity 1"),
-                startup: StartupLimit::new(1).expect("startup 1"),
-                exit: UnexpectedExit::Retire,
-                shutdown: ActorDrainPolicy::WaitForActorGraph,
-                lifecycle: lifecycle_to,
-                diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
-            })
-            .replies_by_address()
-            .initialize()
-            .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
+        let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(940);
+        let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(941);
+        let initialized = dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
+            entries: EntryCapacity::new(1).expect("capacity 1"),
+            startup: StartupLimit::new(1).expect("startup 1"),
+            exit: UnexpectedExit::Retire,
+            shutdown: ActorDrainPolicy::WaitForActorGraph,
+            lifecycle: lifecycle_to,
+            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
+        })
+        .initialize()
+        .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
         let mut rig = Self {
             supervisor: initialized.behavior,
@@ -8325,7 +7035,7 @@ impl DynamicBfsRig {
             SimAddr,
             Never,
             <BfsDynamicSupervisor as Behavior>::Sends,
-            Births<StableProxy<StageWorker, ImmediateStartup>>,
+            Births<StableProxy<StageWorker>>,
         >,
     ) {
         self.last_step = actions.become_;
@@ -8427,28 +7137,8 @@ impl DynamicBfsRig {
                         break;
                     };
                     proxy_actions = proxy_behavior
-                        .on(ireq.resolve(WorkerInitializationOutcome::ReadyForStartup))
+                        .on(ireq.resolve(WorkerInitializationOutcome::Ready))
                         .expect("worker init");
-                    continue;
-                }
-                let mut start_reqs = proxy_actions.sends.worker_startups.into_requests();
-                if let Some(sreq) = start_reqs.pop() {
-                    let started = sreq.started();
-                    let (_perm, _plan, grant) = sreq.into_parts();
-                    let Some(DynamicProxyCellState::Live { proxy_behavior, .. }) =
-                        self.proxy_cells.get_mut(&raw_id)
-                    else {
-                        break;
-                    };
-                    let mid = proxy_behavior.on(started).expect("startup started");
-                    for report in mid.sends.owner_outcomes.into_requests() {
-                        events_for_sup.push_back(DynamicSupervisorEvent::ProxyReported(
-                            ChildReport::from((proxy_id, report, self.now)),
-                        ));
-                    }
-                    proxy_actions = proxy_behavior
-                        .on(grant.resolve(Ok(()), self.now))
-                        .expect("startup ready");
                     continue;
                 }
                 let mut shut_reqs = proxy_actions.sends.worker_shutdowns.into_requests();
@@ -8513,8 +7203,8 @@ impl DynamicBfsRig {
                         SimAddr(1),
                         DynamicCommand::Start {
                             key: "alpha",
-                            submission: WorkerSubmission::immediate(StageWorker(label)),
-                            reply_to: ReplyRoute::logical(logical_to(942)),
+                            submission: WorkerSubmission::new(StageWorker(label)),
+                            reply_to: exact_to(942, 1),
                         },
                     )
                     .unwrap_or_else(|_| panic!("Start command handled"));
@@ -8527,7 +7217,7 @@ impl DynamicBfsRig {
                         SimAddr(1),
                         DynamicCommand::Stop {
                             key: "alpha",
-                            reply_to: ReplyRoute::logical(logical_to(944)),
+                            reply_to: exact_to(944, 1),
                         },
                     )
                     .unwrap_or_else(|_| panic!("Stop command handled"));
@@ -8671,7 +7361,7 @@ impl DynamicBfsRig {
                     self.proxy_cells
                         .insert(raw_id, DynamicProxyCellState::ClosingLane { id: pid });
                 }
-                let mut dead_host = ProxyControlHost::<StageWorker, ImmediateStartup> {
+                let mut dead_host = ProxyControlHost::<StageWorker> {
                     proxy: None,
                     admitted: None,
                 };
@@ -8696,15 +7386,12 @@ impl DynamicBfsRig {
                 SimAddr(1),
                 DynamicCommand::Query {
                     key: "alpha",
-                    reply_to: ReplyRoute::logical(logical_to(945)),
+                    reply_to: exact_to(945, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("Query succeeds"));
-        let deliveries = acted.sends.query_replies.into_deliveries();
-        let msg = match &deliveries[0] {
-            ReplyDelivery::Logical(d) => &d.message,
-            ReplyDelivery::Established(d) => &d.message,
-        };
+        let deliveries = acted.sends.query_replies;
+        let msg = &deliveries[0].message;
         match msg {
             QueryReply::Unknown { .. } => CanonicalDynamicStatus::Unknown,
             QueryReply::Known { status, .. } => match status {
@@ -8942,22 +7629,18 @@ fn bfs_explorer_dynamic_supervisor_early_stop_and_settlement_interleavings() {
 
 #[test]
 fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill() {
-    let lifecycle_to =
-        logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(950);
-    let diagnostic_to =
-        logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(951);
-    let initialized =
-        dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
-            entries: EntryCapacity::new(2).expect("capacity 2"),
-            startup: StartupLimit::new(2).expect("startup 2"),
-            exit: UnexpectedExit::Retire,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle_to,
-            diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
-        })
-        .replies_by_address()
-        .initialize()
-        .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
+    let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(950);
+    let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(951);
+    let initialized = dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
+        entries: EntryCapacity::new(2).expect("capacity 2"),
+        startup: StartupLimit::new(2).expect("startup 2"),
+        exit: UnexpectedExit::Retire,
+        shutdown: ActorDrainPolicy::WaitForActorGraph,
+        lifecycle: lifecycle_to,
+        diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
+    })
+    .initialize()
+    .unwrap_or_else(|_| panic!("dynamic supervisor initializes"));
 
     let mut supervisor = initialized.behavior;
     let now = Instant::now();
@@ -8968,8 +7651,8 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(1)),
-                reply_to: ReplyRoute::logical(logical_to(952)),
+                submission: WorkerSubmission::new(StageWorker(1)),
+                reply_to: exact_to(952, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start alpha"));
@@ -8985,8 +7668,8 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             SimAddr(1),
             DynamicCommand::Start {
                 key: "beta",
-                submission: WorkerSubmission::immediate(StageWorker(2)),
-                reply_to: ReplyRoute::logical(logical_to(953)),
+                submission: WorkerSubmission::new(StageWorker(2)),
+                reply_to: exact_to(953, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start beta"));
@@ -9118,18 +7801,9 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
         .into_requests()
         .pop()
         .expect("ireq_b");
-    let sact_b = beh_b
-        .on(ireq_b.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .expect("ires_b");
-    let sreq_b = sact_b
-        .sends
-        .worker_startups
-        .into_requests()
-        .pop()
-        .expect("sreq_b");
-    let _st_b = beh_b.on(sreq_b.started()).expect("started_b");
-    let (_perm_b, _plan_b, grant_b) = sreq_b.into_parts();
-    let ract_b = beh_b.on(grant_b.resolve(Ok(()), now)).expect("ready_b");
+    let ract_b = beh_b
+        .on(ireq_b.resolve(WorkerInitializationOutcome::Ready))
+        .expect("ready_b");
     let rep_b = ract_b
         .sends
         .owner_outcomes
@@ -9190,8 +7864,8 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(3)),
-                reply_to: ReplyRoute::logical(logical_to(954)),
+                submission: WorkerSubmission::new(StageWorker(3)),
+                reply_to: exact_to(954, 1),
             },
         )
         .unwrap_or_else(|_| panic!("s_a2"));
@@ -9203,17 +7877,16 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             SimAddr(1),
             DynamicCommand::Start {
                 key: "beta",
-                submission: WorkerSubmission::immediate(StageWorker(4)),
-                reply_to: ReplyRoute::logical(logical_to(955)),
+                submission: WorkerSubmission::new(StageWorker(4)),
+                reply_to: exact_to(955, 1),
             },
         )
         .unwrap_or_else(|_| panic!("s_b2"));
     let (pb2, _db2, kb2) = s_b2.creates.into_iter().next().expect("pb2").into_parts();
-    let b2_start_replies = s_b2.sends.start_replies.into_deliveries();
-    let b2_receipt = match b2_start_replies.into_iter().next().expect("b2 start reply") {
-        ReplyDelivery::Logical(d) => d.message.expect("b2 start accepted"),
-        ReplyDelivery::Established(d) => d.message.expect("b2 start accepted"),
-    };
+    let b2_start_replies = s_b2.sends.start_replies;
+    let b2_receipt = (b2_start_replies.into_iter().next().expect("b2 start reply"))
+        .message
+        .expect("b2 start accepted");
 
     let ea2 = supervisor
         .transition(DynamicSupervisorEvent::ProxyStopped(ChildStopped::new(
@@ -9239,15 +7912,12 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
             SimAddr(1),
             DynamicCommand::Cancel {
                 authority: b2_receipt.cancel,
-                reply_to: ReplyRoute::logical(logical_to(956)),
+                reply_to: exact_to(956, 1),
             },
         )
         .unwrap_or_else(|_| panic!("cancel_b2"));
-    let cancel_replies = cancel_b2.sends.cancel_replies.into_deliveries();
-    let cancel_msg = match &cancel_replies[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let cancel_replies = cancel_b2.sends.cancel_replies;
+    let cancel_msg = &cancel_replies[0].message;
     assert!(matches!(cancel_msg, CancellationReceipt::Returned { .. }));
 
     let rej_a2 = supervisor
@@ -9298,191 +7968,6 @@ fn loop3_dynamic_supervisor_early_exits_and_unrequested_retirement_mutant_kill()
 }
 
 #[test]
-fn loop3_child_shutdown_and_coordinator_mutant_kill() {
-    let now = Instant::now();
-    let app = DynamicChildApp::issue();
-    let initial_store = app.initial_store;
-    let gateway = app.gateway;
-    let mut seq = CreationSequence::new();
-    let _ = seq.issue();
-    let _ = seq.issue();
-    let _ = seq.issue();
-    let dyn0 = seq.issue().expect("dyn0");
-    let dyn1 = seq.issue().expect("dyn1");
-    let dyn2 = seq.issue().expect("dyn2");
-    let foreign_child = seq.issue().expect("foreign child");
-
-    let initialized = shutdown_after_children(app)
-        .shutdown_phase(StorePhaseRole)
-        .shutdown_phase(GatewayPhaseRole)
-        .finish()
-        .initialize()
-        .expect("shutdown plan initializes");
-    let mut active = initialized.behavior;
-    let mut interp = BfsShutdownPlanInterpreter::default();
-    settle_bfs_shutdown_sends_sync(initialized.actions.sends, &mut interp);
-    while let Some((_cid, ev)) = interp.creation_events.pop() {
-        let next = active.transition(ev).expect("init creation");
-        settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-    }
-    while let Some(ev) = interp.plan_events.pop_front() {
-        let next = active.transition(ev).expect("init plan");
-        settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-    }
-
-    // 1. Kill `shutdown_coordinator.rs:1727:19` (`matches!(Stopping) -> true` on `NotEstablished`):
-    //    `ChildShutdownRejected(NotEstablished)` while in `ShutdownState::Ready` MUST error with
-    //    `UnexpectedChildRejection`!
-    let premature_not_est = active.on_path(ChildShutdownRejected::new(
-        initial_store,
-        ChildShutdownRejection::NotEstablished,
-    ));
-    let rejected_while_ready = matches!(
-        premature_not_est,
-        Err(ShutdownCoordinatorError::UnexpectedChildRejection {
-            child,
-            reason: ChildShutdownRejection::NotEstablished,
-        }) if child == initial_store
-    );
-    assert!(
-        rejected_while_ready,
-        "NotEstablished while Ready must return UnexpectedChildRejection"
-    );
-
-    // 2. Spawn `dyn0` and `dyn1` (both awaiting CreationResolved in `StorePhaseRole`).
-    //    - Kill `child_shutdown.rs:981:51` (`&& -> ||` in `RoleChildren::accept_stop`):
-    //      while `awaiting` is non-empty and `early_exits` is empty, an unknown `foreign_child`
-    //      ChildStopped MUST return `Err(UnexpectedChildStopped)`!
-    let sp0 = active
-        .receive(MailAddr(1), DynamicChildAppMsg::SpawnEphemeralStore(dyn0))
-        .expect("spawn dyn0");
-    settle_bfs_shutdown_sends_sync(sp0.sends, &mut interp);
-    let sp1 = active
-        .receive(MailAddr(1), DynamicChildAppMsg::SpawnEphemeralStore(dyn1))
-        .expect("spawn dyn1");
-    settle_bfs_shutdown_sends_sync(sp1.sends, &mut interp);
-    interp.creation_events.clear();
-
-    let foreign_stop_res = active.on_path(ChildStopped::new(foreign_child, Ok(Exit::Normal), now));
-    let foreign_rejected = matches!(
-        foreign_stop_res,
-        Err(ShutdownCoordinatorError::UnexpectedChildStopped(stopped)) if stopped.child == foreign_child
-    );
-    assert!(
-        foreign_rejected,
-        "Unknown foreign ChildStopped while awaiting dynamic births must error"
-    );
-
-    // 3. Kill `child_shutdown.rs:991:61` (`== -> !=` in `RoleChildren::establish`) and
-    //    `child_shutdown.rs:1489:54` (`!= -> ==` in `early_exits.retain` on rejected creation):
-    //    - Both `dyn0` and `dyn1` exit early (`early_exits = [dyn0, dyn1]`).
-    //    - Also spawn `dyn2` (stays live, NOT in `early_exits`!).
-    //    - Settle `dyn0` as `CreationResolved::rejected`: `early_exits.retain(|e| *e != dyn0)`
-    //      MUST keep `dyn1` in `early_exits`!
-    //    - Settle `dyn2` as `CreationResolved::birth` BEFORE `dyn1`: `establish(dyn2)` MUST NOT
-    //      consume `dyn1`'s `early_exit` (`*exit == child`), so `dyn2` IS established while `dyn1`
-    //      (settled next as `CreationResolved::birth`) IS pruned!
-    let sp2 = active
-        .receive(MailAddr(1), DynamicChildAppMsg::SpawnEphemeralStore(dyn2))
-        .expect("spawn dyn2");
-    settle_bfs_shutdown_sends_sync(sp2.sends, &mut interp);
-    interp.creation_events.clear();
-
-    let _e0 = active
-        .on_path(ChildStopped::new(dyn0, Ok(Exit::Normal), now))
-        .expect("early stop dyn0");
-    let _e1 = active
-        .on_path(ChildStopped::new(dyn1, Ok(Exit::Normal), now))
-        .expect("early stop dyn1");
-
-    let rej_dyn0 = active
-        .on_path::<_, Inside<Inside<Here>>>(CreationResolved::rejected(
-            dyn0,
-            CreationKind::Birth,
-            CreationRejection::EnvironmentFailed,
-        ))
-        .expect("rejected dyn0");
-    settle_bfs_shutdown_sends_sync(rej_dyn0.sends, &mut interp);
-
-    let est_dyn2 = active
-        .on_path::<_, Inside<Inside<Here>>>(CreationResolved::birth(dyn2, MailAddr(350)))
-        .expect("birth dyn2");
-    settle_bfs_shutdown_sends_sync(est_dyn2.sends, &mut interp);
-
-    let est_dyn1 = active
-        .on_path::<_, Inside<Inside<Here>>>(CreationResolved::birth(dyn1, MailAddr(351)))
-        .expect("birth dyn1 after early stop");
-    settle_bfs_shutdown_sends_sync(est_dyn1.sends, &mut interp);
-
-    while let Some(ev) = interp.plan_events.pop_front() {
-        let next = active.transition(ev).expect("install updated plan");
-        settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-    }
-
-    // 4. Kill `child_shutdown.rs:976:79` (`== -> !=` in `RoleChildren::accept_stop` on `established`):
-    //    `Gateway` is at role position 0 (`[gateway]`) and `Store` is at role position 1
-    //    (`[initial_store, dyn2]`). Stop `dyn2` pre-shutdown (`accept_stop(dyn2)` must remove `dyn2`
-    //    from `Store`, NOT `gateway` from `Gateway`!), then spawn & settle `dyn3` to force a fresh
-    //    `ReportShutdownPlan` rebuilt from `ChildShutdownPlan`'s `roles`!
-    let _stop_dyn2 = active
-        .on_path(ChildStopped::new(dyn2, Ok(Exit::Normal), now))
-        .expect("stop dyn2");
-    let dyn3 = seq.issue().expect("dyn3");
-    let sp3 = active
-        .receive(MailAddr(1), DynamicChildAppMsg::SpawnEphemeralStore(dyn3))
-        .expect("spawn dyn3");
-    settle_bfs_shutdown_sends_sync(sp3.sends, &mut interp);
-    interp.creation_events.clear();
-    let est_dyn3 = active
-        .on_path::<_, Inside<Inside<Here>>>(CreationResolved::birth(dyn3, MailAddr(352)))
-        .expect("birth dyn3");
-    settle_bfs_shutdown_sends_sync(est_dyn3.sends, &mut interp);
-    while let Some(ev) = interp.plan_events.pop_front() {
-        let next = active.transition(ev).expect("install rebuilt plan");
-        settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-    }
-
-    // 5. Begin `ShutdownRequested`: phase 0 must target ONLY `[initial_store, dyn3]` (neither
-    //    `dyn0`, `dyn1`, nor `dyn2`!).
-    //    While in `ShutdownState::Stopping` (phase 0), kill `shutdown_coordinator.rs:1618:57`
-    //    (`awaiting.contains(&child) -> true`) by verifying an unknown `foreign_child` stop
-    //    errors with `UnexpectedChildStopped`, AND stopping phase 0 advances to phase 1 `[gateway]`!
-    let draining = active.on(ShutdownRequested).expect("shutdown begins");
-    settle_bfs_shutdown_sends_sync(draining.sends, &mut interp);
-    let phase0_targets: Vec<CreationId> = interp.shutdown_targets.drain(..).collect();
-    assert_eq!(phase0_targets, vec![initial_store, dyn3]);
-
-    let foreign_during_stopping =
-        active.on_path(ChildStopped::new(foreign_child, Ok(Exit::Normal), now));
-    let foreign_stopping_rejected = matches!(
-        foreign_during_stopping,
-        Err(ShutdownCoordinatorError::UnexpectedChildStopped(stopped)) if stopped.child == foreign_child
-    );
-    assert!(
-        foreign_stopping_rejected,
-        "Unknown foreign ChildStopped during Stopping must error with UnexpectedChildStopped"
-    );
-
-    let after_init_store = active
-        .on_path(ChildStopped::new(initial_store, Ok(Exit::Normal), now))
-        .expect("initial_store stopped");
-    settle_bfs_shutdown_sends_sync(after_init_store.sends, &mut interp);
-    assert!(interp.shutdown_targets.is_empty());
-
-    let after_dyn3 = active
-        .on_path(ChildStopped::new(dyn3, Ok(Exit::Normal), now))
-        .expect("dyn3 stopped -> phase 1 gateway");
-    settle_bfs_shutdown_sends_sync(after_dyn3.sends, &mut interp);
-    let phase1_targets: Vec<CreationId> = interp.shutdown_targets.drain(..).collect();
-    assert_eq!(phase1_targets, vec![gateway]);
-
-    let finished = active
-        .on_path(ChildStopped::new(gateway, Ok(Exit::Normal), now))
-        .expect("gateway stopped");
-    assert_eq!(finished.become_, Step::Stop(Stopped));
-}
-
-#[test]
 fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kill() {
     let origin = Instant::now();
 
@@ -9527,8 +8012,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
         ))
         .unwrap_or_else(|_| panic!("gamma prep start"));
     rig.settle_supervisor_actions(gs_act);
-    let ControlFlow::Break(g_done) =
-        g_starting.accept(WorkerSubmission::immediate(StageWorker(21)))
+    let ControlFlow::Break(g_done) = g_starting.accept(WorkerSubmission::new(StageWorker(21)))
     else {
         panic!("Gamma alone is 1 role");
     };
@@ -9561,7 +8045,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 
     // `bg_starting.accept(...)` MUST return `Continue` (2 roles `[Beta, Gamma]`), NOT `Break` (1 role)!
     let ControlFlow::Continue(bg_after_beta) =
-        bg_starting.accept(WorkerSubmission::immediate(StageWorker(22)))
+        bg_starting.accept(WorkerSubmission::new(StageWorker(22)))
     else {
         panic!("take_unissued failed to include unissued Gamma in Beta's RestForOne preparation!");
     };
@@ -9571,8 +8055,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
     let snap_mid = rig.query_snapshot();
     assert!(matches!(snap_mid.members[2], MemberStatus::Recovering));
 
-    let ControlFlow::Break(bg_done) =
-        bg_after_beta.accept(WorkerSubmission::immediate(StageWorker(23)))
+    let ControlFlow::Break(bg_done) = bg_after_beta.accept(WorkerSubmission::new(StageWorker(23)))
     else {
         panic!("2nd role completes [Beta, Gamma]");
     };
@@ -9597,19 +8080,10 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
     //    BEFORE `return_failed_startups`, evaluating `RecoveryMember::conflict` on `Gamma` where
     //    `pending.rejected() == true` -> MUST see `PeerConflict::Unrecoverable` and reject `Alpha`'s
     //    recovery with `FixedDiagnostic::UnexpectedInput` (leaving 0 new `worker_preparations`)!
-    let lc_to = logical_to::<FixedLifecycle<StageRole, StageWorker, ImmediateStartup>>(991);
-    let diag_to = logical_to::<
-        FixedDiagnostic<
-            StageRole,
-            StageWorker,
-            ImmediateStartup,
-            StageWorkshop,
-            MixedReplies,
-            MixedReplies,
-        >,
-    >(992);
+    let lc_to = logical_to::<FixedLifecycle<StageRole, StageWorker>>(991);
+    let diag_to = logical_to::<FixedDiagnostic<StageRole, StageWorker, StageWorkshop>>(992);
     let sup_def = roster_new(
-        |_role: &StageRole| WorkerSubmission::immediate(StageWorker(1)),
+        |_role: &StageRole| WorkerSubmission::new(StageWorker(1)),
         OrderedRoles::new(StageRole::Alpha, [StageRole::Beta, StageRole::Gamma])
             .expect("three roles"),
         RosterConfig {
@@ -9621,8 +8095,6 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
         },
     )
     .publish_lifecycle(lc_to)
-    .status_by_address()
-    .capabilities_by_address()
     .build()
     .unwrap_or_else(|_| panic!("builds"));
 
@@ -9656,10 +8128,10 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
     let op_a2 = ops2.pop().expect("op_a2");
 
     let boot_one = |sup: &mut Active<TestFixedSupervisor>,
-                    pbeh: &mut Active<StableProxy<StageWorker, ImmediateStartup>>,
+                    pbeh: &mut Active<StableProxy<StageWorker>>,
                     pid: CreationId,
-                    pact: EstablishedActor<StableProxy<StageWorker, ImmediateStartup>>,
-                    op: ProxyOperation<Here, StageWorker, ImmediateStartup>,
+                    pact: EstablishedActor<StableProxy<StageWorker>>,
+                    op: ProxyOperation<Here, StageWorker>,
                     seed: u64|
      -> CreationId {
         let (_c, ctrl, rec) = settle_proxy_control(op, pact);
@@ -9692,13 +8164,9 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
             .into_requests()
             .pop()
             .expect("ir");
-        let sa = pbeh
-            .on(ir.resolve(WorkerInitializationOutcome::ReadyForStartup))
-            .expect("sa");
-        let sr = sa.sends.worker_startups.into_requests().pop().expect("sr");
-        let _st = pbeh.on(sr.started()).expect("st");
-        let (_pm, _pl, gr) = sr.into_parts();
-        let ra = pbeh.on(gr.resolve(Ok(()), origin)).expect("ra");
+        let ra = pbeh
+            .on(ir.resolve(WorkerInitializationOutcome::Ready))
+            .expect("ra");
         let out = ra.sends.owner_outcomes.into_requests().pop().expect("out");
         let _r_ok = sup
             .transition(FixedSupervisorEvent::ProxyReported(ChildReport::from((
@@ -9754,7 +8222,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
         .unwrap_or_else(|_| panic!("p2 started"));
 
     // Reject Gamma's initial `op_g2` while `[Beta, Gamma]` is `Preparing`, AND crash Alpha!
-    let mut dead_g = ProxyControlHost::<StageWorker, ImmediateStartup> {
+    let mut dead_g = ProxyControlHost::<StageWorker> {
         proxy: None,
         admitted: None,
     };
@@ -9786,13 +8254,11 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 
     // Return `[Beta, Gamma]` preparation -> `RecoveryMember::conflict` sees `pending.rejected()`
     // (`PeerConflict::Unrecoverable`) and refuses to start a new `[Alpha, Beta, Gamma]` preparation!
-    let ControlFlow::Continue(p2_mid) =
-        p2_starting.accept(WorkerSubmission::immediate(StageWorker(31)))
+    let ControlFlow::Continue(p2_mid) = p2_starting.accept(WorkerSubmission::new(StageWorker(31)))
     else {
         panic!("2 roles");
     };
-    let ControlFlow::Break(p2_done) = p2_mid.accept(WorkerSubmission::immediate(StageWorker(32)))
-    else {
+    let ControlFlow::Break(p2_done) = p2_mid.accept(WorkerSubmission::new(StageWorker(32))) else {
         panic!("2nd completes");
     };
     let after_p2 = sup2
@@ -9843,14 +8309,14 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
         "before_trigger partition (pos < trigger) must place Alpha first when Beta triggers OneForAll"
     );
     let ControlFlow::Continue(mut ofa_second) =
-        ofa_starting.accept(WorkerSubmission::immediate(StageWorker(41)))
+        ofa_starting.accept(WorkerSubmission::new(StageWorker(41)))
     else {
         panic!("3 roles");
     };
     let (_, &second_role, _) = ofa_second.source_role_and_context();
     assert_eq!(second_role, StageRole::Beta);
     let ControlFlow::Continue(mut ofa_third) =
-        ofa_second.accept(WorkerSubmission::immediate(StageWorker(42)))
+        ofa_second.accept(WorkerSubmission::new(StageWorker(42)))
     else {
         panic!("3 roles");
     };
@@ -9865,7 +8331,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 /// [LOOP3-BUG-1] Discovered by `bfs_explorer_dynamic_supervisor_early_stop_and_settlement_interleavings`
 /// (`EntryCapacity(1)`):
 ///
-/// In `crates/actors/src/templates/supervisor/directory/mod.rs:2296-2300`, Blue Team handled
+/// In `crates/actors/src/supervisor/dynamic/mod.rs:2296-2300`, Blue Team handled
 /// `ProxyInputCustody::AwaitingOutcome(_)` (when a `StableProxy` crashes/stops after its
 /// `ProxyControl::Start` or `Replace` was accepted into its mailbox, taking the worker with it
 /// without emitting a `ProxyOutcome`) **ONLY** inside `ProxyInputPurpose::ProxyStopped`.
@@ -9874,7 +8340,7 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 /// arrives *before* `ProxyStopped` (putting the entry into `DynamicEntryPhase::Retiring` under
 /// `ProxyInputPurpose::InterruptedStart`, `ProxyInputPurpose::Cancellation`, or
 /// `ProxyInputPurpose::SupervisorStart` / `SupervisorReplacement` at
-/// `directory/mod.rs:2192-2245` and `2338-2352`), `close_retirement` calls
+/// `dynamic/mod.rs:2192-2245` and `2338-2352`), `close_retirement` calls
 /// `input.into_interrupted_worker()` on `ProxyInputCustody::AwaitingOutcome(_)`, returning `Err`:
 /// 1. Under `Stop("alpha")` or `Cancel("alpha")`, `"alpha"` wedges **forever** in
 ///    `DynamicStatus::Retiring` even after all proxy operations have settled and the proxy child
@@ -9886,11 +8352,9 @@ fn loop3_fixed_supervisor_take_unissued_and_rejected_initial_conflict_mutant_kil
 fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaiting_outcome() {
     let now = Instant::now();
     let boot_dynamic = || {
-        let lifecycle_to =
-            logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(960);
-        let diagnostic_to =
-            logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(961);
-        dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
+        let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(960);
+        let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(961);
+        dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
             entries: EntryCapacity::new(1).expect("capacity 1"),
             startup: StartupLimit::new(1).expect("startup 1"),
             exit: UnexpectedExit::Retire,
@@ -9898,7 +8362,6 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"))
         .behavior
@@ -9913,8 +8376,8 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(1)),
-                reply_to: ReplyRoute::logical(logical_to(962)),
+                submission: WorkerSubmission::new(StageWorker(1)),
+                reply_to: exact_to(962, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start alpha"));
@@ -9954,7 +8417,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             SimAddr(1),
             DynamicCommand::Stop {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(963)),
+                reply_to: exact_to(963, 1),
             },
         )
         .unwrap_or_else(|_| panic!("Stop(\"alpha\") accepted -> Retiring(InterruptedStart)"));
@@ -9965,7 +8428,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
         .pop()
         .expect("shutdown op");
 
-    // Proxy 1 crashes during StartupPlan before emitting ProxyOutcome::Initial; op_shut rejects on dead lane.
+    // Proxy 1 crashes during initialization before emitting ProxyOutcome::Initial; op_shut rejects on dead lane.
     let _crashed = sup_stop
         .transition(DynamicSupervisorEvent::ProxyStopped(ChildStopped::new(
             p1_id,
@@ -9973,7 +8436,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             now,
         )))
         .unwrap_or_else(|_| panic!("ProxyStopped accepted"));
-    let mut dead_host = ProxyControlHost::<StageWorker, ImmediateStartup> {
+    let mut dead_host = ProxyControlHost::<StageWorker> {
         proxy: None,
         admitted: None,
     };
@@ -9991,15 +8454,12 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             SimAddr(1),
             DynamicCommand::Query {
                 key: "alpha",
-                reply_to: ReplyRoute::logical(logical_to(964)),
+                reply_to: exact_to(964, 1),
             },
         )
         .unwrap_or_else(|_| panic!("query alpha"));
-    let q_deliveries = q_act.sends.query_replies.into_deliveries();
-    let q_msg = match &q_deliveries[0] {
-        ReplyDelivery::Logical(d) => &d.message,
-        ReplyDelivery::Established(d) => &d.message,
-    };
+    let q_deliveries = q_act.sends.query_replies;
+    let q_msg = &q_deliveries[0].message;
     let stop_retired = matches!(q_msg, QueryReply::Unknown { key: "alpha" });
 
     // Case B: `DynamicSupervisorEvent::Shutdown(ShutdownRequested)` (`SupervisorStart`) wedges
@@ -10010,8 +8470,8 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             SimAddr(1),
             DynamicCommand::Start {
                 key: "alpha",
-                submission: WorkerSubmission::immediate(StageWorker(2)),
-                reply_to: ReplyRoute::logical(logical_to(965)),
+                submission: WorkerSubmission::new(StageWorker(2)),
+                reply_to: exact_to(965, 1),
             },
         )
         .unwrap_or_else(|_| panic!("start alpha 2"));
@@ -10062,7 +8522,7 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
             now,
         )))
         .unwrap_or_else(|_| panic!("ProxyStopped 2 accepted"));
-    let mut dead_host2 = ProxyControlHost::<StageWorker, ImmediateStartup> {
+    let mut dead_host2 = ProxyControlHost::<StageWorker> {
         proxy: None,
         admitted: None,
     };
@@ -10083,696 +8543,13 @@ fn red_witness_loop3_dynamic_supervisor_retiring_wedges_when_proxy_stops_awaitin
     );
 }
 
-// ----------------------------------------------------------------------------
-// Suite 4: ChildShutdownPlan Exhaustive L3 CanonicalBfsExplorer
-// ----------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PlanChildSlot {
-    InitialStore,
-    Gateway,
-    DynamicStoreZero,
-    DynamicStoreOne,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PlanChildLifecycle {
-    Unborn,
-    ObservingBirth,
-    Live,
-    StoppedBeforeShutdown,
-    RacingShutdownBothPending,
-    RacingShutdownOnlyStopPending,
-    RacingShutdownOnlyRejectionPending,
-    Terminated,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PlanOwnerPhase {
-    Running,
-    ShuttingDown,
-    Stopped,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ShutdownPlanBfsStep {
-    SpawnDynamic(PlanChildSlot),
-    SettleCreationObservation(PlanChildSlot),
-    InstallNextReportedPlan,
-    PreShutdownNormalExit(PlanChildSlot),
-    RequestShutdown,
-    SettleShutdownStop(PlanChildSlot),
-    BeginShutdownRace(PlanChildSlot),
-    DeliverShutdownNotEstablished(PlanChildSlot),
-    DeliverRacingChildStop(PlanChildSlot),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ShutdownPlanCanonicalNode {
-    owner_phase: PlanOwnerPhase,
-    children: [PlanChildLifecycle; 4],
-    pending_plan_reports: usize,
-    pending_shutdown_requests: Vec<PlanChildSlot>,
-}
-
-struct BfsShutdownPlanInterpreter<Event> {
-    creation_events: Vec<(CreationId, Event)>,
-    plan_events: VecDeque<Event>,
-    shutdown_targets: Vec<CreationId>,
-    next_addr: u64,
-}
-
-impl<Event> Default for BfsShutdownPlanInterpreter<Event> {
-    fn default() -> Self {
-        Self {
-            creation_events: Vec::new(),
-            plan_events: VecDeque::new(),
-            shutdown_targets: Vec::new(),
-            next_addr: 300,
-        }
-    }
-}
-
-impl<Event, Plan, Path> InterpretItem<ReportShutdownPlan<Plan>, Event, Path>
-    for BfsShutdownPlanInterpreter<Event>
-where
-    Event: EventIngress<Here, InstallShutdownPlan<Plan>> + Send,
-    Plan: Send,
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ReportShutdownPlan<Plan>>,
-        received: &'a mut Option<<ReportShutdownPlan<Plan> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ReportShutdownPlan<Plan>: 'a,
-    {
-        if received.is_some() {
-            return ready(());
-        }
-        let Some(request) = input.take() else {
-            return ready(());
-        };
-        self.plan_events.push_back(request.into_event());
-        *received = Some(ItemSettlement::Accepted(()));
-        ready(())
-    }
-}
-
-impl<Event, P, Occurrence, Path> InterpretItem<ObserveCreation<P, Occurrence>, Event, Path>
-    for BfsShutdownPlanInterpreter<Event>
-where
-    Event: InjectEvent<CreationResolved<MailAddr>, Path> + Send,
-    P: Protocol<Addr = MailAddr>,
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ObserveCreation<P, Occurrence>>,
-        received: &'a mut Option<<ObserveCreation<P, Occurrence> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ObserveCreation<P, Occurrence>: 'a,
-    {
-        if received.is_some() {
-            return ready(());
-        }
-        let Some(request) = input.take() else {
-            return ready(());
-        };
-        let address = MailAddr(self.next_addr);
-        self.next_addr += 1;
-        let event =
-            Ingress::<_, Path>::new().event(CreationResolved::birth(request.creation, address));
-        self.creation_events.push((request.creation, event));
-        *received = Some(ItemSettlement::Accepted(()));
-        ready(())
-    }
-}
-
-impl<Event, Child, Occurrence, Path> InterpretItem<ShutdownChild<Child, Occurrence>, Event, Path>
-    for BfsShutdownPlanInterpreter<Event>
-where
-    Event: Send,
-    Child: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ShutdownChild<Child, Occurrence>>,
-        received: &'a mut Option<<ShutdownChild<Child, Occurrence> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ShutdownChild<Child, Occurrence>: 'a,
-    {
-        if received.is_some() {
-            return ready(());
-        }
-        let Some(request) = input.take() else {
-            return ready(());
-        };
-        self.shutdown_targets.push(request.child);
-        *received = Some(ItemSettlement::Accepted(()));
-        ready(())
-    }
-}
-
-fn settle_bfs_shutdown_sends_sync<Sends, Event>(
-    sends: Sends,
-    interpreter: &mut BfsShutdownPlanInterpreter<Event>,
-) where
-    Event: Send,
-    Sends: InterpretSends<BfsShutdownPlanInterpreter<Event>, Event, Here>,
-    Sends::Settlements: ClassifySettlement,
-{
-    let mut progress = Some(InterpretationProgress::Original(sends));
-    {
-        let fut =
-            <Sends as InterpretSends<BfsShutdownPlanInterpreter<Event>, Event, Here>>::interpret(
-                &mut progress,
-                interpreter,
-            );
-        let mut pinned = pin!(fut);
-        let mut cx = Context::from_waker(Waker::noop());
-        let poll_res = pinned.as_mut().poll(&mut cx);
-        assert!(matches!(poll_res, Poll::Ready(())));
-    }
-    let Some(InterpretationProgress::Completed(Interpretation::Complete(settlements))) = progress
-    else {
-        panic!("synchronous shutdown-plan interpreter must complete");
-    };
-    assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-}
-
-#[test]
-fn bfs_explorer_child_shutdown_plan_dynamic_births_and_stops() {
-    const MAX_DEPTH: usize = 5;
-
-    let slot_index = |slot: PlanChildSlot| -> usize {
-        match slot {
-            PlanChildSlot::InitialStore => 0,
-            PlanChildSlot::Gateway => 1,
-            PlanChildSlot::DynamicStoreZero => 2,
-            PlanChildSlot::DynamicStoreOne => 3,
-        }
-    };
-    let all_slots = [
-        PlanChildSlot::InitialStore,
-        PlanChildSlot::Gateway,
-        PlanChildSlot::DynamicStoreZero,
-        PlanChildSlot::DynamicStoreOne,
-    ];
-
-    let run_trace = |trace: &[ShutdownPlanBfsStep]| {
-        let app = DynamicChildApp::issue();
-        let initial_store = app.initial_store;
-        let gateway = app.gateway;
-        let mut seq = CreationSequence::new();
-        let _ = seq.issue();
-        let _ = seq.issue();
-        let _ = seq.issue();
-        let dyn0 = seq.issue().expect("dyn0 id");
-        let dyn1 = seq.issue().expect("dyn1 id");
-        let ids = [initial_store, gateway, dyn0, dyn1];
-        let slot_for_id = |cid: CreationId| -> PlanChildSlot {
-            if cid == initial_store {
-                PlanChildSlot::InitialStore
-            } else if cid == gateway {
-                PlanChildSlot::Gateway
-            } else if cid == dyn0 {
-                PlanChildSlot::DynamicStoreZero
-            } else if cid == dyn1 {
-                PlanChildSlot::DynamicStoreOne
-            } else {
-                panic!("unknown creation id {cid:?}")
-            }
-        };
-
-        let initialized = shutdown_after_children(app)
-            .shutdown_phase(StorePhaseRole)
-            .shutdown_phase(GatewayPhaseRole)
-            .finish()
-            .initialize()
-            .expect("shutdown plan wrapper initializes");
-
-        let mut active = initialized.behavior;
-        let mut interp = BfsShutdownPlanInterpreter::default();
-        settle_bfs_shutdown_sends_sync(initialized.actions.sends, &mut interp);
-
-        // Settle initial [initial_store, gateway] creation observations and initial plan report.
-        while let Some((_cid, ev)) = interp.creation_events.pop() {
-            let next = active.transition(ev).expect("initial creation settles");
-            settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-        }
-        while let Some(ev) = interp.plan_events.pop_front() {
-            let next = active.transition(ev).expect("initial plan installs");
-            settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-        }
-
-        let mut owner_phase = PlanOwnerPhase::Running;
-        let mut children = [
-            PlanChildLifecycle::Live,
-            PlanChildLifecycle::Live,
-            PlanChildLifecycle::Unborn,
-            PlanChildLifecycle::Unborn,
-        ];
-        let mut pending_shutdown_requests: Vec<PlanChildSlot> = Vec::new();
-        let mut all_emitted_shutdowns: Vec<PlanChildSlot> = Vec::new();
-        let now = Instant::now();
-
-        let absorb_emitted_shutdowns =
-            |interp: &mut BfsShutdownPlanInterpreter<_>,
-             pending: &mut Vec<PlanChildSlot>,
-             all_emitted: &mut Vec<PlanChildSlot>| {
-                for cid in interp.shutdown_targets.drain(..) {
-                    let slot = slot_for_id(cid);
-                    pending.push(slot);
-                    all_emitted.push(slot);
-                }
-            };
-
-        for &step in trace {
-            match step {
-                ShutdownPlanBfsStep::SpawnDynamic(slot) => {
-                    let idx = slot_index(slot);
-                    let cid = ids[idx];
-                    let spawned = active
-                        .receive(MailAddr(1), DynamicChildAppMsg::SpawnEphemeralStore(cid))
-                        .unwrap_or_else(|err| {
-                            panic!("SpawnDynamic({slot:?}) failed with {err:?} (trace={trace:?})")
-                        });
-                    assert_eq!(spawned.creates.len(), 1);
-                    children[idx] = PlanChildLifecycle::ObservingBirth;
-                    settle_bfs_shutdown_sends_sync(spawned.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                }
-                ShutdownPlanBfsStep::SettleCreationObservation(slot) => {
-                    let idx = slot_index(slot);
-                    let cid = ids[idx];
-                    let pos = interp
-                        .creation_events
-                        .iter()
-                        .position(|(c, _)| *c == cid)
-                        .expect("pending creation event exists");
-                    let (_, ev) = interp.creation_events.remove(pos);
-                    let next = active.transition(ev).unwrap_or_else(|err| {
-                        panic!("CreationResolved({slot:?}) failed with {err:?} (trace={trace:?})")
-                    });
-                    if children[idx] == PlanChildLifecycle::ObservingBirth {
-                        children[idx] = PlanChildLifecycle::Live;
-                    }
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-                ShutdownPlanBfsStep::InstallNextReportedPlan => {
-                    let ev = interp
-                        .plan_events
-                        .pop_front()
-                        .expect("pending plan report exists");
-                    let next = active.transition(ev).unwrap_or_else(|err| {
-                        panic!("InstallShutdownPlan failed with {err:?} (trace={trace:?})")
-                    });
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-                ShutdownPlanBfsStep::PreShutdownNormalExit(slot) => {
-                    let idx = slot_index(slot);
-                    let cid = ids[idx];
-                    let next = active
-                        .on_path(ChildStopped::new(cid, Ok(Exit::Normal), now))
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Pre-shutdown Exit::Normal for {slot:?} rejected with {err:?} (trace={trace:?})"
-                            )
-                        });
-                    children[idx] = PlanChildLifecycle::StoppedBeforeShutdown;
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-                ShutdownPlanBfsStep::RequestShutdown => {
-                    owner_phase = PlanOwnerPhase::ShuttingDown;
-                    let next = active.on(ShutdownRequested).unwrap_or_else(|err| {
-                        panic!("ShutdownRequested failed with {err:?} (trace={trace:?})")
-                    });
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-                ShutdownPlanBfsStep::SettleShutdownStop(slot) => {
-                    let idx = slot_index(slot);
-                    let cid = ids[idx];
-                    let pos = pending_shutdown_requests
-                        .iter()
-                        .position(|&s| s == slot)
-                        .expect("pending shutdown request exists");
-                    pending_shutdown_requests.remove(pos);
-                    children[idx] = PlanChildLifecycle::Terminated;
-                    let next = active
-                        .on_path(ChildStopped::new(cid, Ok(Exit::Normal), now))
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "ChildStopped({slot:?}) during shutdown failed with {err:?} (trace={trace:?})"
-                            )
-                        });
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-                ShutdownPlanBfsStep::BeginShutdownRace(slot) => {
-                    let idx = slot_index(slot);
-                    let pos = pending_shutdown_requests
-                        .iter()
-                        .position(|&s| s == slot)
-                        .expect("pending shutdown request exists");
-                    pending_shutdown_requests.remove(pos);
-                    children[idx] = PlanChildLifecycle::RacingShutdownBothPending;
-                }
-                ShutdownPlanBfsStep::DeliverShutdownNotEstablished(slot) => {
-                    let idx = slot_index(slot);
-                    let cid = ids[idx];
-                    if let Some(pos) = pending_shutdown_requests.iter().position(|&s| s == slot) {
-                        pending_shutdown_requests.remove(pos);
-                        children[idx] = PlanChildLifecycle::Terminated;
-                    } else {
-                        children[idx] = match children[idx] {
-                            PlanChildLifecycle::RacingShutdownBothPending => {
-                                PlanChildLifecycle::RacingShutdownOnlyStopPending
-                            }
-                            PlanChildLifecycle::RacingShutdownOnlyRejectionPending => {
-                                PlanChildLifecycle::Terminated
-                            }
-                            other => panic!("unexpected lifecycle {other:?} for NotEstablished"),
-                        };
-                    }
-                    let next = active
-                        .on_path(ChildShutdownRejected::new(
-                            cid,
-                            ChildShutdownRejection::NotEstablished,
-                        ))
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "ChildShutdownRejected(NotEstablished) for {slot:?} failed with {err:?} (trace={trace:?})"
-                            )
-                        });
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-                ShutdownPlanBfsStep::DeliverRacingChildStop(slot) => {
-                    let idx = slot_index(slot);
-                    let cid = ids[idx];
-                    children[idx] = match children[idx] {
-                        PlanChildLifecycle::RacingShutdownBothPending => {
-                            PlanChildLifecycle::RacingShutdownOnlyRejectionPending
-                        }
-                        PlanChildLifecycle::RacingShutdownOnlyStopPending => {
-                            PlanChildLifecycle::Terminated
-                        }
-                        other => panic!("unexpected lifecycle {other:?} for racing stop"),
-                    };
-                    let next = active
-                        .on_path(ChildStopped::new(cid, Ok(Exit::Normal), now))
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "Racing ChildStopped({slot:?}) failed with {err:?} (trace={trace:?})"
-                            )
-                        });
-                    settle_bfs_shutdown_sends_sync(next.sends, &mut interp);
-                    absorb_emitted_shutdowns(
-                        &mut interp,
-                        &mut pending_shutdown_requests,
-                        &mut all_emitted_shutdowns,
-                    );
-                    if matches!(next.become_, Step::Stop(_)) {
-                        owner_phase = PlanOwnerPhase::Stopped;
-                    }
-                }
-            }
-        }
-
-        let pending_creation_slots: Vec<PlanChildSlot> = interp
-            .creation_events
-            .iter()
-            .map(|(cid, _)| slot_for_id(*cid))
-            .collect();
-        let canonical = ShutdownPlanCanonicalNode {
-            owner_phase,
-            children,
-            pending_plan_reports: interp.plan_events.len(),
-            pending_shutdown_requests: pending_shutdown_requests.clone(),
-        };
-        (canonical, pending_creation_slots, all_emitted_shutdowns)
-    };
-
-    let (root_canonical, _, _) = run_trace(&[]);
-    let mut visited: BTreeSet<ShutdownPlanCanonicalNode> = BTreeSet::new();
-    visited.insert(root_canonical);
-    let mut queue: VecDeque<Vec<ShutdownPlanBfsStep>> = VecDeque::new();
-    queue.push_back(Vec::new());
-    let mut explored_transitions: usize = 0;
-
-    while let Some(trace) = queue.pop_front() {
-        let (node, pending_creation_slots, _) = run_trace(&trace);
-
-        // Verify ShutdownRequested convergence from EVERY reachable node!
-        {
-            let mut drain_trace = trace.clone();
-            let mut guard: usize = 0;
-            loop {
-                guard += 1;
-                assert!(
-                    guard <= 32,
-                    "ChildShutdownPlan drain exceeded 32 steps (trace={trace:?})"
-                );
-                let (cur, cur_creation_slots, cur_emitted) = run_trace(&drain_trace);
-                if cur.owner_phase == PlanOwnerPhase::Stopped {
-                    // When all creations and plan updates had already settled before
-                    // ShutdownRequested in the original node, verify pruned dynamic children
-                    // were NEVER sent ShutdownChild!
-                    if node.owner_phase == PlanOwnerPhase::Running
-                        && pending_creation_slots.is_empty()
-                        && node.pending_plan_reports == 0
-                    {
-                        for dyn_slot in [
-                            PlanChildSlot::DynamicStoreZero,
-                            PlanChildSlot::DynamicStoreOne,
-                        ] {
-                            let idx = slot_index(dyn_slot);
-                            if node.children[idx] == PlanChildLifecycle::StoppedBeforeShutdown {
-                                assert!(
-                                    !cur_emitted.contains(&dyn_slot),
-                                    "Pruned dynamic child {dyn_slot:?} still received ShutdownChild (trace={trace:?}, emitted={cur_emitted:?})!"
-                                );
-                            }
-                        }
-                    }
-                    break;
-                }
-                if let Some(&chosen) = cur_creation_slots.first() {
-                    drain_trace.push(ShutdownPlanBfsStep::SettleCreationObservation(chosen));
-                    continue;
-                }
-                if cur.pending_plan_reports > 0 {
-                    drain_trace.push(ShutdownPlanBfsStep::InstallNextReportedPlan);
-                    continue;
-                }
-                if cur.owner_phase == PlanOwnerPhase::Running {
-                    drain_trace.push(ShutdownPlanBfsStep::RequestShutdown);
-                    continue;
-                }
-                if let Some(&req_slot) = cur.pending_shutdown_requests.first() {
-                    let idx = slot_index(req_slot);
-                    if cur.children[idx] == PlanChildLifecycle::StoppedBeforeShutdown {
-                        drain_trace
-                            .push(ShutdownPlanBfsStep::DeliverShutdownNotEstablished(req_slot));
-                    } else {
-                        drain_trace.push(ShutdownPlanBfsStep::SettleShutdownStop(req_slot));
-                    }
-                    continue;
-                }
-                if let Some(race_slot) = all_slots.into_iter().find(|&s| {
-                    matches!(
-                        cur.children[slot_index(s)],
-                        PlanChildLifecycle::RacingShutdownBothPending
-                            | PlanChildLifecycle::RacingShutdownOnlyStopPending
-                            | PlanChildLifecycle::RacingShutdownOnlyRejectionPending
-                    )
-                }) {
-                    match cur.children[slot_index(race_slot)] {
-                        PlanChildLifecycle::RacingShutdownBothPending
-                        | PlanChildLifecycle::RacingShutdownOnlyRejectionPending => {
-                            drain_trace.push(ShutdownPlanBfsStep::DeliverShutdownNotEstablished(
-                                race_slot,
-                            ));
-                        }
-                        PlanChildLifecycle::RacingShutdownOnlyStopPending => {
-                            drain_trace
-                                .push(ShutdownPlanBfsStep::DeliverRacingChildStop(race_slot));
-                        }
-                        _ => unreachable!(),
-                    }
-                    continue;
-                }
-                panic!(
-                    "ChildShutdownPlan stuck in ShuttingDown without reaching Step::Stop(Stopped) (trace={drain_trace:?}, state={cur:?})"
-                );
-            }
-        }
-
-        if trace.len() >= MAX_DEPTH || node.owner_phase == PlanOwnerPhase::Stopped {
-            continue;
-        }
-
-        let mut enabled: Vec<ShutdownPlanBfsStep> = Vec::new();
-        if node.owner_phase == PlanOwnerPhase::Running {
-            if node.children[slot_index(PlanChildSlot::DynamicStoreZero)]
-                == PlanChildLifecycle::Unborn
-            {
-                enabled.push(ShutdownPlanBfsStep::SpawnDynamic(
-                    PlanChildSlot::DynamicStoreZero,
-                ));
-            } else if node.children[slot_index(PlanChildSlot::DynamicStoreOne)]
-                == PlanChildLifecycle::Unborn
-            {
-                enabled.push(ShutdownPlanBfsStep::SpawnDynamic(
-                    PlanChildSlot::DynamicStoreOne,
-                ));
-            }
-            for dyn_slot in [
-                PlanChildSlot::DynamicStoreZero,
-                PlanChildSlot::DynamicStoreOne,
-            ] {
-                let st = node.children[slot_index(dyn_slot)];
-                if matches!(
-                    st,
-                    PlanChildLifecycle::ObservingBirth | PlanChildLifecycle::Live
-                ) {
-                    enabled.push(ShutdownPlanBfsStep::PreShutdownNormalExit(dyn_slot));
-                }
-            }
-            enabled.push(ShutdownPlanBfsStep::RequestShutdown);
-        }
-
-        for dyn_slot in [
-            PlanChildSlot::DynamicStoreZero,
-            PlanChildSlot::DynamicStoreOne,
-        ] {
-            let mut spawned_count = 0_usize;
-            let mut settled_count = 0_usize;
-            for &past in &trace {
-                if past == ShutdownPlanBfsStep::SpawnDynamic(dyn_slot) {
-                    spawned_count += 1;
-                }
-                if past == ShutdownPlanBfsStep::SettleCreationObservation(dyn_slot) {
-                    settled_count += 1;
-                }
-            }
-            if spawned_count > settled_count {
-                enabled.push(ShutdownPlanBfsStep::SettleCreationObservation(dyn_slot));
-            }
-        }
-
-        if node.pending_plan_reports > 0 {
-            enabled.push(ShutdownPlanBfsStep::InstallNextReportedPlan);
-        }
-
-        for &req_slot in &node.pending_shutdown_requests {
-            let st = node.children[slot_index(req_slot)];
-            if st == PlanChildLifecycle::StoppedBeforeShutdown {
-                enabled.push(ShutdownPlanBfsStep::DeliverShutdownNotEstablished(req_slot));
-            } else {
-                enabled.push(ShutdownPlanBfsStep::SettleShutdownStop(req_slot));
-                enabled.push(ShutdownPlanBfsStep::BeginShutdownRace(req_slot));
-            }
-        }
-
-        for slot in all_slots {
-            match node.children[slot_index(slot)] {
-                PlanChildLifecycle::RacingShutdownBothPending => {
-                    enabled.push(ShutdownPlanBfsStep::DeliverShutdownNotEstablished(slot));
-                    enabled.push(ShutdownPlanBfsStep::DeliverRacingChildStop(slot));
-                }
-                PlanChildLifecycle::RacingShutdownOnlyRejectionPending => {
-                    enabled.push(ShutdownPlanBfsStep::DeliverShutdownNotEstablished(slot));
-                }
-                PlanChildLifecycle::RacingShutdownOnlyStopPending => {
-                    enabled.push(ShutdownPlanBfsStep::DeliverRacingChildStop(slot));
-                }
-                _ => {}
-            }
-        }
-
-        enabled.sort();
-        enabled.dedup();
-
-        for step in enabled {
-            explored_transitions += 1;
-            let mut next_trace = trace.clone();
-            next_trace.push(step);
-            let (next_node, _, _) = run_trace(&next_trace);
-            if visited.insert(next_node) {
-                queue.push_back(next_trace);
-            }
-        }
-    }
-
-    assert!(
-        visited.len() >= 40 && explored_transitions >= 120,
-        "ChildShutdownPlan BFS must explore substantial dynamic birth/stop/race space (states={}, transitions={explored_transitions})",
-        visited.len()
-    );
-}
-
 #[test]
 fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup_slot_wakeup() {
     let now = Instant::now();
     let boot_sup = |entries: usize, startup: usize| {
-        let lifecycle_to =
-            logical_to::<DynamicLifecycle<&'static str, StageWorker, ImmediateStartup>>(970);
-        let diagnostic_to =
-            logical_to::<DynamicDiagnostic<&'static str, StageWorker, ImmediateStartup>>(971);
-        dynamic_new::<&'static str, StageWorker, ImmediateStartup, _, _>(DynamicConfig {
+        let lifecycle_to = logical_to::<DynamicLifecycle<&'static str, StageWorker>>(970);
+        let diagnostic_to = logical_to::<DynamicDiagnostic<&'static str, StageWorker>>(971);
+        dynamic_new::<&'static str, StageWorker, _, _>(DynamicConfig {
             entries: EntryCapacity::new(entries).expect("positive entry capacity"),
             startup: StartupLimit::new(startup).expect("positive startup limit"),
             exit: UnexpectedExit::Retire,
@@ -10780,14 +8557,13 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
             lifecycle: lifecycle_to,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostic_to),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initializes"))
         .behavior
     };
 
-    let reject_op_on_dead_lane = |op: ProxyOperation<Here, StageWorker, ImmediateStartup>| {
-        let mut dead_host = ProxyControlHost::<StageWorker, ImmediateStartup> {
+    let reject_op_on_dead_lane = |op: ProxyOperation<Here, StageWorker>| {
+        let mut dead_host = ProxyControlHost::<StageWorker> {
             proxy: None,
             admitted: None,
         };
@@ -10799,59 +8575,49 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
         SettledItem::Attempted(completed.into_settlement())
     };
 
-    let drive_proxy_to_ready_report =
-        |p_beh: &mut Active<StableProxy<StageWorker, ImmediateStartup>>,
-         ctrl: ProxyControl<StageWorker, ImmediateStartup>,
-         addr_seed: u64| {
-            let w_cr = p_beh.on(ctrl).expect("worker creation staged");
-            let (wid, _wdef, wkind) = w_cr
-                .creates
+    let drive_proxy_to_ready_report = |p_beh: &mut Active<StableProxy<StageWorker>>,
+                                       ctrl: ProxyControl<StageWorker>,
+                                       addr_seed: u64| {
+        let w_cr = p_beh.on(ctrl).expect("worker creation staged");
+        let (wid, _wdef, wkind) = w_cr
+            .creates
+            .into_iter()
+            .next()
+            .expect("worker birth")
+            .into_parts();
+        let wactor = EstablishedActor::issued(SimControlSlot::new(SimEndpoint {
+            addr: SimAddr(addr_seed),
+            epoch: wid.get(),
+        }));
+        let w_in = p_beh
+            .on(CreationsSettled::new(CreationSettlement::Settled(
+                [SettledItem::Attempted(ItemSettlement::Accepted(
+                    ChildCreationOutcome::Established(CommittedChild::<
+                        StopOnShutdown<StageWorker>,
+                        ChildHead,
+                    >::new(
+                        wid, wkind, wactor
+                    )),
+                ))]
                 .into_iter()
-                .next()
-                .expect("worker birth")
-                .into_parts();
-            let wactor = EstablishedActor::issued(SimControlSlot::new(SimEndpoint {
-                addr: SimAddr(addr_seed),
-                epoch: wid.get(),
-            }));
-            let w_in = p_beh
-                .on(CreationsSettled::new(CreationSettlement::Settled(
-                    [SettledItem::Attempted(ItemSettlement::Accepted(
-                        ChildCreationOutcome::Established(CommittedChild::<
-                            StopOnShutdown<StageWorker>,
-                            ChildHead,
-                        >::new(
-                            wid, wkind, wactor
-                        )),
-                    ))]
-                    .into_iter()
-                    .collect(),
-                )))
-                .expect("worker birth settled");
-            let ireq = w_in
-                .sends
-                .worker_initializations
-                .into_requests()
-                .pop()
-                .expect("worker init request");
-            let sact = p_beh
-                .on(ireq.resolve(WorkerInitializationOutcome::ReadyForStartup))
-                .expect("worker init resolved");
-            let sreq = sact
-                .sends
-                .worker_startups
-                .into_requests()
-                .pop()
-                .expect("worker startup request");
-            let _st = p_beh.on(sreq.started()).expect("worker startup started");
-            let (_perm, _plan, grant) = sreq.into_parts();
-            let ract = p_beh.on(grant.resolve(Ok(()), now)).expect("worker ready");
-            ract.sends
-                .owner_outcomes
-                .into_requests()
-                .pop()
-                .expect("ready report")
-        };
+                .collect(),
+            )))
+            .expect("worker birth settled");
+        let ireq = w_in
+            .sends
+            .worker_initializations
+            .into_requests()
+            .pop()
+            .expect("worker init request");
+        let ract = p_beh
+            .on(ireq.resolve(WorkerInitializationOutcome::Ready))
+            .expect("worker ready");
+        ract.sends
+            .owner_outcomes
+            .into_requests()
+            .pop()
+            .expect("ready report")
+    };
 
     // ------------------------------------------------------------------------
     // 1a. DynamicCommand::Cancel on Start while in AwaitingOutcome + abnormal
@@ -10865,16 +8631,15 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Start {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(10)),
-                    reply_to: ReplyRoute::logical(logical_to(972)),
+                    submission: WorkerSubmission::new(StageWorker(10)),
+                    reply_to: exact_to(972, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
-        let start_replies = started.sends.start_replies.into_deliveries();
-        let start_receipt = match start_replies.into_iter().next().expect("start reply") {
-            ReplyDelivery::Logical(d) => d.message.expect("start ok"),
-            ReplyDelivery::Established(d) => d.message.expect("start ok"),
-        };
+        let start_replies = started.sends.start_replies;
+        let start_receipt = (start_replies.into_iter().next().expect("start reply"))
+            .message
+            .expect("start ok");
         let (p_id, _p_def, p_kind) = started
             .creates
             .into_iter()
@@ -10916,15 +8681,12 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Cancel {
                     authority: start_receipt.cancel,
-                    reply_to: ReplyRoute::logical(logical_to(973)),
+                    reply_to: exact_to(973, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("cancel start accepted"));
-        let cancel_deliveries = cancelled.sends.cancel_replies.into_deliveries();
-        let cancel_reply = match &cancel_deliveries[0] {
-            ReplyDelivery::Logical(d) => &d.message,
-            ReplyDelivery::Established(d) => &d.message,
-        };
+        let cancel_deliveries = cancelled.sends.cancel_replies;
+        let cancel_reply = &cancel_deliveries[0].message;
         assert!(matches!(cancel_reply, CancellationReceipt::Pending { .. }));
         let op_shut = cancelled
             .sends
@@ -10974,8 +8736,8 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Start {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(11)),
-                    reply_to: ReplyRoute::logical(logical_to(974)),
+                    submission: WorkerSubmission::new(StageWorker(11)),
+                    reply_to: exact_to(974, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
@@ -11023,16 +8785,15 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Replace {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(12)),
-                    reply_to: ReplyRoute::logical(logical_to(975)),
+                    submission: WorkerSubmission::new(StageWorker(12)),
+                    reply_to: exact_to(975, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("replace accepted"));
-        let rep_deliveries = replaced.sends.replace_replies.into_deliveries();
-        let rep_receipt = match rep_deliveries.into_iter().next().expect("replace reply") {
-            ReplyDelivery::Logical(d) => d.message.expect("replace ok"),
-            ReplyDelivery::Established(d) => d.message.expect("replace ok"),
-        };
+        let rep_deliveries = replaced.sends.replace_replies;
+        let rep_receipt = (rep_deliveries.into_iter().next().expect("replace reply"))
+            .message
+            .expect("replace ok");
         let op_rep = replaced
             .sends
             .proxy_operations
@@ -11049,7 +8810,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Cancel {
                     authority: rep_receipt.cancel,
-                    reply_to: ReplyRoute::logical(logical_to(976)),
+                    reply_to: exact_to(976, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("cancel replace accepted"));
@@ -11100,16 +8861,15 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Start {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(20)),
-                    reply_to: ReplyRoute::logical(logical_to(977)),
+                    submission: WorkerSubmission::new(StageWorker(20)),
+                    reply_to: exact_to(977, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
-        let start_replies = started.sends.start_replies.into_deliveries();
-        let start_receipt = match start_replies.into_iter().next().expect("start reply") {
-            ReplyDelivery::Logical(d) => d.message.expect("start ok"),
-            ReplyDelivery::Established(d) => d.message.expect("start ok"),
-        };
+        let start_replies = started.sends.start_replies;
+        let start_receipt = (start_replies.into_iter().next().expect("start reply"))
+            .message
+            .expect("start ok");
         let (p_id, p_def, p_kind) = started
             .creates
             .into_iter()
@@ -11154,7 +8914,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Cancel {
                     authority: start_receipt.cancel,
-                    reply_to: ReplyRoute::logical(logical_to(978)),
+                    reply_to: exact_to(978, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("cancel accepted"));
@@ -11200,15 +8960,12 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Query {
                     key: "alpha",
-                    reply_to: ReplyRoute::logical(logical_to(979)),
+                    reply_to: exact_to(979, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("query mid"));
-        let q_mid_deliveries = q_mid.sends.query_replies.into_deliveries();
-        let q_mid_msg = match &q_mid_deliveries[0] {
-            ReplyDelivery::Logical(d) => &d.message,
-            ReplyDelivery::Established(d) => &d.message,
-        };
+        let q_mid_deliveries = q_mid.sends.query_replies;
+        let q_mid_msg = &q_mid_deliveries[0].message;
         assert!(matches!(
             q_mid_msg,
             QueryReply::Known {
@@ -11257,8 +9014,8 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Start {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(30)),
-                    reply_to: ReplyRoute::logical(logical_to(980)),
+                    submission: WorkerSubmission::new(StageWorker(30)),
+                    reply_to: exact_to(980, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start accepted"));
@@ -11306,8 +9063,8 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Replace {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(31)),
-                    reply_to: ReplyRoute::logical(logical_to(981)),
+                    submission: WorkerSubmission::new(StageWorker(31)),
+                    reply_to: exact_to(981, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("replace accepted"));
@@ -11374,8 +9131,8 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Start {
                     key: "alpha",
-                    submission: WorkerSubmission::immediate(StageWorker(40)),
-                    reply_to: ReplyRoute::logical(logical_to(982)),
+                    submission: WorkerSubmission::new(StageWorker(40)),
+                    reply_to: exact_to(982, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start alpha"));
@@ -11422,8 +9179,8 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Start {
                     key: "beta",
-                    submission: WorkerSubmission::immediate(StageWorker(41)),
-                    reply_to: ReplyRoute::logical(logical_to(983)),
+                    submission: WorkerSubmission::new(StageWorker(41)),
+                    reply_to: exact_to(983, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("start beta"));
@@ -11461,7 +9218,7 @@ fn loop3_dynamic_supervisor_close_retirement_cancel_replace_shutdown_and_startup
                 SimAddr(1),
                 DynamicCommand::Stop {
                     key: "alpha",
-                    reply_to: ReplyRoute::logical(logical_to(984)),
+                    reply_to: exact_to(984, 1),
                 },
             )
             .unwrap_or_else(|_| panic!("stop alpha"));

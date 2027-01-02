@@ -37,8 +37,8 @@ reporting are Bombay policies.
 Create an empty service directory with:
 
 ```rust,ignore
-behavior_actors::supervisor::directory::new(
-    behavior_actors::supervisor::directory::Config {
+behavior_actors::supervisor::dynamic::new(
+    behavior_actors::supervisor::dynamic::Config {
         entries,
         startup,
         exit,
@@ -56,19 +56,9 @@ routes. Construction consumes it into the actor's existing fields without
 preparing workers or performing runtime effects. There are no defaults, staged
 builder, empty routes or public proxy factory.
 
-Management replies use direct recipients by default. Pass a client's
-`recipient()` as `reply_to`; no host declaration or route conversion is needed
-for these replies. Lifecycle and diagnostics have their own destinations.
-
-To also accept actor addresses as reply destinations, select
-`directory::new(config).replies_by_address()` before adding other layers.
-Both actor addresses and direct recipients are accepted. The interpreter must
-host all five management reply protocols for delivery by address.
-
-Inferred application code does not name a reply family. Explicit
-`DynamicSupervisor`, `DynamicCommand` and `DynamicSupervisorEvent` annotations
-append `ExactReplies` or `MixedReplies` from `composition::replies` to describe
-the selected protocol. This is a source-breaking interface change.
+Management replies use direct recipients (`EstablishedRecipient`). Pass a
+client's `recipient()` as `reply_to`; no host declaration or route conversion is
+needed for these replies. Lifecycle and diagnostics have their own destinations.
 
 The complete application syntax and public products are owned by
 [`atomic-actor-devx.md`](engineering/atomic-actor-devx.md).

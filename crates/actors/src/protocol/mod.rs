@@ -7,11 +7,11 @@
 mod established;
 
 pub use established::{
-    CancelObservation, EstablishedChild, EstablishedObservation, EstablishedShutdownResolved,
+    CancelObservation, EstablishedObservation, EstablishedShutdownResolved,
     InterpretEstablishedObservation, InterpretEstablishedShutdown, ObservationAuthority,
-    ObservationId, ObservationOperation, ObservationRejection, ObservationRelationship,
-    ObserveEstablished, ObserveEstablishedCreation, ShutdownEstablished, ShutdownId,
-    ShutdownRejection, established_child,
+    ObservationId, ObservationOperation, ObservationProvenance, ObservationRejection,
+    ObservationRelationship, ObserveEstablished, ObserveEstablishedCreation, ShutdownEstablished,
+    ShutdownId, ShutdownRejection,
 };
 
 use std::time::Instant;
@@ -19,11 +19,17 @@ use std::time::Instant;
 use crate::{Crash, Exit};
 
 pub use behavior::CreationRejection;
-use behavior::{
-    ActionItem, Address, InterpretationProgress, ItemSettlement, Protocol, finish_item,
-    prepare_item,
-};
-use behavior::{CreationId, CreationKind};
+use behavior::{Address, CreationId, CreationKind, OwnedItem, Protocol};
+
+pub(crate) type ChildCreationSettlement<Addr, Child> = behavior::SettledItem<
+    behavior::RoutedCreation<Addr, Child>,
+    behavior::ItemSettlement<
+        behavior::RoutedCreation<Addr, Child>,
+        behavior::ChildCreationOutcome<Child, behavior::ChildHead>,
+        CreationRejection,
+        behavior::Never,
+    >,
+>;
 
 pub mod timer;
 
@@ -100,41 +106,7 @@ impl<A: Address> behavior::InterpreterRequest for ObservePeer<A> {
 /// Acceptance establishes the relationship and leaves unit; its later result
 /// is [`PeerStopped`]. Name resolution is the only expected rejection, and the
 /// request has no prerequisite.
-impl<A> ActionItem for ObservePeer<A>
-where
-    A: Address + Send,
-{
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
+impl<A: Address + Send> OwnedItem for ObservePeer<A> {
     type Accepted = ();
     type Rejection = PeerObservationRejection;
     type Prerequisite = behavior::Never;
@@ -293,42 +265,11 @@ impl<P: Protocol, Occurrence> behavior::InterpreterRequest for ObserveChild<P, O
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<P, Occurrence> behavior::ActionItem for ObserveChild<P, Occurrence>
+impl<P, Occurrence> OwnedItem for ObserveChild<P, Occurrence>
 where
     P: Protocol,
     <P::Addr as Address>::Nonce: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = behavior::Never;
     type Prerequisite = behavior::CreationCorrelation<P, Occurrence>;
@@ -469,42 +410,11 @@ impl<P: Protocol, Occurrence> behavior::InterpreterRequest for ObserveCreation<P
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<P, Occurrence> behavior::ActionItem for ObserveCreation<P, Occurrence>
+impl<P, Occurrence> OwnedItem for ObserveCreation<P, Occurrence>
 where
     P: Protocol,
     <P::Addr as Address>::Nonce: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = behavior::Never;
     type Prerequisite = behavior::CreationCorrelation<P, Occurrence>;
@@ -524,7 +434,7 @@ pub struct ShutdownRequested;
 /// Protocol identity is retained in the type even when two child protocols use
 /// the same address and nonce types:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Queue;
 /// struct Worker;
 /// macro_rules! inert {
@@ -561,7 +471,7 @@ pub struct ShutdownRequested;
 ///
 /// Repeated occurrences of the same behavior are also incompatible:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Worker;
 /// impl behavior::Protocol for Worker {
 ///     type Addr = behavior::MailAddr;
@@ -613,42 +523,11 @@ impl<C: behavior::Behavior, Occurrence> behavior::InterpreterRequest
     type LogicalProtocols = behavior::NoBirthProtocols;
 }
 
-impl<C, Occurrence> behavior::ActionItem for ShutdownChild<C, Occurrence>
+impl<C, Occurrence> OwnedItem for ShutdownChild<C, Occurrence>
 where
     C: behavior::Behavior,
     <behavior::BehaviorAddr<C> as behavior::Address>::Nonce: Send,
 {
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, Self::Accepted, Self::Rejection, Self::Prerequisite>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        match custody {
-            (input @ Some(_), received @ None) => Some((input, received)),
-            _ => None,
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-
     type Accepted = ();
     type Rejection = ChildShutdownRejection;
     type Prerequisite = behavior::CreationCorrelation<C::Protocol, Occurrence>;
@@ -751,18 +630,30 @@ mod tests {
         }
 
         let child = creation(13);
+        let other = creation(14);
 
         fn copy_without_occurrence_bounds<T: Copy>() {}
         copy_without_occurrence_bounds::<ObserveChild<Worker, WorkerRole>>();
         copy_without_occurrence_bounds::<ObserveCreation<Worker, WorkerRole>>();
         copy_without_occurrence_bounds::<ShutdownChild<Worker, WorkerRole>>();
 
-        assert_eq!(ObserveChild::<Worker, WorkerRole>::new(child).child, child);
-        assert_eq!(
-            ObserveCreation::<Worker, WorkerRole>::new(child).creation,
-            child
-        );
-        assert_eq!(ShutdownChild::<Worker, WorkerRole>::new(child).child, child);
+        let observe_child = ObserveChild::<Worker, WorkerRole>::new(child);
+        assert_eq!(observe_child.child, child);
+        assert_eq!(observe_child, ObserveChild::new(child));
+        assert_ne!(observe_child, ObserveChild::new(other));
+        assert!(format!("{observe_child:?}").contains("ObserveChild"));
+
+        let observe_creation = ObserveCreation::<Worker, WorkerRole>::new(child);
+        assert_eq!(observe_creation.creation, child);
+        assert_eq!(observe_creation, ObserveCreation::new(child));
+        assert_ne!(observe_creation, ObserveCreation::new(other));
+        assert!(format!("{observe_creation:?}").contains("ObserveCreation"));
+
+        let shutdown_child = ShutdownChild::<Worker, WorkerRole>::new(child);
+        assert_eq!(shutdown_child.child, child);
+        assert_eq!(shutdown_child, ShutdownChild::new(child));
+        assert_ne!(shutdown_child, ShutdownChild::new(other));
+        assert!(format!("{shutdown_child:?}").contains("ShutdownChild"));
     }
 
     #[test]

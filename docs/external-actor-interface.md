@@ -114,9 +114,9 @@ returning a typed capability through ordinary actor communication.
 
 ## Discovery
 
-`Registry` and `Resolver` already supply the basic reusable discovery
-construction. No new Behavior Actors template and no new Behavior Core
-algebra are required.
+Discovery is an optional, application-chosen actor protocol that transfers typed
+capabilities through ordinary communication; no global runtime registry and no
+new Behavior Core algebra are required.
 
 Passing only a discovery receptionist to a particular boundary is a valid
 application policy when discovery is intentionally the sole bootstrap
@@ -157,45 +157,40 @@ rather than silently adopting dead letters or dropping the message.
 ## Behavior Actors support
 
 The catalogue audit classified every stored or received recipient by semantic
-role. All arbitrary customer/reply destinations are now parameterized by the
-sealed `DeliveryRoute` construction, which projects `Protocol` and `Sends`, instead of being hard-coded as
-`Recipient<Reply>`:
+role. Actor-bound target routes that correlate runtime delivery settlement and
+peer observation use the sealed `DeliveryRoute` (and `SettledDeliveryRoute`)
+construction, which projects `Protocol` and `Sends`:
 
 | Route capability | Produced effect |
 |---|---|
 | `Recipient<P>` | `Delivery<P>` |
 | `EstablishedRecipient<P>` | `EstablishedDelivery<P>` |
-| `ReplyRoute<P>` | ordered `ReplyDelivery<P>` values retaining each logical/exact alternative |
 
 `DeliveryRoute` projects the protocol and concrete sends product from the route
-itself. Stateful templates such as dynamic supervision therefore cannot pair a
-retained route with an unrelated nominal reply protocol.
+itself.
+
+Customer, management, and reply destinations on `Batcher`, `CircuitBreaker`,
+`PartitionedCircuitBreaker`, pools (`FifoPool`, `KeyedPool`), supervisors
+(`FixedSupervisor`, `DynamicSupervisor`), and `PubSub` use the unsealed
+`ReplySink`, `ReplyChannel`, and `CustomerSink` traits (and `LifecycleRoute`
+for lifecycle streams). `Recipient<P>`, `EstablishedRecipient<P>`,
+`DiscardOutcome`, and custom interpreter-request sinks implement those traits
+without requiring a temporary actor address.
 
 Creator-local child communication is not a transferable `DeliveryRoute`.
 Behavior retains a creator-issued `CreationId`; Bombay privately maps that ID
 and the statically selected child occurrence to its runtime route.
 
-Registry membership, configured downstream destinations, worker completion
+Configured downstream destinations, worker completion
 targets, stable proxy identity, and transport names remain logical where that
 is their actual domain. The route migration changes only customer-passing
-seams. Compile-contract tests instantiate every such template with exact and
-mixed routes, while interpreter tests prove that a mixed lane neither converts
-capabilities nor reorders deliveries.
+seams. Compile-contract tests instantiate every such template with logical and
+exact routes, while interpreter tests prove that each lane conserves capabilities
+and preserves delivery ordering.
 
-The shutdown coordinators also support creation-dependent topology. They may
-start in `AwaitingPlan`. The child composition constructs the plan only after
-every configured creation commits and emits `ReportShutdownPlan` through its
-returned `Actions`. The report's final destination is inferred from the
-complete static actor composition; application code supplies neither a path
-nor a route. Interpretation enqueues exactly one `InstallShutdownPlan` event
-for the owning coordinator. An earlier shutdown request remains retained until
-that event is folded. Homogeneous and heterogeneous plans are different event
-types and cannot be substituted. This is explicit Bombay lifecycle policy,
-not a new actor-model primitive.
-
-Both additions live wholly in Behavior Actors and use existing Core events,
-effect products, exact recipients, child routes, and composition paths. No new
-Behavior Core algebra is required.
+This route parameterization lives wholly in Behavior Actors and uses existing
+Core events, effect products, exact recipients, child routes, and composition
+paths. No new Behavior Core algebra is required.
 
 ## Rejected designs
 

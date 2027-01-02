@@ -15,8 +15,8 @@ use behavior_actors::proxy::{
     WorkerStartResult,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, InitializeWorker, StartWorker, WorkerCreationRejection,
-    WorkerInitializationOutcome, WorkerInitializationReport, WorkerStartup,
+    InitializeWorker, WorkerCreationRejection, WorkerInitializationFailure,
+    WorkerInitializationOutcome, WorkerInitializationReport,
 };
 use behavior_actors::{Activate, Active, ChildStopped, EstablishedShutdownResolved, Exit};
 
@@ -89,27 +89,11 @@ fn first_creation() -> CreationId {
         .unwrap_or_else(|| panic!("a new sequence issues its first creation ID"))
 }
 
-async fn ready_proxy() -> (Active<StableProxy<Worker, ImmediateStartup>>, CreationId) {
+fn ready_proxy() -> (Active<StableProxy<Worker>>, CreationId) {
     let (mut proxy, id, initialization) = initializing_proxy();
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("worker initialization authorizes startup"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("one worker startup is requested"));
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("worker startup starts"));
-    assert!(matches!(started.become_, Step::Continue));
-    assert!(started.sends.owner_outcomes.is_empty());
-
     let ready = proxy
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|_| panic!("worker startup makes the proxy ready"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|_| panic!("worker initialization makes the proxy ready"));
     assert!(matches!(ready.become_, Step::Continue));
     assert_eq!(ready.sends.owner_outcomes.len(), 1);
 
@@ -118,11 +102,11 @@ async fn ready_proxy() -> (Active<StableProxy<Worker, ImmediateStartup>>, Creati
 }
 
 fn initializing_proxy() -> (
-    Active<StableProxy<Worker, ImmediateStartup>>,
+    Active<StableProxy<Worker>>,
     CreationId,
-    InitializeWorker<Worker, ImmediateStartup>,
+    InitializeWorker<Worker>,
 ) {
-    let initialized = StableProxy::immediate()
+    let initialized = StableProxy::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
     let mut proxy = initialized.behavior;
@@ -161,26 +145,6 @@ fn initializing_proxy() -> (
     (proxy, worker, initialization)
 }
 
-fn activating_proxy() -> (
-    Active<StableProxy<Worker, ImmediateStartup>>,
-    CreationId,
-    StartWorker<Worker, ImmediateStartup>,
-) {
-    let (mut proxy, worker, initialization) = initializing_proxy();
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("worker initialization authorizes startup"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("one worker startup is requested"));
-
-    (proxy, worker, startup)
-}
-
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum InitializationShutdownKind {
     Initialization,
@@ -191,15 +155,15 @@ enum InitializationShutdownKind {
 use InitializationShutdownKind::{Initialization, Shutdown, Stop};
 
 enum InitializationShutdownEvent {
-    Initialized(WorkerInitializationReport<Worker, ImmediateStartup>),
+    Initialized(WorkerInitializationReport<Worker>),
     ShutdownResolved(EstablishedShutdownResolved<Worker>),
     WorkerStopped(ChildStopped<RuntimeAddress>),
 }
 
 fn admit_initialization_shutdown(
-    proxy: &mut Active<StableProxy<Worker, ImmediateStartup>>,
+    proxy: &mut Active<StableProxy<Worker>>,
     input: InitializationShutdownEvent,
-) -> BehaviorActed<StableProxy<Worker, ImmediateStartup>> {
+) -> BehaviorActed<StableProxy<Worker>> {
     match input {
         InitializationShutdownEvent::Initialized(initialized) => proxy.on(initialized),
         InitializationShutdownEvent::ShutdownResolved(resolved) => proxy.on(resolved),
@@ -234,7 +198,7 @@ fn initialization_shutdown_accepts_every_arrival_order() {
             (
                 Initialization,
                 InitializationShutdownEvent::Initialized(
-                    initialization.resolve(WorkerInitializationOutcome::ReadyForStartup),
+                    initialization.resolve(WorkerInitializationOutcome::Ready),
                 ),
             ),
             (
@@ -272,186 +236,38 @@ fn initialization_shutdown_accepts_every_arrival_order() {
     }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum ActivationShutdownKind {
-    ActivationStarted,
-    ActivationReady,
-    ShutdownResolved,
-    WorkerStopped,
-}
-
-use ActivationShutdownKind::{ActivationReady, ActivationStarted, ShutdownResolved, WorkerStopped};
-
-enum ActivationShutdownEvent {
-    Activation(WorkerStartup<Worker, ImmediateStartup>),
-    ShutdownResolved(EstablishedShutdownResolved<Worker>),
-    WorkerStopped(ChildStopped<RuntimeAddress>),
-}
-
-fn admit_activation_shutdown(
-    proxy: &mut Active<StableProxy<Worker, ImmediateStartup>>,
-    input: ActivationShutdownEvent,
-) -> BehaviorActed<StableProxy<Worker, ImmediateStartup>> {
-    match input {
-        ActivationShutdownEvent::Activation(startup) => proxy.on(startup),
-        ActivationShutdownEvent::ShutdownResolved(resolved) => proxy.on(resolved),
-        ActivationShutdownEvent::WorkerStopped(stopped) => proxy.on(stopped),
-    }
-}
-
-#[tokio::test]
-async fn activation_shutdown_waiting_for_start_accepts_every_lawful_arrival_order() {
+#[test]
+fn initialization_rejection_shutdown_accepts_every_arrival_order() {
     let orders = [
-        [
-            ActivationStarted,
-            ActivationReady,
-            ShutdownResolved,
-            WorkerStopped,
-        ],
-        [
-            ActivationStarted,
-            ActivationReady,
-            WorkerStopped,
-            ShutdownResolved,
-        ],
-        [
-            ActivationStarted,
-            ShutdownResolved,
-            ActivationReady,
-            WorkerStopped,
-        ],
-        [
-            ActivationStarted,
-            ShutdownResolved,
-            WorkerStopped,
-            ActivationReady,
-        ],
-        [
-            ActivationStarted,
-            WorkerStopped,
-            ActivationReady,
-            ShutdownResolved,
-        ],
-        [
-            ActivationStarted,
-            WorkerStopped,
-            ShutdownResolved,
-            ActivationReady,
-        ],
-        [
-            ShutdownResolved,
-            ActivationStarted,
-            ActivationReady,
-            WorkerStopped,
-        ],
-        [
-            ShutdownResolved,
-            ActivationStarted,
-            WorkerStopped,
-            ActivationReady,
-        ],
-        [
-            ShutdownResolved,
-            WorkerStopped,
-            ActivationStarted,
-            ActivationReady,
-        ],
-        [
-            WorkerStopped,
-            ActivationStarted,
-            ActivationReady,
-            ShutdownResolved,
-        ],
-        [
-            WorkerStopped,
-            ActivationStarted,
-            ShutdownResolved,
-            ActivationReady,
-        ],
-        [
-            WorkerStopped,
-            ShutdownResolved,
-            ActivationStarted,
-            ActivationReady,
-        ],
+        [Initialization, Stop, Shutdown],
+        [Initialization, Shutdown, Stop],
+        [Stop, Initialization, Shutdown],
+        [Stop, Shutdown, Initialization],
+        [Shutdown, Initialization, Stop],
+        [Shutdown, Stop, Initialization],
     ];
 
     for order in orders {
-        let (mut proxy, worker, startup) = activating_proxy();
+        let (mut proxy, worker, initialization) = initializing_proxy();
         let shutdown = begin_shutdown(&mut proxy);
-        let started = startup.started();
-        let ready = startup.start(Instant::now).await;
         let mut inputs = BTreeMap::from([
             (
-                ActivationStarted,
-                ActivationShutdownEvent::Activation(started),
-            ),
-            (ActivationReady, ActivationShutdownEvent::Activation(ready)),
-            (
-                ShutdownResolved,
-                ActivationShutdownEvent::ShutdownResolved(EstablishedShutdownResolved::accepted(
-                    shutdown,
+                Initialization,
+                InitializationShutdownEvent::Initialized(initialization.resolve(
+                    WorkerInitializationOutcome::EffectsRejected(
+                        WorkerInitializationFailure::EffectsRejected,
+                    ),
                 )),
             ),
             (
-                WorkerStopped,
-                ActivationShutdownEvent::WorkerStopped(ChildStopped::new(
-                    worker,
-                    Ok(Exit::Normal),
-                    Instant::now(),
-                )),
-            ),
-        ]);
-        let [first, second, third, terminal] = order;
-        for kind in [first, second, third] {
-            let input = inputs
-                .remove(&kind)
-                .unwrap_or_else(|| panic!("each order names every input once"));
-            let waiting = admit_activation_shutdown(&mut proxy, input)
-                .unwrap_or_else(|_| panic!("each exact input is admitted"));
-            assert!(matches!(waiting.become_, Step::Continue));
-        }
-        let terminal = inputs
-            .remove(&terminal)
-            .unwrap_or_else(|| panic!("each order ends with one exact input"));
-        let terminal = admit_activation_shutdown(&mut proxy, terminal)
-            .unwrap_or_else(|_| panic!("the final exact input closes the proxy"));
-
-        assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
-        assert!(matches!(terminal.become_, Step::Stop(_)));
-    }
-}
-
-#[tokio::test]
-async fn activation_shutdown_running_accepts_every_arrival_order() {
-    let orders = [
-        [ActivationReady, ShutdownResolved, WorkerStopped],
-        [ActivationReady, WorkerStopped, ShutdownResolved],
-        [ShutdownResolved, ActivationReady, WorkerStopped],
-        [ShutdownResolved, WorkerStopped, ActivationReady],
-        [WorkerStopped, ActivationReady, ShutdownResolved],
-        [WorkerStopped, ShutdownResolved, ActivationReady],
-    ];
-
-    for order in orders {
-        let (mut proxy, worker, startup) = activating_proxy();
-        let started = proxy
-            .on(startup.started())
-            .unwrap_or_else(|_| panic!("worker startup starts"));
-        assert!(matches!(started.become_, Step::Continue));
-        let shutdown = begin_shutdown(&mut proxy);
-        let ready = startup.start(Instant::now).await;
-        let mut inputs = BTreeMap::from([
-            (ActivationReady, ActivationShutdownEvent::Activation(ready)),
-            (
-                ShutdownResolved,
-                ActivationShutdownEvent::ShutdownResolved(EstablishedShutdownResolved::accepted(
-                    shutdown,
-                )),
+                Shutdown,
+                InitializationShutdownEvent::ShutdownResolved(
+                    EstablishedShutdownResolved::accepted(shutdown),
+                ),
             ),
             (
-                WorkerStopped,
-                ActivationShutdownEvent::WorkerStopped(ChildStopped::new(
+                Stop,
+                InitializationShutdownEvent::WorkerStopped(ChildStopped::new(
                     worker,
                     Ok(Exit::Normal),
                     Instant::now(),
@@ -463,14 +279,14 @@ async fn activation_shutdown_running_accepts_every_arrival_order() {
             let input = inputs
                 .remove(&kind)
                 .unwrap_or_else(|| panic!("each order names every input once"));
-            let waiting = admit_activation_shutdown(&mut proxy, input)
+            let waiting = admit_initialization_shutdown(&mut proxy, input)
                 .unwrap_or_else(|_| panic!("each exact input is admitted"));
             assert!(matches!(waiting.become_, Step::Continue));
         }
         let terminal = inputs
             .remove(&terminal)
             .unwrap_or_else(|| panic!("each order ends with one exact input"));
-        let terminal = admit_activation_shutdown(&mut proxy, terminal)
+        let terminal = admit_initialization_shutdown(&mut proxy, terminal)
             .unwrap_or_else(|_| panic!("the final exact input closes the proxy"));
 
         assert_eq!(proxy.definition().phase(), ProxyPhase::Stopped);
@@ -478,9 +294,7 @@ async fn activation_shutdown_running_accepts_every_arrival_order() {
     }
 }
 
-fn begin_shutdown(
-    proxy: &mut Active<StableProxy<Worker, ImmediateStartup>>,
-) -> behavior_actors::ShutdownId {
+fn begin_shutdown(proxy: &mut Active<StableProxy<Worker>>) -> behavior_actors::ShutdownId {
     proxy
         .on(ProxyControl::shutdown())
         .unwrap_or_else(|_| panic!("proxy shutdown requests exact worker shutdown"))
@@ -496,16 +310,16 @@ fn begin_shutdown(
 #[test]
 fn owner_control_uses_a_creation_id_not_a_runtime_route() {
     let _input: ChildInput<
-        StableProxy<Worker, ImmediateStartup>,
-        StableProxy<Worker, ImmediateStartup>,
-        ProxyControl<Worker, ImmediateStartup>,
+        StableProxy<Worker>,
+        StableProxy<Worker>,
+        ProxyControl<Worker>,
         behavior::ChildHead,
     > = ChildInput::after(first_creation(), ProxyControl::start(Worker(4)));
 }
 
 #[test]
 fn never_started_proxy_stops_without_runtime_work() {
-    let initialized = StableProxy::<Worker, ImmediateStartup>::immediate()
+    let initialized = StableProxy::<Worker>::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
     let mut proxy = initialized.behavior;
@@ -520,7 +334,7 @@ fn never_started_proxy_stops_without_runtime_work() {
 
 #[test]
 fn a_non_integer_runtime_route_does_not_enter_proxy_creation() {
-    let initialized = StableProxy::immediate()
+    let initialized = StableProxy::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
     let mut proxy = initialized.behavior;
@@ -540,7 +354,7 @@ fn a_non_integer_runtime_route_does_not_enter_proxy_creation() {
 
 #[test]
 fn namespace_rejection_returns_the_worker_and_closes_initial_start() {
-    let initialized = StableProxy::immediate()
+    let initialized = StableProxy::new()
         .initialize()
         .unwrap_or_else(|_| panic!("proxy initialization is pure"));
     let mut proxy = initialized.behavior;
@@ -570,13 +384,11 @@ fn namespace_rejection_returns_the_worker_and_closes_initial_start() {
                     result:
                         WorkerStartResult::CreationRejected {
                             rejection: WorkerCreationRejection::NamespaceExhausted { worker },
-                            startup,
                             stopped: None,
                         },
                 },
         } => {
             assert_eq!(worker, Worker(1));
-            assert_eq!(startup, ImmediateStartup);
         }
         _ => panic!("namespace rejection returned a different owner outcome"),
     }
@@ -594,9 +406,9 @@ fn namespace_rejection_returns_the_worker_and_closes_initial_start() {
     assert!(stopped.sends.worker_shutdowns.is_empty());
 }
 
-#[tokio::test]
-async fn shutdown_result_then_worker_stop_closes_the_proxy() {
-    let (mut proxy, worker) = ready_proxy().await;
+#[test]
+fn shutdown_result_then_worker_stop_closes_the_proxy() {
+    let (mut proxy, worker) = ready_proxy();
     let shutdown = begin_shutdown(&mut proxy);
     let waiting = proxy
         .on(EstablishedShutdownResolved::accepted(shutdown))
@@ -612,9 +424,9 @@ async fn shutdown_result_then_worker_stop_closes_the_proxy() {
     assert!(matches!(stopped.become_, Step::Stop(_)));
 }
 
-#[tokio::test]
-async fn worker_stop_then_shutdown_result_closes_the_proxy() {
-    let (mut proxy, worker) = ready_proxy().await;
+#[test]
+fn worker_stop_then_shutdown_result_closes_the_proxy() {
+    let (mut proxy, worker) = ready_proxy();
     let shutdown = begin_shutdown(&mut proxy);
     let waiting = proxy
         .on(ChildStopped::new(worker, Ok(Exit::Normal), Instant::now()))
@@ -630,9 +442,9 @@ async fn worker_stop_then_shutdown_result_closes_the_proxy() {
     assert!(matches!(stopped.become_, Step::Stop(_)));
 }
 
-#[tokio::test]
-async fn replacement_report_waits_for_the_predecessor_shutdown_result() {
-    let (mut proxy, predecessor) = ready_proxy().await;
+#[test]
+fn replacement_report_waits_for_the_predecessor_shutdown_result() {
+    let (mut proxy, predecessor) = ready_proxy();
     let replacing = proxy
         .on(ProxyControl::replace(Worker(2)))
         .unwrap_or_else(|_| panic!("replacement begins predecessor drain"));
@@ -679,22 +491,8 @@ async fn replacement_report_waits_for_the_predecessor_shutdown_result() {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("successor initialization is requested"));
-    let activating = proxy
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|_| panic!("successor initialization permits startup"));
-    let startup = activating
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("successor startup is requested"));
-    let started = proxy
-        .on(startup.started())
-        .unwrap_or_else(|_| panic!("successor startup starts"));
-    assert!(started.sends.owner_outcomes.is_empty());
     let ready = proxy
-        .on(startup.start(Instant::now).await)
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .unwrap_or_else(|_| panic!("successor becomes ready"));
 
     assert!(ready.sends.owner_outcomes.is_empty());
@@ -715,7 +513,7 @@ async fn replacement_report_waits_for_the_predecessor_shutdown_result() {
             outcome:
                 ReplacementOutcome::Resolved {
                     replaces,
-                    result: WorkerStartResult::Ready { attempt, .. },
+                    result: WorkerStartResult::Ready { attempt },
                 },
         } => {
             assert_eq!(replaces.creation(), predecessor);

@@ -17,7 +17,7 @@
 //! Capability-restricted action products use the existing `Actions` algebra;
 //! there is no second convenience wrapper with an overlapping contract.
 //!
-//! ```compile_fail
+//! ```compile_fail,E0425
 //! fn accepts_duplicate(_: behavior::Effect<u8>) {}
 //! ```
 
@@ -27,17 +27,15 @@ extern crate self as behavior;
 
 mod actor;
 mod effects;
-mod next;
 mod sum;
 mod transition;
 mod user_event;
 
 pub use actor::{
-    Address, AllocationRejection, BirthMode, BirthNodeAppend, BirthNodeAt, BirthNodeLogicalHosts,
-    BirthNodeProtocols, BirthProtocol, BirthProtocolAt, BirthProtocolHead, BirthProtocolProduct,
-    BirthProtocolTail, BirthProtocols, Births, ChildChoice, ChildCons, ChildCreationOutcome,
-    ChildCreationProduct, ChildCreationSettled, ChildDelivery, ChildDeliveryReason, ChildHead,
-    ChildInput, ChildInputReason, ChildNamespaceExhausted, ChildOccurrence, ChildOccurrenceMember,
+    Address, AllocationRejection, BirthMode, BirthNodeAt, BirthProtocol, BirthProtocolProduct,
+    Births, ChildChoice, ChildCons, ChildCreationOutcome, ChildCreationProduct,
+    ChildCreationSettled, ChildDelivery, ChildDeliveryReason, ChildHead, ChildInput,
+    ChildInputReason, ChildNamespaceExhausted, ChildOccurrence, ChildOccurrenceMember,
     ChildOccurrenceProduct, ChildOccurrenceProductAt, ChildOccurrenceResolution,
     ChildOccurrenceShape, ChildOccurrences, ChildPosition, ChildProduct, ChildReport, ChildRole,
     ChildTail, Children, CommittedChild, CreateChild, CreationCorrelation, CreationId,
@@ -55,25 +53,29 @@ pub use effects::{
     Become, BehaviorSettlements, ClassifySettlement, CreationEvent, CreationInterpretationCustody,
     CreationSettlement, CreationSettlements, CreationsSettled, InterpretCreations, InterpretItem,
     InterpretSends, Interpretation, InterpretationProgress, InterpreterFault, InterpreterRequest,
-    InterpreterRequests, ItemSettlement, LogicalDeliveryProtocols, NoReturnToEmitter, NoSends, Own,
-    OwnedItem, ParentReportReason, ReportToParent, RetirementCreationSettlement, ReturnsToEmitter,
-    SendEffects, SendInput, SendLayer, SendSettlements, SendsFor, SettledItem, SettlementStatus,
-    SourceAction, SourceActions, SourceAdmission, SourceCustody, SourceProgress,
-    SourceSettlementCustody, SourceSettlements, SumSends, finish_item, prepare_item, settle_item,
+    InterpreterRequests, ItemSettlement, LaneAdvance, LogicalDeliveryProtocols, NoReturnToEmitter,
+    NoSends, Own, OwnedItem, ParentReportReason, ReportToParent, RetirementCreationSettlement,
+    ReturnsToEmitter, SendEffects, SendInput, SendLayer, SendSettlements, SendsFor, SettledItem,
+    SettlementStatus, SourceAction, SourceActions, SourceAdmission, SourceCustody, SourceProgress,
+    SourceSettlementCustody, SourceSettlements, SumSends, advance_send_lane, finish_item,
+    prepare_item, settle_item,
 };
-pub use next::{Never, Step, Stopped};
 pub use sum::{
     MisroutedSumEvent, SumBehavior, SumBehaviorSends, SumError, SumMessage, SumProtocol,
 };
 pub use transition::{
     ActiveTurn, Behavior, BehaviorActed, BehaviorAddr, BehaviorBase, BehaviorLayer,
-    BehaviorMessage, InitializationTurn, LogicalHostRequirements, MessageProtocol, Protocol,
+    BehaviorMessage, InitializationTurn, MessageProtocol, Never, Protocol, Step, Stopped,
     delegate_transition, initialize,
 };
 pub use user_event::{
     ChildInputIngress, ComposedEvent, EventIngress, EventLayer, EventPath, EventPathStep, Here,
     InLeft, InRight, Ingress, InjectEvent, Inside, RecoverEvent, SumEvent, User, UserEvent,
 };
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod crate_readme {}
 
 /// Generate the nominal protocol, closed effect products, and exact `Behavior`
 /// wiring for an inherent impl. `addr` and `message` are required. Omitting
@@ -106,6 +108,7 @@ pub use user_event::{
 /// disposition; there is no implicit discard or generated no-op receiver.
 ///
 /// ```compile_fail
+/// # // expected-error: birth-owning behaviors must declare `creation_settlements = return_to_creator` or `creation_settlements = retain_for_retirement`
 /// struct Child;
 /// #[behavior::behavior(addr = behavior::MailAddr, message = behavior::Never)]
 /// impl Child {
@@ -135,6 +138,7 @@ pub use user_event::{
 /// ```
 ///
 /// ```compile_fail
+/// # // expected-error: behavior methods must begin with &mut self
 ///
 /// struct Invalid;
 /// #[behavior::behavior(
@@ -154,6 +158,7 @@ pub use user_event::{
 /// Missing receive methods are rejected by the macro itself:
 ///
 /// ```compile_fail
+/// # // expected-error: #[behavior] requires a receive(&mut self, from, message) method
 /// struct Missing;
 /// #[behavior::behavior(
 ///     addr = behavior::MailAddr,
@@ -167,6 +172,7 @@ pub use user_event::{
 /// path:
 ///
 /// ```compile_fail
+/// # // expected-error: behavior methods must be synchronous, safe, and non-generic
 /// struct Async;
 /// #[behavior::behavior(
 ///     addr = behavior::MailAddr,
@@ -184,7 +190,7 @@ pub use user_event::{
 ///
 /// Undeclared send lanes have no selector and cannot be emitted:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0425
 /// struct Sender;
 /// #[behavior::behavior(addr = behavior::MailAddr, message = (), sends = { replies: Vec<u8> })]
 /// impl Sender {
@@ -198,7 +204,7 @@ pub use user_event::{
 ///
 /// Generated lane methods accept only inputs supported by that lane:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Sender;
 /// #[behavior::behavior(addr = behavior::MailAddr, message = (), sends = { replies: Vec<u8> })]
 /// impl Sender {
@@ -210,7 +216,7 @@ pub use user_event::{
 ///
 /// A child absent from the declared closed birth product cannot be created:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0271
 /// struct Declared;
 /// #[behavior::behavior(addr = behavior::MailAddr, message = behavior::Never)]
 /// impl Declared {
@@ -242,7 +248,7 @@ pub use user_event::{
 ///
 /// Every generated send lane remains a separate interpreter obligation:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// struct Root;
 /// type AuditProtocol = behavior::MessageProtocol<behavior::MailAddr, u8>;
 /// type MetricsProtocol = behavior::MessageProtocol<behavior::MailAddr, u16>;
@@ -278,7 +284,7 @@ pub use user_event::{
 ///
 /// Two declared roles remain distinct even when they use the same behavior:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Worker;
 /// #[behavior::behavior(addr = behavior::MailAddr, message = ())]
 /// impl Worker {
@@ -308,7 +314,7 @@ pub use user_event::{
 /// Named topology selectors accept only the child declared for that parent
 /// role, which lets an application builder remain entirely static:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Worker;
 /// #[behavior::behavior(addr = behavior::MailAddr, message = behavior::Never)]
 /// impl Worker {

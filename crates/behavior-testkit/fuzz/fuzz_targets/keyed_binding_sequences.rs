@@ -4,25 +4,25 @@
 #[path = "installed_control.rs"]
 mod installed_control;
 
-use behavior_actors::pool::router;
+use behavior_actors::pool::keyed;
 use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     BindingCapacity, BindingEvidence, BindingExpectation, BindingGeneration, BindingRejection,
     BindingReply, BindingRequestId, KeyedCommand, KeyedPool,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
+    Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
 };
-use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
-use behavior_actors::{Activate, Active, ReplyDelivery, StopOnShutdown};
+use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::{Activate, Active, StopOnShutdown};
 use behavior_core::{
-    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, Creations, Delivery,
-    EndpointAddress, EstablishedDelivery, InterpreterRequests, MessageProtocol, Never, NoBirths,
-    Protocol, Recipient, ReportToParent, User,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, Creations,
+    EndpointAddress, EstablishedDelivery, EstablishedRecipient, InterpreterRequests,
+    MessageProtocol, Never, NoBirths, Protocol, ReportToParent, User,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -34,7 +34,7 @@ impl Address for RuntimeAddress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WorkerEndpoint;
+struct WorkerEndpoint(u64);
 
 impl EndpointAddress for RuntimeAddress {
     type Established<P>
@@ -54,15 +54,14 @@ impl EndpointAddress for RuntimeAddress {
     where
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
-        installed.endpoint().clone()
+        *installed.endpoint()
     }
 
-    fn address<P>(_: &WorkerEndpoint) -> Self
+    fn address<P>(endpoint: &WorkerEndpoint) -> Self
     where
         P: Protocol<Addr = Self>,
     {
-        // Every endpoint of this fixture belongs to one actor.
-        RuntimeAddress(0)
+        RuntimeAddress(endpoint.0)
     }
 }
 
@@ -78,24 +77,10 @@ struct Account(u8);
 struct SearchWorker;
 
 type BindingPool = Active<
-    KeyedPool<
-        Role,
-        SearchWorker,
-        ImmediateStartup,
-        Never,
-        fn(&Account) -> Role,
-        Infallible,
-        Account,
-        u8,
-        u16,
-        FailOnInterruption,
-    >,
+    KeyedPool<Role, SearchWorker, Never, fn(&Account) -> Role, Infallible, Account, u8, u16>,
 >;
-type BindingReplyDelivery = ReplyDelivery<
-    Delivery<MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>>,
-    EstablishedDelivery<
-        MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>,
-    >,
+type BindingReplyDelivery = EstablishedDelivery<
+    MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>,
 >;
 
 impl Protocol for SearchWorker {
@@ -124,8 +109,8 @@ impl Behavior for SearchWorker {
     }
 }
 
-fn prepare_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+fn prepare_worker(_: &Role) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 fn selected_role(_: &Account) -> Role {
@@ -136,17 +121,16 @@ fn pool() -> (
     BindingPool,
     Creations<behavior_core::CreateChild<RuntimeAddress, StopOnShutdown<SearchWorker>>>,
 ) {
-    let pool = router::new(
+    let pool = keyed::new(
         prepare_worker,
         OrderedRoles::new(Role::Primary, [Role::Replica]).expect("roles are unique"),
         selected_role as fn(&Account) -> Role,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(2).expect("two activations are valid"),
             recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
             bindings: BindingCapacity::new(1).expect("one binding is valid"),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -207,20 +191,20 @@ impl Scenario {
                     Account(2),
                     BindingExpectation::Absent,
                     Role::Primary,
-                    Recipient::<
+                    EstablishedRecipient::<
                         MessageProtocol<
                             RuntimeAddress,
                             BindingReply<RuntimeAddress, Account, Role>,
                         >,
-                    >::global(RuntimeAddress(89)),
+                    >::issued(WorkerEndpoint(89)),
                 ),
             )
             .unwrap_or_else(|_| panic!("foreign pool accepts one binding"))
             .sends
             .binding_replies
-            .into_deliveries()
-            .pop()
-            .map(logical_reply)
+            .into_iter()
+            .next()
+            .map(exact_reply)
             .map(|reply| match reply {
                 BindingReply::Bound { current, .. } => current.generation().clone(),
                 _ => panic!("foreign absent key becomes bound"),
@@ -242,9 +226,9 @@ impl Scenario {
     }
 
     fn apply(mut self, input: Input) -> Self {
-        let route = Recipient::<
+        let route = EstablishedRecipient::<
             MessageProtocol<RuntimeAddress, BindingReply<RuntimeAddress, Account, Role>>,
-        >::global(RuntimeAddress(89));
+        >::issued(WorkerEndpoint(89));
         let expectation = match input {
             Input::ForeignExpectation => BindingExpectation::Exact(self.foreign.clone()),
             Input::StaleExpectation => self
@@ -284,9 +268,9 @@ impl Scenario {
         let reply = acted
             .sends
             .binding_replies
-            .into_deliveries()
-            .pop()
-            .map(logical_reply)
+            .into_iter()
+            .next()
+            .map(exact_reply)
             .expect("one command emits one binding reply");
         self.accept(reply);
         self
@@ -360,14 +344,9 @@ impl Scenario {
     }
 }
 
-fn logical_reply(reply: BindingReplyDelivery) -> BindingReply<RuntimeAddress, Account, Role> {
-    match reply {
-        ReplyDelivery::Logical(delivery) => {
-            assert_eq!(delivery.to.address(), RuntimeAddress(89));
-            delivery.message
-        }
-        ReplyDelivery::Established(_) => panic!("management route changed"),
-    }
+fn exact_reply(delivery: BindingReplyDelivery) -> BindingReply<RuntimeAddress, Account, Role> {
+    assert_eq!(delivery.to.address(), RuntimeAddress(89));
+    delivery.message
 }
 
 fn exercise(bytes: &[u8]) {

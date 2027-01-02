@@ -3,19 +3,20 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    Actions, Address, ChildCreationOutcome, ChildHead, ChildReport, CommittedChild,
-    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement,
-    MessageProtocol, Never, Protocol, Recipient, SettledItem, Step,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+    ChildHead, ChildReport, CommittedChild, CreationSettlement, CreationsSettled, EndpointAddress,
+    EstablishedActor, EstablishedRecipient, InterpreterRequests, ItemSettlement, MessageProtocol,
+    Never, NoBirths, Protocol, ReportToParent, SettledItem, Step, User,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
-use behavior_actors::pool::queue::{FifoCommand, FifoEvent, FifoOutcome};
+use behavior_actors::pool::fifo;
+use behavior_actors::pool::fifo::{FifoCommand, FifoEvent, FifoOutcome};
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
-use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Activate, StopOnShutdown};
 
 use assignment_delivery::accepted_assignment;
@@ -85,22 +86,41 @@ struct SearchResult(u64);
 
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = SearchResult)]
 impl SearchWorker {
     fn process(&mut self, job: &SearchJob) -> SearchResult {
         SearchResult(job.0.wrapping_add(100))
     }
+}
 
-    fn transition(&mut self, assignment: Assignment<SearchJob>) -> WorkerActed<Self> {
-        let result = self.process(assignment.payload());
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<SearchJob>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
     }
 }
 
-fn prepare_worker(
-    _: &SearchRole,
-) -> Result<WorkerSubmission<SearchWorker, ImmediateStartup>, Never> {
-    Ok(WorkerSubmission::immediate(SearchWorker))
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<SearchJob>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<SearchResult>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = self.process(event.message.payload());
+        Ok(Actions::cont().with_send(event.message.complete(result)))
+    }
+}
+
+fn prepare_worker(_: &SearchRole) -> Result<WorkerSubmission<SearchWorker>, Never> {
+    Ok(WorkerSubmission::new(SearchWorker))
 }
 
 fn iterations() -> usize {
@@ -144,20 +164,18 @@ fn main() {
 async fn measure() -> f64 {
     let roles = OrderedRoles::new(SearchRole::Primary, core::iter::empty())
         .unwrap_or_else(|_| panic!("one role is a valid roster"));
-    let pool = queue::new(
+    let pool = fifo::new(
         prepare_worker,
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("the worker declaration constructs a FIFO pool"));
 
@@ -197,32 +215,9 @@ async fn measure() -> f64 {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("created worker requires initialization"));
-    let initialized = pool
-        .on(initialization
-            .resolve(behavior_actors::worker::WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let startup = initialized
-        .sends
-        .worker_startups
-        .into_requests()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("initialized worker requires startup"));
-    let started = startup.started();
-    let ready = startup.start(Instant::now).await;
-    let admitted = pool
-        .on(started)
-        .unwrap_or_else(|error| panic!("startup admission failed: {error}"));
-    if !admitted.sends.worker_assignments.is_empty()
-        || !admitted.sends.customer_outcomes.as_slice().is_empty()
-        || !admitted.creates.is_empty()
-        || !matches!(admitted.become_, Step::Continue)
-    {
-        panic!("startup admission must not emit application work");
-    }
     let ready = pool
-        .on(ready)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(behavior_actors::worker::WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     if !ready.sends.worker_assignments.is_empty()
         || !ready.sends.customer_outcomes.as_slice().is_empty()
         || !ready.creates.is_empty()
@@ -231,9 +226,9 @@ async fn measure() -> f64 {
         panic!("worker readiness must not emit application work");
     }
 
-    let customer = Recipient::<
+    let customer = EstablishedRecipient::<
         MessageProtocol<RuntimeAddr, FifoOutcome<SearchRole, SearchJob, SearchResult>>,
-    >::global(RuntimeAddr(88));
+    >::issued(Endpoint(88));
     let iterations = iterations();
     assert!(iterations > 0, "a benchmark needs at least one iteration");
     let started = Instant::now();
@@ -247,7 +242,7 @@ async fn measure() -> f64 {
                 FifoCommand::submit(
                     SubmissionId::new(ordinal),
                     SearchJob(black_box(ordinal)),
-                    customer,
+                    customer.clone(),
                     Admission::at(Instant::now()),
                 ),
             )
@@ -288,7 +283,6 @@ async fn measure() -> f64 {
             completed.sends.worker_assignments.len(),
             completed.sends.worker_observations.len(),
             completed.sends.worker_initializations.len(),
-            completed.sends.worker_startups.len(),
             completed.sends.worker_preparations.len(),
             completed.sends.restart_schedules.len(),
             completed.sends.worker_shutdowns.len(),

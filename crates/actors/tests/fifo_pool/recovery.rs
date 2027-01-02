@@ -6,20 +6,19 @@ use std::sync::Arc;
 use behavior::Never;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::queue;
+use behavior_actors::pool::fifo;
+use behavior_actors::worker::StartupLimit;
 use behavior_actors::worker::WorkerSource;
-use behavior_actors::worker::{ImmediateStartup, StartupLimit};
 use behavior_actors::{Activate, ObserveChild};
 
 use super::{WorkerInitializationOutcome, created_worker};
 use std::time::{Duration, Instant};
 
 use super::{
-    BacklogCapacity, ChildStopped, DiagnosticAction, Exit, FailOnInterruption,
-    FallibleSearchSource, FifoCommand, FifoEvent, InterpreterFault, ItemSettlement, OrderedRoles,
-    PoolFailureReaction, PoolRecovery, ReadySearchPool, RestartLimit, RestartRelease, Role,
-    RuntimeAddr, SearchSourceRejection, SearchWorker, SearchWorkerRejection, SettledItem, Step,
-    WorkerSubmission, ready_search_pool,
+    BacklogCapacity, ChildStopped, DiagnosticAction, Exit, FallibleSearchSource, FifoCommand,
+    FifoEvent, InterpreterFault, ItemSettlement, OrderedRoles, PoolFailureReaction, PoolRecovery,
+    ReadySearchPool, RestartLimit, RestartRelease, Role, RuntimeAddr, SearchSourceRejection,
+    SearchWorker, SearchWorkerRejection, SettledItem, Step, WorkerSubmission, ready_search_pool,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,7 +90,6 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                 } = ready_search_pool(
                     roles,
                     BacklogCapacity::new(0),
-                    FailOnInterruption,
                     PoolRecovery::permanent(
                         FallibleSearchSource,
                         RecoveryPolicy {
@@ -115,7 +113,6 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                 assert!(stopped.creates.is_empty());
                 assert!(stopped.sends.worker_observations.is_empty());
                 assert!(stopped.sends.worker_initializations.is_empty());
-                assert!(stopped.sends.worker_startups.is_empty());
                 assert!(stopped.sends.customer_outcomes.as_slice().is_empty());
                 assert!(stopped.sends.worker_assignments.is_empty());
                 assert_eq!(stopped.sends.worker_preparations.len(), 1);
@@ -139,7 +136,6 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                         assert!(draining.creates.is_empty());
                         assert!(draining.sends.worker_observations.is_empty());
                         assert!(draining.sends.worker_initializations.is_empty());
-                        assert!(draining.sends.worker_startups.is_empty());
                         assert!(draining.sends.customer_outcomes.as_slice().is_empty());
                         assert!(draining.sends.worker_assignments.is_empty());
                         assert!(draining.sends.worker_preparations.is_empty());
@@ -153,7 +149,7 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                     PreparationEnding::Prepared => {
                         let starting = start_worker_preparation!(pool, request);
                         let ControlFlow::Break(preparation) =
-                            starting.accept(WorkerSubmission::immediate(SearchWorker))
+                            starting.accept(WorkerSubmission::new(SearchWorker))
                         else {
                             panic!("one selected role completes one preparation")
                         };
@@ -186,7 +182,6 @@ async fn recovery_desk_matches_every_preparation_disposition() {
                     .unwrap_or_else(|error| panic!("worker preparation input failed: {error}"));
 
                 assert!(acted.sends.worker_initializations.is_empty());
-                assert!(acted.sends.worker_startups.is_empty());
                 assert!(acted.sends.customer_outcomes.as_slice().is_empty());
                 assert!(acted.sends.worker_assignments.is_empty());
                 assert!(acted.sends.worker_preparations.is_empty());
@@ -235,7 +230,7 @@ pub(super) struct SearchDesk {
 
 pub(super) struct SearchRecoverySource;
 
-impl WorkerSource<SearchDesk, SearchWorker, ImmediateStartup> for SearchRecoverySource {
+impl WorkerSource<SearchDesk, SearchWorker> for SearchRecoverySource {
     type WorkerRejection = Arc<Vec<u8>>;
     type SourceRejection = Vec<u8>;
 }
@@ -245,10 +240,10 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     let name = vec![31, 47, 59];
     let name_allocation = name.as_ptr();
     let roles = OrderedRoles::new(SearchDesk { name }, []).unwrap_or_else(|_| panic!("one role"));
-    let pool = queue::new(
-        |_: &SearchDesk| Ok::<_, Never>(WorkerSubmission::immediate(SearchWorker)),
+    let pool = fifo::new(
+        |_: &SearchDesk| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
         roles,
-        queue::Config {
+        fifo::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup")),
             recovery: PoolRecovery::permanent(
                 SearchRecoverySource,
@@ -260,12 +255,10 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
             ),
             backlog: BacklogCapacity::new(0),
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
     )
-    .replies_by_address()
     .build()
     .unwrap_or_else(|_| panic!("infallible worker declaration"));
     let initialized = pool
@@ -277,7 +270,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(initial.creates.len(), 1);
     assert_eq!(initial.sends.worker_observations.len(), 1);
     assert_eq!(initial.sends.worker_initializations.len(), 0);
-    assert_eq!(initial.sends.worker_startups.len(), 0);
     assert_eq!(initial.sends.customer_outcomes.as_slice().len(), 0);
     assert_eq!(initial.sends.worker_assignments.len(), 0);
     assert_eq!(initial.sends.worker_preparations.len(), 0);
@@ -299,7 +291,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(committed.creates.len(), 0);
     assert_eq!(committed.sends.worker_observations.len(), 0);
     assert_eq!(committed.sends.worker_initializations.len(), 1);
-    assert_eq!(committed.sends.worker_startups.len(), 0);
     assert_eq!(committed.sends.customer_outcomes.as_slice().len(), 0);
     assert_eq!(committed.sends.worker_assignments.len(), 0);
     assert_eq!(committed.sends.worker_preparations.len(), 0);
@@ -313,13 +304,12 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     let previous = initialization.worker();
     assert_eq!(previous.creation(), child);
     let initialized_worker = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
         .unwrap_or_else(|error| panic!("worker initialization: {error}"));
     assert!(matches!(initialized_worker.become_, Step::Continue));
     assert_eq!(initialized_worker.creates.len(), 0);
     assert_eq!(initialized_worker.sends.worker_observations.len(), 0);
     assert_eq!(initialized_worker.sends.worker_initializations.len(), 0);
-    assert_eq!(initialized_worker.sends.worker_startups.len(), 1);
     assert_eq!(
         initialized_worker.sends.customer_outcomes.as_slice().len(),
         0
@@ -329,40 +319,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(initialized_worker.sends.restart_schedules.len(), 0);
     assert_eq!(initialized_worker.sends.worker_shutdowns.len(), 0);
     assert_eq!(initialized_worker.sends.diagnostics.len(), 0);
-    let mut activations = initialized_worker.sends.worker_startups.into_requests();
-    let startup = activations.pop().unwrap_or_else(|| panic!("one startup"));
-    let activation_started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("start: {error}"));
-    assert!(matches!(activation_started.become_, Step::Continue));
-    assert_eq!(activation_started.creates.len(), 0);
-    assert_eq!(activation_started.sends.worker_observations.len(), 0);
-    assert_eq!(activation_started.sends.worker_initializations.len(), 0);
-    assert_eq!(activation_started.sends.worker_startups.len(), 0);
-    assert_eq!(
-        activation_started.sends.customer_outcomes.as_slice().len(),
-        0
-    );
-    assert_eq!(activation_started.sends.worker_assignments.len(), 0);
-    assert_eq!(activation_started.sends.worker_preparations.len(), 0);
-    assert_eq!(activation_started.sends.restart_schedules.len(), 0);
-    assert_eq!(activation_started.sends.worker_shutdowns.len(), 0);
-    assert_eq!(activation_started.sends.diagnostics.len(), 0);
-    let active = startup.start(Instant::now).await;
-    let activated = pool
-        .on(active)
-        .unwrap_or_else(|error| panic!("activate: {error}"));
-    assert!(matches!(activated.become_, Step::Continue));
-    assert_eq!(activated.creates.len(), 0);
-    assert_eq!(activated.sends.worker_observations.len(), 0);
-    assert_eq!(activated.sends.worker_initializations.len(), 0);
-    assert_eq!(activated.sends.worker_startups.len(), 0);
-    assert_eq!(activated.sends.customer_outcomes.as_slice().len(), 0);
-    assert_eq!(activated.sends.worker_assignments.len(), 0);
-    assert_eq!(activated.sends.worker_preparations.len(), 0);
-    assert_eq!(activated.sends.restart_schedules.len(), 0);
-    assert_eq!(activated.sends.worker_shutdowns.len(), 0);
-    assert_eq!(activated.sends.diagnostics.len(), 0);
     let stopped = ChildStopped::new(child, Ok(Exit::Normal), Instant::now());
     let stopping = pool
         .on(stopped)
@@ -371,7 +327,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(stopping.creates.len(), 0);
     assert_eq!(stopping.sends.worker_observations.len(), 0);
     assert_eq!(stopping.sends.worker_initializations.len(), 0);
-    assert_eq!(stopping.sends.worker_startups.len(), 0);
     assert_eq!(stopping.sends.customer_outcomes.as_slice().len(), 0);
     assert_eq!(stopping.sends.worker_assignments.len(), 0);
     assert_eq!(stopping.sends.worker_preparations.len(), 1);
@@ -390,7 +345,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(started.creates.len(), 0);
     assert_eq!(started.sends.worker_observations.len(), 0);
     assert_eq!(started.sends.worker_initializations.len(), 0);
-    assert_eq!(started.sends.worker_startups.len(), 0);
     assert_eq!(started.sends.customer_outcomes.as_slice().len(), 0);
     assert_eq!(started.sends.worker_assignments.len(), 0);
     assert_eq!(started.sends.worker_preparations.len(), 0);
@@ -410,7 +364,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(returned.creates.len(), 0);
     assert_eq!(returned.sends.worker_observations.len(), 0);
     assert_eq!(returned.sends.worker_initializations.len(), 0);
-    assert_eq!(returned.sends.worker_startups.len(), 0);
     assert_eq!(returned.sends.customer_outcomes.as_slice().len(), 0);
     assert_eq!(returned.sends.worker_assignments.len(), 0);
     assert_eq!(returned.sends.worker_preparations.len(), 0);
@@ -445,7 +398,6 @@ async fn source_rejection_consumes_exact_fifo_inputs() {
     assert_eq!(replayed.creates.len(), 0);
     assert_eq!(replayed.sends.worker_observations.len(), 0);
     assert_eq!(replayed.sends.worker_initializations.len(), 0);
-    assert_eq!(replayed.sends.worker_startups.len(), 0);
     assert_eq!(replayed.sends.customer_outcomes.as_slice().len(), 0);
     assert_eq!(replayed.sends.worker_assignments.len(), 0);
     assert_eq!(replayed.sends.worker_preparations.len(), 0);

@@ -67,7 +67,6 @@ termination, initialization effects, and Bombay interpretation ordering.
 | `ActiveTurn` | Non-constructible struct | Lifecycle- or composition-issued authority to invoke one active transition. |
 | `BehaviorLayer<B>` | Trait | Statically constructs one fully concrete behavior from another; closures implement it without trait objects or effects. |
 | `BehaviorBase` | Trait | Projects a composed wrapper to its authored base behavior without exposing wrapper depth. |
-| `LogicalHostRequirements` | Trait | Derives the ordered, duplicate-preserving logical protocol hosts required by a behavior's sends and transitive births. It is static evidence, not allocation. |
 
 The associated type equation of `Behavior` is:
 
@@ -261,7 +260,6 @@ entire batch through `ChildNamespaceExhausted`.
 | `ChildHead` | Unit struct | Structural position selecting a sum's head. |
 | `ChildTail<Position>` | Zero-state struct | Structural position selecting inside a sum's tail. |
 | `ChildPosition<Children, Child>` | Sealed proof trait | Proves that an exact child behavior occupies an exact structural position. |
-| `BirthNodeAppend<Tail>` | Sealed composition trait | Appends one closed direct-child algebra after another while preserving existing positions and creation order. |
 | `BirthNodeAt<Position>` | Hidden sealed trait | Inverse projection from a structural position to its child type. |
 
 `ChildChoice` is a creation-only sum, not a message envelope, behavior trait
@@ -323,13 +321,7 @@ behavior type.
 |---|---|---|
 | `NoBirthProtocols` | Unit struct | Empty projected protocol product. |
 | `BirthProtocol<P, Tail>` | Zero-state struct | One protocol occurrence followed by a remaining projected product. |
-| `BirthProtocolHead` | Unit struct | Structural position selecting the current projected protocol. |
-| `BirthProtocolTail<Position>` | Zero-state struct | Structural position selecting inside the remaining protocol projection. |
-| `BirthProtocolAt<P, Position>` | Marker trait | Static membership evidence for one protocol occurrence. |
 | `BirthProtocolProduct` | Hidden trait | Closed append operation over protocol products. |
-| `BirthProtocols` | Trait | Projects a behavior's own protocol and every protocol reachable through transitive births. |
-| `BirthNodeProtocols` | Hidden trait | Recursively projects protocols from one closed birth node. |
-| `BirthNodeLogicalHosts` | Hidden trait | Recursively projects logical host requirements from one closed birth node. |
 
 Protocol products preserve repeated occurrences. They are static evidence and
 perform no allocation, hosting, normalization, or runtime lookup.

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use super::domain::{OneShotSchedule, TimerAdmission};
+use super::{OneShotSchedule, TimerAdmission};
 use crate::protocol::{OwnedScheduleAt, OwnedTimerElapsed};
 use behavior::Step;
 use behavior::{
@@ -28,7 +28,7 @@ use behavior::{
 /// ```
 pub type DeadlineReaction<B> = fn(&mut B) -> Become;
 
-pub(crate) type DeadlineActions<B> = Actions<
+type DeadlineActions<B> = Actions<
     behavior::BehaviorAddr<B>,
     <B as Behavior>::Ph,
     SendLayer<InterpreterRequests<OwnedScheduleAt>, <B as Behavior>::Sends>,

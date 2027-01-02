@@ -133,10 +133,8 @@ impl ReplacementState {
 }
 
 fn exercise(inputs: &[u8]) {
-    let (mut proxy, predecessor, _outcome) = drive_ready_proxy(
-        StableProxy::immediate(),
-        ProxyControl::start(Worker::new(0)),
-    );
+    let (mut proxy, predecessor, _outcome) =
+        drive_ready_proxy(StableProxy::new(), ProxyControl::start(Worker::new(0)));
     let foreign_worker = foreign_worker(predecessor);
     let replacing = proxy
         .on(ProxyControl::replace(Worker::new(1)))
@@ -189,7 +187,6 @@ fn exercise(inputs: &[u8]) {
         };
         assert_eq!(actions.sends.worker_observations.len(), observations);
         assert!(actions.sends.worker_initializations.is_empty());
-        assert!(actions.sends.worker_startups.is_empty());
         assert!(actions.sends.worker_shutdowns.is_empty());
         assert!(actions.sends.worker_deliveries.is_empty());
         match decision {

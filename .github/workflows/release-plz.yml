@@ -1,6 +1,7 @@
 name: Release
 
 permissions:
+  actions: read
   pull-requests: write
   contents: write
 
@@ -19,34 +20,54 @@ jobs:
     name: Release
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     concurrency:
       group: release-plz-main
       cancel-in-progress: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           ref: main
 
       - name: Verify release branch
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          set -euo pipefail
           actual_sha="$(git rev-parse HEAD)"
-          if [[ -n "$VERIFIED_SHA" && "$actual_sha" != "$VERIFIED_SHA" ]]; then
-            echo "::error::main advanced after the verified CI run"
+          if [[ -n "$VERIFIED_SHA" ]]; then
+            if [[ "$actual_sha" != "$VERIFIED_SHA" ]]; then
+              echo "::error::main advanced after the verified CI run"
+              exit 1
+            fi
+          elif ! gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow checks.yml \
+            --branch main \
+            --event push \
+            --commit "$actual_sha" \
+            --status success \
+            --json databaseId \
+            --jq 'length' | grep -qvx 0; then
+            echo "::error::HEAD ($actual_sha) has no successful CI push run on main"
             exit 1
           fi
           git branch --set-upstream-to=origin/main main
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.0
+        uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
+        with:
+          toolchain: "1.99.0"
 
       - name: Install Nix for the API audit tool
-        uses: nixbuild/nix-quick-install-action@v30
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703 # v30
         with:
           nix_conf: |
             experimental-features = nix-command flakes
@@ -96,26 +117,71 @@ jobs:
 
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
           private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
       - name: Configure the release commit author
-        uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4
+        uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4 # v0.1.2
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
 
-      - name: Create or update release PR
+      - name: Create or update release PR and sync metadata
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
+          set -euo pipefail
           # release-plz resolves cargo-semver-checks directly through PATH.
           test -x "${RELEASE_API_CHECKER:?}"
           export PATH="${RELEASE_API_CHECKER%/*}:$PATH"
           test "$(command -v cargo-semver-checks)" = "$RELEASE_API_CHECKER"
           cargo-semver-checks --version
-          release-plz release-pr --git-token "$GITHUB_TOKEN" --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          release_pr_json="${RUNNER_TEMP:?}/release-pr.json"
+          release-plz release-pr \
+            --git-token "$GITHUB_TOKEN" \
+            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --output json > "$release_pr_json"
+          pr_branches="$(jq -r '.prs[]?.head_branch // empty' "$release_pr_json")"
+          auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$auth_b64"
+          auth_header="AUTHORIZATION: basic $auth_b64"
+          while IFS= read -r pr_branch; do
+            [[ -z "$pr_branch" ]] && continue
+            if [[ ! "$pr_branch" =~ ^release-plz-[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::unexpected release-plz head branch: $pr_branch"
+              exit 1
+            fi
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+              -c "http.${GITHUB_SERVER_URL}/.extraheader=$auth_header" \
+              fetch origin "$pr_branch"
+            sync_wt="$(mktemp -d "${RUNNER_TEMP}/release-sync.XXXXXX")"
+            cleanup_wt() {
+              git worktree remove --force "$sync_wt" 2>/dev/null || rm -rf "$sync_wt"
+            }
+            trap cleanup_wt EXIT
+            git worktree add -B "$pr_branch" "$sync_wt" "origin/$pr_branch"
+            (
+              cd "$sync_wt"
+              python3 scripts/check_release_metadata.py --sync
+            )
+            if [[ -n "$(git -C "$sync_wt" status --porcelain)" ]]; then
+              git -C "$sync_wt" add \
+                README.md \
+                Cargo.lock \
+                tests/interpreter-contract/Cargo.lock \
+                crates/behavior-macros/tests/fixtures/Cargo.lock \
+                crates/behavior-testkit/fuzz/Cargo.lock
+              git -C "$sync_wt" commit --amend --no-edit
+              git -C "$sync_wt" \
+                -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+                -c "http.${GITHUB_SERVER_URL}/.extraheader=$auth_header" \
+                push --force-with-lease="refs/heads/$pr_branch:refs/remotes/origin/$pr_branch" \
+                origin "HEAD:refs/heads/$pr_branch"
+            fi
+            trap - EXIT
+            cleanup_wt
+          done <<< "$pr_branches"
 
       - name: Publish and tag releases
         env:

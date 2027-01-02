@@ -10,8 +10,8 @@ use core::task::Poll;
 use std::time::{Duration, Instant};
 
 use behavior_actors::{
-    Crash, ObservePeer, OwnedScheduleAt, OwnedTimerElapsed, OwnedTimerScheduled,
-    PeerObservationRejection, PeerStopped, StashRoute, TimerGeneration, stop_on_abnormal_death,
+    ObservePeer, OwnedScheduleAt, OwnedTimerElapsed, OwnedTimerScheduled, PeerObservationRejection,
+    PeerStopped, ShutdownRequested, StashRoute, StopOnShutdown, TimerGeneration,
 };
 
 use behavior_core::{
@@ -24,9 +24,6 @@ use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, any};
 use proptest::{prop_assert_eq, proptest};
 
-// The `SendEffects` monoid law that the driver's accumulation depends on:
-// `empty` is a two-sided identity and `append` is associative, at both the
-// `Vec` level. Named wrapper products have composition-specific tests below.
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 128,
@@ -39,7 +36,6 @@ proptest! {
         b in vec(any::<u8>(), 0..32),
         c in vec(any::<u8>(), 0..32),
     ) {
-        // Vec: empty is a two-sided identity.
         let mut left_id = Vec::empty();
         SendEffects::append(&mut left_id, a.clone());
         prop_assert_eq!(&left_id, &a);
@@ -47,7 +43,6 @@ proptest! {
         SendEffects::append(&mut right_id, Vec::empty());
         prop_assert_eq!(&right_id, &a);
 
-        // Vec: append is associative.
         let mut left_assoc = a.clone();
         SendEffects::append(&mut left_assoc, b.clone());
         SendEffects::append(&mut left_assoc, c.clone());
@@ -56,7 +51,6 @@ proptest! {
         let mut right_assoc = a.clone();
         SendEffects::append(&mut right_assoc, mid);
         prop_assert_eq!(&left_assoc, &right_assoc);
-
     }
 }
 
@@ -86,12 +80,13 @@ impl EchoingApplication {
 }
 
 type FullStackEvent =
-    EventLayer<OwnedTimerElapsed, behavior_actors::WatchEvent<User<MailAddr, u64>>>;
+    EventLayer<OwnedTimerElapsed, EventLayer<ShutdownRequested, User<MailAddr, u64>>>;
+type PeerObservationEvent =
+    EventLayer<OwnedTimerElapsed, EventLayer<PeerStopped<MailAddr>, User<MailAddr, u64>>>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum FullStackRuntimeEffect {
     EchoDeliveryAccepted(u64),
-    PeerObservationAccepted(MailAddr),
     TimerScheduleAccepted(OwnedScheduleAt),
 }
 
@@ -128,44 +123,6 @@ impl
                     self.effects
                         .push(FullStackRuntimeEffect::EchoDeliveryAccepted(
                             delivery.message,
-                        ));
-                    ItemSettlement::Accepted(())
-                }
-            };
-            let mut producer = pin!(producer);
-            poll_fn(|context| match producer.as_mut().poll(context) {
-                Poll::Ready(settlement) => {
-                    *received = Some(settlement);
-                    Poll::Ready(())
-                }
-                Poll::Pending => Poll::Pending,
-            })
-            .await;
-        }
-    }
-}
-
-impl InterpretItem<ObservePeer<MailAddr>, FullStackEvent, Inside<Here>> for FullStackRuntime {
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: &'a mut Option<ObservePeer<MailAddr>>,
-        received: &'a mut Option<<ObservePeer<MailAddr> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        ObservePeer<MailAddr>: 'a,
-    {
-        async move {
-            if received.is_some() {
-                return;
-            }
-            let Some(observation) = input.take() else {
-                return;
-            };
-            let producer = {
-                async move {
-                    self.effects
-                        .push(FullStackRuntimeEffect::PeerObservationAccepted(
-                            observation.peer,
                         ));
                     ItemSettlement::Accepted(())
                 }
@@ -224,7 +181,9 @@ impl InterpretItem<OwnedScheduleAt, FullStackEvent, Here> for FullStackRuntime {
 
 struct UnknownPeerRuntime;
 
-impl InterpretItem<ObservePeer<MailAddr>, FullStackEvent, Inside<Here>> for UnknownPeerRuntime {
+impl InterpretItem<ObservePeer<MailAddr>, PeerObservationEvent, Inside<Here>>
+    for UnknownPeerRuntime
+{
     fn interpret_item<'a>(
         &'a mut self,
         input: &'a mut Option<ObservePeer<MailAddr>>,
@@ -261,26 +220,17 @@ impl InterpretItem<ObservePeer<MailAddr>, FullStackEvent, Inside<Here>> for Unkn
     }
 }
 
-/// The full three-layer stack driven through the mailbox: user echoes
-/// accumulate in the innermost lane, the time lane fires once, a watched
-/// peer's death stops the behavior with `LinkDied` and leaves the remaining
-/// mailbox unconsumed.
 #[tokio::test]
-async fn driver_full_stack_mixed_lanes_stop_on_peer_death() {
+async fn driver_full_stack_mixed_lanes_stop_on_shutdown() {
     let due = Instant::now() + Duration::from_secs(1);
-    let peer = MailAddr(44);
     let behavior = behavior_actors::Deadline::new(
-        behavior_actors::Watch::new(
-            behavior_actors::UnlimitedStash::new(
-                EchoingApplication { seen: Vec::new() },
-                |_, message| match message % 3 {
-                    2 => StashRoute::Stash,
-                    _ => StashRoute::Deliver,
-                },
-            ),
-            peer,
-            stop_on_abnormal_death,
-        ),
+        StopOnShutdown::new(behavior_actors::UnlimitedStash::new(
+            EchoingApplication { seen: Vec::new() },
+            |_, message| match message % 3 {
+                2 => StashRoute::Stash,
+                _ => StashRoute::Deliver,
+            },
+        )),
         Some(due),
         |_| Step::Continue,
     );
@@ -288,15 +238,11 @@ async fn driver_full_stack_mixed_lanes_stop_on_peer_death() {
         EventLayer::Inner(EventLayer::Inner(User::new(MailAddr(9), 1))),
         EventLayer::Inner(EventLayer::Inner(User::new(MailAddr(9), 5))),
         EventLayer::Owned(OwnedTimerElapsed::new(TimerGeneration(0))),
-        EventLayer::Inner(EventLayer::Owned(PeerStopped {
-            peer,
-            outcome: Err(Crash::Failed),
-        })),
+        EventLayer::Inner(EventLayer::Owned(ShutdownRequested)),
         EventLayer::Inner(EventLayer::Inner(User::new(MailAddr(9), 7))),
     ]);
     let trace = drive(behavior, &mut mailbox).unwrap();
 
-    // Stopped at the peer death: init + 4 processed events, tail left.
     assert_eq!(trace.transitions, 5);
     assert_eq!(trace.pending, 1);
     assert!(matches!(
@@ -321,7 +267,6 @@ async fn driver_full_stack_mixed_lanes_stop_on_peer_death() {
         runtime.effects,
         [
             FullStackRuntimeEffect::EchoDeliveryAccepted(1),
-            FullStackRuntimeEffect::PeerObservationAccepted(peer),
             FullStackRuntimeEffect::TimerScheduleAccepted(OwnedScheduleAt::new(
                 TimerGeneration(0),
                 due
@@ -338,7 +283,7 @@ async fn unknown_peer_observation_returns_the_complete_request() {
 
     let interpreted = {
         let mut progress = Some(InterpretationProgress::Original(observations));
-        <_ as InterpretSends<_, FullStackEvent, Inside<Here>>>::interpret(
+        <_ as InterpretSends<_, PeerObservationEvent, Inside<Here>>>::interpret(
             &mut progress,
             &mut runtime,
         )
@@ -361,8 +306,6 @@ async fn unknown_peer_observation_returns_the_complete_request() {
     assert_eq!(*reason, PeerObservationRejection::UnknownAddress);
 }
 
-/// A macro-defined behavior runs through the same Driver contract as a
-/// hand-written `Behavior`: same effect algebra and accumulation.
 #[tokio::test]
 #[allow(
     clippy::type_complexity,
@@ -418,8 +361,6 @@ async fn macro_defined_behavior_drives_like_a_base() {
     assert_eq!(trace.behavior.definition().seen, [3, 9]);
 }
 
-/// A stash release whose trigger stops the inner behavior: the Driver stops,
-/// the stash buffer keeps the held messages, and nothing is lost.
 #[tokio::test]
 async fn driver_stash_stop_preserves_held_and_stops() {
     struct StopOnZero {
@@ -467,6 +408,6 @@ async fn driver_stash_stop_preserves_held_and_stops() {
         trace.disposition,
         DriveDisposition::BehaviorStopped(behavior_core::Stopped)
     ));
-    assert_eq!(trace.behavior.definition().held(), 1); // the stashed message survives the stop
+    assert_eq!(trace.behavior.definition().held(), 1);
     assert_eq!(trace.behavior.base().seen, [(MailAddr(9), 0)]);
 }

@@ -13,8 +13,8 @@ history are not production authority.
 The actor-model laws used here are isolated processing of one communication,
 communications to known recipients, fresh actor creation, and explicit next
 behavior. The pool itself, direct worker ownership, FIFO admission, bounded
-backlog, circular worker selection, activation authorization, recovery,
-at-least-once retry, opaque completion authority, action settlement, and
+backlog, circular worker selection, startup authorization, recovery,
+fail-on-interruption conservation, opaque completion authority, action settlement, and
 actor-graph drain are derived constructions or deliberate Bombay policies.
 Neither Agha's actor model nor message-arrival indeterminacy supplies FIFO pool
 semantics.
@@ -48,7 +48,7 @@ The model must falsify designs that make any of these claims false:
    route, attempt, or sequence value is not actor identity.
 3. The stable pool actor is the only public service capability. Exact worker
    capabilities remain pool-private.
-4. The pool directly owns worker creation, initialization, activation,
+4. The pool directly owns worker creation, initialization,
    readiness, recovery, and drain. No nested proxy or supervisor owns them.
 5. Every accepted job has exactly one authoritative customer obligation and
    is either queued, assigned, or being terminally settled—never two of them.
@@ -64,9 +64,8 @@ The model must falsify designs that make any of these claims false:
 10. A completion must match its opaque authority, assignment, creator-local
     child nonce, private worker-birth evidence, role, and active phase. It
     resolves one customer outcome.
-11. A matching worker stop resolves its active assignment once before recovery.
-    `RetryOnInterruption` is at-least-once execution and preserves the
-    admission order of each flow.
+11. A matching worker stop resolves its active assignment once before recovery
+    as `AssignedFailed` without silent re-execution.
 12. Assignment delivery, completion, and worker stop may arrive in any order.
     Their join cannot duplicate a retry, terminal customer outcome, or recovery
     decision.
@@ -98,7 +97,7 @@ WorkerRecipient = pool-private exact routable capability for one committed worke
 WorkerIncarnation = { recipient: WorkerRecipient, evidence: WorkerBirthEvidence }
 
 BirthKind = Initial | Replacement { recovery: RecoveryTicket, replaces: WorkerBirthEvidence }
-WorkerSubmission = complete owned worker definition and activation work
+WorkerSubmission = complete owned worker definition
 
 RequestCorrelation = caller-authored opaque submission correlation, echoed only
 JobId = fresh non-reused customer-visible correlation issued by the pool
@@ -116,12 +115,11 @@ DispatchCorrelation = {
 RecoveryTicket = fresh non-reused correlation for one role recovery
 RecoveryOrdinal = one-based admitted recovery count for that role
 TimerCorrelation = { timer, generation }
-ActivationTicket = fresh non-reused correlation occupying one authorization slot
 ShutdownCorrelation = exact { role, WorkerIncarnation }
 ```
 
 A child route, role, attempt, job, admission ordinal, assignment, recovery
-ticket, timer, or activation ticket is correlation, not actor identity. Only
+ticket, or timer is correlation, not actor identity. Only
 committed fresh creation yields `WorkerIncarnation`. Its recipient is routable
 only inside the pool's effects and lifecycle state; customers and worker
 messages never receive it as a service capability.
@@ -157,12 +155,10 @@ One complete definition contains:
 FifoPoolDefinition = {
     initial_factory,
     roles: NonEmptyOrderedUnique<Role>,
-    activation: ActivationContract,
-    activation_limit: PositiveMaximum,
+    startup_limit: StartupLimit,
     recovery: RecoveryPolicy,
     backlog_capacity: NonNegativeMaximum,
     queue_dwell: None | Some(PositiveDuration),
-    interruption: FailOnInterruption | RetryOnInterruption,
     distribution: RoundRobinOverFlows { FIFO within a flow },
     actor_drain: ActorDrainPolicy,
     diagnostics: DeliverTo { route } | Terminate,
@@ -182,7 +178,7 @@ WaitForActorGraph
 RetireActorGraphAfter { deadline }
 ```
 
-Construction fails for an empty roster, duplicate role, zero activation
+Construction fails for an empty roster, duplicate role, zero startup
 limit, invalid deadline, missing policy, or worker protocol that cannot accept
 the exact assignment product. FIFO construction has no selector or placeholder
 selector.
@@ -191,8 +187,8 @@ Before the pool exists, the initial factory is invoked for every role in
 declaration order and every worker reservation is fallibly prepared. If one
 factory or reservation fails, the construction error owns every already
 prepared definition and correlation; no partial fleet, budget charge,
-activation occupancy, or `Actions` commits. This is a Bombay all-or-none
-initial-preparation policy. Later creation and activation realization resolve
+startup occupancy, or `Actions` commits. This is a Bombay all-or-none
+initial-preparation policy. Later creation and initialization realization resolve
 independently for each committed role.
 
 The worker sum may be heterogeneous only when every variant accepts one common
@@ -211,7 +207,7 @@ FifoPoolState =
         members: OrderedMemberMap,
         backlog: Fifo<QueuedJob>,
         cursor: RoleCursor,
-        activation: ActivationCapacity,
+        startup: StartupLimit,
         budget: RestartBudget,
         allocators,
     }
@@ -237,10 +233,9 @@ never inserted, removed, or reordered. `Retired` remains as a terminal cell so
 cursor order and late-fact classification do not depend on sequence arithmetic.
 
 The backlog owns the jobs of each flow in original admission order and serves
-flows round-robin, as RFC 970 describes for gateway hosts. `backlog_capacity` is the
-new-admission waiting bound: a submission may queue only while the current
-backlog length is below it. A refused assignment, or an interrupted one under
-`RetryOnInterruption`, may re-enter even when that admission bound is full. Reinsertion is by
+flows round-robin, as RFC 970 describes for gateway hosts. `backlog_capacity` is the new-admission waiting bound: a submission may queue
+only while the current backlog length is below it. A refused assignment
+delivery may re-enter even when that admission bound is full. Reinsertion is by
 its immutable `AdmissionOrdinal`, before every later-admitted queued job of its
 flow and after every earlier-admitted one; it is not unconditional front
 insertion. The absolute queue bound is therefore
@@ -254,10 +249,10 @@ chooses the first exact `Idle`. After assignment to role `r`, the cursor moves
 to the declaration-order successor of `r`; retirement never compacts or
 reorders the ring.
 
-`ActivationCapacity` is derived from member states containing an occupied
-`ActivationTicket`. A declaration-order queue is derived from members waiting
-for authorization; correlated flags or a second occupancy counter are
-forbidden.
+Startup occupancy (`StartupLimit`) is derived from live `Initializing` member
+states whose stop has not arrived. A declaration-order queue is derived from
+members waiting for authorization; correlated flags or a second occupancy
+counter are forbidden.
 
 ## Customer ownership sums
 
@@ -277,7 +272,6 @@ QueuedJob = {
 
 AssignedJob = {
     obligation: CustomerObligation,
-    retained: InterruptionPolicy::Retained,
     assignment: AssignmentId,
     completion: CompletionCorrelation,
     worker: WorkerIncarnation,
@@ -294,14 +288,10 @@ The queue owns `QueuedJob`. One busy member owns `AssignedJob`. The worker owns
 only the moved `AssignmentCommand`; it never owns the customer route or the
 canonical customer obligation.
 
-A job has one holder. Assignment moves the payload to the worker, and the pool
-keeps only what its interruption policy retains: nothing under
-`FailOnInterruption`, which therefore accepts a job that cannot be cloned, and
-one copy under `RetryOnInterruption`. A delivery that no worker accepted returns
-the original payload under both policies. The copy is made before the candidate
-transition commits. If application cloning unwinds, no next state or `Actions`
-exists; the model does not promise to reconstruct a value already moved into a
-panicking fold.
+A job has one holder. Assignment moves the payload to the worker without
+retaining a hidden copy, so the pool accepts jobs that cannot be cloned and
+fails interrupted active work as `AssignedFailed`. A delivery that no worker
+accepted returns the original payload.
 
 The customer protocol is one closed sum:
 
@@ -340,35 +330,17 @@ Member =
         prior_stop: NoStop | StoppedBeforeBirth { stop },
     }
 
+  | WaitingForStartup {
+        role,
+        worker: WorkerIncarnation,
+        kind: BirthKind,
+    }
+
   | Initializing {
         role,
         worker: WorkerIncarnation,
         kind: BirthKind,
         init_attempt: InitAttempt,
-    }
-
-  | WaitingForActivationAuthorization {
-        role,
-        worker: WorkerIncarnation,
-        kind: BirthKind,
-        activation_permit,
-        activation_plan,
-    }
-
-  | StartupRequested {
-        role,
-        worker: WorkerIncarnation,
-        kind: BirthKind,
-        ticket: ActivationTicket,
-        begin_attempt: ActivationAttempt,
-    }
-
-  | Starting {
-        role,
-        worker: WorkerIncarnation,
-        kind: BirthKind,
-        ticket: ActivationTicket,
-        activation_attempt,
     }
 
   | DrainingPreReady {
@@ -440,15 +412,14 @@ a stop after
 completion settles. Shutdown transfers any unresolved join intact.
 
 The lifecycle host—not `Initializing`—owns the linear initialization
-settlement and activation plan while initialization is unresolved. Actor state
-retains only `InitAttempt`. An exact `InitResult` later transfers either the
-activation permit and plan, the rejected settlement and plan, or the stopped
-plan back once. `StartupRequested` likewise retains correlation while the
-host owns the moved begin request. These are the same ownership laws as AA-01,
+settlement while initialization is unresolved. Actor state
+retains only `InitAttempt` (occupying one `StartupLimit` slot while live). An exact
+`InitializationSettlement` (`Ready`, `Rejected`, or `Stopped`) later resolves
+readiness or pre-ready failure once. These are the same ownership laws as AA-01,
 applied directly rather than by reusing proxy state.
 
 `PreReadyOutstanding`, `StopOutstanding`, and every recovery variant own
-complete exact values rather than booleans. A definition or activation plan is
+complete exact values rather than booleans. A worker definition is
 either local, moved into an action settlement, or transferred to the lifecycle
 host—never reconstructed.
 
@@ -505,13 +476,10 @@ worker.
 ```text
 FifoPoolInput =
     Submit { request: RequestCorrelation, payload, customer: CustomerRoute }
-  | Cancel { job: JobId, reply_to: CancelReplyRoute }
   | Shutdown
 
   | WorkerBirthResolved(WorkerBirthResolution)
   | InitializationSettled(InitializationSettlement)
-  | ActivationBeginSettled(ActivationBeginSettlement)
-  | WorkerReady(WorkerReadyFact)
   | WorkerStopped(WorkerStopFact)
 
   | AssignmentSettled(AssignmentSettlement)
@@ -547,31 +515,27 @@ Rejected {
 ```
 
 Successful installation is authoritative before worker initialization effects
-are interpreted. Initialization settlement and later activation are separate
-facts; commit cannot be rolled back because one later effect rejects.
+are interpreted. Initialization settlement is a separate post-birth fact; commit
+cannot be rolled back because one initialization effect rejects.
 
 `InitializationSettlement` is one host-authored result:
 
 ```text
-ReadyForStartup {
+Ready {
     role, worker, init_attempt,
-    permit: ActivationPermit,
-    plan: ActivationPlan,
 }
 Rejected {
     role, worker, init_attempt,
     rejected_settlement,
-    plan: ActivationPlan,
     reason,
 }
 Stopped {
     role, worker, init_attempt,
     stop,
-    plan: ActivationPlan,
 }
 ```
 
-The actor never stores the unresolved settlement or plan. Only this exact
+The actor never stores the unresolved settlement. Only this exact
 result moves the lawful next values into actor state or drain ownership.
 
 `AssignmentSettlement` is attached to the creator-local child nonce:
@@ -612,15 +576,13 @@ FifoPoolActions = {
     worker_creations: [CreateWorker { reservation, submission }],
     worker_creation_observations: [ObserveWorkerCreation { reservation }],
     worker_stop_observations: [ObserveWorkerStop { child: ChildRouteNonce }],
-    activation_begins: [BeginWorkerActivation { child, attempt, permit, plan }],
-    activation_cancellations: [CancelWorkerActivation { child, attempt }],
+    worker_initializations: [InitializeWorker { child, attempt }],
     worker_assignments: [DeliverAssignment { child, assignment, command }],
     worker_shutdowns: [ShutdownWorker { child, correlation }],
     restart_schedules: [ScheduleRestart { recovery, timer, deadline }],
     deadline_schedules: [ScheduleDrainDeadline { timer, deadline }],
     admission_deliveries: [DeliverAdmission { route, outcome }],
     terminal_customer_deliveries: [DeliverCustomerTerminal { route, outcome }],
-    cancel_replies: [DeliverCancelReply { route, reply }],
     diagnostic_deliveries: [DeliverDiagnostic { route, diagnostic }],
     terminal_diagnostic_transfers: [TransferTerminalDiagnostic { diagnostic }],
     rejected_fact_transfers: [TransferRejectedFact { fact, reason }],
@@ -642,15 +604,13 @@ OwnedOperation =
     CreateWorker { reservation, submission }
   | ObserveWorkerCreation { reservation }
   | ObserveWorkerStop { child: ChildRouteNonce }
-  | BeginWorkerActivation { child, attempt, permit, plan }
-  | CancelWorkerActivation { child, attempt }
+  | InitializeWorker { child, attempt }
   | DeliverAssignment { child, assignment, command }
   | ShutdownWorker { child, correlation }
   | ScheduleRestart { recovery, timer, deadline }
   | ScheduleDrainDeadline { timer, deadline }
   | DeliverAdmission { route, outcome }
   | DeliverCustomerTerminal { route, outcome }
-  | DeliverCancelReply { route, reply }
   | DeliverDiagnostic { route, diagnostic }
   | TransferTerminalDiagnostic { diagnostic }
   | TransferRejectedFact { fact, reason }
@@ -661,15 +621,13 @@ AppliedOperation =
     WorkerCreationSubmitted { reservation }
   | WorkerCreationObservationStarted { reservation }
   | WorkerStopObservationStarted { child }
-  | WorkerActivationBeginDelivered { child, attempt }
-  | WorkerActivationCancelDelivered { child, attempt }
+  | WorkerInitializationRequested { child, attempt }
   | AssignmentDelivered { child, assignment }
   | WorkerShutdownDelivered { child, correlation }
   | RestartScheduleSubmitted { recovery, timer }
   | DrainDeadlineScheduleSubmitted { timer }
   | AdmissionDelivered { request }
   | CustomerTerminalDelivered { job }
-  | CancelReplyDelivered { job }
   | DiagnosticDelivered { diagnostic_correlation }
   | TerminalDiagnosticTransferred { diagnostic }
   | RejectedFactTransferred { fact, reason }
@@ -708,10 +666,6 @@ complete prefix result nor the rejected parent operation: local parent
 reporting discards a closed-parent send rejection. Both are explicit AA-30
 blockers.
 
-A rejected `DeliverCancelReply` returns the route and reply in the rejected
-operation. The reply carries no customer custody. The cancelled payload travels
-only with `DeliverCustomerTerminal` and settles through that operation.
-
 These are named semantic operations. No positional `.inner` traversal, proxy lane,
 supervisor report, runtime registry, callback, channel, untyped envelope, or
 ambient effect occurs inside the fold. A production representation may reuse
@@ -720,7 +674,7 @@ every lane, source, ordering, and rejection owner.
 
 Initialization creation is interpreted before dependent observations. For one
 fold, the `customer_outcomes` lane carries admission and terminal customer
-outcomes before `cancel_replies`, which precedes `worker_assignments`.
+outcomes before `worker_assignments`.
 Diagnostics precede a terminal verdict.
 These interpretation orders are explicit Bombay policies, not general actor-
 model ordering guarantees.
@@ -737,7 +691,7 @@ model ordering guarantees.
 | Initialization plan/settlement | lifecycle host while unresolved; actor retains `InitAttempt` only | exact `InitializationSettlement` transfers the lawful next values | never duplicated in `Initializing` |
 | Worker definition | construction/recovery candidate | creation settlement | rejection returns exact definition; commit establishes fresh worker |
 | Exact worker capability | one member | effects borrow delivery authority; lifecycle host owns forced residual | exact stop or forced transfer retires it |
-| Activation slot | activation member phase | activation settlement after emission | ready, rejection, stop, or forced transfer releases once |
+| Startup slot | live `Initializing` member phase | `WorkerInitializationReport` or `ChildStopped` | ready, rejection, stop, or forced transfer releases once |
 | Recovery candidate | local preparation then `Recovering` | timer/creation settlement | rejection returns complete prepared ownership |
 | Customer outcome | transition-local | route delivery settlement | rejection transfers outward; never recreates job |
 | Diagnostic | transition-local | diagnostic route or terminal settlement | rejection is terminal and non-recursive |
@@ -747,10 +701,8 @@ model ordering guarantees.
 
 - `AD`: submission admission and immediate assignment/queue/rejection.
 - `WB`: worker birth resolution.
-- `IN`: initialization settlement.
-- `AZ`: activation authorization release.
-- `AS`: activation-begin settlement.
-- `WR`: exact readiness.
+- `IN`: initialization readiness/failure settlement (`InitializeWorker` report).
+- `SZ`: startup-slot release to next waiting role.
 - `WS`: exact worker stop.
 - `DS`: assignment delivery settlement.
 - `CP`: exact completion.
@@ -771,8 +723,8 @@ role, kind, correlation, and phase. Any mismatch is `F-`.
 
 | Mode | Submit | Shutdown | Worker lifecycle | Assignment settlement/completion | Recovery timer | Drain timer |
 |---|---:|---:|---:|---:|---:|---:|
-| `Operating` | AD | S0 | WB/IN/AS/WR/WS/WD | DS/CP | RS/RT | F- |
-| `Draining` | reject unchanged | S= | WB/IN/AS/WR/WS/WD | DS/CP | RS/RT | DDS/DF |
+| `Operating` | AD | S0 | WB/IN/WS/WD | DS/CP | RS/RT | F- |
+| `Draining` | reject unchanged | S= | WB/IN/WS/WD | DS/CP | RS/RT | DDS/DF |
 | `Stopped` | NA | NA | NA | NA | NA | NA |
 
 Submission during drain emits
@@ -781,22 +733,20 @@ customer route and payload never enter pool ownership.
 
 ## Total operating-member matrix
 
-| Member | Birth | Init | Activation settlement | Ready | Stop | Assignment settlement | Completion | Restart timer |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Creating` | WB | F- | F- | F- | join | F- | F- | F- |
-| `Initializing` | F- | IN | F- | F- | WS | F- | F- | F- |
-| waiting authorization | F- | F- | F- | F- | WS | F- | F- | F- |
-| `StartupRequested` | F- | F- | AS | F- | WS | F- | F- | F- |
-| `Starting` | F- | F- | F- | WR | WS | F- | F- | F- |
-| `DrainingPreReady` | F- | settle | settle | settle stale | WD | F- | F- | settle only |
-| `Idle` | F- | F- | F- | F- | WS | F- | F- | F- |
-| `Busy::AwaitingDeliveryAndTerminal` | F- | F- | F- | F- | join | join | join | F- |
-| `Busy::CompletionBeforeDelivery` | F- | F- | F- | F- | join | join | F- | F- |
-| `Busy::StopBeforeDelivery` | F- | F- | F- | F- | F- | join | stale CP | F- |
-| `Busy::DeliveryAcceptedAwaitingTerminal` | F- | F- | F- | F- | WS | F- | CP | F- |
-| `Recovering` | WB only after emission | F- | F- | F- | F- | F- | stale CP | RS/RT |
-| `Stopping` | F- | settle | settle | settle stale | WD | settle | stale CP | settle only |
-| `Retired` | F- | F- | F- | F- | F- | F- | stale CP | F- |
+| Member | Birth | Init | Stop | Assignment settlement | Completion | Restart timer |
+|---|---:|---:|---:|---:|---:|---:|
+| `Creating` | WB | F- | join | F- | F- | F- |
+| `WaitingForStartup` | F- | F- | WS | F- | F- | F- |
+| `Initializing` | F- | IN | WS | F- | F- | F- |
+| `DrainingPreReady` | F- | settle | WD | F- | F- | settle only |
+| `Idle` | F- | F- | WS | F- | F- | F- |
+| `Busy::AwaitingDeliveryAndTerminal` | F- | F- | join | join | join | F- |
+| `Busy::CompletionBeforeDelivery` | F- | F- | join | join | F- | F- |
+| `Busy::StopBeforeDelivery` | F- | F- | F- | join | stale CP | F- |
+| `Busy::DeliveryAcceptedAwaitingTerminal` | F- | F- | WS | F- | CP | F- |
+| `Recovering` | WB only after emission | F- | F- | F- | stale CP | RS/RT |
+| `Stopping` | F- | settle | WD | settle | stale CP | settle only |
+| `Retired` | F- | F- | F- | F- | stale CP | F- |
 
 `Creating` may observe an exact stop before its birth observation because child
 report and creation-observation paths have no global arrival order. It stores
@@ -804,36 +754,35 @@ that one stop. Later commit joins the exact incarnation and resolves it without
 advertising readiness; later creation rejection plus prior authoritative stop
 is a contradiction retaining both facts.
 
-## Initialization and activation
+## Initialization and startup capacity
 
 Initialization emits every preflighted worker creation in declaration order.
 Each member enters `Creating` before the action is exposed. Creation rejection
 retires or stops the pool according to topology failure and never reports a
 successful birth.
 
-Creation commit enters `Initializing { init_attempt }`; the lifecycle host
-retains the unresolved initialization settlement and activation plan. Exact
-`ReadyForStartup` transfers its permit and plan into
-`WaitingForActivationAuthorization`. `Rejected` or `Stopped` transfers its
-complete plan into `DrainingPreReady`; neither rolls back the committed worker
-or begins recovery while an installed actor remains owned.
+Creation commit checks `StartupLimit` across concurrent `InitializeWorker`
+initializations. When a slot is available,
+entering `Initializing { init_attempt }` and emitting
+`InitializeWorker` happen in one fold; otherwise the member enters
+`WaitingForStartup` without owing an initialization report.
 
-After every transition that releases activation capacity, `AZ` scans waiting
-roles in declaration order. Reserving an `ActivationTicket`, changing the
-member to `StartupRequested`, and emitting `BeginActivation` are one fold.
-Ticket exhaustion/collision enters `DrainingPreReady` with complete activation
-ownership; it cannot leave a silent installed worker waiting forever.
+After every transition that releases a `StartupLimit` slot, `SZ` scans waiting
+roles in declaration order and emits `InitializeWorker` for each admitted role.
 
-The model accepts begin settlement in either order with worker stop and forced
-drain; no synchronous interpreter guarantee is assumed. Acceptance enters
-`Starting`. Rejection enters `DrainingPreReady` and returns the complete
-activation request through exact settlement. Exact `Ready` releases its ticket and invokes
-the same `fill_fifo` transition used after completion and retry. If backlog is
-non-empty, the member becomes `Busy` directly; it never transiently commits
-`Idle`.
+Exact `Ready` releases its `StartupLimit` slot and invokes the same `fill_fifo`
+transition used after completion and retry. If backlog is non-empty, the member
+becomes `Busy` directly; it never transiently commits `Idle`. `Rejected` or
+`Stopped` releases its slot and enters `DrainingPreReady` (or recovery/retirement
+when the stop is already authoritative); neither rolls back the committed worker
+or begins recovery while an installed actor remains owned. Because
+`InitializeWorker::resolve` consumes the affine request by value, an authentic
+`Stopped` report matching the current worker and `InitAttempt` whose nested
+`ChildStopped` names another child emits one `Unexpected` diagnostic and
+likewise settles the already-stopped role or drains the live unready worker.
 
-Stop or forced transfer in any occupied activation phase releases exactly one
-ticket. Late readiness after stop is stale and never restores eligibility.
+Stop or forced transfer in `Initializing` releases its occupied slot once. Late
+readiness after stop is stale and never restores eligibility.
 
 ## Admission
 
@@ -867,31 +816,10 @@ The `Accepted` delivery attempt does not gate assignment or queue ownership.
 Its rejection transfers the complete admission outcome to the lifecycle host;
 it cannot roll the job back or become its terminal outcome.
 
-## Single-job queued cancellation
-
-`Cancel { job, reply_to }` removes at most one waiting, never-assigned job while
-keeping global pool admission open:
-
-1. in `Draining`, reply `ShuttingDown { job }` without emitting a second
-   customer outcome (waiting work was already extracted by `PoolShutdown`);
-2. in `Operating`, if `job`'s pool provenance does not match this pool
-   instance, reply `Unknown { job }`;
-3. if `backlog` contains `job`'s `AdmissionOrdinal` with `assigned_role: None`,
-   remove that one entry, preserve the relative FIFO order of remaining jobs, emit
-   `ReturnedQueued { job, payload, Cancelled }` on `customer_outcomes`, and
-   reply `Removed { job }` on `cancel_replies`. A new submission may queue only
-   while the total backlog, including requeued retries, is below capacity;
-4. if `backlog` contains `job` with `assigned_role: Some(_)` (requeued after
-   rejected delivery or worker interruption) or an active `Busy` worker owns
-   `job`, leave customer custody untouched and reply `AlreadyAssigned { job }`;
-   and
-5. otherwise `job` was issued by this pool and has already terminally settled
-   (including an earlier cancellation), so reply `Stale { job }`.
-
 ## FIFO fill and correlation failure
 
 `fill_fifo` is a pure finite transition applied after readiness, completion,
-retry insertion, assignment return, or member retirement:
+rejected-delivery reinsertion, assignment return, or member retirement:
 
 1. maintain each flow sorted by immutable `AdmissionOrdinal`; a requeued job is
    inserted after all smaller ordinals and before all larger ordinals of its
@@ -902,9 +830,9 @@ retry insertion, assignment return, or member retirement:
 3. reserve a fresh assignment/completion pair and prepare the retained value;
 4. on success, remove that head, commit the member to `Busy`, advance the
    cursor, and append one assignment action;
-5. on correlation exhaustion/collision, remove that head and emit exactly one
-   terminal outcome selected by its origin—`ReturnedQueued` for
-   `NeverAssigned`, or `ReturnedAssigned` for `Retried`—then continue; and
+5. on correlation exhaustion/collision, remove that head and emit
+   `ReturnedQueued` (or `ReturnedAssigned` if previously rejected at delivery),
+   then continue; and
 6. on no idle member or empty queue, stop.
 
 ## Queue dwell
@@ -953,7 +881,7 @@ cross-path order. `AssignmentJoin` consumes them as follows:
   `later_completion`; stop remains the winning terminal ordering.
 - `CompletionBeforeDelivery + Accepted` resolves `Completed`, then evaluates
   its retained later stop once when present.
-- `StopBeforeDelivery + Accepted` applies the interruption policy once, diagnoses any
+- `StopBeforeDelivery + Accepted` emits `AssignedFailed { WorkerStopped }` once, diagnoses any
   retained later completion as stale, then evaluates recovery once.
 - An exact `Unattempted` or `Corrupt` settlement returns the same request, so it
   follows the `Rejected` branch. `Corrupt` also diagnoses its interpreter fault.
@@ -991,30 +919,11 @@ tombstone.
 
 An exact stop of `Idle` makes the role unavailable and evaluates recovery.
 An exact stop after accepted delivery removes the active completion
-correlation:
-
-- `FailOnInterruption` emits `AssignedFailed { WorkerStopped }` once. It carries
-  no payload: the worker held the only one, and the job may have run;
-- `RetryOnInterruption` puts its copy back with the obligation, by immutable
-  `AdmissionOrdinal` with
-  its prior assigned role; the next dispatch
-  reserves fresh authority only when an exact idle worker is available; and
-- dispatch-correlation rejection for that retried head emits
-  `ReturnedAssigned { RetryPreparationRejected }` once.
-
-Ordered reinsertion handles multiple interrupted workers: if A was admitted
-before B, stopping A then B still produces `[A, B]`, not `[B, A]`. Retry is not
-a new admission: it may exceed the new-admission backlog limit, but the
-complete queue remains bounded by `backlog_capacity + roles.len()`.
-`fill_fifo` may assign the job to a different exact idle role in the same fold.
-Because the prior worker may have executed before stopping, this is explicitly
-at-least-once execution.
+correlation and emits `AssignedFailed { WorkerStopped }` once. It carries
+no payload: the worker held the only one, and the job may have run.
 
 The queue retains only the immutable ordinal and whether the obligation was
-previously assigned to one role. Worker exit and rejected delivery have
-identical future ordering, dispatch, shutdown, and customer-outcome semantics,
-so retaining which event caused reinsertion would store history rather than
-current queue truth.
+requeued after a rejected assignment delivery.
 The authoritative stop remains solely in `AssignmentJoin` until recovery
 consumes it, then in `Recovering`; it is never copied into the queued job.
 Duplicate stop during recovery is `F-`.
@@ -1023,8 +932,10 @@ After assignment resolution, recovery eligibility and preparation run from
 the exact stop. Eligible recovery emits the same typed non-empty worker-source
 request used by fixed supervision, selecting this one role. Bombay interprets
 that request outside `Behavior` and returns its complete generic settlement;
-the pool owns what the returned submission or rejection means. Worker-source
-failure, budget denial, clock regression, checked delay overflow,
+the pool owns what the returned submission or rejection means. A stop timestamp
+earlier than the latest recorded restart charge is clamped monotonically to
+that latest charge rather than failing the role. Worker-source failure, budget
+denial, checked delay overflow,
 recovery/birth correlation rejection, creation rejection, or schedule rejection
 applies `RetireRole | StopPool`. `RetireRole` runs
 `fill_fifo` across surviving members. If no live or recoverable member remains,
@@ -1040,9 +951,7 @@ The first `Shutdown` atomically:
 2. removes every queued obligation in FIFO order and emits one
    `ReturnedQueued { PoolShutdown }` for each;
 3. removes every assigned correlation and emits one
-   `AssignedFailed { PoolShutdown }` for each under `FailOnInterruption`, or one
-   `ReturnedAssigned { PoolShutdown }` with its copy under
-   `RetryOnInterruption`;
+   `AssignedFailed { PoolShutdown }` for each;
 4. disables retry, recovery admission, readiness publication, and successor
    dispatch;
 5. cancels un-emitted prepared replacement and restart-timer ownership;
@@ -1058,18 +967,15 @@ DrainMember =
     ResolvingCreation {
         role,
         worker,
-        activation,
         creation_kind,
         stop: None | Some,
     }
   | Worker {
         role,
         actor,
-        work: Created { activation }
-            | Initializing
+        work: Created
             | WaitingForStartup
-            | StartupRequested
-            | Starting
+            | Initializing
             | Idle,
         shutdown: NotRequested | Waiting { request, stop },
     }
@@ -1079,17 +985,14 @@ DrainMember =
 ```
 
 The worker work sum owns actor-side correlations for unresolved initialization,
-activation, assignment, and shutdown operations; the lifecycle host owns their
+assignment, and shutdown operations; the lifecycle host owns their
 moved requests and linear values.
 Customer ownership has already moved to terminal customer outcomes; a late
 completion is stale diagnostic data and cannot be retained as another job.
 
 Creation rejection enters `Drained`. An exact creation accepted during drain
-starts no initialization or activation work. Without a prior stop it emits one
-shutdown and enters `Worker { work: Created { activation }, ... }`; the
-activation value stays local until exact stop transfers it to diagnostic
-custody. With a prior exact stop, the worker is already retired and the
-activation transfers immediately. A foreign or reversed result changes no
+starts no initialization work. Without a prior stop it emits one
+shutdown and enters `Worker { work: Created, ... }`. With a prior exact stop, the worker is already retired. A foreign or reversed result changes no
 member. Shutdown rejection remains in the existing request/stop reunion while
 exact stop observation is still possible; rejection alone never completes the
 drain.
@@ -1136,7 +1039,7 @@ application children never enter this drain.
 - A role alone never identifies a worker fact.
 - Birth resolution advances only its exact role, reservation, attempt, and
   expected birth kind.
-- Initialization, activation, and readiness advance only their exact installed
+- Initialization and readiness advance only their exact installed
   incarnation and expected phase.
 - Assignment settlement advances only its exact child nonce, private birth
   evidence, assignment, and `AssignmentJoin` variant.
@@ -1162,12 +1065,12 @@ complete `RejectedPoolFact` through the selected diagnostic disposition.
 
 | Requirement family | Model evidence |
 |---|---|
-| `FP-BUILD` | complete construction product, non-empty unique roles, static assignment/result protocol, explicit diagnostics/activation/drain |
-| `FP-TOPOLOGY` | direct fresh workers, exhaustive pre-ready and recovery sums, activation capacity, no proxy/supervisor state |
+| `FP-BUILD` | complete construction product, non-empty unique roles, static assignment/result protocol, explicit diagnostics/startup/drain |
+| `FP-TOPOLOGY` | direct fresh workers, exhaustive pre-ready and recovery sums, startup capacity, no proxy/supervisor state |
 | `FP-ADMIT` | complete customer submission, bounded queue, zero-capacity rule, typed reservation failure, accepted/rejected split |
 | `FP-ASSIGN` | private affine authority, one busy assignment, exact circular cursor, maintained no-idle-with-backlog invariant |
 | `FP-COMPLETE` | nonce plus private birth evidence, affine reunion, order-independent settlement/completion/stop join, one terminal result |
-| `FP-INTERRUPT` | sealed fail/retry policy, admission-ordinal reinsertion, at-least-once law, no duplicated stop fact |
+| `FP-INTERRUPT` | fail-on-interruption conservation, rejected-delivery admission-ordinal reinsertion, no duplicated stop fact |
 | `FP-FAILURE` | one-role retirement, surviving dispatch, complete stranded-work return, separate diagnostics |
 | `FP-RETENTION` | accepted-job customer obligations plus assignment-only completion correlation and bounded action-settlement joins, no permanent tombstones |
 | `FP-SHUTDOWN` | admission closure, exact queued/assigned extraction, pending creation, direct worker drain, forced residual transfer |
@@ -1182,15 +1085,15 @@ these production-oriented phase names or the eventual implementation branches.
 
 At minimum it must cover:
 
-- empty/duplicate construction, missing policy, zero activation limit, and
+- empty/duplicate construction, missing policy, zero startup limit, and
   factory/reservation failure at every role with no partial fleet;
 - worker birth commit/rejection and stop-before-birth in both orders;
-- initialization and activation acceptance/rejection, limits one and two, and
+- initialization acceptance/rejection, startup limits one and two, and
   declaration-order authorization;
 - readiness with empty and non-empty backlog and no intermediate idle state;
 - capacity zero, exact capacity, backlog full, shutdown admission, and no
   recoverable worker;
-- job, assignment, completion, recovery, activation, birth, and timer
+- job, assignment, completion, recovery, birth, and timer
   exhaustion/collision transitions;
 - cursor wrap, retired-role skipping, multiple idle workers, and FIFO batches;
 - completion followed by successor dispatch in one complete action;
@@ -1198,13 +1101,13 @@ At minimum it must cover:
   completion with result preservation;
 - assignment settlement before stop, stop before settlement, and replay of
   each side;
-- completion-before-stop and stop-before-completion under both interruption policies;
-- ordered reinsertion for two or more interrupted workers and immediate
+- completion-before-stop and stop-before-completion conservation;
+- ordered reinsertion after rejected assignment delivery and immediate
   reassignment to another idle worker;
 - permanent/transient/temporary recovery for normal and abnormal stop, budget
   boundaries, checked timing, schedule rejection, and restart exhaustion;
 - role retirement with surviving capacity and complete stranded-job return;
-- admission, customer outcome, assignment, diagnostic, creation, activation,
+- admission, customer outcome, assignment, diagnostic, creation, initialization,
   timer, and shutdown delivery rejection;
 - shutdown from every member phase, every queued/assigned cardinality, pending
   birth, pending assignment join, repeated shutdown, and late completion;
@@ -1234,9 +1137,9 @@ AA-30 records these findings for governing-document reconciliation:
 1. Unconditional retry-front insertion reverses two interrupted jobs when stop
    order differs from admission order. The corrected queue stores immutable
    `AdmissionOrdinal` and reinserts by that order.
-2. The initial draft stored linear initialization settlement and activation
-   plan in actor state. The corrected model follows AA-01: the lifecycle host
-   owns them while actor state retains only `InitAttempt`.
+2. The initial draft stored linear initialization settlement
+   in actor state. The corrected model follows AA-01: the lifecycle host
+   owns it while actor state retains only `InitAttempt`.
 3. The initial draft rejected completion before assignment settlement while
    accepting stop in that order, despite no locked causal guarantee. The
    corrected `AssignmentJoin` exhausts settlement, completion, and stop order.
@@ -1267,7 +1170,7 @@ AA-30 records these findings for governing-document reconciliation:
     queue bound.
 11. The current production pool contains stable proxies and a nested fleet
    ownership fold, exposes assignment/job identifiers to workers, and lacks
-   the selected activation/opaque-authority/deadline laws. It is comparison
+   the selected startup-limit/opaque-authority/deadline laws. It is comparison
    evidence, not an implementation candidate. Its 550 green tests do not
    validate this oracle, and the current independent FIFO property model has
    one worker, so it cannot expose the two-worker retry-order counterexample.
@@ -1286,7 +1189,7 @@ AA-30 intentionally provides no:
   event, effect, or error type;
 - executable fold, model test, property, fuzz target, or benchmark;
 - proxy, supervisor, keyed-affinity, shared recovery engine, or nested pool;
-- interpreter for creation, activation, assignment, customer delivery,
+- interpreter for creation, initialization, assignment, customer delivery,
   diagnostics, deadlines, or residual root ownership;
 - wrapper-composition, initialization-order, compiler/DevX, or migration proof;
   or

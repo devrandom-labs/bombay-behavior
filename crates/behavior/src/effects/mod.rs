@@ -9,9 +9,9 @@ pub use actions::{
 pub use sending::{
     ActionItem, ActionItemResult, ClassifySettlement, InterpretItem, InterpretSends,
     Interpretation, InterpretationProgress, InterpreterFault, InterpreterRequest,
-    InterpreterRequests, ItemSettlement, LogicalDeliveryProtocols, NoReturnToEmitter, NoSends, Own,
-    OwnedItem, ParentReportReason, ReportToParent, ReturnsToEmitter, SendEffects, SendInput,
-    SendLayer, SendSettlements, SendsFor, SettledItem, SettlementStatus, SourceAction,
+    InterpreterRequests, ItemSettlement, LaneAdvance, LogicalDeliveryProtocols, NoReturnToEmitter,
+    NoSends, Own, OwnedItem, ParentReportReason, ReportToParent, ReturnsToEmitter, SendEffects,
+    SendInput, SendLayer, SendSettlements, SendsFor, SettledItem, SettlementStatus, SourceAction,
     SourceActions, SourceAdmission, SourceCustody, SourceProgress, SourceSettlementCustody,
-    SourceSettlements, SumSends, finish_item, prepare_item, settle_item,
+    SourceSettlements, SumSends, advance_send_lane, finish_item, prepare_item, settle_item,
 };

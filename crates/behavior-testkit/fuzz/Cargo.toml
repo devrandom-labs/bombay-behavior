@@ -87,13 +87,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fsm_sequences"
-path = "fuzz_targets/fsm_sequences.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "stash_sequences"
 path = "fuzz_targets/stash_sequences.rs"
 test = false
@@ -108,20 +101,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "error_sequences"
-path = "fuzz_targets/error_sequences.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "two_buffer_sequences"
-path = "fuzz_targets/two_buffer_sequences.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "receive_timeout_sequences"
 path = "fuzz_targets/receive_timeout_sequences.rs"
 test = false
@@ -131,13 +110,6 @@ bench = false
 [[bin]]
 name = "catalogue_sequences"
 path = "fuzz_targets/catalogue_sequences.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "shutdown_plan_sequences"
-path = "fuzz_targets/shutdown_plan_sequences.rs"
 test = false
 doc = false
 bench = false

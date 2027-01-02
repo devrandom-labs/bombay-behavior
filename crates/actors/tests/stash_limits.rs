@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use behavior::{
-    Actions, BehaviorBase as _, Delivery, EventLayer, MailAddr, MessageProtocol, Never, NoSends,
-    Recipient, SendLayer, Step, Stopped, User, UserEvent, delegate_transition, initialize,
+    Actions, BehaviorActed, BehaviorBase as _, Delivery, EventLayer, MailAddr, MessageProtocol,
+    Never, NoSends, Recipient, SendLayer, Step, Stopped, User, UserEvent, delegate_transition,
+    initialize,
 };
 use behavior_actors::{
-    Machine, MessageAdapter, Move, OwnedTimerElapsed, ReceiveTimeout, ShutdownRequested, Stash,
-    StashRoute, StashSends, StashStatus as _, StopOnShutdown,
+    OwnedTimerElapsed, ReceiveTimeout, ShutdownRequested, Stash, StashRoute, StashSends,
+    StashStatus as _, StopOnShutdown,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -16,8 +17,32 @@ struct Invoice {
     receipt: Box<[u8; 2]>,
 }
 
-fn number(invoice: Invoice) -> u8 {
-    invoice.number
+struct InvoiceForwarder {
+    destination: Recipient<MessageProtocol<MailAddr, u8>>,
+}
+
+impl InvoiceForwarder {
+    const fn new(destination: Recipient<MessageProtocol<MailAddr, u8>>) -> Self {
+        Self { destination }
+    }
+
+    const fn destination(&self) -> &Recipient<MessageProtocol<MailAddr, u8>> {
+        &self.destination
+    }
+}
+
+#[behavior::behavior(
+    addr = MailAddr,
+    message = Invoice,
+    sends = Vec<Delivery<MessageProtocol<MailAddr, u8>>>,
+)]
+impl InvoiceForwarder {
+    fn receive(&mut self, _: MailAddr, invoice: Invoice) -> BehaviorActed<Self> {
+        Ok(Actions::send(vec![Delivery::new(
+            self.destination,
+            invoice.number,
+        )]))
+    }
 }
 
 #[test]
@@ -26,10 +51,10 @@ fn finite_stashes_return_original_inputs_and_keep_their_limit_after_take() {
         let paid = Recipient::<MessageProtocol<MailAddr, u8>>::global(MailAddr(29));
         let refused =
             Recipient::<MessageProtocol<MailAddr, User<MailAddr, Invoice>>>::global(MailAddr(31));
-        let mut stash = Stash::new(MessageAdapter::new(paid, number), limit, refused, |_, _| {
+        let mut stash = Stash::new(InvoiceForwarder::new(paid), limit, refused, |_, _| {
             StashRoute::Stash
         });
-        let started = initialize(&mut stash).expect("the adapter starts without effects");
+        let started = initialize(&mut stash).expect("the forwarder starts without effects");
         let StashSends { actor, refusals } = started.sends;
         assert!(actor.is_empty());
         assert!(refusals.is_empty());
@@ -96,25 +121,57 @@ enum Parcel {
     Released,
 }
 
-fn receive(door: Door, stored: &mut Vec<u64>, parcel: &Parcel) -> Result<Move<Door>, Never> {
-    Ok(match (door, parcel) {
-        (Door::Closed, Parcel::Arrived(_)) => Move::Defer,
-        (Door::Open, Parcel::Arrived(number)) => {
-            stored.push(*number);
-            Move::Stay
+struct ParcelDoor {
+    door: Door,
+    deferred: Vec<u64>,
+    stored: Vec<u64>,
+}
+
+impl ParcelDoor {
+    const fn new() -> Self {
+        Self {
+            door: Door::Closed,
+            deferred: Vec::new(),
+            stored: Vec::new(),
         }
-        (Door::Closed, Parcel::Released) => Move::Goto(Door::Open),
-        (Door::Open, Parcel::Released) => Move::Stay,
-    })
+    }
+
+    const fn phase(&self) -> Door {
+        self.door
+    }
+
+    fn held(&self) -> usize {
+        self.deferred.len()
+    }
+
+    fn state(&self) -> &[u64] {
+        &self.stored
+    }
+}
+
+#[behavior::behavior(addr = MailAddr, message = Parcel, sends = Vec<Never>)]
+impl ParcelDoor {
+    fn receive(&mut self, _: MailAddr, parcel: Parcel) -> BehaviorActed<Self> {
+        match (self.door, parcel) {
+            (Door::Closed, Parcel::Arrived(number)) => self.deferred.push(number),
+            (Door::Open, Parcel::Arrived(number)) => self.stored.push(number),
+            (Door::Closed, Parcel::Released) => {
+                self.door = Door::Open;
+                self.stored.append(&mut self.deferred);
+            }
+            (Door::Open, Parcel::Released) => {}
+        }
+        Ok(Actions::cont())
+    }
 }
 
 #[test]
-fn a_full_stash_still_delivers_and_releases_an_independent_machine_queue() {
+fn a_full_stash_still_delivers_and_releases_an_independent_inner_queue() {
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Parcel>>>::global(MailAddr(31));
-    let machine = Machine::<MailAddr, _, _, _, _>::new(Vec::new(), Door::Closed, receive);
-    let mut stash = Stash::new(machine, 1, refused, |machine, parcel| match parcel {
-        Parcel::Arrived(number) if number % 2 == 1 && machine.phase() == Door::Closed => {
+    let door = ParcelDoor::new();
+    let mut stash = Stash::new(door, 1, refused, |door, parcel| match parcel {
+        Parcel::Arrived(number) if number % 2 == 1 && door.phase() == Door::Closed => {
             StashRoute::Stash
         }
         Parcel::Arrived(_) => StashRoute::Deliver,
@@ -141,7 +198,7 @@ fn a_full_stash_still_delivers_and_releases_an_independent_machine_queue() {
         &mut stash,
         UserEvent::user(MailAddr(13), Parcel::Arrived(5)),
     )
-    .expect("overflow does not enter the inner Machine");
+    .expect("overflow does not enter the inner door");
     let StashSends {
         actor,
         mut refusals,
@@ -174,11 +231,11 @@ fn a_full_stash_still_delivers_and_releases_an_independent_machine_queue() {
 }
 
 #[test]
-fn a_zero_limit_still_delivers_and_releases_the_inner_machine() {
+fn a_zero_limit_still_delivers_and_releases_the_inner_door() {
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Parcel>>>::global(MailAddr(31));
-    let machine = Machine::<MailAddr, _, _, _, _>::new(Vec::new(), Door::Closed, receive);
-    let mut stash = Stash::new(machine, 0, refused, |_, parcel| match parcel {
+    let door = ParcelDoor::new();
+    let mut stash = Stash::new(door, 0, refused, |_, parcel| match parcel {
         Parcel::Arrived(number) if number % 2 == 1 => StashRoute::Stash,
         Parcel::Arrived(_) => StashRoute::Deliver,
         Parcel::Released => StashRoute::Release,
@@ -235,7 +292,7 @@ fn shutdown_outside_a_full_stash_preserves_its_held_input() {
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Invoice>>>::global(MailAddr(31));
     let mut root = StopOnShutdown::new(Stash::new(
-        MessageAdapter::new(paid, number),
+        InvoiceForwarder::new(paid),
         1,
         refused,
         |_, _| StashRoute::Stash,
@@ -284,7 +341,7 @@ fn shutdown_inside_a_full_stash_bypasses_its_user_limit() {
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Invoice>>>::global(MailAddr(31));
     let mut stash = Stash::new(
-        StopOnShutdown::new(MessageAdapter::new(paid, number)),
+        StopOnShutdown::new(InvoiceForwarder::new(paid)),
         1,
         refused,
         |_, _| StashRoute::Stash,
@@ -337,23 +394,19 @@ fn a_timeout_outside_a_full_stash_can_send_to_the_existing_actor_lane() {
     let paid = Recipient::<MessageProtocol<MailAddr, u8>>::global(MailAddr(29));
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Invoice>>>::global(MailAddr(31));
-    let stash = Stash::new(
-        MessageAdapter::new(paid, number),
-        1,
-        refused,
-        |_, invoice| {
-            if invoice.number == 0 {
-                StashRoute::Release
-            } else {
-                StashRoute::Stash
-            }
-        },
-    );
+    let stash = Stash::new(InvoiceForwarder::new(paid), 1, refused, |_, invoice| {
+        if invoice.number == 0 {
+            StashRoute::Release
+        } else {
+            StashRoute::Stash
+        }
+    });
     let delay = Duration::from_secs(3);
     let mut timeout = ReceiveTimeout::new(stash, delay, |stash| {
         Actions::cont().with_send(Delivery::new(*stash.base().destination(), 99))
     });
     let started = initialize(&mut timeout).expect("the timeout initializes around the stash");
+    assert_eq!(timeout.stashed_messages(), 0);
     assert_eq!(started.sends.owned.len(), 1);
     assert_eq!(started.sends.owned[0].after, delay);
     assert!(started.sends.inner.actor.is_empty());
@@ -444,8 +497,8 @@ fn a_timeout_inside_a_full_stash_can_send_without_consuming_held_inputs() {
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Invoice>>>::global(MailAddr(31));
     let delay = Duration::from_secs(3);
-    let timeout = ReceiveTimeout::new(MessageAdapter::new(paid, number), delay, |adapter| {
-        Actions::cont().with_send(Delivery::new(*adapter.destination(), 99))
+    let timeout = ReceiveTimeout::new(InvoiceForwarder::new(paid), delay, |forwarder| {
+        Actions::cont().with_send(Delivery::new(*forwarder.destination(), 99))
     });
     let mut stash = Stash::new(timeout, 1, refused, |_, _| StashRoute::Stash);
     let started = initialize(&mut stash).expect("the inner timeout initializes exactly once");
@@ -525,23 +578,22 @@ fn a_timeout_inside_a_full_stash_can_send_without_consuming_held_inputs() {
     assert!(repeated.is_empty());
 }
 
-// The oracle ranks all hold-selected inputs within each interval between takes.
-// It has no mutable model queue, no replay loop and no production route call.
 fn finite_stash_matches_ranked_admission(limit: usize, inputs: &[(u8, u64)]) {
     let paid = Recipient::<MessageProtocol<MailAddr, u8>>::global(MailAddr(29));
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Invoice>>>::global(MailAddr(31));
-    let mut stash = Stash::new(
-        MessageAdapter::new(paid, number),
-        limit,
-        refused,
-        |_, invoice| match invoice.receipt[0] {
-            0 => StashRoute::Stash,
-            1 => StashRoute::Deliver,
-            _ => StashRoute::Release,
-        },
-    );
-    let initialized = initialize(&mut stash).expect("the adapter starts without effects");
+    let mut stash =
+        Stash::new(
+            InvoiceForwarder::new(paid),
+            limit,
+            refused,
+            |_, invoice| match invoice.receipt[0] {
+                0 => StashRoute::Stash,
+                1 => StashRoute::Deliver,
+                _ => StashRoute::Release,
+            },
+        );
+    let initialized = initialize(&mut stash).expect("the forwarder starts without effects");
     assert!(initialized.sends.actor.is_empty());
     assert!(initialized.sends.refusals.is_empty());
     assert!(initialized.creates.is_empty());

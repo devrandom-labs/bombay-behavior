@@ -59,14 +59,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "direct-actors-and-facade"
-version = "0.0.0"
-dependencies = [
- "bombay-behavior-actors",
- "bombay-rs",
-]
-
-[[package]]
 name = "direct-and-facade"
 version = "0.0.0"
 dependencies = [

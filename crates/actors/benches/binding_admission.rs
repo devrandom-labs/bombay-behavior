@@ -8,21 +8,22 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    Actions, Address, ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreationId,
-    CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, ItemSettlement, Never,
-    Protocol, Recipient, SettledItem,
+    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
+    ChildHead, ChildReport, CommittedChild, CreationId, CreationSettlement, CreationsSettled,
+    EndpointAddress, EstablishedActor, InterpreterRequests, ItemSettlement, Never, NoBirths,
+    Protocol, Recipient, ReportToParent, SettledItem, User,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, KeyRetentionPolicy, KeyedCommand, KeyedEvent, KeyedPool,
 };
 use behavior_actors::pool::{
-    Admission, Assignment, BacklogCapacity, FailOnInterruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
+    OrderedRoles, StartupLimit, WorkerInitializationOutcome, WorkerSubmission,
 };
 use behavior_actors::{Activate, Active, StopOnShutdown};
 
@@ -88,27 +89,35 @@ enum SearchRole {
 
 struct SearchWorker;
 
-#[pool_worker(addr = RuntimeAddr, result = u64)]
-impl SearchWorker {
-    fn transition(&mut self, assignment: Assignment<u64>) -> WorkerActed<Self> {
-        let result = *assignment.payload();
-        Ok(Actions::cont().with_send(assignment.complete(result)))
+impl Protocol for SearchWorker {
+    type Addr = RuntimeAddr;
+    type Msg = Assignment<u64>;
+}
+
+impl BehaviorBase for SearchWorker {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for SearchWorker {
+    type Protocol = Self;
+    type Event = User<RuntimeAddr, Assignment<u64>>;
+    type Sends = InterpreterRequests<ReportToParent<Completion<u64>>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        let result = *event.message.payload();
+        Ok(Actions::cont().with_send(event.message.complete(result)))
     }
 }
 
 type Pool = Active<
-    KeyedPool<
-        SearchRole,
-        SearchWorker,
-        ImmediateStartup,
-        Never,
-        fn(&u64) -> SearchRole,
-        Infallible,
-        u64,
-        u64,
-        u64,
-        FailOnInterruption,
-    >,
+    KeyedPool<SearchRole, SearchWorker, Never, fn(&u64) -> SearchRole, Infallible, u64, u64, u64>,
 >;
 
 /// One pool whose only worker is ready, and the next key it has never seen.
@@ -121,20 +130,19 @@ struct Admissions {
 impl Admissions {
     async fn new(bindings: usize) -> Self {
         let selector: fn(&u64) -> SearchRole = |_| SearchRole::Primary;
-        let initialized = router::new(
-            |_: &SearchRole| Ok::<_, Never>(WorkerSubmission::immediate(SearchWorker)),
+        let initialized = keyed::new(
+            |_: &SearchRole| Ok::<_, Never>(WorkerSubmission::new(SearchWorker)),
             OrderedRoles::new(SearchRole::Primary, [])
                 .unwrap_or_else(|_| panic!("one role is a valid roster")),
             selector,
-            router::Config {
+            keyed::Config {
                 startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-                recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+                recovery: PoolRecovery::<Never>::temporary(PoolFailureReaction::RetireRole),
                 backlog: BacklogCapacity::new(0),
                 bindings: BindingCapacity::new(bindings)
                     .unwrap_or_else(|_| panic!("the binding capacity is positive"))
                     .with_retention(KeyRetentionPolicy::EvictIdleLru),
                 dwell: None,
-                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -173,21 +181,10 @@ impl Admissions {
             .into_requests()
             .pop()
             .unwrap_or_else(|| panic!("the created worker requires initialization"));
-        let initialized = pool
-            .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
+        let ready = pool
+            .on(initialization.resolve(WorkerInitializationOutcome::Ready))
             .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-        let startup = initialized
-            .sends
-            .worker_startups
-            .into_requests()
-            .pop()
-            .unwrap_or_else(|| panic!("the initialized worker requires startup"));
-        for report in [startup.started(), startup.start(Instant::now).await] {
-            let started = pool
-                .on(report)
-                .unwrap_or_else(|error| panic!("worker startup failed: {error}"));
-            assert!(started.sends.customer_outcomes.is_empty());
-        }
+        assert!(ready.sends.customer_outcomes.is_empty());
         Self {
             pool,
             worker,

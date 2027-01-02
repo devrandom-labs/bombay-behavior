@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use super::domain::{TimerAdmission, TimerLease};
-use super::event::TimedReaction;
+use super::{TimedReaction, TimerAdmission, TimerLease};
 use crate::protocol::{OwnedScheduleAfter, OwnedTimerElapsed};
 use behavior::Step;
 use behavior::{
@@ -33,7 +32,8 @@ use behavior::{
 /// them. Reaction sends, creations, and termination are preserved.
 /// Reactions are infallible because they receive mutable access to the wrapped
 /// behavior; ordinary delegated transitions retain the wrapped error type.
-/// The timer never rearms. Generation exhaustion disables scheduling without
+/// The timer never rearms, and an inner transition that returns [`Step::Stop`]
+/// disarms any pending alarm. Generation exhaustion disables scheduling without
 /// affecting the wrapped fold. These timer and ordering rules are Bombay
 /// policy; sleeping and clock interpretation belong to `bombay-timers`.
 pub struct OneShot<B: Behavior> {
@@ -119,8 +119,13 @@ where
                 }
                 TimerAdmission::Ignored => Ok(Actions::cont()),
             },
-            EventLayer::Inner(event) => behavior::delegate_transition(&mut self.inner, event)
-                .map(|actions| Self::wrap(actions, InterpreterRequests::empty())),
+            EventLayer::Inner(event) => {
+                let actions = behavior::delegate_transition(&mut self.inner, event)?;
+                if matches!(actions.become_, Step::Stop(_)) {
+                    self.lease.disarm();
+                }
+                Ok(Self::wrap(actions, InterpreterRequests::empty()))
+            }
         }
     }
 }

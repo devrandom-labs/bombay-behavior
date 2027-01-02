@@ -14,16 +14,16 @@ Their distinct ownership laws remain separate.
 
 | Operation | Owning entry |
 | --- | --- |
-| Stable service across replacement | `proxy::StableProxy::new`; `immediate` selects a no-work startup plan |
-| Fixed roster supervision | `supervisor::roster::new(factory, roles, roster::Config { … }).build()` |
-| Dynamic membership supervision | `supervisor::directory::new(directory::Config { … })` |
-| FIFO worker distribution | `pool::queue::new(factory, roles, queue::Config { … }).build()` |
-| Key-affine worker distribution | `pool::router::new(factory, roles, selector, router::Config { … })` |
-| Worker definition and readiness | `worker::WorkerSubmission::immediate` or `with_startup` |
-| Assignment worker authoring | Ordinary actor effects, `Assignment::payload`, `Assignment::complete`; `pool::pool_worker` for completion-only workers |
+| Stable service across replacement | `proxy::StableProxy::new` |
+| Fixed roster supervision | `supervisor::fixed::new(factory, roles, fixed::Config { … }).build()` |
+| Dynamic membership supervision | `supervisor::dynamic::new(dynamic::Config { … })` |
+| FIFO worker distribution | `pool::fifo::new(factory, roles, fifo::Config { … }).build()` |
+| Key-affine worker distribution | `pool::keyed::new(factory, roles, selector, keyed::Config { … })` |
+| Worker definition and submission | `worker::WorkerSubmission::new` |
+| Assignment worker authoring | Ordinary actor effects, `Assignment::payload`, `Assignment::complete` |
 
 Config names simultaneous choices and consumes them into flat actor storage.
-Automatic fixed recovery takes `roster::RecoveryPolicy { strategy, limit, delay }`;
+Automatic fixed recovery takes `fixed::RecoveryPolicy { strategy, limit, delay }`;
 automatic pool recovery takes `pool::RecoveryPolicy { limit, delay, failure }`.
 Keep the source separate: `Recovery::permanent(source, policy)` or
 `PoolRecovery::permanent(source, policy)`; transient has the same shape.
@@ -34,34 +34,27 @@ configuration; keyed refusal also returns its original selector.
 Ordinary source selects domain values and policy: roles/keys, jobs/results,
 roster/capacity, startup, recovery, restart budget/release, interruption,
 drain and diagnostic disposition. No-op sources, unused routes and guessed
-nonces are not policy choices. Temporary recovery has no unused automatic
-source; immediate startup has no dummy asynchronous plan.
+nonces are not policy choices. Temporary recovery requires no automatic source value (`PoolRecovery::<Never>::temporary(failure)`
+when `Source` is unconstrained); post-birth readiness settles in a single
+`InitializeWorker` handshake without a dummy asynchronous plan.
 
 Ordinary factories let Rust infer the composed worker type. Roster and FIFO
 constructors also infer the factory's borrowed role from `|role|` or `|_|`.
-When migrating explicit constructor type arguments, add a fifth inferred slot,
-or omit the type arguments. Reinvoking a factory returned on refusal needs
+Omit explicit constructor type arguments so Rust infers the composed worker
+type. Reinvoking a factory returned on refusal needs
 mutable access: bind the owned rejection with `let mut rejection`. The factory
 remains an `FnMut`; neither constructor invokes it before `build()`.
 
-Pass startup work as `WorkerSubmission::with_startup(worker, move || async move { ... })`; its
-actual `Result` determines readiness and rejection. This avoids naming the
-wrapped worker, a startup struct or its associated types. Construction stores
-the closure; the existing initialization-authorized startup operation calls it
-once. Do not invoke it while constructing the submission. Named `StartupPlan`
-implementations remain available when a separate domain plan is useful.
-A closure covered by this implementation cannot also implement the trait itself.
+Wrap each prepared worker in `WorkerSubmission::new(worker)`. Asynchronous
+pre-birth worker preparation belongs in `WorkerSource` (`PrepareWorkers`), which
+runs outside `Behavior` transitions before the worker actor is born; post-birth
+readiness settles in one `InitializeWorker` handshake (`Ready`, `Stopped`, or
+`EffectsRejected`) without a second post-birth startup stage.
 
-Fixed supervisor, dynamic directory and FIFO replies use exact established
-recipients by default. Pass the client's `recipient()` directly. Applications
-using actor addresses for replies select `status_by_address()` and
-`capabilities_by_address()` independently on the fixed-supervisor builder,
-`replies_by_address()` on the FIFO builder before `build()`, or
-`directory::new(config).replies_by_address()` for a dynamic directory. The fixed
-supervisor's status and capability choices are independent. Dynamic replies
-by address enable all five management namespaces, including unused lanes. Declare
-hosts for every protocol in the enabled address reply family. Exact customers
-need no address reply namespace or structural reply-type alias.
+Fixed supervisor, dynamic directory and FIFO management replies use exact
+established recipients directly: pass the client's `recipient()` to each
+command. Exact customers need no address reply namespace or structural
+reply-type alias.
 
 An ordinary worker can emit its assignment completion and business messages
 in the same named send product. FIFO and keyed construction infer the result

@@ -3,37 +3,34 @@
 use behavior_actors::proxy::{
     ProxyControl, ProxyControlAdmission, ProxyInputReceipt, ProxyOperation, StableProxy,
 };
-use behavior_actors::worker::StartupPlan;
 use behavior_core::{
     Behavior, BehaviorAddr, ChildInputReason, CreationId, EndpointAddress, EstablishedActor,
     InterpretationProgress, ItemSettlement, Never,
 };
 
-struct ProxyControlHost<Worker, Plan>
+struct ProxyControlHost<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
-    proxy: Option<EstablishedActor<StableProxy<Worker, Plan>>>,
-    admitted: Option<(CreationId, ProxyControl<Worker, Plan>)>,
+    proxy: Option<EstablishedActor<StableProxy<Worker>>>,
+    admitted: Option<(CreationId, ProxyControl<Worker>)>,
 }
 
-impl<Worker, Plan> ProxyControlAdmission<Worker, Plan> for ProxyControlHost<Worker, Plan>
+impl<Worker> ProxyControlAdmission<Worker> for ProxyControlHost<Worker>
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     fn admit_proxy_control(
         &mut self,
         creation: CreationId,
-        control: ProxyControl<Worker, Plan>,
+        control: ProxyControl<Worker>,
     ) -> ItemSettlement<
-        ProxyControl<Worker, Plan>,
-        EstablishedActor<StableProxy<Worker, Plan>>,
+        ProxyControl<Worker>,
+        EstablishedActor<StableProxy<Worker>>,
         ChildInputReason,
         Never,
     > {
@@ -43,19 +40,14 @@ where
     }
 }
 
-pub(crate) fn admit_proxy_operation<Source, Worker, Plan>(
-    operation: ProxyOperation<Source, Worker, Plan>,
-    proxy: EstablishedActor<StableProxy<Worker, Plan>>,
-) -> (
-    CreationId,
-    ProxyControl<Worker, Plan>,
-    ProxyInputReceipt<Worker, Plan>,
-)
+pub(crate) fn admit_proxy_operation<Source, Worker>(
+    operation: ProxyOperation<Source, Worker>,
+    proxy: EstablishedActor<StableProxy<Worker>>,
+) -> (CreationId, ProxyControl<Worker>, ProxyInputReceipt<Worker>)
 where
     Worker: Behavior,
-    Plan: StartupPlan,
     BehaviorAddr<Worker>: EndpointAddress,
-    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    StableProxy<Worker>: Behavior<Protocol = Worker::Protocol>,
 {
     let expected_creation = operation.creation();
     let mut host = ProxyControlHost {

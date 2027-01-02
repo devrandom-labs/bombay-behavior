@@ -151,7 +151,7 @@ the untouched batch before route transfer. Replacement provenance is explicit
 typed semantic data and never inferred from address reuse, route reuse, or
 sequence arithmetic.
 
-## Initialization and activation order
+## Initialization and startup order
 
 Initialization is part of the Behavior contract. Its actions are interpreted
 before ordinary mailbox ingress and compose with wrapper initialization in one
@@ -163,15 +163,14 @@ fresh address reservation, no live endpoint
   -> endpoint installation and creator-local binding commit
   -> total initialization-action interpretation
   -> initialization settlement and residual custody
-  -> activation authorization and attempt, where required
-  -> exact readiness or failure fact, where required
+  -> exact readiness or failure report, where required
   -> ordinary ingress only after a continuing, successfully settled initialization
 ```
 
 Initialization may stop with final actions. Accepted initialization effects are
 settled before ordinary ingress, even when the resulting actor is stopping.
-Activation capacity is actor-side admission before an action is emitted; it is
-not relabelled as an interpreter rejection afterward.
+Startup capacity (`StartupLimit`) is actor-side admission before an action is
+emitted; it is not relabelled as an interpreter rejection afterward.
 
 Reservation rejection retains the complete staged creation without running
 the fold. Pure initialization rejection retains the current child and exact
@@ -182,15 +181,15 @@ cannot be recast as a creation rejection. A stopped initialization settles
 its final actions without permitting ordinary ingress. Fresh allocation is
 the actor-model requirement; this packaging and ordering are Bombay policy.
 
-### Exact Bombay changes for worker initialization and activation
+### Exact Bombay changes for worker initialization
 
 Bombay must keep the installed child closed to ordinary traffic and retain its
 complete initialization-action settlement in the existing child lifecycle
 host. The settlement never moves into StableProxy state or a supervisor report.
 After `ChildCreationOutcome::Established`, an atomic owner retains its non-cloneable worker
-state and emits `InitializeWorker<W, P>`. That request contains only a
-cloneable exact worker target, opaque worker and initialization correlations,
-and the moved activation plan. It does not move the aggregate's worker, name the
+state and emits `InitializeWorker<W>`. That request contains only a
+cloneable exact worker target and opaque worker and initialization correlations.
+It does not move the aggregate's worker, name the
 worker's action product, or search by runtime type.
 
 The request is an ordinary `ActionItem` with accepted unit and uninhabited
@@ -198,8 +197,10 @@ capability rejection or prerequisite. Bombay interprets it by locating the
 already existing child host through the supplied established target. Missing
 support is interpreter corruption, not an invented runtime rejection. The host
 calls `InitializeWorker::resolve` with exactly one
-`WorkerInitializationOutcome::ReadyForStartup | EffectsRejected | Stopped` result, which
-reunites that result with the affine plan as `WorkerInitializationReport`. The request
+`WorkerInitializationOutcome::Ready | EffectsRejected | Stopped` result,
+producing `WorkerInitializationReport`. Asynchronous pre-birth worker preparation
+belongs to `PrepareWorkers` (`WorkerSource`), while `InitializeWorker` is the
+single post-birth readiness handshake. The request
 and result run inside the unchanged Driver and retirement barrier.
 
 Bombay's local environment must interpret that request through its exact
@@ -211,23 +212,22 @@ rejection. When initialization settles, the host returns exactly one Tier-1
 `WorkerInitializationReport` input:
 
 ```text
-ReadyForStartup { worker evidence, original plan, one activation permit }
+Ready { worker evidence }
 EffectsRejected {
     worker evidence,
-    original plan,
     failure: EffectsRejected | InterpreterCorrupt
 }
-Stopped { worker evidence, original plan, exact stop }
+Stopped { worker evidence, exact stop }
 ```
 
 The host derives `failure` by inspecting the complete settlement's
 `SettlementStatus` without consuming that settlement. `Accepted` selects the
-`Initialized` alternative and cannot inhabit `WorkerInitializationFailure`.
+`Ready` alternative and cannot inhabit `WorkerInitializationFailure`.
 Expected capability rejection or dependency blocking selects
 `EffectsRejected`; interpreter corruption or an unattempted suffix selects
 `InterpreterCorrupt`. The exact settlement remains attached to the concrete
 worker environment. StableProxy drains the worker and reports only this
-semantic classification, its activation plan, and the exact worker result.
+semantic classification and the exact worker result.
 
 A foreign worker or initialization correlation returns the complete request
 and report unchanged. Failed creator admission follows `RecoverEvent` and the
@@ -235,52 +235,14 @@ existing parent-to-root custody path. No template-specific Bombay conversion,
 second mailbox, or detached task is allowed.
 
 If StableProxy admission closes, Bombay retains the complete
-`WorkerInitializationReport` input, including the activation plan, beside the worker
+`WorkerInitializationReport` input beside the worker
 environment's exact action settlement. Parent retirement transfer moves both
 values outward as one statically typed residual. This is not a lookup token and
 does not require StableProxy to reopen or consume its own settlement.
 
-On `Initialized`, the aggregate consumes the permit and plan with a fresh
-activation attempt and exact worker target into `BeginActivation<W, P>`.
-Activation capacity is checked by the aggregate before this request exists.
-It is never reported as an interpreter rejection.
-
-The selected Communication control capability has one rejection:
-`ControlClosed`, which returns the complete submitted value. Consequently the
-activation-start action has exactly one expected rejection, `OwnerStopped`,
-and that rejection retains the complete `BeginActivation`. Mailbox fullness,
-observer capacity, generic host failure, and activation capacity are not
-members of this sum.
-
-`ActivationPlan::activate(self)` is a statically dispatched future. After
-accepting the request, Bombay must enqueue the matching `Started` input to the
-owner before polling the plan. It then retains the typed
-`JoinHandle<WorkerActivation<W, P>>` in the existing local environment, polls
-it with the existing input schedule, and returns the matching ready or rejected
-input through the unchanged Driver. Only an accepted request's consumed plan
-may produce readiness.
-
-The H22 production contract realizes that shape without a task in Behavior.
-`ActivationPermit` retains the exact established worker target already supplied
-to the initialization host. `BeginActivation::new` therefore accepts only the
-returned plan and permit; no caller can substitute another same-protocol
-worker. A private activation correlation is reserved one-to-one from the
-permit's non-reused worker attempt. `BeginActivation::started` produces the
-`WorkerActivation` value holding the matching started alternative. Consuming
-`BeginActivation::activate` moves the plan exactly once to a
-`WorkerActivation` holding either readiness or rejection. The public runtime
-values expose consuming projections, not constructors for their private
-alternatives.
-
-Bombay must own activation work in one statically typed task product within the
-actor's existing environment. Completed results return through the actor's
-ordinary typed system-input admission. Unfinished work and completed results
-whose owner admission has closed transfer through the existing retirement
-barrier to the root custodian. The task product retains its concrete output; it
-must not reduce it to `JoinHandle<()>`, abort and discard it, or detach it. This
-is Bombay runtime work, not a Behavior-side runtime. It introduces no second
-Driver, mailbox, erased output, or lifecycle service. Cancellation never claims
-physical cancellation unless the concrete plan provides it.
+Startup capacity (`StartupLimit`) is checked by the aggregate before emitting a
+`ProxyOperation` start in supervisors or an `InitializeWorker` handshake in
+direct-worker pools. It is never reported as an interpreter rejection.
 
 H14 supplies the generic `ClassifySettlement` projection over the complete H10
 static settlement product. Bombay inspects `SettlementStatus::Accepted`,
@@ -309,7 +271,7 @@ tuple helper and the private Actors declarative macro were removed. Named
 products return complete named settlement shapes.
 
 StableProxy's `ProxyEffects` declares worker observation, initialization,
-activation, shutdown, service delivery, owner outcome, and diagnostic lanes in
+shutdown, service delivery, owner outcome, and diagnostic lanes in
 that order. Runtime-local and structural-owner operations use the one
 `InterpreterRequests` product; service forwarding uses exact established
 delivery. A concrete compile witness proves the actual `StableProxy::Sends`
@@ -338,7 +300,7 @@ does not reopen a stopped actor. The path uses the existing Driver and actor
 graph—no detached task, second mailbox, second lifecycle framework, or
 Behavior-side runtime is permitted.
 
-Forced retirement transfers unresolved creations, initialization and activation
+Forced retirement transfers unresolved creations, initialization
 settlements, assignment joins, customer outcomes, diagnostics, timers,
 shutdowns, and queued ingress as explicit residual ownership. Actor-graph
 retirement and external work are distinct; the root barrier cannot claim
@@ -382,7 +344,7 @@ for post-commit worker drain without a proxy-specific adapter or weaker child
 route.
 
 Generic settlement must not fabricate mailbox-full, observer-capacity,
-activation-capacity, or typed exhaustion variants unsupported by those APIs.
+startup-capacity, or typed exhaustion variants unsupported by those APIs.
 
 `ObserveChild<P, Occurrence>` names the concrete child protocol because its
 same-action dependency is the one existing
@@ -452,11 +414,11 @@ Driver, or atomic-template-specific host is permitted.
 
 H139 shows why returning only `ApplicationHandle<Root::Protocol>` after root
 activation is too late. A full `Start` message happens to infer every dynamic
-type from its payload. The lawful `Stop { key }` message does not name worker or
-activation types, so current stable Rust reports E0283 at `Application::new`.
+type from its payload. The lawful `Stop { key }` message does not name the worker
+type, so current stable Rust reports E0283 at `Application::new`.
 Adding a turbofish, alias, explicit root type, fabricated `Recipient`, or dummy
 worker field is rejected. The lifecycle actor's concrete
-`DynamicLifecycle<Key, Worker, Plan>` protocol must supply those types during
+`DynamicLifecycle<Key, Worker>` protocol must supply those types during
 role-first assembly instead.
 
 This application-assembly change and the retirement-custody change are separate
@@ -465,7 +427,7 @@ existing Driver and both must pass the final atomic integration probe.
 
 H148 historically derived the target source equation independently of Bombay's
 current root-first API: typed lifecycle and diagnostic capabilities enter one
-pure root constructor, the named `directory::new(directory::Config { entries, startup,
+pure root constructor, the named `dynamic::new(dynamic::Config { entries, startup,
 exit, shutdown, lifecycle, diagnostics })` call infers its key, worker and startup
 types. The real production construction test and five
 command paths now own that contract; H589 removes the superseded facsimile while
@@ -862,7 +824,7 @@ real Driver and retirement proof remains a Bombay integration gate.
 
 H38 adds one exact interpreter obligation. Bombay's environment statically
 implements `PrepareWorkers` for the application's concrete method-free
-`WorkerSource<Role, Worker, Plan>` declaration. It invokes that source outside
+`WorkerSource<Role, Worker>` declaration. It invokes that source outside
 Behavior. H45 requires that action to expose each selected application role only
 as `&Role`: it owns immutable private role names while the pending supervisor
 state retains every unique member-role authority. Bombay must neither request
@@ -921,7 +883,7 @@ and does not require Bombay to know `PreparationExpectation`.
 The FixedSupervisor's concrete internal event includes the typed start
 settlement and separate late preparation result but does not constrain the
 worker source in its
-unrelated proxy variants. `PrepareWorkers<Source, Role, Worker, Plan, Context>`
+unrelated proxy variants. `PrepareWorkers<Source, Role, Worker, Context>`
 is the static source selector because that action type uniquely identifies its
 associated result. A fixed supervisor sets `Context` to
 `EstablishedRoster<Role, Worker::Protocol>`, the live stable proxies at the
@@ -938,7 +900,7 @@ claimed.
 
 FixedSupervisor proxy operations independently use `Here` as their static
 same-actor source. Bombay therefore admits their exact generic
-`ProxyOperation<Here, Worker, Plan>` result through ordinary `EventIngress`; the
+`ProxyOperation<Here, Worker>` result through ordinary `EventIngress`; the
 operation does not use the aggregate event type as a recursive selector. The
 worker-preparation result remains a distinct input type for that same current
 actor, with no positional routing or runtime lookup. Bombay's static generic

@@ -5,7 +5,7 @@ error[E0603]: struct `ProxyOperationId` is private
   |                                           ^^^^^^^^^^^^^^^^ private struct
   |
 note: the struct `ProxyOperationId` is defined here
- --> $BEHAVIOR_ACTORS/src/templates/proxy/mod.rs
+ --> $BEHAVIOR_ACTORS/src/proxy/mod.rs
   |
   | pub(crate) use operation::ProxyOperationId;
   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^

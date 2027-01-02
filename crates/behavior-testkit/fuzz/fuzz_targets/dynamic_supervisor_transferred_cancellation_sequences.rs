@@ -1,28 +1,31 @@
 #![no_main]
 //! Post-transfer cancellation through every worker/shutdown/proxy arrival order.
 
-use behavior_actors::supervisor::directory;
+use behavior_actors::supervisor::dynamic;
 use std::time::Instant;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::{InitialWorkerOutcome, ProxyOperation, ProxyOutcome, ProxyPhase};
-use behavior_actors::supervisor::directory::EntryCapacity;
-use behavior_actors::supervisor::directory::{
+use behavior_actors::supervisor::dynamic::EntryCapacity;
+use behavior_actors::supervisor::dynamic::{
     CancellationOutcome, CancellationReceipt, DynamicCommand, DynamicDiagnostic, DynamicLifecycle,
     EntryRetirement, UnexpectedExit, WorkerChange,
 };
-use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
-use behavior_actors::{Activate as _, ChildStopped, Exit, ReplyDelivery, ReplyRoute};
+use behavior_actors::worker::{StartupLimit, WorkerSubmission};
+use behavior_actors::{Activate as _, ChildStopped, Exit};
 use behavior_core::{
-    ChildInputReason, ChildReport, ItemSettlement, MessageProtocol, Recipient, SettledItem,
+    ChildInputReason, ChildReport, EstablishedRecipient, ItemSettlement, MessageProtocol,
+    Recipient, SettledItem,
 };
 use libfuzzer_sys::fuzz_target;
 
 mod dynamic_supervisor;
 mod proxy_control;
 
-use dynamic_supervisor::{RuntimeAddress, Worker, accepted_proxy_input, committed_proxy};
+use dynamic_supervisor::{
+    RuntimeAddress, Worker, WorkerEndpoint, accepted_proxy_input, committed_proxy,
+};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum ServiceKey {
@@ -46,8 +49,8 @@ impl WorkerDisposition {
 }
 
 enum WorkerArrival {
-    InputRejected(ProxyOperation<behavior_core::Here, Worker, ImmediateStartup>),
-    ProxyReported(ChildReport<ProxyOutcome<Worker, ImmediateStartup>>),
+    InputRejected(ProxyOperation<behavior_core::Here, Worker>),
+    ProxyReported(ChildReport<ProxyOutcome<Worker>>),
 }
 
 #[derive(Clone, Copy)]
@@ -69,23 +72,19 @@ const ARRIVAL_ORDERS: [[Arrival; 3]; 6] = [
 fuzz_target!(|input: &[u8]| {
     for byte in input.iter().copied().take(64) {
         let lifecycle = Recipient::<
-            MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker, ImmediateStartup>>,
+            MessageProtocol<RuntimeAddress, DynamicLifecycle<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
         let diagnostics = Recipient::<
-            MessageProtocol<
-                RuntimeAddress,
-                DynamicDiagnostic<ServiceKey, Worker, ImmediateStartup>,
-            >,
+            MessageProtocol<RuntimeAddress, DynamicDiagnostic<ServiceKey, Worker>>,
         >::global(RuntimeAddress);
-        let initialized = directory::new(directory::Config {
+        let initialized = dynamic::new(dynamic::Config {
             entries: EntryCapacity::new(2).expect("two entries are valid"),
             startup: StartupLimit::new(1).expect("one startup is valid"),
             exit: UnexpectedExit::KeepEmpty,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle,
+            lifecycle,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         })
-        .replies_by_address()
         .initialize()
         .unwrap_or_else(|_| panic!("dynamic supervisor initialization is pure"));
         let mut supervisor = initialized.behavior;
@@ -95,23 +94,21 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Start {
                     key: ServiceKey::Primary,
-                    submission: WorkerSubmission::immediate(Worker),
-                    reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                    submission: WorkerSubmission::new(Worker),
+                    reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
             .unwrap_or_else(|_| panic!("the primary service is admitted"));
         let authority = match primary
             .sends
             .start_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("accepted start returns one reply")
+            .message
         {
-            ReplyDelivery::Logical(delivery) => match delivery.message {
-                Ok(receipt) => receipt.cancel,
-                Err(_) => panic!("the primary service is accepted"),
-            },
-            ReplyDelivery::Established(_) => panic!("logical start route remains logical"),
+            Ok(receipt) => receipt.cancel,
+            Err(_) => panic!("the primary service is accepted"),
         };
         let primary_proxy = primary
             .creates
@@ -142,7 +139,6 @@ fuzz_target!(|input: &[u8]| {
                     ProxyOutcome::Initial {
                         outcome: InitialWorkerOutcome::Overlap {
                             worker: Worker,
-                            startup: ImmediateStartup,
                             phase: ProxyPhase::Ready,
                         },
                     },
@@ -156,23 +152,21 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Start {
                     key: ServiceKey::Waiting,
-                    submission: WorkerSubmission::immediate(Worker),
-                    reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                    submission: WorkerSubmission::new(Worker),
+                    reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
             .unwrap_or_else(|_| panic!("the waiting service is admitted"));
         let _waiting_authority = match waiting
             .sends
             .start_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("the waiting start returns one reply")
+            .message
         {
-            ReplyDelivery::Logical(delivery) => match delivery.message {
-                Ok(receipt) => receipt.cancel,
-                Err(_) => panic!("the waiting service is accepted"),
-            },
-            ReplyDelivery::Established(_) => panic!("logical start route remains logical"),
+            Ok(receipt) => receipt.cancel,
+            Err(_) => panic!("the waiting service is accepted"),
         };
         let waiting_proxy = waiting
             .creates
@@ -190,22 +184,20 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Cancel {
                     authority,
-                    reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                    reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
             .unwrap_or_else(|_| panic!("post-transfer cancellation is admitted"));
         let _cancelled_authority = match cancelling
             .sends
             .cancel_replies
-            .into_deliveries()
-            .pop()
+            .into_iter()
+            .next()
             .expect("cancellation returns one reply")
+            .message
         {
-            ReplyDelivery::Logical(delivery) => match delivery.message {
-                CancellationReceipt::Pending { authority, .. } => authority,
-                _ => panic!("a transferred worker is never returned"),
-            },
-            ReplyDelivery::Established(_) => panic!("logical cancel route remains logical"),
+            CancellationReceipt::Pending { authority, .. } => authority,
+            _ => panic!("a transferred worker is never returned"),
         };
         let shutdown = cancelling
             .sends
@@ -322,14 +314,13 @@ fuzz_target!(|input: &[u8]| {
                 RuntimeAddress,
                 DynamicCommand::Query {
                     key: ServiceKey::Primary,
-                    reply_to: ReplyRoute::logical(Recipient::global(RuntimeAddress)),
+                    reply_to: EstablishedRecipient::issued(WorkerEndpoint),
                 },
             )
             .unwrap_or_else(|_| panic!("retired service query is total"));
         assert!(matches!(
-            &queried.sends.query_replies.as_slice()[0],
-            ReplyDelivery::Logical(delivery)
-                if matches!(delivery.message, behavior_actors::supervisor::directory::QueryReply::Unknown { .. })
+            queried.sends.query_replies[0].message,
+            behavior_actors::supervisor::dynamic::QueryReply::Unknown { .. }
         ));
     }
 });

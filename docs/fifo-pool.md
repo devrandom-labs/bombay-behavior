@@ -2,15 +2,15 @@
 
 Status: `feature-complete` for the local aggregate; final whole-catalogue audits
 and Bombay root custody remain.
-Ordered dispatch, assignment reunion, direct-worker start/activation, recovery
+Ordered dispatch, assignment reunion, direct-worker startup and initialization, recovery
 eligibility, role retirement, and dispatch shutdown custody have focused models
 and production tests. Complete worker-source settlement, immediate and delayed
 replacement release, restart-limit denial, topology disposition, and exact
 restart schedule/timer correlation now have focused production tests. Exact
-operating stops before readiness and their returned initialization/activation
+operating stops before readiness and their returned initialization
 values now have focused production tests without another worker state machine.
 Standalone pre-ready failures now stop their installed worker and wait for the
-exact shutdown/exit reunion before recovery. Late activation results during
+exact shutdown/exit reunion before recovery. Late initialization reports during
 drain advance only the exact existing progress and never restore eligibility.
 Restart schedules outside the actor remain pending through drain; accepted
 restart timers transfer their cancelled replacement immediately. Orderly
@@ -22,7 +22,7 @@ orders, six focused compile denials, and result-type inversion are retained.
 The warning-custody audit, complete viable mutation audit, and replacement
 performance baseline are retained. The complete FIFO suite passes in debug
 and optimized modes. The `fifo_pool` mutation campaign covers every source
-file under `pool/queue` without a surviving or timed-out candidate; its reviewed
+file under `pool/fifo` without a surviving or timed-out candidate; its reviewed
 floors are in `mutants/actors/fifo_pool.json`.
 The optimized canonical fixture sustains a median 2,732,844 complete assignment
 cycles/s across five 100,000-cycle runs; this is pure aggregate throughput, not
@@ -57,10 +57,9 @@ without importing a private pool phase.
 
 ## Responsibility
 
-`FifoPool` owns direct worker incarnations, one bounded global backlog,
-immutable admission order, single-job queued cancellation of unexecuted backlog
-work, direct assignment authority, completion correlation,
-worker interruption, at-least-once retry or exact failure return, direct-worker
+`FifoPool` owns direct worker births, one bounded global backlog,
+immutable admission order, direct assignment authority, completion correlation,
+worker interruption, authoritative fail-on-interruption return, direct-worker
 restart policy, exactly one terminal customer outcome per accepted job, and
 complete shutdown extraction and drain.
 
@@ -84,9 +83,8 @@ four-way order-independent join owned by the aggregate; a generic settlement
 lane cannot replace it.
 
 A queued obligation stores only its immutable admission order and an optional
-assigned role. The role remains necessary for a later assigned-job return. The
-event that caused retry does not remain in queue state because worker exit and
-rejected delivery have identical future behavior. Forced-retirement and emitted
+assigned role. The role remains necessary when an unaccepted assignment delivery
+returns the job to the queue. Forced-retirement and emitted
 diagnostic payloads are different: they remain complete affine custody until
 Bombay or the selected diagnostic route accepts them.
 
@@ -97,11 +95,13 @@ the pool later receives only `EstablishedShutdownResolved<P>` and the exact
 `ChildStopped` input. Direct-worker state must not duplicate the emitted request
 or import StableProxy's private worker state.
 
-An assignment moves the job to the worker. `FailOnInterruption` keeps nothing,
-so it accepts a job that cannot be cloned and reports an interrupted one as
-`AssignedFailed` without a payload. `RetryOnInterruption` keeps a copy and runs
-the job again. A delivery that no worker accepted returns the original job under
-both policies.
+An assignment moves the job to the worker and retains no hidden copy, so
+`FifoPool` accepts jobs that cannot be cloned and reports an interrupted
+assignment as `AssignedFailed` without silently re-executing a partially applied
+turn. A delivery that no worker accepted returns the original job. Customers may
+use any unsealed `CustomerSink` (defaulting to `EstablishedRecipient`), and
+lifecycle and diagnostic dispositions accept unsealed `LifecycleRoute` and
+`DiagnosticRoute` sinks.
 
 `Config::dwell` optionally limits how long an accepted job may wait; a job that
 reaches the limit returns as `DwellExceeded`, also while every worker is busy.
@@ -120,8 +120,9 @@ behavior_actors::pool::PoolRecovery::permanent(
 )
 ```
 
-`transient(source, policy)` has the same shape. `temporary(failure)` needs no
-source. Construction performs no work and retains the existing flat policy
+`transient(source, policy)` has the same shape. `temporary(failure)`
+(`PoolRecovery::<Never>::temporary(failure)` when `Source` is unconstrained) needs no
+source value. Construction performs no work and retains the existing flat policy
 storage. The limit, release timing and failure reaction remain independent.
 
 The initial factory is consumed only while constructing the all-or-none roster.
@@ -175,38 +176,35 @@ applies. Without `publish_lifecycle` the route type is `Infallible`, the lane is
 A replacement that stops before it is ready does not publish `Restarted`. The
 role recovers again, which is a new admission, or retires.
 
-An exact initialization or activation failure without a prior stop does not
+An exact initialization failure without a prior stop does not
 retire an installed worker by assertion. The pool transfers the complete
-returned failure through diagnostics, requests exact worker shutdown, and reuses
-the same `Stopping` shutdown/exit reunion as rejected assignment delivery.
-Activation failure releases its occupied capacity and admits the next waiting
-role in declaration order. Recovery begins only after both shutdown settlement
-and exact worker exit arrive.
+returned failure through diagnostics, releases the occupied `StartupLimit` slot
+to the next waiting role in declaration order, requests exact worker shutdown,
+and reuses the same `Stopping` shutdown/exit reunion as rejected assignment
+delivery. Recovery begins only after both shutdown settlement and exact worker
+exit arrive.
 
-Once pool shutdown begins, an activation already dispatched remains correlated
-until its exact result returns. Exact `Started` advances that worker from
-dispatched to activating. Duplicate or foreign starts are diagnostic-only. A
-later readiness or rejection retires the activation progress into diagnostics;
-it cannot make the worker idle, assign queued work, or start recovery. The same
-worker remains in the ordinary exact shutdown/exit reunion.
+Once pool shutdown begins, an `InitializeWorker` request already dispatched
+remains correlated until its exact report returns. A later readiness or
+rejection retires into diagnostics; it cannot make the worker idle, assign
+queued work, or start recovery. The same worker remains in the ordinary exact
+shutdown/exit reunion.
 
 FIFO and KeyedPool implement that retirement equation once in the direct-worker
-model. Retirement stores `Option<WorkerStartupCustody>`: an inhabited value is
-the exact activation plan, initialization attempt, activation permit, activation
-start, or activation still owned locally; absence means no startup value remains.
-It does not use service readiness to stand for absence. The shared transition
-admits only exact initialization and activation inputs and returns complete
-foreign, duplicate, rejected, or late values for aggregate diagnostics. Queue,
-customer, binding, recovery, deadline, and final actor policy remain outside it.
+model. Retirement tracks any pending `InitializeWorker` correlation still
+awaited locally; absence means no initialization report remains pending. It
+does not use service readiness to stand for absence. The shared transition
+admits only exact initialization inputs and returns complete foreign,
+duplicate, rejected, or late values for aggregate diagnostics. Queue, customer,
+binding, recovery, deadline, and final actor policy remain outside it.
 
 A worker creation emitted before shutdown remains admissible during drain. If
-the exact actor is established after admission closes, FIFO starts no worker
-initialization or activation work: it emits one exact shutdown and holds the
-activation value in the drain member until exact stop. If that stop was already
-observed, FIFO retires the member immediately and transfers the activation to
-diagnostic custody. Rejected creation transfers the returned worker,
-activation, and any prior stop together. Foreign or reversed creation results
-leave every pending member unchanged.
+the exact actor is established after admission closes, FIFO starts no
+`InitializeWorker` handshake: it emits one exact shutdown and waits in the
+drain member until exact stop. If that stop was already observed, FIFO retires
+the member immediately. Rejected creation transfers the returned worker and any
+prior stop together. Foreign or reversed creation results leave every pending
+member unchanged.
 
 An emitted worker-preparation request remains pending after shutdown even when
 all direct workers have retired. Its exact start settlement and, if started,
@@ -234,11 +232,11 @@ role or shutdown history. Shutdown-identifier exhaustion, an exact returned
 deadline schedule, or exact deadline firing instead enters the private
 `ForcedRetirement` alternative. That alternative owns the unchanged ordered
 drain roster and the exact cause. It does not reinterpret unresolved worker
-creation, activation, assignment, recovery, or shutdown values as completed.
+creation, initialization, assignment, recovery, or shutdown values as completed.
 Bombay moves the whole final concrete behavior together with its environment
 residual through the existing Driver retirement barrier. FIFO adds no residual
 action lane, runtime adapter, actor loop, or task. Work still outside the actor,
-including an accepted activation or worker-source request, remains in Bombay's
+including an accepted worker initialization or worker-source request, remains in Bombay's
 environment residual rather than being duplicated inside the pool.
 
 ## Realization gate
@@ -246,7 +244,7 @@ environment residual rather than being duplicated inside the pool.
 Canonical construction, submission, outcomes, and the required
 `assignment.complete(result)` worker expression are owned by
 [`atomic-actor-devx.md`](engineering/atomic-actor-devx.md). The implementation must prove
-capacity zero/full boundaries, FIFO fill, multiple interrupted reinsertion,
+capacity zero/full boundaries, FIFO fill, rejected-delivery reinsertion,
 every assignment join order, authority reunion, duplicate/stale/foreign
 completion, recovery, complete shutdown, and exactly one terminal outcome.
 

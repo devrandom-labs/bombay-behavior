@@ -153,10 +153,10 @@ Interpreter-originated facts return through their declared
 the root `B::Event` it produces.
 
 Ancestor reports instead carry their destination ingress in the request and
-declare `NoReturnToEmitter`. For `ReportShutdownPlan<P, Path>`, the adapter
-calls `into_event` and enqueues that exact root event. It must not deliver the
-plan to the emitting inner lane, mutate the coordinator directly, or treat the
-request as successful installation before the coordinator consumes the event.
+declare `NoReturnToEmitter`. For `ReportToParent<Input, Path>`, the adapter
+constructs the parent event through the carried ingress capability and enqueues
+that exact root event. It must not deliver the report to the emitting inner
+lane or mutate the parent directly before the parent consumes the event.
 
 It must not inspect payload types to find a lane. Repeated fact types at
 different wrapper depths are distinct because their structural paths are

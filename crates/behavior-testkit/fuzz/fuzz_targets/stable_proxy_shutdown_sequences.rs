@@ -30,10 +30,8 @@ impl ShutdownInput {
 }
 
 fn exercise(inputs: &[u8]) {
-    let (mut proxy, worker, _outcome) = drive_ready_proxy(
-        StableProxy::immediate(),
-        ProxyControl::start(Worker::new(0)),
-    );
+    let (mut proxy, worker, _outcome) =
+        drive_ready_proxy(StableProxy::new(), ProxyControl::start(Worker::new(0)));
     let foreign_worker = foreign_worker(worker);
     let shutting_down = proxy
         .on(ProxyControl::shutdown())
@@ -96,7 +94,6 @@ fn exercise(inputs: &[u8]) {
         assert!(actions.creates.is_empty());
         assert!(actions.sends.worker_observations.is_empty());
         assert!(actions.sends.worker_initializations.is_empty());
-        assert!(actions.sends.worker_startups.is_empty());
         assert!(actions.sends.worker_shutdowns.is_empty());
         assert!(actions.sends.worker_deliveries.is_empty());
         assert!(actions.sends.owner_outcomes.is_empty());

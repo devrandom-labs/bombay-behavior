@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use super::domain::{TimerAdmission, TimerLease};
-use super::event::TimedReaction;
+use super::{TimedReaction, TimerAdmission, TimerLease};
 use crate::protocol::{OwnedScheduleAfter, OwnedTimerElapsed};
 use behavior::Step;
 use behavior::{

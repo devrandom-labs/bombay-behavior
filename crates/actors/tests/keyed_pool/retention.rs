@@ -8,17 +8,15 @@ use behavior::{
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
+use behavior_actors::pool::keyed::{
     self, BindingCapacity, BindingRequestId, KeyRetentionPolicy, KeyedAdmissionRejection,
     KeyedCommand, KeyedEvent, KeyedOutcome, KeyedPool,
 };
 use behavior_actors::pool::{
-    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, FailOnInterruption,
-    PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, AssignWorker, BacklogCapacity, CustomerDelivery, PoolFailureReaction, PoolRecovery,
+    SubmissionId,
 };
-use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, StartupLimit, WorkerInitializationOutcome,
-};
+use behavior_actors::worker::{OrderedRoles, StartupLimit, WorkerInitializationOutcome};
 use behavior_actors::{Activate as _, Active, StopOnShutdown};
 
 use super::assignment_delivery::accepted_assignment;
@@ -33,14 +31,12 @@ type Pool = Active<
     KeyedPool<
         SearchRole,
         SearchWorker,
-        ImmediateStartup,
         behavior::Never,
         fn(&Account) -> SearchRole,
         Infallible,
         Account,
         SearchJob,
         SearchResult,
-        FailOnInterruption,
     >,
 >;
 
@@ -69,17 +65,16 @@ async fn evicting_pool(bindings: usize) -> (Pool, CreationId) {
     let bindings = BindingCapacity::new(bindings)
         .unwrap_or_else(|_| panic!("a positive binding capacity is valid"))
         .with_retention(KeyRetentionPolicy::EvictIdleLru);
-    let initialized = router::new(
+    let initialized = keyed::new(
         prepare_worker,
         OrderedRoles::new(SearchRole::Primary, []).unwrap_or_else(|_| panic!("one role is valid")),
         selector,
-        router::Config {
+        keyed::Config {
             startup: StartupLimit::new(1).unwrap_or_else(|_| panic!("one startup is valid")),
-            recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+            recovery: PoolRecovery::<behavior::Never>::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             bindings,
             dwell: None,
-            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -105,22 +100,9 @@ async fn evicting_pool(bindings: usize) -> (Pool, CreationId) {
         .into_requests()
         .try_into()
         .unwrap_or_else(|_| panic!("the created worker initializes once"));
-    let initialized = pool
-        .on(initialization.resolve(WorkerInitializationOutcome::ReadyForStartup))
-        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
-    let [startup] = initialized
-        .sends
-        .worker_startups
-        .into_requests()
-        .try_into()
-        .unwrap_or_else(|_| panic!("the initialized worker starts once"));
-    let started = pool
-        .on(startup.started())
-        .unwrap_or_else(|error| panic!("worker start failed: {error}"));
-    assert!(matches!(started.become_, Step::Continue));
     let ready = pool
-        .on(startup.start(Instant::now).await)
-        .unwrap_or_else(|error| panic!("worker readiness failed: {error}"));
+        .on(initialization.resolve(WorkerInitializationOutcome::Ready))
+        .unwrap_or_else(|error| panic!("worker initialization failed: {error}"));
     assert!(matches!(ready.become_, Step::Continue));
     (pool, worker)
 }
