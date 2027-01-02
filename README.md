@@ -108,25 +108,23 @@ types that can be written manually. It does not perform creation, routing, or
 runtime lookup.
 
 ```rust
-use behavior::{Actions, MailAddr, Never, NoBirths};
-
 struct Counter(u64);
 
 #[behavior::behavior(
-    addr = MailAddr,
+    addr = behavior::MailAddr,
     message = u64,
-    sends = Vec<Never>,
-    births = NoBirths,
-    error = Never,
+    sends = Vec<behavior::Never>,
+    births = behavior::NoBirths,
+    error = behavior::Never,
 )]
 impl Counter {
     fn receive(
         &mut self,
-        _from: MailAddr,
+        _from: behavior::MailAddr,
         message: u64,
     ) -> behavior::BehaviorActed<Self> {
         self.0 += message;
-        Ok(Actions::cont())
+        Ok(behavior::Actions::cont())
     }
 }
 ```

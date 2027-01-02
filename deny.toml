@@ -3,7 +3,7 @@
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 
 [licenses]
 version = 2
@@ -20,6 +20,10 @@ allow = [
     "CC0-1.0",
 ]
 private = { ignore = true }
+
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
 
 # Retained from the pre-existing deny.toml: refuse dependency sources outside
 # crates.io, so a rogue registry or git dep fails the audit instead of building.

@@ -122,3 +122,7 @@ pub use time::{
 };
 pub use worker::WorkerCreationRejection;
 pub(crate) use worker::{RestartReleaseFailure, WorkerAttempt, WorkerSubmission};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod crate_readme {}

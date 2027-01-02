@@ -1,7 +1,7 @@
 ## https://taplo.tamasfe.dev/configuration/file.html
 
 include = ["**/Cargo.toml"]
-exclude = ["**/workspace-hack/Cargo.toml", ".direnv/**", ".worktrees/**", "target/**"]
+exclude = ["**/workspace-hack/Cargo.toml", ".direnv/**", ".worktrees/**", "target/**", "**/target/**"]
 
 [formatting]
 # Align consecutive entries vertically.
@@ -35,10 +35,3 @@ crlf = false
 [[rule]]
 keys = ["dependencies", "dev-dependencies", "build-dependencies", "workspace.dependencies", "patch.crates-io"]
 formatting = { reorder_keys = true }
-
-# This rule is used to enforce all deps to be declared at root.
-#
-# All crates inside `src`, `tests` must use `workspace = true` instead.
-[[rule]]
-schema = { path = ".config/workspace-schema.json" }
-include = ["src/**/Cargo.toml", "tests/**/Cargo.toml"]

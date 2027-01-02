@@ -579,7 +579,7 @@ pub trait LogicalDeliveryProtocols: SendEffects {
 /// An un-reindexed return to the emitter cannot be paired with an added outer event
 /// layer:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// struct Request;
 /// impl behavior::InterpreterRequest for Request {
 ///     type ReturnToEmitter = behavior::ReturnsToEmitter<u8, behavior::Here>;

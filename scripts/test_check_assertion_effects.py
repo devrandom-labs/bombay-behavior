@@ -10,9 +10,92 @@ class AssertionEffectsTests(unittest.TestCase):
         source = "assert!(matches!(release(&mut actor), Ok(_)));"
         self.assertEqual(list(violations(source)), [1])
 
+    def test_assert_matches_macro_family_is_checked(self):
+        for macro in ("assert_matches!", "debug_assert_matches!"):
+            source = f"{macro}(queue.pop_front(), Some(1));"
+            with self.subTest(macro):
+                self.assertEqual(list(violations(source)), [1])
+
+    def test_rustdoc_example_assertions_are_checked_while_ordinary_comments_are_ignored(self):
+        doc_violation = "/// ```\n/// assert!(queue.push(1).is_ok());\n/// ```\npub fn f() {}\n"
+        self.assertEqual(list(violations(doc_violation)), [2])
+
+        non_doc_comment = "// assert!(queue.push(1).is_ok());\n/* assert!(queue.pop().is_some()); */\n"
+        self.assertEqual(list(violations(non_doc_comment)), [])
+
     def test_consuming_method_inside_equality_is_rejected(self):
         source = "assert_eq!(items.into_iter().collect::<Vec<_>>(), [1]);"
         self.assertEqual(list(violations(source)), [1])
+
+    def test_collection_mutating_methods_are_rejected(self):
+        for method in (
+            "push(1)",
+            "push_front(1)",
+            "push_back(1)",
+            "pop_front()",
+            "pop_back()",
+            "drain(..)",
+            "extend([1])",
+            "extend::<[u8; 1]>([1])",
+            "replace(1)",
+            "swap_remove(0)",
+            "retain(|_| true)",
+            "clear()",
+            "truncate(0)",
+            "append(&mut other)",
+            "split_off(1)",
+        ):
+            source = f"assert!(queue.{method}.is_some());"
+            with self.subTest(method):
+                self.assertEqual(list(violations(source)), [1])
+
+    def test_bracket_and_brace_assertion_delimiters_are_checked(self):
+        for source in (
+            "assert![queue.push(1).is_ok()];",
+            "assert!{queue.pop_front().is_some()};",
+            "debug_assert_eq![queue.pop_back(), Some(1)];",
+            "prop_assert_ne!{items.swap_remove(0), 2};",
+        ):
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [1])
+
+    def test_comments_inside_assertion_cannot_hide_later_side_effects(self):
+        for source in (
+            "assert!(ok // )\n && queue.take().is_some());",
+            "assert!(ok /* ) */ && queue.push(1).is_ok());",
+            "assert!(ok /* outer /* inner ) */ still comment ) */ && queue.pop_front().is_some());",
+        ):
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [1])
+
+    def test_raw_strings_inside_assertion_cannot_hide_later_side_effects(self):
+        for source in (
+            'assert_eq!(label, r#"")"#);',
+            'assert!(label == r#"")"# && queue.push(1).is_ok());',
+            'assert!(bytes == br##"")""## && queue.pop_front().is_some());',
+        ):
+            with self.subTest(source):
+                expected = [1] if "queue." in source else []
+                self.assertEqual(list(violations(source)), expected)
+
+    def test_assertions_inside_strings_are_ignored(self):
+        for source in (
+            'let text = "assert!(queue.push(1).is_ok())";',
+            'let text = r#"assert!(queue.push(1).is_ok())"#;',
+        ):
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [])
+
+    def test_unterminated_or_mismatched_assertions_are_flagged(self):
+        for source in (
+            "assert!(queue.is_empty()",
+            "assert![queue.is_empty()",
+            "assert!(queue.is_empty()]",
+            'assert!(label == r#"unclosed',
+            "assert!(ok /* unclosed comment",
+        ):
+            with self.subTest(source):
+                self.assertEqual(list(violations(source)), [1])
 
     def test_required_call_before_assertion_is_accepted(self):
         source = "let result = release(&mut actor);\nassert_eq!(result.sends.len(), 1);"

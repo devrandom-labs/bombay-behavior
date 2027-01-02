@@ -406,6 +406,7 @@ fn a_timeout_outside_a_full_stash_can_send_to_the_existing_actor_lane() {
         Actions::cont().with_send(Delivery::new(*stash.base().destination(), 99))
     });
     let started = initialize(&mut timeout).expect("the timeout initializes around the stash");
+    assert_eq!(timeout.stashed_messages(), 0);
     assert_eq!(started.sends.owned.len(), 1);
     assert_eq!(started.sends.owned[0].after, delay);
     assert!(started.sends.inner.actor.is_empty());

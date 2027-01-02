@@ -84,7 +84,8 @@ fn assert_creation(settlement: PendingRetirement) {
         .collect::<Vec<_>>()
         .try_into()
         .unwrap_or_else(|_| panic!("one rejected child remains"));
-    assert_eq!(creation.into_parts().1.0.as_ref(), "uncreated child");
+    let (_, child, _) = creation.into_parts();
+    assert_eq!(child.0.as_ref(), "uncreated child");
 }
 
 struct IndependentRequest(Box<str>);
@@ -316,7 +317,8 @@ async fn retained_inner_diagnostic_allows_later_owned_source_admission() {
         panic!("terminal custody survives the admitted source input");
     };
     assert_terminal(residual.inner);
-    assert!(residual.owned.into_inputs().is_empty());
+    let remaining_owned = residual.owned.into_inputs();
+    assert!(remaining_owned.is_empty());
 }
 
 #[tokio::test]
@@ -367,7 +369,8 @@ async fn inner_source_admission_precedes_owned_terminal_custody() {
     }) else {
         panic!("terminal custody survives after source admission");
     };
-    assert!(residual.inner.into_inputs().is_empty());
+    let remaining_inner = residual.inner.into_inputs();
+    assert!(remaining_inner.is_empty());
     assert_terminal(residual.owned);
 }
 
@@ -487,7 +490,8 @@ async fn mixed_retirement_product_admits_source_after_retained_inner_lanes() {
         panic!("remaining creation, diagnostic, and rejection need terminal custody");
     };
     assert_creation(settlement.creations);
-    assert!(settlement.sends.owned.into_inputs().is_empty());
+    let remaining_owned = settlement.sends.owned.into_inputs();
+    assert!(remaining_owned.is_empty());
     assert_terminal(settlement.sends.inner.owned);
     assert_independent(settlement.sends.inner.inner);
     assert!(matches!(settlement.become_, Step::Continue));
@@ -571,7 +575,8 @@ async fn mixed_retirement_product_admits_source_through_the_other_layer_order() 
         panic!("remaining creation, diagnostic, and rejection need terminal custody");
     };
     assert_creation(settlement.creations);
-    assert!(settlement.sends.owned.owned.into_inputs().is_empty());
+    let remaining_owned = settlement.sends.owned.owned.into_inputs();
+    assert!(remaining_owned.is_empty());
     assert_independent(settlement.sends.owned.inner);
     assert_terminal(settlement.sends.inner);
     assert!(matches!(settlement.become_, Step::Continue));

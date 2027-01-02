@@ -1,0 +1,29 @@
+{
+  "floors": {
+    "crates/actors/src/discovery/pub_sub.rs::Peer<K, Sub>::is_observed_as": 4,
+    "crates/actors/src/discovery/pub_sub.rs::Peer<K, Sub>::is_reached_by": 3,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::accept_observation": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::accept_peer_stop": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::accept_refusal": 6,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::accept_settlement": 2,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::end_observation": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::leave": 2,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::prune": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::remove_member": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::subscribe": 3,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::subscribers": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::take_peer": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::topics": 1,
+    "crates/actors/src/discovery/pub_sub.rs::PublicationId::get": 2
+  },
+  "known_zero_viable": [
+    "crates/actors/src/discovery/pub_sub.rs::<impl Behavior for PubSub<K, Sub, Sink, Lifecycle>>::transition",
+    "crates/actors/src/discovery/pub_sub.rs::<impl BehaviorBase for PubSub<K, Sub, Sink, Lifecycle>>::base",
+    "crates/actors/src/discovery/pub_sub.rs::<impl EventIngress<HubOffers<K, Sub>, ActionItemResult<HubOffers<K, Sub>>> for PubSubEvent<K, P, Sub, Sink>>::ingress",
+    "crates/actors/src/discovery/pub_sub.rs::<impl UserEvent for PubSubEvent<K, P, Sub, Sink>>::into_user",
+    "crates/actors/src/discovery/pub_sub.rs::<impl UserEvent for PubSubEvent<K, P, Sub, Sink>>::user",
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink, Lifecycle>::publish",
+    "crates/actors/src/discovery/pub_sub.rs::PubSub<K, Sub, Sink>::publish_lifecycle",
+    "crates/actors/src/discovery/pub_sub.rs::PubSubLimits::standard"
+  ]
+}

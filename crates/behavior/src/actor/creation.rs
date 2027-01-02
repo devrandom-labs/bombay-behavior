@@ -87,7 +87,7 @@ impl CreationKind {
 /// Behavior-owned intent. Replacement at an existing address is deliberately
 /// absent; stable identity is derived with a proxy actor.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// let mut creations = behavior::CreationSequence::new();
 /// let id = creations.issue().expect("the first child ID exists");
 /// let _ = behavior::CreateChild::<behavior::MailAddr, ()>::new(
@@ -316,7 +316,7 @@ pub struct StructuralChildOccurrence<Position>(PhantomData<fn() -> Position>);
 /// A wrapper that replaces its base role's child cannot silently reuse that
 /// role:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0271
 ///
 /// struct ActorProtocol;
 /// impl behavior::Protocol for ActorProtocol {
@@ -1362,7 +1362,7 @@ pub struct ChildTail<Position>(PhantomData<fn() -> Position>);
 /// choice, perform creation, or select a child through runtime inspection.
 /// A role cannot claim a position occupied by a different child:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// struct CacheWorker;
 /// struct QueueWorker;
 /// struct Parent;

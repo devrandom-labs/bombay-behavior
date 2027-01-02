@@ -1,56 +1,94 @@
 name: Documentation
 
 on:
-  push:
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
     branches:
       - main
-  workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.0
-      - name: Install mdBook
-        uses: taiki-e/install-action@v2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          tool: mdbook@0.4.52
-      - name: Build documentation
+          ref: main
+
+      - name: Verify documentation branch
         env:
-          RUSTDOCFLAGS: -D warnings
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          cargo doc -p bombay-behavior -p bombay-behavior-actors --no-deps
-          mdbook build docs
-      - name: Add landing page
-        run: cp .github/pages-index.html target/doc/index.html
-      - name: Verify published documentation
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD)"
+          if [[ -n "$VERIFIED_SHA" ]]; then
+            if [[ "$actual_sha" != "$VERIFIED_SHA" ]]; then
+              echo "::error::main advanced after the verified CI run"
+              exit 1
+            fi
+          elif ! gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow checks.yml \
+            --branch main \
+            --event push \
+            --commit "$actual_sha" \
+            --status success \
+            --json databaseId \
+            --jq 'length' | grep -qvx 0; then
+            echo "::error::HEAD ($actual_sha) has no successful CI push run on main"
+            exit 1
+          fi
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703 # v30
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Build and verify published documentation
         run: |
-          python3 -m unittest scripts/test_check_published_docs.py
-          test -f target/doc/index.html
-          test -f target/doc/guide/index.html
-          test -f target/doc/behavior/index.html
-          test -f target/doc/behavior_actors/index.html
-          python3 scripts/check_published_docs.py target/doc
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
+          nix develop -c bash -euo pipefail -c '
+            export RUSTDOCFLAGS="-D warnings"
+            cargo doc -p bombay-behavior -p bombay-behavior-actors --no-deps
+            mdbook build docs
+            cp .github/pages-index.html target/doc/index.html
+            python3 -m unittest scripts/test_check_published_docs.py
+            test -f target/doc/index.html
+            test -f target/doc/guide/index.html
+            test -f target/doc/behavior/index.html
+            test -f target/doc/behavior_actors/index.html
+            python3 scripts/check_published_docs.py target/doc
+          '
+
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: target/doc
 
   deploy:
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -59,4 +97,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

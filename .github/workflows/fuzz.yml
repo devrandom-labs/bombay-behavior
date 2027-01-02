@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Nix
-        uses: nixbuild/nix-quick-install-action@v30
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703 # v30
         with:
           nix_conf: |
             experimental-features = nix-command flakes
@@ -48,15 +48,20 @@ jobs:
             keyed_binding_sequences
             keyed_assignment_sequences
           )
+          failed=()
           for target in "${targets[@]}"; do
             nix run .#fuzz -- run "$target" -- \
               -max_total_time=30 \
-              -print_final_stats=1
+              -print_final_stats=1 || failed+=("$target")
           done
+          if ((${#failed[@]} != 0)); then
+            printf 'failed: %s\n' "${failed[@]}" >&2
+            exit 1
+          fi
 
       - name: Preserve crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-crash-artifacts
           path: crates/behavior-testkit/fuzz/artifacts

@@ -302,14 +302,14 @@ where
 /// an inner layer and makes that ownership choice explicit in the type system.
 /// Unsupported input has no construction capability:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// let _ = <behavior::User<behavior::MailAddr, ()> as behavior::InjectEvent<u8, behavior::Here>>::inject_at(7);
 /// ```
 ///
 /// Repeated payload types require an explicit ownership path rather than an
 /// outermost-first runtime guess:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0283
 /// type Duplicate = behavior::EventLayer<u8, behavior::EventLayer<u8, behavior::User<behavior::MailAddr, ()>>>;
 /// let _ = <Duplicate as behavior::InjectEvent<u8, _>>::inject_at(7);
 /// ```

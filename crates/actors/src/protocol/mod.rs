@@ -425,7 +425,7 @@ pub struct ShutdownRequested;
 /// Protocol identity is retained in the type even when two child protocols use
 /// the same address and nonce types:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Queue;
 /// struct Worker;
 /// macro_rules! inert {
@@ -462,7 +462,7 @@ pub struct ShutdownRequested;
 ///
 /// Repeated occurrences of the same behavior are also incompatible:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// struct Worker;
 /// impl behavior::Protocol for Worker {
 ///     type Addr = behavior::MailAddr;

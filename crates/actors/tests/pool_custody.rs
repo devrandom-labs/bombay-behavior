@@ -12,11 +12,12 @@ use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
 use behavior::{
-    ActionItemResult, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
+    ActionItem, ActionItemResult, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase,
     ChildCreationOutcome, ChildHead, ChildReport, CommittedChild, CreateChild, CreationId,
     CreationSettlement, CreationsSettled, EndpointAddress, EstablishedActor, EstablishedDelivery,
-    EstablishedRecipient, InterpreterFault, InterpreterRequests, ItemSettlement, MessageProtocol,
-    Never, NoBirths, Protocol, Recipient, ReportToParent, SettledItem, Step, User,
+    EstablishedRecipient, InterpretationProgress, InterpreterFault, InterpreterRequests,
+    ItemSettlement, MessageProtocol, Never, NoBirths, Protocol, Recipient, ReportToParent,
+    SettledItem, Step, User,
 };
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -177,7 +178,10 @@ impl From<FifoOutcome<Role, u8, u16>> for Told {
             FifoOutcomeKind::Accepted => Self::Accepted(
                 outcome
                     .into_accepted()
-                    .map(|(submission, _)| submission.get())
+                    .map(|(submission, job)| {
+                        assert_eq!(format!("{job:?}"), format!("JobId({})", job.get()));
+                        submission.get()
+                    })
                     .unwrap_or_else(|_| panic!("the outcome is accepted")),
             ),
             FifoOutcomeKind::Rejected => {
@@ -1077,4 +1081,33 @@ async fn flows_of_a_shared_queue_take_turns() {
         served.push(*held.payload());
     }
     assert_eq!(served, [2, 4, 3]);
+}
+
+#[tokio::test]
+async fn assign_worker_interpretation_input_requires_unclaimed_delivery_and_empty_reply() {
+    let mut session = Session::ready::<SharedQueue>(Setup::new()).await;
+    let request = only(session.submit(1, ms(0)).work);
+    let mut progress = Some(InterpretationProgress::Original(request));
+    <Work as ActionItem>::prepare_interpretation(&mut progress);
+    let Some(InterpretationProgress::Interpreting(custody)) = &mut progress else {
+        panic!("prepared worker assignment enters interpreting custody");
+    };
+    let taken_delivery = {
+        let Some((input, received)) = <Work as ActionItem>::interpretation_input(custody) else {
+            panic!("fresh interpreting custody exposes its pending delivery");
+        };
+        assert!(received.is_none());
+        input.take().expect("one pending established delivery")
+    };
+    // Once the delivery slot is empty and before any reply is recorded, `(None, None)`
+    // must expose no second interpretation input.
+    let empty_slot = <Work as ActionItem>::interpretation_input(custody);
+    assert!(empty_slot.is_none());
+
+    // Likewise, if a reply is already present while an input slot is populated,
+    // `(Some, Some)` must expose no duplicate interpretation input.
+    custody.1.0 = Some(taken_delivery);
+    custody.1.1 = Some(ItemSettlement::Accepted(()));
+    let settled_slot = <Work as ActionItem>::interpretation_input(custody);
+    assert!(settled_slot.is_none());
 }

@@ -84,7 +84,7 @@ impl ActiveTurn {
 ///
 /// The public protocol must exactly match the address and user-message lane:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0271
 /// struct Wrong;
 /// impl behavior::Protocol for Wrong {
 ///     type Addr = behavior::MailAddr;
